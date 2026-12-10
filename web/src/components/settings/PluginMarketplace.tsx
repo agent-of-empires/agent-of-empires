@@ -163,7 +163,7 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
                         {previewingSource === source ? "Checking…" : "Install"}
                       </button>
                     )}
-                    <span className="text-note text-text-secondary">
+                    <span className="text-meta text-text-secondary">
                       or in a terminal: <code>{r.install_command}</code>
                     </span>
                   </div>

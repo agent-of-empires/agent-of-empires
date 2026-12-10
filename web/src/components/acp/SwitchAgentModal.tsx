@@ -173,9 +173,9 @@ export function SwitchAgentModal({
       </p>
 
       {loading ? (
-        <div className="mt-4 text-xs text-text-muted">Loading agents...</div>
+        <div className="mt-4 text-xs md:text-meta text-text-muted">Loading agents...</div>
       ) : agents.length === 0 ? (
-        <div className="mt-4 text-xs text-status-error">
+        <div className="mt-4 text-xs md:text-meta text-status-error">
           No structured view agents are registered. Install one (e.g. `npm i -g @agentclientprotocol/codex-acp@latest`)
           and try again.
         </div>
@@ -206,13 +206,13 @@ export function SwitchAgentModal({
                       <span className="block text-[15px] md:text-sm">
                         {agentName(a.name)}
                         {isCurrent && (
-                          <span className="ml-2 text-xs text-text-muted">
+                          <span className="ml-2 text-xs md:text-meta text-text-muted">
                             {rateLimited ? "current · limit reached" : "(current)"}
                           </span>
                         )}
                         {a.lifecycle?.state === "deprecated" && (
                           <span
-                            className="ml-2 text-xs text-status-warning"
+                            className="ml-2 text-xs md:text-meta text-status-warning"
                             data-testid={`switch-agent-deprecated-${a.name}`}
                           >
                             (deprecated)
@@ -220,7 +220,7 @@ export function SwitchAgentModal({
                         )}
                       </span>
                       {a.description !== agentName(a.name) && (
-                        <span className="block text-xs text-text-muted">{a.description}</span>
+                        <span className="block text-xs md:text-meta text-text-muted">{a.description}</span>
                       )}
                     </span>
                   </label>
@@ -229,7 +229,7 @@ export function SwitchAgentModal({
             })}
           </ul>
           {!hasAlternatives && (
-            <div className="mt-3 text-xs text-status-error">
+            <div className="mt-3 text-xs md:text-meta text-status-error">
               No other structured view agents are registered. Install one (e.g. `npm i -g
               @agentclientprotocol/codex-acp@latest`) and try again.
             </div>
@@ -238,7 +238,7 @@ export function SwitchAgentModal({
       )}
 
       {error && (
-        <div className="mt-3 text-xs text-status-error" role="alert">
+        <div className="mt-3 text-xs md:text-meta text-status-error" role="alert">
           {error}
         </div>
       )}

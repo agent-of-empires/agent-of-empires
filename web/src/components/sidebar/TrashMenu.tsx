@@ -161,7 +161,7 @@ export function TrashMenu({
                     {count}
                   </span>
                 </div>
-                <p className="mt-1 text-note text-text-secondary">Restore sessions, or delete them permanently.</p>
+                <p className="mt-1 text-meta text-text-secondary">Restore sessions, or delete them permanently.</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!readOnly && loaded && (
@@ -241,7 +241,7 @@ export function TrashMenu({
                   </Fragment>
                 ))}
                 {menuTargets.length === 0 && (
-                  <p className="px-3 py-2 text-note text-text-secondary">Recovery needs a current session identity.</p>
+                  <p className="px-3 py-2 text-meta text-text-secondary">Recovery needs a current session identity.</p>
                 )}
               </>
             ) : (
@@ -324,7 +324,7 @@ function TrashRow({
         <div className="truncate font-medium text-text-primary" title={ws.displayName}>
           {ws.displayName}
         </div>
-        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-note text-text-secondary">
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-text-secondary">
           <span className="max-w-full truncate font-mono" title={ws.projectPath}>
             {ws.projectPath}
           </span>
@@ -382,7 +382,7 @@ function TrashRow({
               onRetry={onRetryTrash}
             />
           ) : (
-            <p key={session.id} className="mt-2 text-xs text-text-secondary">
+            <p key={session.id} className="mt-2 text-meta text-text-secondary">
               Recovery of {session.title} needs a current session identity.
             </p>
           );
@@ -414,7 +414,7 @@ function TrashRecoveryRow({
   };
   return (
     <div className="mt-2">
-      <p className="truncate text-xs text-text-secondary">{target.title}: Trash unfinished</p>
+      <p className="truncate text-meta text-text-secondary">{target.title}: Trash unfinished</p>
       <div className="mt-1 flex flex-wrap gap-2">
         <button
           type="button"

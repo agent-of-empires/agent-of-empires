@@ -133,7 +133,7 @@ export function DeleteSessionDialog({
           <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
             {permanent ? "Permanently delete this workspace?" : "Move this workspace to Trash?"}
           </p>
-          <p className="text-note text-text-secondary" data-testid="delete-session-affected-count">
+          <p className="text-meta text-text-secondary" data-testid="delete-session-affected-count">
             This affects all {sessions.length} sessions in this workspace.
           </p>
           <ul
@@ -166,7 +166,7 @@ export function DeleteSessionDialog({
       {permanent && hasOptions && (
         <div className="space-y-2 pt-1">
           {worktreeShared && (
-            <p className="text-note text-text-secondary" data-testid="delete-session-shared-worktree">
+            <p className="text-meta text-text-secondary" data-testid="delete-session-shared-worktree">
               Worktree and branch are kept:{" "}
               {worktreeSharedWith.length === 1
                 ? `"${worktreeSharedWith[0]}" still uses it`
@@ -270,7 +270,7 @@ function Checkbox({
         <span className="text-[13px] md:text-body text-text-secondary group-hover:text-text-primary transition-colors">
           {label}
         </span>
-        {detail && <span className="text-note text-text-secondary">{detail}</span>}
+        {detail && <span className="text-meta text-text-secondary">{detail}</span>}
       </span>
     </label>
   );

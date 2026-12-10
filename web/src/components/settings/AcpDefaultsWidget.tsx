@@ -148,7 +148,7 @@ function AgentDefaultsCard({
               deprecated
             </span>
           )}
-          {!agent.installed && <span className="text-note text-text-secondary">not installed</span>}
+          {!agent.installed && <span className="text-meta text-text-secondary">not installed</span>}
         </span>
       </div>
       <PanelMessage>{freshness(entry)}</PanelMessage>

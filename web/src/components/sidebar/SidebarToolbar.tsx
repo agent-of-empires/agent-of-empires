@@ -55,7 +55,7 @@ export function SidebarToolbar({
           {/* A phone titles the drawer large, as Claude's app does; wide screens keep a quiet label. */}
           <span
             data-testid="sidebar-axis-heading"
-            className={`md:text-note font-medium text-text-secondary max-md:text-[22px] max-md:font-semibold max-md:text-text-primary flex-1 ${
+            className={`md:text-meta font-medium text-text-secondary max-md:text-[22px] max-md:font-semibold max-md:text-text-primary flex-1 ${
               onHome ? "max-md:hidden" : ""
             }`}
           >

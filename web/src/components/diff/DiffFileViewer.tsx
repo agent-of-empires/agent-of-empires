@@ -377,7 +377,7 @@ export function DiffFileViewer({
         {/* A switch keeps the previous diff painted under a light scrim. */}
         {loading && (
           <div className="animate-fade-in absolute inset-0 z-10 flex items-center justify-center bg-surface-900/25 pointer-events-none">
-            <span className="text-note text-text-secondary bg-surface-900/80 rounded px-2 py-1">Loading diff...</span>
+            <span className="text-meta text-text-secondary bg-surface-900/80 rounded px-2 py-1">Loading diff...</span>
           </div>
         )}
         {body}

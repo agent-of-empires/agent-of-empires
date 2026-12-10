@@ -62,7 +62,7 @@ export function PairedShellPane({
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {!session ? (
         <div className="flex-1 flex items-center justify-center bg-surface-950 text-text-secondary">
-          <p className="text-note">Select a session</p>
+          <p className="text-meta">Select a session</p>
         </div>
       ) : session.trashed_at ? (
         <div className="flex-1 min-h-0 overflow-y-auto">

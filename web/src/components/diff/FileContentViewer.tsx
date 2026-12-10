@@ -103,7 +103,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
       )}
 
       {!activeEditing && settings.fileEditing && data?.edit_disabled_reason && (
-        <div className="px-3 py-2 text-note text-text-secondary">{data.edit_disabled_reason}</div>
+        <div className="px-3 py-2 text-meta text-text-secondary">{data.edit_disabled_reason}</div>
       )}
       {saved && (
         <div

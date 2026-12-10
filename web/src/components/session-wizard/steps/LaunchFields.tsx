@@ -79,7 +79,7 @@ export function EnvVarList({
         aria-label={`Add ${label}`}
         onClick={() => onChange([...values, ""])}
         type="button"
-        className="min-h-11 md:min-h-0 text-[13px] md:text-note text-text-secondary hover:text-text-primary cursor-pointer"
+        className="min-h-11 md:min-h-0 text-meta text-text-secondary hover:text-text-primary cursor-pointer"
       >
         + Add variable
       </button>

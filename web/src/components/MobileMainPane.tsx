@@ -159,7 +159,7 @@ export function MobileMainPane({
           data-testid="mobile-paired-bar"
           className="flex items-center gap-2 h-8 px-3 border-b border-surface-700/40 bg-surface-900 shrink-0"
         >
-          <span className="text-note text-text-secondary truncate">
+          <span className="text-meta text-text-secondary truncate">
             {pairedShell.session ? `${pairedShell.session.title} · ${pairedShell.index + 1}` : "Paired terminal"}
           </span>
           {pairedShell.session?.is_sandboxed && (

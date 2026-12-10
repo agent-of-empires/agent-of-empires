@@ -44,10 +44,10 @@ export function CreateProgressView({
         </span>
       </div>
       {progress?.stage === "pulling_image" && (
-        <p className="text-xs text-text-secondary">A large image can take a few minutes to download.</p>
+        <p className="text-meta text-text-secondary">A large image can take a few minutes to download.</p>
       )}
       {progress?.hook && (
-        <p className="text-xs font-mono text-text-secondary break-all" data-testid="create-progress-hook">
+        <p className="text-xs md:text-meta font-mono text-text-secondary break-all" data-testid="create-progress-hook">
           $ {progress.hook}
         </p>
       )}

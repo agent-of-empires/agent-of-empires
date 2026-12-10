@@ -71,7 +71,9 @@ export function InstallBanner({ hidden = false }: { hidden?: boolean }) {
           <span className="text-text-secondary">
             {steps.path && (
               <>
-                Tap <span className="whitespace-nowrap font-mono text-xs text-brand-200">{steps.path}</span>.{" "}
+                Tap{" "}
+                <span className="whitespace-nowrap font-mono text-xs md:text-meta text-brand-200">{steps.path}</span>
+                .{" "}
               </>
             )}
             {steps.text}

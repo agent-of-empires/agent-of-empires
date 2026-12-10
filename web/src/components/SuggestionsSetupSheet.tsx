@@ -29,9 +29,9 @@ interface Props {
 type Step = "pick" | "checks" | "done";
 
 const POLL_MS = 2000;
-const GHOST = "h-8 rounded-md px-3 text-xs text-text-secondary hover:bg-surface-800 disabled:opacity-50";
+const GHOST = "h-8 rounded-md px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-800 disabled:opacity-50";
 const PRIMARY =
-  "h-8 rounded-md bg-brand-500 px-3 text-xs font-medium text-black hover:bg-brand-400 disabled:opacity-50";
+  "h-8 rounded-md bg-brand-500 px-3 text-xs md:text-meta font-medium text-black hover:bg-brand-400 disabled:opacity-50";
 
 export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMarketplace }: Props) {
   const [step, setStep] = useState<Step>("pick");
@@ -170,7 +170,7 @@ export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMark
 function Footer({ note, children }: { note?: string; children: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-700/40 px-4 py-3">
-      <span className="min-w-0 flex-1 text-note text-text-secondary">{note}</span>
+      <span className="min-w-0 flex-1 text-meta text-text-secondary">{note}</span>
       <div className="flex w-full items-center justify-end gap-2 md:w-auto">{children}</div>
     </div>
   );
@@ -199,7 +199,7 @@ function PickStep(p: {
         from what you pick.
       </p>
       {p.sources.length === 0 && (
-        <p className="px-4 pb-3 text-note text-text-secondary" data-testid="suggestions-setup-empty">
+        <p className="px-4 pb-3 text-meta text-text-secondary" data-testid="suggestions-setup-empty">
           No featured sources yet. Other sources are in the Marketplace.
         </p>
       )}
@@ -220,17 +220,17 @@ function PickStep(p: {
             />
             <span className="min-w-0">
               <span className="block text-sm text-text-primary">{sourceLabel(s.slug)}</span>
-              {s.description && <span className="block text-xs text-text-muted">{s.description}</span>}
+              {s.description && <span className="block text-xs md:text-meta text-text-muted">{s.description}</span>}
             </span>
           </label>
         );
       })}
       {p.error && (
-        <p className="px-4 py-2 text-xs text-status-error-text" data-testid="suggestions-setup-error">
+        <p className="px-4 py-2 text-xs md:text-meta text-status-error-text" data-testid="suggestions-setup-error">
           {p.error}
         </p>
       )}
-      <div className="border-t border-surface-700/40 px-4 py-3 text-xs">
+      <div className="border-t border-surface-700/40 px-4 py-3 text-xs md:text-meta">
         <button
           type="button"
           className={BUTTON_INLINE}
@@ -243,7 +243,7 @@ function PickStep(p: {
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-700/40 px-4 py-3">
         <span
-          className="cursor-help text-xs text-brand-500"
+          className="cursor-help text-xs md:text-meta text-brand-500"
           title="AoE installs the selected plugins so it can read your assigned issues and review requests. Manage them in Settings › Plugins."
         >
           What gets installed?
@@ -344,9 +344,9 @@ function ChecksStep({ ids, onDone, onFinishLater }: { ids: string[]; onDone: () 
               </span>
               <span className="min-w-0 text-sm">
                 {c.label}
-                {!notRun && c.detail && <span className="block text-note text-text-secondary">{c.detail}</span>}
+                {!notRun && c.detail && <span className="block text-meta text-text-secondary">{c.detail}</span>}
                 {!notRun && c.status === "fail" && c.fix && (
-                  <span className="block text-note text-text-secondary">{c.fix}</span>
+                  <span className="block text-meta text-text-secondary">{c.fix}</span>
                 )}
               </span>
             </li>
@@ -386,7 +386,7 @@ function ChecksStep({ ids, onDone, onFinishLater }: { ids: string[]; onDone: () 
             </span>
             <span className="text-sm text-text-primary">
               {checks.length === 0 ? "Waiting for the plugin to report its checks" : "Getting your first suggestions"}
-              <span className="block text-note text-text-secondary">Usually under a minute.</span>
+              <span className="block text-meta text-text-secondary">Usually under a minute.</span>
             </span>
           </li>
         )}

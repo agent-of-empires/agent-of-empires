@@ -182,7 +182,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       ? "rounded border border-brand-500/40 bg-brand-500/10"
       : "rounded border border-surface-700/60";
     return (
-      <div className={`flex items-stretch text-note md:text-body ${shell}`} data-testid="plugin-row-selectable">
+      <div className={`flex items-stretch text-meta md:text-body ${shell}`} data-testid="plugin-row-selectable">
         <button
           type="button"
           onClick={() => run(method, actionParams(block))}
@@ -212,7 +212,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
 
   return safe ? (
     <a
-      className="block rounded px-1 py-0.5 text-note md:text-body hover:bg-surface-700/40"
+      className="block rounded px-1 py-0.5 text-meta md:text-body hover:bg-surface-700/40"
       {...pluginLinkProps(safe)}
       title={tooltip}
       aria-label={ariaLabel}
@@ -220,7 +220,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       {inner}
     </a>
   ) : (
-    <div className="px-1 py-0.5 text-note md:text-body" title={tooltip}>
+    <div className="px-1 py-0.5 text-meta md:text-body" title={tooltip}>
       {inner}
     </div>
   );
@@ -299,7 +299,7 @@ function BlockCallout({ block, pluginId, sessionId }: BlockProps) {
         {renderIcon(lucideIcon(str(block, "icon")), `mt-0.5 size-4 shrink-0 ${toneText}`, accent)}
         <div className="flex min-w-0 flex-col gap-0.5">
           {title && (
-            <div className={`text-xs font-semibold ${toneText}`} style={accent}>
+            <div className={`text-xs md:text-meta font-semibold ${toneText}`} style={accent}>
               {title}
             </div>
           )}
@@ -431,7 +431,7 @@ function BlockComment({ block }: { block: Obj }) {
     </>
   );
   return (
-    <div className="rounded-md bg-surface-700/30 p-2 text-note">
+    <div className="rounded-md bg-surface-700/30 p-2 text-meta">
       {safe ? (
         <a className="block rounded-md hover:bg-surface-700/50" {...pluginLinkProps(safe)}>
           {linkContent}
@@ -535,7 +535,7 @@ const KINDS: Record<string, (p: BlockProps) => ReactNode> = {
   },
   note: ({ block }) => {
     const text = str(block, "text");
-    return text ? <p className={`text-note ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
+    return text ? <p className={`text-meta ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
   },
   markdown: ({ block }) => <BlockMarkdown block={block} />,
   divider: () => <hr className="border-surface-700/60" />,

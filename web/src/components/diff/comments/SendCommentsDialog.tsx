@@ -157,7 +157,7 @@ export function SendCommentsDialog({
       }
       footer={
         <>
-          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-[13px] md:text-note text-text-secondary cursor-pointer">
+          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-meta text-text-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={clearAfterSend}

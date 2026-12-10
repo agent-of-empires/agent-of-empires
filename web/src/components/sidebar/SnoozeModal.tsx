@@ -67,7 +67,7 @@ export function SnoozeModal({
       label="Snooze session"
       heading="Snooze"
       title={title}
-      subtitle={<div className="mt-1 text-note text-text-secondary">How long should this session sit out?</div>}
+      subtitle={<div className="mt-1 text-meta text-text-secondary">How long should this session sit out?</div>}
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">

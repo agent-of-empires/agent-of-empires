@@ -90,14 +90,12 @@
    matches the resolved palette for zinc. Keep these values in
    sync with that TOML file. */
 @theme {
-  /* Desktop text sizes, matched to github.com: `md:text-body` for body and rows, `md:text-meta` for short labels.
-     Phones keep the size their own class sets. `text-note` is the 13px floor for secondary prose on every width. */
+  /* Desktop text sizes: `md:text-body` (14px) for body and rows, `md:text-meta` (13px) for labels. Phones keep the
+     size their own class sets; unprefixed `text-meta` is the 13px floor for secondary prose on every width. */
   --text-body: 0.875rem;
   --text-body--line-height: 1.25rem;
-  --text-meta: 0.75rem;
-  --text-meta--line-height: 1.5;
-  --text-note: 0.8125rem;
-  --text-note--line-height: 1.25rem;
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.25rem;
 
   /* Elevation: layered shadows with a hairline edge and a faint top highlight, so cards, menus and dialogs sit
      above the canvas the way a native app's do. Every shadow-* utility in the app reads these. */
@@ -140,8 +138,8 @@
 
   /* Semantic Text */
   --color-text-primary: #e5e5e5;
-  --color-text-secondary: #a3a3a3;
-  --color-text-muted: #737373;
+  --color-text-secondary: #bfbfbf;
+  --color-text-muted: #bfbfbf;
   --color-text-dim: #9a9a9a;
   --color-text-subtle: #9a9a9a;
   --color-text-bright: #fafafa;

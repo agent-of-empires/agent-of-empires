@@ -74,7 +74,7 @@ export function CityHallSettings() {
               </button>
             </>
           )}
-          <span className="text-note text-text-secondary">
+          <span className="text-meta text-text-secondary">
             or in a terminal: <code>aoe cityhall export --out cityhall.toml</code>
           </span>
         </div>

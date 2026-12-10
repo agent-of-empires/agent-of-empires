@@ -104,7 +104,7 @@ export function TooLarge({ what, hint }: { what: string; hint: string }) {
     <Centered>
       <div>
         <p className="mb-1 text-text-secondary">{what}</p>
-        <p className="text-note">{hint}</p>
+        <p className="text-meta">{hint}</p>
       </div>
     </Centered>
   );

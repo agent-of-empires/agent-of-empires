@@ -62,9 +62,9 @@ const ownChoice = (effective: McpToggleRow, layer: McpToggleLayer): Choice => {
 export function McpToggleState({ row, layer }: { row: McpToggleRow; layer: McpToggleLayer }) {
   return (
     <>
-      <p className="text-note text-text-secondary">{decision(row, layer)}</p>
+      <p className="text-meta text-text-secondary">{decision(row, layer)}</p>
       {notes(row).map((note) => (
-        <p key={note} className="text-note text-text-secondary">
+        <p key={note} className="text-meta text-text-secondary">
           {note}
         </p>
       ))}
@@ -213,7 +213,7 @@ function SilentPlugins({ list }: { list: McpToggleList }) {
   return (
     <div data-testid="mcp-toggle-plugins" className="mt-2 px-1">
       {lines.map((line) => (
-        <p key={line} className="text-note text-text-secondary">
+        <p key={line} className="text-meta text-text-secondary">
           {line}
         </p>
       ))}

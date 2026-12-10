@@ -583,7 +583,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-note text-text-secondary">Starting session...</span>
+        <span className="text-meta text-text-secondary">Starting session...</span>
       </div>
     );
   }
@@ -591,7 +591,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   if (!readOnly && ensureState === "error") {
     return (
       <div className="flex-1 flex flex-col items-center justify-center bg-surface-950 gap-2 px-4 text-center">
-        <span className="text-xs text-status-error max-w-md break-words">
+        <span className="text-xs md:text-meta text-status-error max-w-md break-words">
           {ensureError ?? "Could not start session."}
         </span>
         {ensureRetryable && (
@@ -637,7 +637,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
           {ensureWarning && (
-            <span className="text-xs text-status-warning bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
+            <span className="text-xs md:text-meta text-status-warning bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
               {ensureWarning}
             </span>
           )}

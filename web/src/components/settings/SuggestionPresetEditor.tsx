@@ -27,16 +27,16 @@ export interface PresetFocus {
 }
 
 const BUTTON =
-  "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
+  "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
 const GHOST =
-  "inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
+  "inline-flex h-8 items-center rounded-md px-3 text-xs md:text-meta font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
 
 function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
         <div className="text-sm text-text-primary">{label}</div>
-        {hint && <div className="mt-0.5 text-note text-text-secondary">{hint}</div>}
+        {hint && <div className="mt-0.5 text-meta text-text-secondary">{hint}</div>}
       </div>
       {children}
     </div>
@@ -133,7 +133,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
       </button>
       <div>
         <h2 className="text-base font-semibold text-text-primary">Edit &middot; {source.label}</h2>
-        <p className="mt-1 text-note text-text-secondary">
+        <p className="mt-1 text-meta text-text-secondary">
           {provider.name}. What Start uses for every {source.label.toLowerCase()} suggestion.
         </p>
       </div>
@@ -152,7 +152,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
             value={draft.agent}
             disabled={off}
             onChange={(e) => set("agent", e.target.value)}
-            className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+            className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
           >
             {!agents.some((a) => a.name === draft.agent) && <option value={draft.agent}>{draft.agent}</option>}
             {agents.map((a) => (
@@ -172,7 +172,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
                 aria-checked={draft.view === v}
                 disabled={off}
                 onClick={() => set("view", v)}
-                className={`inline-flex h-8 items-center rounded-md border px-3 text-xs font-medium text-text-primary disabled:opacity-50 ${draft.view === v ? "border-brand-500 bg-brand-500/10" : "border-surface-700 bg-surface-800 hover:bg-surface-700/50"}`}
+                className={`inline-flex h-8 items-center rounded-md border px-3 text-xs md:text-meta font-medium text-text-primary disabled:opacity-50 ${draft.view === v ? "border-brand-500 bg-brand-500/10" : "border-surface-700 bg-surface-800 hover:bg-surface-700/50"}`}
               >
                 {v === "structured" ? "Structured" : "Terminal"}
               </button>
@@ -208,7 +208,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
           disabled={off}
           onChange={(v) => set("prompt", v)}
         />
-        <p className="mt-2 text-note text-text-secondary">
+        <p className="mt-2 text-meta text-text-secondary">
           {draft.prompt === null
             ? `Uses ${provider.name}'s own prompt until you type one. `
             : "Words in {braces} are filled in from each suggestion. "}
@@ -220,7 +220,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
         </p>
         <p
           data-testid="preset-preview"
-          className="mt-1 whitespace-pre-wrap break-words font-mono text-xs text-text-muted"
+          className="mt-1 whitespace-pre-wrap break-words font-mono text-xs md:text-meta text-text-muted"
         >
           {item ? `For ${shortRef(item.source_ref)}: ` : "Preview: "}
           {preview}

@@ -152,7 +152,7 @@ function SessionList({
     );
   }
   const partialNotice = result.truncated ? (
-    <p role="status" className="text-xs text-content-subtle">
+    <p role="status" className="text-xs md:text-meta text-content-subtle">
       Partial list: {result.sessions.length} loaded. More sessions may exist.
     </p>
   ) : null;
@@ -177,7 +177,7 @@ function SessionList({
         className={INPUT}
       />
       {hasMissing && (
-        <label className="flex items-center gap-2 text-xs text-content-subtle">
+        <label className="flex items-center gap-2 text-xs md:text-meta text-content-subtle">
           <input
             type="checkbox"
             checked={showMissing}
@@ -207,8 +207,8 @@ function SessionList({
                 <span className="line-clamp-1 text-[15px] md:text-sm font-medium">
                   {s.title || <span className="italic text-content-subtle">(no prompt yet)</span>}
                 </span>
-                <span className="line-clamp-1 text-xs text-content-subtle">{s.cwd}</span>
-                <span className="text-xs text-content-subtle">
+                <span className="line-clamp-1 text-xs md:text-meta text-content-subtle">{s.cwd}</span>
+                <span className="text-xs md:text-meta text-content-subtle">
                   {s.updated_at ? formatRelative(s.updated_at) : "last activity unknown"}
                   {s.updated_at && warning && ` · ${warning}`}
                   {!s.cwd_exists && " · directory missing"}

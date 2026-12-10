@@ -90,7 +90,7 @@ export function CollapsibleSection({
           </svg>
           <div>
             <span className="text-sm font-medium text-text-primary">{title}</span>
-            {subtitle && <div className="text-note text-text-secondary mt-0.5">{subtitle}</div>}
+            {subtitle && <div className="text-meta text-text-secondary mt-0.5">{subtitle}</div>}
           </div>
           {badge && (
             <span className="text-[10px] md:text-meta font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">
@@ -170,7 +170,7 @@ export function ToggleField({
     <div className="flex items-center justify-between gap-3">
       <div>
         <div className="text-sm text-text-primary">{label}</div>
-        {description && <div className="text-note text-text-secondary mt-0.5">{description}</div>}
+        {description && <div className="text-meta text-text-secondary mt-0.5">{description}</div>}
       </div>
       {toggle}
     </div>
@@ -455,12 +455,15 @@ export function ListField({
           Cancel
         </button>
       </div>
-      {error && <div className="text-xs text-red-400 mt-1">{error}</div>}
+      {error && <div className="text-xs md:text-meta text-red-400 mt-1">{error}</div>}
     </div>
   );
 
   const addButton = !adding && editing === null && (
-    <button onClick={() => setAdding(true)} className="text-xs text-brand-500 hover:text-brand-400 cursor-pointer">
+    <button
+      onClick={() => setAdding(true)}
+      className="text-xs md:text-meta text-brand-500 hover:text-brand-400 cursor-pointer"
+    >
       + Add
     </button>
   );
@@ -476,11 +479,11 @@ export function ListField({
             </label>
             {addButton}
           </div>
-          {description && <div className="text-note text-text-secondary mb-2">{description}</div>}
+          {description && <div className="text-meta text-text-secondary mb-2">{description}</div>}
         </>
       )}
       {items.length === 0 && !adding && (
-        <div className="text-note text-text-secondary italic py-2">No items configured</div>
+        <div className="text-meta text-text-secondary italic py-2">No items configured</div>
       )}
       <div className="space-y-1 max-h-[320px] overflow-y-auto">
         {items.map((item, i) =>

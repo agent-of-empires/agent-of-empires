@@ -266,7 +266,7 @@ export function SandboxLoginDialog({
   let footer: React.ReactNode;
   if (phase.kind === "starting") {
     body = (
-      <div className="flex items-center gap-2 text-xs text-text-muted">
+      <div className="flex items-center gap-2 text-xs md:text-meta text-text-muted">
         <Spinner /> Starting the login...
       </div>
     );
@@ -279,7 +279,7 @@ export function SandboxLoginDialog({
           void submit();
         }}
       >
-        <p className="text-xs text-text-muted">
+        <p className="text-xs md:text-meta text-text-muted">
           Sign in in your browser, then paste the code it shows. The login applies to every sandbox of this agent.
         </p>
         <div className="mt-3 flex items-center gap-2">
@@ -291,13 +291,13 @@ export function SandboxLoginDialog({
           <button
             type="button"
             onClick={() => void copyLink(phase.url)}
-            className="rounded-md border border-surface-700/60 px-2 py-1 text-xs text-text-secondary hover:bg-surface-700/40"
+            className="rounded-md border border-surface-700/60 px-2 py-1 text-xs md:text-meta text-text-secondary hover:bg-surface-700/40"
           >
             Copy link
           </button>
-          {copied && <span className="text-xs text-text-muted">Copied</span>}
+          {copied && <span className="text-xs md:text-meta text-text-muted">Copied</span>}
         </div>
-        <label htmlFor="sandbox-login-code" className="mt-4 block text-xs text-text-secondary">
+        <label htmlFor="sandbox-login-code" className="mt-4 block text-xs md:text-meta text-text-secondary">
           Sign-in code
         </label>
         <input
@@ -316,7 +316,7 @@ export function SandboxLoginDialog({
           className="mt-1 w-full rounded-lg border border-surface-700/60 bg-surface-900 px-3 py-2.5 text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-brand-600 read-only:opacity-50"
         />
         {phase.notice && (
-          <p role="alert" className="mt-3 text-xs text-status-error">
+          <p role="alert" className="mt-3 text-xs md:text-meta text-status-error">
             {phase.notice}
           </p>
         )}
@@ -337,7 +337,7 @@ export function SandboxLoginDialog({
     );
   } else if (phase.kind === "ended") {
     body = (
-      <p role="alert" className="text-xs text-status-error">
+      <p role="alert" className="text-xs md:text-meta text-status-error">
         {phase.message}
       </p>
     );
@@ -352,7 +352,7 @@ export function SandboxLoginDialog({
     const elevation = failure.code === "elevation_required";
     const alreadyOk = failure.code === "sandbox_login_already_ok";
     body = (
-      <p role="alert" className="text-xs text-status-error">
+      <p role="alert" className="text-xs md:text-meta text-status-error">
         {elevation ? ELEVATION_START_NOTICE : failure.message}
       </p>
     );
@@ -430,7 +430,7 @@ export function SandboxLoginStatusRow({
         <button
           type="button"
           onClick={() => setOpenFor({ profile })}
-          className="rounded-md border border-surface-700/60 px-3 py-1 text-xs text-text-secondary hover:bg-surface-700/40"
+          className="rounded-md border border-surface-700/60 px-3 py-1 text-xs md:text-meta text-text-secondary hover:bg-surface-700/40"
         >
           {state === "ok" ? "Log in again" : "Log in"}
         </button>

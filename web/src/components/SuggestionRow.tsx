@@ -12,7 +12,7 @@ export const TAP =
   "relative after:absolute after:left-1/2 after:top-1/2 after:h-11 after:w-11 after:-translate-x-1/2 after:-translate-y-1/2 after:content-[''] md:after:hidden";
 
 export const SUGGESTION_NOTE_CLASS =
-  "border-t border-surface-700/40 px-3 py-2 text-note text-text-secondary first:border-t-0";
+  "border-t border-surface-700/40 px-3 py-2 text-meta text-text-secondary first:border-t-0";
 
 /** The reason line of a started item: Session state first, then how long ago it began. */
 function StartedReason({ session }: { session: StartedSession }) {
@@ -125,7 +125,7 @@ export function SuggestionRow({
             {title}
           </p>
           <p
-            className={`mt-0.5 truncate text-note md:mt-0 md:flex-none md:max-w-[45%] ${stale ? "text-text-dim" : "text-text-muted"}`}
+            className={`mt-0.5 truncate text-meta md:mt-0 md:flex-none md:max-w-[45%] ${stale ? "text-text-dim" : "text-text-muted"}`}
           >
             {inlineRef && (
               <>
@@ -148,7 +148,7 @@ export function SuggestionRow({
             )}
           </p>
         </div>
-        {failure && <p className="mt-0.5 break-words text-xs text-status-error">{failureText(failure)}</p>}
+        {failure && <p className="mt-0.5 break-words text-xs md:text-meta text-status-error">{failureText(failure)}</p>}
         {note}
       </div>
       <div className={`flex flex-none gap-1 ${failure ? "w-full justify-end md:w-auto" : ""}`}>{actions}</div>
@@ -318,7 +318,7 @@ export function SuggestionActions({
         <button
           type="button"
           onClick={started.onOpen}
-          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs font-medium text-text-on-brand hover:bg-brand-500`}
+          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-500`}
         >
           Open
         </button>
@@ -351,7 +351,7 @@ export function SuggestionActions({
           onClick={onStart}
           disabled={disabled || starting}
           title={unavailable}
-          className={`${TAP} inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50`}
+          className={`${TAP} inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50`}
         >
           {starting ? "Starting…" : failed ? "Try again" : "Start"}
         </button>
@@ -362,7 +362,7 @@ export function SuggestionActions({
           onClick={menu.onStartWithChanges}
           disabled={disabled}
           title={unavailable}
-          className={`${TAP} inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50`}
+          className={`${TAP} inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50`}
         >
           Start with changes
         </button>
@@ -380,7 +380,7 @@ export function SuggestionActions({
             onDismissForever();
           }}
           disabled={disabled}
-          className={`${TAP} inline-flex h-8 items-center justify-center rounded-md px-3 text-xs text-text-secondary hover:bg-surface-700/50 disabled:opacity-50`}
+          className={`${TAP} inline-flex h-8 items-center justify-center rounded-md px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-700/50 disabled:opacity-50`}
         >
           Forever
         </button>
@@ -394,7 +394,9 @@ export function SuggestionActions({
           onClick={onToggleDismiss}
           disabled={disabled}
           className={`${TAP} inline-flex h-8 items-center justify-center rounded-md text-text-secondary hover:bg-surface-700/50 disabled:opacity-50 ${
-            dismissed ? "border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary" : "w-8"
+            dismissed
+              ? "border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary"
+              : "w-8"
           }`}
         >
           {dismissed ? "Restore" : <X className="h-4 w-4" />}

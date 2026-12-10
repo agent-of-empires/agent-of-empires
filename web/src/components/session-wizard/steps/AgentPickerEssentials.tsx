@@ -39,7 +39,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
               .map((agent) => (
                 <div key={agent.name} className="flex items-baseline gap-2">
                   <span className="text-sm font-medium text-text-primary w-20">{agent.name}</span>
-                  <code className="text-xs text-text-secondary font-mono">{agent.install_hint}</code>
+                  <code className="text-xs md:text-meta text-text-secondary font-mono">{agent.install_hint}</code>
                 </div>
               ))}
           </div>
@@ -78,7 +78,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
 
       {/* Selected agent is deprecated: non-blocking notice under the grid. */}
       {selectedDeprecated && (
-        <p className="mt-2 text-xs text-status-warning" data-testid="wizard-agent-deprecated-warning">
+        <p className="mt-2 text-xs md:text-meta text-status-warning" data-testid="wizard-agent-deprecated-warning">
           {selectedDeprecated}
         </p>
       )}

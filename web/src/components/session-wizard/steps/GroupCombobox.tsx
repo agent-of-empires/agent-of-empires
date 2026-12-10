@@ -219,7 +219,7 @@ export function GroupCombobox({
                 {option.kind === "group" ? (
                   <>
                     <span className="truncate font-mono">{option.group.path}</span>
-                    <span className="shrink-0 text-note">
+                    <span className="shrink-0 text-meta">
                       {option.group.session_count} {option.group.session_count === 1 ? "session" : "sessions"}
                       {option.group.archived && " · archived"}
                     </span>
@@ -232,7 +232,7 @@ export function GroupCombobox({
               </li>
             ))}
           </ul>
-          <p className="min-h-0 shrink overflow-y-auto border-t border-surface-700/60 px-3 py-2 text-note text-text-secondary">
+          <p className="min-h-0 shrink overflow-y-auto border-t border-surface-700/60 px-3 py-2 text-meta text-text-secondary">
             {noGroups && !value.trim() ? (
               "No groups yet. Type a name to create one."
             ) : (

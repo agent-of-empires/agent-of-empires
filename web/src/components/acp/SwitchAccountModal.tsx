@@ -131,9 +131,9 @@ function SwitchAccountDialog({
       </ul>
 
       {loading ? (
-        <div className="mt-4 text-xs text-text-muted">Loading accounts...</div>
+        <div className="mt-4 text-xs md:text-meta text-text-muted">Loading accounts...</div>
       ) : !targets || targets.length === 0 ? (
-        <div className="mt-4 text-xs text-text-muted" data-testid="switch-account-empty">
+        <div className="mt-4 text-xs md:text-meta text-text-muted" data-testid="switch-account-empty">
           {targets === null
             ? "Couldn't list the accounts. Reload to try again."
             : "No other account can take this conversation over. Declare another tool for the same agent with its own agent_config_dir in the aoe config."}
@@ -160,7 +160,7 @@ function SwitchAccountDialog({
       )}
 
       {failoverTo && (
-        <div className="mt-3 text-xs text-text-muted" data-testid="switch-account-failover">
+        <div className="mt-3 text-xs md:text-meta text-text-muted" data-testid="switch-account-failover">
           Already switching to {failoverTo}. Wait for it to finish before choosing an account.
         </div>
       )}

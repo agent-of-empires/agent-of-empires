@@ -138,7 +138,7 @@ function Bar({
   return (
     <div
       data-testid="sandbox-image-banner"
-      className={`relative border-b px-4 py-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs font-mono animate-fade-in ${onDismiss ? "pr-10 sm:pr-4" : ""} ${bar}`}
+      className={`relative border-b px-4 py-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs md:text-meta font-mono animate-fade-in ${onDismiss ? "pr-10 sm:pr-4" : ""} ${bar}`}
     >
       {/* On a phone the line wraps, and a lone dot or close button would take a row of its own. */}
       <span className={`hidden sm:block w-1.5 h-1.5 rounded-full shrink-0 ${dot}`} />
@@ -202,7 +202,7 @@ function Disclosure({ label, children }: { label: string; children: ReactNode })
       <span
         id={panelId}
         hidden={!open}
-        className="absolute left-1/2 top-full z-30 mt-1 w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 rounded-md border border-surface-700 bg-surface-850 p-3 text-left font-sans text-xs leading-relaxed text-text-primary shadow-lg max-md:static max-md:basis-full max-md:w-full max-md:translate-x-0 max-md:shadow-none"
+        className="absolute left-1/2 top-full z-30 mt-1 w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 rounded-md border border-surface-700 bg-surface-850 p-3 text-left font-sans text-xs md:text-meta leading-relaxed text-text-primary shadow-lg max-md:static max-md:basis-full max-md:w-full max-md:translate-x-0 max-md:shadow-none"
       >
         {children}
       </span>

@@ -87,7 +87,7 @@ export function ModalSection({
   return (
     <div className="mb-3" data-testid={testId}>
       <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning" : ""}`}>{label}</p>
-      {typeof children === "string" ? <p className={`text-[13px] md:text-note ${color}`}>{children}</p> : children}
+      {typeof children === "string" ? <p className={`text-meta ${color}`}>{children}</p> : children}
     </div>
   );
 }

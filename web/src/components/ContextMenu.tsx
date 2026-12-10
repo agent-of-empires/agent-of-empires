@@ -219,7 +219,7 @@ export function MenuItem({
         <span className="block truncate">{children}</span>
         {/* Out of the name, so it reads once, as the description. */}
         {detail && (
-          <span id={detailId} aria-hidden="true" className="block truncate text-note text-text-secondary">
+          <span id={detailId} aria-hidden="true" className="block truncate text-meta text-text-secondary">
             {detail}
           </span>
         )}
@@ -250,10 +250,10 @@ export function MenuChoiceRow({ label, hint, children }: { label: string; hint?:
   return (
     <div className="px-3 py-1.5">
       <div className="flex items-center gap-2">
-        <span className="w-12 shrink-0 text-note text-text-secondary">{label}</span>
+        <span className="w-12 shrink-0 text-meta text-text-secondary">{label}</span>
         <div className="flex flex-1 flex-wrap items-center">{children}</div>
       </div>
-      {hint && <p className="mt-1 pl-14 text-note text-text-secondary">{hint}</p>}
+      {hint && <p className="mt-1 pl-14 text-meta text-text-secondary">{hint}</p>}
     </div>
   );
 }

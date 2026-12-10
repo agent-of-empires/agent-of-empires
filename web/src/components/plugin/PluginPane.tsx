@@ -50,7 +50,7 @@ export function PluginPaneBody({
       )}
       <div className="min-h-0 flex-1 overflow-auto p-3">
         {lazy?.status === "failed" ? (
-          <div className="text-note text-text-secondary" data-testid="plugin-pane-failed">
+          <div className="text-meta text-text-secondary" data-testid="plugin-pane-failed">
             Could not load this pane.
           </div>
         ) : blocks ? (
@@ -81,7 +81,7 @@ function PaneFooter({ footer }: { footer: Obj }) {
   if (!text && !value) return null;
   return (
     <div
-      className="flex shrink-0 items-center gap-1.5 border-t border-surface-700/50 px-3 py-1.5 text-note text-text-secondary"
+      className="flex shrink-0 items-center gap-1.5 border-t border-surface-700/50 px-3 py-1.5 text-meta text-text-secondary"
       data-testid="plugin-pane-footer"
     >
       {renderIcon(lucideIcon(str(footer, "icon")), "size-3 shrink-0")}

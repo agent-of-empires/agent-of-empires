@@ -93,7 +93,7 @@ export function SidebarSuggestions({
               onKeyDown={onSidebarArrowKey}
               {...{ [NAV_ITEM]: "" }}
               onClick={onViewAll}
-              className={`${rowClass} text-xs text-brand-500`}
+              className={`${rowClass} text-xs md:text-meta text-brand-500`}
             >
               View all ({active.length})
             </button>

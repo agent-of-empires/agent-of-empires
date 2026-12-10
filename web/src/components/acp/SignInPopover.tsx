@@ -23,7 +23,7 @@ export interface SignInContext {
 }
 
 const ACTION_CLASS =
-  "inline-flex min-h-8 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-900 px-2.5 text-xs text-text-secondary transition-colors hover:bg-surface-800 hover:text-text-primary disabled:opacity-60";
+  "inline-flex min-h-8 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-900 px-2.5 text-xs md:text-meta text-text-secondary transition-colors hover:bg-surface-800 hover:text-text-primary disabled:opacity-60";
 
 function Code({ children }: { children: React.ReactNode }) {
   return <code className="rounded bg-surface-950 px-1 font-mono text-[12px] md:text-meta">{children}</code>;
@@ -135,7 +135,7 @@ function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInConte
       tabIndex={-1}
       aria-labelledby={headingId}
       data-testid="sign-in-popover"
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-xs text-text-secondary shadow-xl"
+      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-xs md:text-meta text-text-secondary shadow-xl"
     >
       <h2 id={headingId} className="text-sm font-medium text-text-primary">
         {name} isn't signed in

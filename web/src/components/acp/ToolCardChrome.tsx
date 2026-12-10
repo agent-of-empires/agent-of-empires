@@ -198,7 +198,7 @@ export function CardChrome({
         <StatusDot status={status} neutral={showNeutral} />
         <span className="text-text-dim">{icon}</span>
         <span className="text-[11px] md:text-meta uppercase tracking-wider text-text-dim">{label}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{primary}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">{primary}</span>
         {meta}
         {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}
         {!showNeutral && <StatusBadge status={status} />}
@@ -283,7 +283,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
 
 export function PlaceholderLine({ children }: { children: React.ReactNode }) {
   return (
-    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-note text-text-secondary italic">
+    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-meta text-text-secondary italic">
       {children}
     </div>
   );
@@ -386,12 +386,12 @@ export function HighlightedBlock({
         <AnsiBlock text={shown} wrapped={wrapped} />
       ) : html ? (
         <div
-          className={`px-3 py-2 text-xs [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0 ${wrapped ? "wrap-lines" : "overflow-x-auto"}`}
+          className={`px-3 py-2 text-xs md:text-meta [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0 ${wrapped ? "wrap-lines" : "overflow-x-auto"}`}
           dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
         <pre
-          className={`px-3 py-2 text-xs font-mono text-text-secondary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+          className={`px-3 py-2 text-xs md:text-meta font-mono text-text-secondary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
         >
           {wrapped ? <WrapLines text={shown} /> : shown}
         </pre>
@@ -400,7 +400,7 @@ export function HighlightedBlock({
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-note text-text-secondary hover:bg-surface-800"
+          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-meta text-text-secondary hover:bg-surface-800"
         >
           Show {truncated} more line{truncated === 1 ? "" : "s"}
         </button>
@@ -447,7 +447,7 @@ function AnsiBlock({ text, wrapped }: { text: string; wrapped: boolean }) {
     });
   return (
     <pre
-      className={`px-3 py-2 text-xs font-mono text-text-primary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+      className={`px-3 py-2 text-xs md:text-meta font-mono text-text-primary ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
     >
       {lines
         ? lines.map((segs, i) => (

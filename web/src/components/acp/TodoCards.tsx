@@ -99,7 +99,7 @@ const todosMarkdown = (todos: TodoItem[]) =>
 function TodoList({ todos }: { todos: TodoItem[] }) {
   if (todos.length === 0) {
     return (
-      <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-note text-text-secondary">
+      <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-meta text-text-secondary">
         todos cleared
       </div>
     );
@@ -109,7 +109,7 @@ function TodoList({ todos }: { todos: TodoItem[] }) {
       <div className="-mt-1 mb-0.5 flex justify-end">
         <CopyMarkdownButton compact source={todosMarkdown(todos)} label="Copy todos" />
       </div>
-      <ul className="flex flex-col gap-1 font-mono text-xs">
+      <ul className="flex flex-col gap-1 font-mono text-xs md:text-meta">
         {todos.map((t, i) => (
           <li key={`${i}-${t.content}`} className={`flex items-start gap-2 ${TODO_STYLE[t.status][1]}`}>
             <span className="select-none w-4 shrink-0 text-center">{TODO_STYLE[t.status][0]}</span>

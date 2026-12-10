@@ -73,12 +73,12 @@ export function HooksTrustDialog({
       </div>
 
       {needsMcpTrust && mcpSummaries.length === 0 && (
-        <p className="text-note text-text-secondary">
+        <p className="text-meta text-text-secondary">
           The repository's <span className="font-mono text-text-secondary">.mcp.json</span> will also be trusted.
         </p>
       )}
 
-      <p className="text-note text-text-secondary">
+      <p className="text-meta text-text-secondary">
         {starting
           ? `Approving trusts them${needsMcpTrust ? " and the MCP servers" : ""} for future Sessions too.`
           : `Approving trusts this repository's hooks${needsMcpTrust ? " and project MCP servers" : ""} so future sessions (including worktrees) run them without prompting.`}

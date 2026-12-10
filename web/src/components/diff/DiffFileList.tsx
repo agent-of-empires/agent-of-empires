@@ -305,7 +305,7 @@ function RepoGroup({
           <span className="font-mono text-[12px] md:text-meta truncate">{repo.repo_name ?? "(default)"}</span>
         </button>
         {repo.base_branch === undefined ? (
-          <span className="text-note text-text-secondary">not a git repository</span>
+          <span className="text-meta text-text-secondary">not a git repository</span>
         ) : scope !== "branch" ? null : sessionId ? (
           <BasePicker
             sessionId={sessionId}
@@ -322,7 +322,7 @@ function RepoGroup({
         <LineCounts additions={sum(files, "additions")} deletions={sum(files, "deletions")} />
       </div>
       {!collapsed && files.length === 0 && (
-        <div className="px-3 py-2 text-note text-text-secondary">No changes in this repo.</div>
+        <div className="px-3 py-2 text-meta text-text-secondary">No changes in this repo.</div>
       )}
       {!collapsed &&
         files.length > 0 &&

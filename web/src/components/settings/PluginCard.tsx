@@ -76,12 +76,12 @@ export function PluginCard({
           </div>
           <p className="mt-1 text-[13px] md:text-body leading-normal text-text-secondary">{plugin.description}</p>
           {plugin.capabilities.length > 0 && (
-            <p className="mt-1 text-note text-text-secondary">
+            <p className="mt-1 text-meta text-text-secondary">
               Capabilities: {plugin.capabilities.join(", ")}
               {plugin.granted ? "" : " (not granted)"}
             </p>
           )}
-          {ui.length > 0 && <p className="mt-1 text-note text-text-secondary">UI: {uniqueSlots(ui)}</p>}
+          {ui.length > 0 && <p className="mt-1 text-meta text-text-secondary">UI: {uniqueSlots(ui)}</p>}
           {plugin.needs_reapproval && (
             <p className="mt-1 text-[12px] md:text-meta text-status-warning">
               Installed but inactive. Re-approve with <code>aoe plugin update {plugin.id}</code>.
@@ -89,7 +89,7 @@ export function PluginCard({
           )}
           {update?.needs_update && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
-              <span className="text-note text-text-secondary">
+              <span className="text-meta text-text-secondary">
                 Update available ({update.current} → {update.available ?? "modified"}).
               </span>
               {!readOnly && (

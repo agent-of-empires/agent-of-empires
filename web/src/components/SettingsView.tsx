@@ -595,7 +595,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={() => void loadSchema()}
-              className="rounded px-3 py-1 text-xs font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
+              className="rounded px-3 py-1 text-xs md:text-meta font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
             >
               Retry
             </button>
@@ -927,7 +927,7 @@ export function SettingsView({
         const acp = settings.acp ?? {};
         return (
           <div className="space-y-4">
-            <p className="text-note text-text-secondary">
+            <p className="text-meta text-text-secondary">
               Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much
               history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply
               when a session renders in the structured view instead of a raw terminal.

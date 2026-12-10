@@ -224,7 +224,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-brand-500" />
         <span className={PROMPT_KIND}>Question</span>
         {elicitation.title && (
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{elicitation.title}</span>
+          <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{elicitation.title}</span>
         )}
       </div>
 
@@ -233,7 +233,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
           {elicitation.message}
         </p>
         {elicitation.description && (
-          <p className="whitespace-pre-wrap break-words text-note text-text-secondary">{elicitation.description}</p>
+          <p className="whitespace-pre-wrap break-words text-meta text-text-secondary">{elicitation.description}</p>
         )}
         {elicitation.questions.map((q) => (
           <QuestionField
@@ -310,7 +310,7 @@ function QuestionField({
         </legend>
       )}
       {question.kind !== "boolean" && question.description && (
-        <p className="mb-1.5 text-note text-text-secondary">{question.description}</p>
+        <p className="mb-1.5 text-meta text-text-secondary">{question.description}</p>
       )}
 
       {question.kind === "boolean" ? (
@@ -395,11 +395,11 @@ function QuestionField({
                   />
                   <span className="min-w-0 break-words">
                     <span className={description ? "font-medium" : undefined}>{label}</span>
-                    {description && <span className="block text-note text-text-secondary">{description}</span>}
+                    {description && <span className="block text-meta text-text-secondary">{description}</span>}
                   </span>
                 </label>
                 {opt.preview && (
-                  <details className="mt-1 ml-6 text-note text-text-secondary">
+                  <details className="mt-1 ml-6 text-meta text-text-secondary">
                     <summary className="cursor-pointer">Preview</summary>
                     <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/50 bg-surface-950 p-2 font-mono">
                       {opt.preview}

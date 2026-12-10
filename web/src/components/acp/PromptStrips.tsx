@@ -71,7 +71,7 @@ export function RejectedPromptsStrip({
             </span>
             <div className="min-w-0 flex-1">
               {/* Bounded so a huge paste cannot push the composer off-screen. */}
-              <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs text-amber-100">
+              <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs md:text-meta text-amber-100">
                 {r.text}
               </p>
               {r.attachments?.length ? (
@@ -217,7 +217,7 @@ export function SessionNoticesStrip({
             <li key={notice.id} className={tone.row}>
               <Icon className={tone.icon} />
               <div className="min-w-0 flex-1">
-                <p className="text-xs leading-5 text-text-primary">{notice.title}</p>
+                <p className="text-xs md:text-meta leading-5 text-text-primary">{notice.title}</p>
                 {notice.description ? (
                   <p className="mt-0.5 text-[11px] md:text-meta leading-4 text-text-primary">{notice.description}</p>
                 ) : null}
@@ -257,7 +257,7 @@ export function ModeSwitchFailedNotice({
       <div className={AMBER_ROW}>
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
         <div className="min-w-0 flex-1">
-          <p className="text-xs leading-5 text-amber-100">{friendly}</p>
+          <p className="text-xs md:text-meta leading-5 text-amber-100">{friendly}</p>
           <p className="mt-0.5 font-mono text-[10px] md:text-meta text-amber-400/70">{failure.reason}</p>
         </div>
         <button type="button" onClick={onDismiss} className={AMBER_DISMISS} aria-label="Dismiss mode-switch notice">
@@ -312,7 +312,7 @@ export function QueuedPromptsStrip({
   const visible = queued.slice(0, layout.visibleCount);
   return (
     <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-[11px] md:text-meta text-text-subtle">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
         {/* The Daemon holds the queue, except rows it hasn't confirmed yet: those live only here. */}
         <Tooltip
           multiline
@@ -393,7 +393,7 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-note text-text-secondary">
+      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-meta text-text-secondary">
         {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
       </p>
       {layout.toggleLabel && (
@@ -474,7 +474,7 @@ function QueuedPromptRow({
               onClick={() => setEditing(true)}
               title="Click to edit"
               className={[
-                "w-full text-left text-xs leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
+                "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
                 isLong && !rowExpanded ? "line-clamp-3" : "block",
               ].join(" ")}
@@ -632,7 +632,7 @@ function QueuedPromptEditor({
           }
         }}
         rows={Math.min(6, Math.max(1, draft.split("\n").length))}
-        className="min-w-0 flex-1 resize-none bg-transparent text-xs leading-5 text-text-primary outline-none placeholder:text-text-dim"
+        className="min-w-0 flex-1 resize-none bg-transparent text-xs md:text-meta leading-5 text-text-primary outline-none placeholder:text-text-dim"
       />
       <button
         type="button"

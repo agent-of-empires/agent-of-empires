@@ -182,7 +182,7 @@ export function StartupErrorScreen({
   // The Daemon sends a command only when the adapter is the older side.
   const protocolCommandBlock = protocolCommand && (
     <div className="mt-2">
-      <p className="text-note text-text-secondary" data-testid="startup-error-install-where">
+      <p className="text-meta text-text-secondary" data-testid="startup-error-install-where">
         {protocolWaitsOnContainer ? "Once it's running, run" : "Run"} this{" "}
         {protocolInContainer ? "inside this Session's container" : "where the Daemon runs"}:
       </p>
@@ -232,7 +232,7 @@ export function StartupErrorScreen({
   );
   const fallback = manualCommand && (
     <div className="mt-2" data-testid="startup-error-fallback">
-      <p className="text-note text-text-secondary">
+      <p className="text-meta text-text-secondary">
         {updateFailed ? "Try again, or run" : "Or run"} this where the Daemon runs, then Check again:
       </p>
       <CommandBlock {...splitInstallHint(manualCommand)} testId="startup-error-install-command" />
@@ -469,14 +469,14 @@ export function StartupErrorScreen({
       )}
 
       {respawnState === "ok" && (
-        <div className="mt-2 text-note text-text-secondary">
+        <div className="mt-2 text-meta text-text-secondary">
           Checking again. The adapter's version is checked when it starts.
           {install.recovered > 0 &&
             ` Also restarting ${install.recovered} other Session${install.recovered === 1 ? "" : "s"} blocked on the same adapter.`}
         </div>
       )}
       {respawnState === "failed" && respawnError && (
-        <div className="mt-2 text-xs text-status-error-text">Check again failed: {respawnError}</div>
+        <div className="mt-2 text-xs md:text-meta text-status-error-text">Check again failed: {respawnError}</div>
       )}
 
       <div className="mt-4 border-t border-surface-700 pt-2">
@@ -490,7 +490,7 @@ export function StartupErrorScreen({
           Details
         </button>
         {detailsOpen && (
-          <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-note text-text-secondary">
+          <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-meta text-text-secondary">
             {updateFailed && install.output && (
               <pre
                 data-testid="startup-error-install-output"
@@ -555,7 +555,7 @@ function Step({
     <li id={id} className="flex gap-3" data-testid={`startup-error-step-${n}`} data-done={done || undefined}>
       <span
         aria-hidden
-        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs md:text-meta font-semibold ${
           done ? "bg-status-running/20 text-status-running" : "bg-surface-800 text-text-subtle"
         }`}
       >
@@ -563,7 +563,7 @@ function Step({
       </span>
       <div className="min-w-0 flex-1">
         <div className="font-medium text-text-primary">{title}</div>
-        {children && <div className="mt-0.5 text-note text-text-secondary">{children}</div>}
+        {children && <div className="mt-0.5 text-meta text-text-secondary">{children}</div>}
       </div>
     </li>
   );

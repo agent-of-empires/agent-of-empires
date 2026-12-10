@@ -17,7 +17,7 @@ import type {
 import { SuggestionMappingWizard } from "../SuggestionMappingWizard";
 
 const GHOST =
-  "inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
+  "inline-flex h-8 items-center rounded-md px-3 text-xs md:text-meta font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
 
 interface MappingRowsProps {
   providers: SuggestionProvider[];
@@ -45,7 +45,7 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
   const list = [...rows.values()].sort((a, b) => a.key.localeCompare(b.key));
   const multi = providers.length > 1;
 
-  if (list.length === 0) return <p className="px-3 py-2 text-note text-text-secondary">No sources to map yet.</p>;
+  if (list.length === 0) return <p className="px-3 py-2 text-meta text-text-secondary">No sources to map yet.</p>;
   return (
     <ul className="overflow-hidden rounded-lg border border-surface-700/40 bg-surface-900">
       {list.map((row) => {
@@ -62,7 +62,7 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
             key={`${row.providerId}:${row.key}`}
             className="flex flex-wrap items-center gap-2 border-t border-surface-700/40 px-3 py-2.5 first:border-t-0"
           >
-            <span className="font-mono text-xs text-text-secondary">
+            <span className="font-mono text-xs md:text-meta text-text-secondary">
               {row.key}
               {multi && (
                 <span className="text-text-secondary"> ({providers.find((p) => p.id === row.providerId)?.name})</span>
@@ -70,10 +70,13 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
             </span>
             <span className="text-text-dim">→</span>
             {unmapped ? (
-              <span className="text-note text-text-secondary">no Project yet</span>
+              <span className="text-meta text-text-secondary">no Project yet</span>
             ) : (
               row.projects.map((path) => (
-                <span key={path} className="inline-flex items-center gap-1 font-mono text-xs text-text-primary">
+                <span
+                  key={path}
+                  className="inline-flex items-center gap-1 font-mono text-xs md:text-meta text-text-primary"
+                >
                   {name(path)}
                   <button
                     type="button"
@@ -93,7 +96,7 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
               value=""
               disabled={disabled || free.length === 0}
               onChange={(e) => e.target.value && void set([...row.projects, e.target.value])}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               <option value="">{unmapped ? "Link" : "+ Project"}</option>
               {free.map((p) => (
@@ -168,7 +171,7 @@ export function SuggestionLinkedRepos({ snapshot, disabled, onBack }: Props) {
       </button>
       <div>
         <h2 className="text-base font-semibold text-text-primary">Linked repos</h2>
-        <p className="mt-1 text-note text-text-secondary">
+        <p className="mt-1 text-meta text-text-secondary">
           {linked} {linked === 1 ? "repo" : "repos"} linked to Projects.
         </p>
       </div>
@@ -197,7 +200,7 @@ export function SuggestionLinkedRepos({ snapshot, disabled, onBack }: Props) {
         onChange={mutate}
       />
       {mappingsStale && (
-        <p className="flex items-center gap-3 text-xs text-status-error">
+        <p className="flex items-center gap-3 text-xs md:text-meta text-status-error">
           Could not reload linked repos.
           <button type="button" className={GHOST} onClick={() => void load()}>
             Retry

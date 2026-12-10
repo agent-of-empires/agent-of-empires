@@ -26,7 +26,7 @@ export function BlockMarkdown({ block }: { block: Obj }) {
   if (!text?.trim()) return null;
   return (
     <div
-      className={`acp-markdown text-note leading-relaxed ${toneTextClass(validTone(block.tone))}`}
+      className={`acp-markdown text-meta leading-relaxed ${toneTextClass(validTone(block.tone))}`}
       data-testid="plugin-pane-markdown"
     >
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} skipHtml components={COMPONENTS}>

@@ -190,12 +190,12 @@ function AttachResult({ result }: { result: AttachProjectResult }) {
         )}
       </div>
       {result.movedTo && (
-        <div data-testid="add-project-modal-moved-to" className="text-note text-text-secondary">
+        <div data-testid="add-project-modal-moved-to" className="text-meta text-text-secondary">
           This session is now a multi-repo workspace; its working directory moved to{" "}
           <span className="font-mono break-all">{result.movedTo}</span>
         </div>
       )}
-      <div className="text-note text-text-secondary">{workerSummary(result)}</div>
+      <div className="text-meta text-text-secondary">{workerSummary(result)}</div>
       {result.warnings?.map((w) => (
         <div key={w} className="text-[11px] md:text-meta text-status-warning">
           {w}

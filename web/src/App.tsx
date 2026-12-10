@@ -3579,7 +3579,7 @@ function AppContent({
 function LazyFallback({ label }: { label: string }) {
   return (
     <div className="flex h-full items-center justify-center bg-surface-900 text-text-secondary">
-      <div className="text-note uppercase tracking-wide">{label}</div>
+      <div className="text-meta uppercase tracking-wide">{label}</div>
     </div>
   );
 }

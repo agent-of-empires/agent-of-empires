@@ -96,7 +96,7 @@ export function UpdateBanner({ status, onDismiss }: { status: UpdateStatus; onDi
     <div
       role="status"
       aria-label={`Update available: v${status.latest_version}`}
-      className="relative bg-brand-600/10 border-b border-brand-600/30 py-2 pl-4 pr-12 sm:px-12 flex justify-center text-xs text-brand-300 animate-fade-in"
+      className="relative bg-brand-600/10 border-b border-brand-600/30 py-2 pl-4 pr-12 sm:px-12 flex justify-center text-xs md:text-meta text-brand-300 animate-fade-in"
     >
       {/* Centered as one block (the padding is even from sm up, × sits in it), so a second line starts under the
           first line's text; full width and left-aligned on phones. */}

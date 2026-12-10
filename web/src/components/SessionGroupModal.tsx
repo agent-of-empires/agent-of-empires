@@ -118,7 +118,7 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
           groups={groups}
         />
       </div>
-      <p className="text-note text-text-secondary">
+      <p className="text-meta text-text-secondary">
         Use <span className="font-mono">/</span> for hierarchy, for example{" "}
         <span className="font-mono">work/projects</span>.
       </p>

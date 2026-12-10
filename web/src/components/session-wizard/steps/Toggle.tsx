@@ -61,7 +61,7 @@ export function ToggleRow({
     >
       <div className="flex-1">
         <div className="text-[15px] md:text-sm font-medium text-text-primary">{title}</div>
-        <div className="text-[13px] md:text-note text-text-secondary mt-0.5 leading-snug">{description}</div>
+        <div className="text-meta text-text-secondary mt-0.5 leading-snug">{description}</div>
       </div>
       <Toggle checked={checked} onChange={onChange} disabled={disabled} label={switchLabel} />
     </label>

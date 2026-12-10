@@ -312,7 +312,7 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
                 </div>
               ))}
               {lines.length > 50 && (
-                <div className="border-t border-surface-800 px-3 py-1 text-center text-note text-text-secondary">
+                <div className="border-t border-surface-800 px-3 py-1 text-center text-meta text-text-secondary">
                   {lines.length - 50} more match
                   {lines.length - 50 === 1 ? "" : "es"}
                 </div>
@@ -352,7 +352,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
 
 export function ThinkToolCard({ tool }: ToolCardProps) {
   return (
-    <div className="my-1 flex items-center gap-2 px-3 py-1 text-xs italic text-text-muted">
+    <div className="my-1 flex items-center gap-2 px-3 py-1 text-xs md:text-meta italic text-text-muted">
       <Sparkles className="h-3 w-3 text-text-dim" />
       <span>{tool.name || "thinking…"}</span>
     </div>

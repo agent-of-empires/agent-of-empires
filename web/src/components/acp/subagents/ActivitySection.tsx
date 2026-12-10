@@ -66,7 +66,7 @@ function Row({ tool }: { tool: ActivityTool }) {
         aria-expanded={open}
         onClick={() => setToggled(!open)}
         title={tool.target ? `${tool.name} ${tool.target}` : tool.name}
-        className="flex h-7 w-full min-w-0 items-center gap-2 px-2 text-left text-xs hover:bg-surface-800"
+        className="flex h-7 w-full min-w-0 items-center gap-2 px-2 text-left text-xs md:text-meta hover:bg-surface-800"
       >
         <span aria-label={glyph.word} role="img" className={`w-3 shrink-0 text-center ${glyph.cls}`}>
           {glyph.char}
@@ -103,7 +103,7 @@ function Fold({ node, dashed }: { node: Extract<ActivityNode, { type: "fold" }>;
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={[
-          "flex h-7 w-full items-center gap-2 px-2 text-left text-note text-text-secondary hover:bg-surface-800",
+          "flex h-7 w-full items-center gap-2 px-2 text-left text-meta text-text-secondary hover:bg-surface-800",
           dashed ? "border border-dashed border-surface-700" : "",
         ].join(" ")}
       >
@@ -187,9 +187,9 @@ export function ActivityRows({
   }, [tools, filter, following]);
   if (tools.length === 0) {
     const text = running ? "No tool calls yet." : "Tool calls were not retained.";
-    return <p className="px-2 py-1.5 text-note text-text-secondary">{text}</p>;
+    return <p className="px-2 py-1.5 text-meta text-text-secondary">{text}</p>;
   }
   if (nodes.length === 0)
-    return <p className="px-2 py-1.5 text-note text-text-secondary">No calls match this filter.</p>;
+    return <p className="px-2 py-1.5 text-meta text-text-secondary">No calls match this filter.</p>;
   return <Nodes nodes={nodes} dashedFirstFold={following && filter === "all"} />;
 }

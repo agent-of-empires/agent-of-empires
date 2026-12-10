@@ -46,12 +46,12 @@ export function UserMessage() {
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
       {typeof originPlugin === "string" ? (
-        <div data-testid="user-message-origin" className="text-note text-text-secondary">
+        <div data-testid="user-message-origin" className="text-meta text-text-secondary">
           Sent by plugin {originPlugin}
         </div>
       ) : (
         typeof originSession === "string" && (
-          <div data-testid="user-message-origin" className="text-note text-text-secondary">
+          <div data-testid="user-message-origin" className="text-meta text-text-secondary">
             Sent by session {originSession.slice(0, 8)}
           </div>
         )
@@ -90,7 +90,7 @@ function UserFile({ data, filename, mimeType }: { data: string; filename?: strin
     <button
       type="button"
       title={`Open ${mimeType}`}
-      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs text-text-secondary hover:text-text-primary"
+      className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs md:text-meta text-text-secondary hover:text-text-primary"
       onClick={() => void openInNewTab(data, filename)}
     >
       <span aria-hidden>📎</span>

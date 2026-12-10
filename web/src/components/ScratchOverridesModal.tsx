@@ -112,7 +112,7 @@ export function ScratchOverridesModal({ profile, onClose }: Props) {
         </div>
       )}
 
-      <label className="block text-note text-text-secondary mb-1">Scope</label>
+      <label className="block text-meta text-text-secondary mb-1">Scope</label>
       <div className="flex gap-2 mb-4">
         {(["global", "profile"] as const).map((s) => (
           <button
@@ -130,7 +130,7 @@ export function ScratchOverridesModal({ profile, onClose }: Props) {
         ))}
       </div>
 
-      <label htmlFor="scratch-smart-rename-select" className="block text-note text-text-secondary mb-1">
+      <label htmlFor="scratch-smart-rename-select" className="block text-meta text-text-secondary mb-1">
         Smart session rename
       </label>
       <select
@@ -145,7 +145,7 @@ export function ScratchOverridesModal({ profile, onClose }: Props) {
         <option value="on">On</option>
         <option value="off">Off</option>
       </select>
-      <p className="text-note text-text-secondary">
+      <p className="text-meta text-text-secondary">
         Worktrees are never offered for scratch sessions (not a git repo), so there is no worktree-default setting here.
       </p>
     </Dialog>

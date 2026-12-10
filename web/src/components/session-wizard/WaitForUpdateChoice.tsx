@@ -44,7 +44,7 @@ export function WaitForUpdateChoice({
           />
           <span className="flex flex-col">
             <span className="text-sm text-text-secondary">{option.title}</span>
-            <span className="text-note text-text-secondary">{option.hint}</span>
+            <span className="text-meta text-text-secondary">{option.hint}</span>
           </span>
         </label>
       ))}
