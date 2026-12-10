@@ -202,7 +202,11 @@ fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
 /// is one aoe bundles and the create launches that copy: by bare name, which resolves there, or
 /// by its data-dir path. A profile `agent_acp_cmd` on a plugin takeover can point the create
 /// at another binary, or at a path of the same name that Install never writes.
-fn install_offered(advertised: Option<&str>, launched: Option<&str>) -> bool {
+fn install_offered(
+    advertised: Option<&str>,
+    launched: Option<&str>,
+    _data_dir: Option<&std::path::Path>,
+) -> bool {
     let installs = adapter_binary(advertised);
     let reaches_install = launched.is_some_and(|command| {
         crate::acp::acp_client::is_bare_command(command) || command.contains("${aoe_data_dir}")
@@ -507,6 +511,7 @@ pub async fn list_agents(
                     agent.acp_installable = install_offered(
                         agent.acp_command.as_deref(),
                         launched_adapter_command(&agent.name, &config).as_deref(),
+                        data_dir.as_deref(),
                     );
                 }
             }
@@ -4566,31 +4571,114 @@ primitive_schema_version = 3
             crate::session::builder::structured::launched_adapter_command("claude", &config)
         };
         let advertised = Some("claude-agent-acp");
+        let app_dir = crate::session::get_app_dir().ok();
+        let installed_path = |data_dir: &std::path::Path| {
+            crate::acp::adapters::bundled_adapters_dir(data_dir)
+                .join("claude-agent-acp")
+                .join("node_modules")
+                .join(".bin")
+                .join(if cfg!(windows) {
+                    "claude-agent-acp.cmd"
+                } else {
+                    "claude-agent-acp"
+                })
+        };
+        let placeholder_install_path = format!(
+            "${{aoe_data_dir}}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{}",
+            if cfg!(windows) { ".cmd" } else { "" }
+        );
+        let set_launch = |command: &str| {
+            crate::session::update_config(|config| {
+                config
+                    .session
+                    .agent_acp_cmd
+                    .insert("claude".into(), command.into());
+            })
+            .unwrap();
+        };
         assert_eq!(launched().as_deref(), advertised);
-        assert!(install_offered(advertised, launched().as_deref()));
+        assert!(install_offered(
+            advertised,
+            launched().as_deref(),
+            app_dir.as_deref()
+        ));
 
-        crate::session::update_config(|config| {
-            config
-                .session
-                .agent_acp_cmd
-                .insert("claude".into(), "/missing/custom-acp".into());
-        })
-        .unwrap();
+        set_launch("/missing/custom-acp");
         assert_eq!(launched().as_deref(), Some("/missing/custom-acp"));
-        assert!(!install_offered(advertised, launched().as_deref()));
-        // Same name, but a path Install never writes.
         assert!(!install_offered(
             advertised,
-            Some("/opt/custom/claude-agent-acp")
+            launched().as_deref(),
+            app_dir.as_deref()
         ));
-        assert!(install_offered(
-            Some("/data/acp/node_modules/.bin/aoe-agent"),
-            Some("${aoe_data_dir}/acp/node_modules/.bin/aoe-agent")
-        ));
-        assert!(
-            !install_offered(Some("claude"), Some("claude")),
-            "not bundled"
+
+        set_launch("${aoe_data_dir}/wrong/claude-agent-acp");
+        assert_eq!(
+            launched().as_deref(),
+            Some("${aoe_data_dir}/wrong/claude-agent-acp")
         );
+        assert!(!install_offered(
+            advertised,
+            launched().as_deref(),
+            app_dir.as_deref()
+        ));
+
+        set_launch(&placeholder_install_path);
+        assert_eq!(
+            launched().as_deref(),
+            Some(placeholder_install_path.as_str())
+        );
+        assert!(install_offered(
+            advertised,
+            launched().as_deref(),
+            app_dir.as_deref()
+        ));
+
+        let data = std::path::Path::new("/data");
+        let absolute_install_path = installed_path(data).to_string_lossy().into_owned();
+        let cases = [
+            (
+                "bare name that is not bundled",
+                Some("claude"),
+                Some("claude"),
+                app_dir.as_deref(),
+                false,
+            ),
+            (
+                "same name at a path Install never writes",
+                advertised,
+                Some("/opt/custom/claude-agent-acp"),
+                app_dir.as_deref(),
+                false,
+            ),
+            (
+                "install path without a data dir",
+                advertised,
+                Some(placeholder_install_path.as_str()),
+                None,
+                false,
+            ),
+            (
+                "bare name without a data dir",
+                advertised,
+                Some("claude-agent-acp"),
+                None,
+                true,
+            ),
+            (
+                "absolute spelling of the install path",
+                advertised,
+                Some(absolute_install_path.as_str()),
+                Some(data),
+                true,
+            ),
+        ];
+        for (case, advertised, launched, data_dir, expected) in cases {
+            assert_eq!(
+                install_offered(advertised, launched, data_dir),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// Both fields follow the structured create check, so a custom agent counts when its
