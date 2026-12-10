@@ -1,7 +1,6 @@
-// iOS 26 installed web apps report `100dvh` short by the top safe-area inset, leaving a dead band at the bottom;
-// only `100lvh` spans the screen. On iOS standalone this marks <html data-ios-standalone>, plus data-editing while a
-// control that raises the soft keyboard has focus, so index.css uses `100lvh` only with no keyboard and leaves the
-// `100dvh` keyboard shrink alone. Every other platform, Android included, keeps `100dvh` untouched.
+// An installed iOS app's viewport units can miss its window. On iOS standalone this marks <html data-ios-standalone>,
+// plus data-editing while a control that raises the soft keyboard has focus, so index.css sizes the app from its
+// window only with no keyboard and leaves the `100dvh` keyboard shrink alone. Every other platform keeps `100dvh`.
 
 import { isIOS, isStandalone } from "./platform";
 

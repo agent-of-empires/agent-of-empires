@@ -166,7 +166,9 @@ export function Dashboard({
       {/* Action panes; nothing until the session list answers, so neither state flashes for the other. */}
       {readOnly ? (
         <div className="max-w-sm w-full">
-          <p className="text-[13px] text-text-dim text-center mb-3">This dashboard is in read-only mode.</p>
+          <p className="text-[13px] md:text-body text-text-dim text-center mb-3">
+            This dashboard is in read-only mode.
+          </p>
           <ActionPane
             title="Docs"
             subtitle="Guides and reference"
@@ -175,12 +177,12 @@ export function Dashboard({
           />
         </div>
       ) : !sessionsLoaded ? null : stats.total === 0 ? (
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-[13px] text-text-secondary">
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-[13px] md:text-body text-text-secondary">
           <span>No sessions yet.</span>
           <button type="button" onClick={onNewSession} data-testid="dashboard-new-session" className={BUTTON_PRIMARY}>
             New session
           </button>
-          <span className="hidden md:inline font-mono text-[11px] text-text-dim">
+          <span className="hidden md:inline font-mono text-[11px] md:text-meta text-text-dim">
             or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
           </span>
         </div>
@@ -219,7 +221,7 @@ export function Dashboard({
 
       {/* Keyboard hint (desktop only); the empty state carries its own. */}
       {!readOnly && sessionsLoaded && stats.total > 0 && (
-        <p className="mt-4 text-[11px] font-mono text-text-dim hidden md:block">
+        <p className="mt-4 text-[11px] md:text-meta font-mono text-text-dim hidden md:block">
           press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
           session
         </p>
@@ -266,7 +268,7 @@ function ActionPane({
       {iconSvg[icon]}
       <div>
         <p className={`font-medium text-text-primary ${featured ? "text-base" : "text-sm"}`}>{title}</p>
-        <p className="text-[13px] text-text-secondary mt-0.5">{subtitle}</p>
+        <p className="text-[13px] md:text-body text-text-secondary mt-0.5">{subtitle}</p>
       </div>
     </>
   );

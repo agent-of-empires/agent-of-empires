@@ -206,7 +206,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
             >
               <span className="truncate">{p.name}</span>
               {p.is_default && (
-                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] font-medium text-brand-400">
+                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] md:text-meta font-medium text-brand-400">
                   default
                 </span>
               )}

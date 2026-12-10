@@ -62,7 +62,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
         <ModalSection label="Agent declarations" warn testId="plugin-install-agent-integrations">
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
-              <li key={agent.tool} className="font-mono text-[11px] text-text-dim">
+              <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-dim">
                 <div>
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
@@ -81,7 +81,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
 
       {consent.ui.length > 0 && <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>}
 
-      <p className="mb-3 text-[11px] text-text-dim">
+      <p className="mb-3 text-[11px] md:text-meta text-text-dim">
         Installing trusts this plugin. In particular, its declared agent commands run as your user when launched.
         Workers and build steps run without OS-level sandboxing, so a malicious plugin is not contained. Only install
         plugins you trust.

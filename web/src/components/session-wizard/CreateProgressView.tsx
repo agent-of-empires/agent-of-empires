@@ -59,7 +59,7 @@ export function CreateProgressView({
             followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
           }}
           data-testid="create-progress-output"
-          className="flex-1 min-h-[8rem] max-h-[50vh] overflow-auto bg-surface-950 border border-surface-700/40 rounded-md p-2 text-[11px] leading-snug font-mono text-text-dim whitespace-pre-wrap break-all"
+          className="flex-1 min-h-[8rem] max-h-[50vh] overflow-auto bg-surface-950 border border-surface-700/40 rounded-md p-2 text-[11px] md:text-meta leading-snug font-mono text-text-dim whitespace-pre-wrap break-all"
         >
           {lines.join("\n")}
         </pre>

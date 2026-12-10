@@ -13,7 +13,7 @@ import { workspaceQueuedReason } from "./sessionQueuedReason";
 import { formatDurationSecondsShort, formatSnoozeRemainingShort } from "./format";
 import type { RowModel } from "./rowModel";
 
-const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 text-[10px] max-md:text-[12px]";
+const CHIP = "inline-flex shrink-0 items-center rounded border px-1 py-0 md:text-meta max-md:text-[12px]";
 const MUTED = "border-surface-700/40 bg-surface-800/40 font-mono font-medium text-text-dim";
 const AMBER = "border-amber-700/40 bg-amber-950/30 font-medium text-amber-300";
 
@@ -278,7 +278,7 @@ function PlanProgressMini({ summary }: { summary: NonNullable<SessionResponse["p
       >
         <div className="h-full bg-brand-400 transition-all" style={{ width: `${pct}%` }} />
       </div>
-      <span className="text-[10px] font-mono tabular-nums text-text-dim shrink-0">
+      <span className="text-[10px] md:text-meta font-mono tabular-nums text-text-dim shrink-0">
         {summary.completed}/{summary.total}
       </span>
     </div>
@@ -297,7 +297,7 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
       {showPlan && <PlanProgressMini summary={plan} />}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
-          className="mt-0.5 flex flex-wrap gap-1 text-[10px] font-mono text-text-dim"
+          className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-dim"
           title={first.workspace_repos.map((r) => r.source_path).join("\n")}
         >
           {first.workspace_repos.map((r) => (

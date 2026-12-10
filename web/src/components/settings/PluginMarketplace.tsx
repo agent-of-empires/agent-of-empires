@@ -30,7 +30,7 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
   const shown = suggestionsOnly ? results?.filter((r) => r.suggestions) : results;
   // A filter chip, the picked one filled as the redesign marks a current choice.
   const chipClass = (active: boolean) =>
-    `inline-flex h-8 max-md:h-10 items-center gap-1.5 rounded-lg border px-3 text-[12px] max-md:text-[14px] cursor-pointer transition-colors ${
+    `inline-flex h-8 max-md:h-10 items-center gap-1.5 rounded-lg border px-3 md:text-meta max-md:text-[14px] cursor-pointer transition-colors ${
       active
         ? "border-surface-600 bg-surface-700 text-text-primary"
         : "border-surface-700/60 text-text-secondary hover:bg-surface-800"
@@ -105,7 +105,7 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
               return (
                 <div
                   key={r.slug}
-                  className={`${CARD} py-3 text-[13px]`}
+                  className={`${CARD} py-3 text-[13px] md:text-body`}
                   data-testid={`plugins-discover-result-${r.slug}`}
                 >
                   <div className="flex flex-wrap items-center gap-2">
@@ -158,7 +158,7 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
                         {previewingSource === source ? "Checking…" : "Install"}
                       </button>
                     )}
-                    <span className="text-[12px] text-text-dim">
+                    <span className="text-[12px] md:text-meta text-text-dim">
                       or in a terminal: <code>{r.install_command}</code>
                     </span>
                   </div>

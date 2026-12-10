@@ -52,7 +52,7 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
     <div
       role="region"
       aria-label="Usage counts"
-      className="relative grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 border-b border-brand-500/30 bg-brand-500/10 py-2 pl-3 pr-11 text-[13px] leading-[1.45] text-text-primary animate-fade-in"
+      className="relative grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 border-b border-brand-500/30 bg-brand-500/10 py-2 pl-3 pr-11 text-[13px] md:text-body leading-[1.45] text-text-primary animate-fade-in"
     >
       <BarChart3 className="mt-2 h-4 w-4 text-brand-300" aria-hidden="true" />
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

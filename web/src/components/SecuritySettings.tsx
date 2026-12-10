@@ -6,8 +6,8 @@ import { fetchAbout, type ServerAbout } from "../lib/api";
 function Row({ label, value }: { label: string; value: string | React.ReactNode }) {
   return (
     <div className="flex items-start justify-between gap-4 py-2 border-b border-surface-700/40 last:border-0">
-      <span className="text-[13px] text-text-secondary">{label}</span>
-      <span className="text-[13px] text-text-primary text-right">{value}</span>
+      <span className="text-[13px] md:text-body text-text-secondary">{label}</span>
+      <span className="text-[13px] md:text-body text-text-primary text-right">{value}</span>
     </div>
   );
 }
@@ -20,7 +20,9 @@ function Badge({ tone, children }: { tone: "ok" | "warn" | "muted"; children: Re
         ? "bg-status-waiting/15 text-status-waiting"
         : "bg-surface-800 text-text-muted";
   return (
-    <span className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded ${cls}`}>{children}</span>
+    <span className={`font-mono text-[10px] md:text-meta uppercase tracking-wider px-1.5 py-0.5 rounded ${cls}`}>
+      {children}
+    </span>
   );
 }
 
@@ -39,7 +41,7 @@ export function SecuritySettings() {
     <div>
       <h3 className={CAPTION}>Security</h3>
 
-      {loadError && <p className="text-[13px] text-status-error mb-3">Could not load server status.</p>}
+      {loadError && <p className="text-[13px] md:text-body text-status-error mb-3">Could not load server status.</p>}
 
       <div className={`${CARD} py-2`}>
         <Row
@@ -104,7 +106,7 @@ export function SecuritySettings() {
         />
       </div>
 
-      <p className="mt-3 text-[11px] text-text-dim">
+      <p className="mt-3 text-[11px] md:text-meta text-text-dim">
         Security settings are configured at launch via <code className="font-mono text-text-muted">aoe serve</code>{" "}
         flags. See the{" "}
         <a

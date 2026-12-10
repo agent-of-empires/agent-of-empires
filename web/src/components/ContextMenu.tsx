@@ -219,12 +219,14 @@ export function MenuItem({
         <span className="block truncate">{children}</span>
         {/* Out of the name, so it reads once, as the description. */}
         {detail && (
-          <span id={detailId} aria-hidden="true" className="block truncate text-[12px] text-text-dim">
+          <span id={detailId} aria-hidden="true" className="block truncate text-[12px] md:text-meta text-text-dim">
             {detail}
           </span>
         )}
       </span>
-      {trailing != null && <span className="shrink-0 font-mono text-[11px] text-text-dim">{trailing}</span>}
+      {trailing != null && (
+        <span className="shrink-0 font-mono text-[11px] md:text-meta text-text-dim">{trailing}</span>
+      )}
       {checked && <Check className="size-4 shrink-0 text-text-primary" strokeWidth={2} aria-hidden />}
     </button>
   );
@@ -248,10 +250,10 @@ export function MenuChoiceRow({ label, hint, children }: { label: string; hint?:
   return (
     <div className="px-3 py-1.5">
       <div className="flex items-center gap-2">
-        <span className="w-12 shrink-0 text-[12px] text-text-dim">{label}</span>
+        <span className="w-12 shrink-0 text-[12px] md:text-meta text-text-dim">{label}</span>
         <div className="flex flex-1 flex-wrap items-center">{children}</div>
       </div>
-      {hint && <p className="mt-1 pl-14 text-[11px] text-text-dim">{hint}</p>}
+      {hint && <p className="mt-1 pl-14 text-[11px] md:text-meta text-text-dim">{hint}</p>}
     </div>
   );
 }

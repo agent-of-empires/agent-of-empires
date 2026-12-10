@@ -98,7 +98,7 @@ export function BuildSteps({ steps, testId }: { steps: string[]; testId: string 
     <ModalSection label="Build commands (run as you, unsandboxed)" warn testId={testId}>
       <ul className="space-y-0.5">
         {steps.map((step, i) => (
-          <li key={i} className="font-mono text-[11px] text-text-dim">
+          <li key={i} className="font-mono text-[11px] md:text-meta text-text-dim">
             $ {step}
           </li>
         ))}

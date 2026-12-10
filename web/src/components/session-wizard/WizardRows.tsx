@@ -298,5 +298,5 @@ export const LISTBOX = `${MENU} overflow-y-auto`;
 
 /** One suggestion; LISTBOX_OPTION_ACTIVE is the keyboard or hover highlight. */
 export const LISTBOX_OPTION =
-  "flex items-center justify-between gap-2 px-3 py-1.5 max-md:py-3 text-[13px] max-md:text-[15px] font-mono cursor-pointer text-text-secondary hover:bg-surface-700/60 hover:text-text-primary";
+  "flex items-center justify-between gap-2 px-3 py-1.5 max-md:py-3 md:text-body max-md:text-[15px] font-mono cursor-pointer text-text-secondary hover:bg-surface-700/60 hover:text-text-primary";
 export const LISTBOX_OPTION_ACTIVE = `${LISTBOX_OPTION} bg-surface-700/60 text-text-primary`;

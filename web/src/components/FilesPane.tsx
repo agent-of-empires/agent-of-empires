@@ -94,7 +94,7 @@ export function FilesPane({ sessionId, structured }: Props) {
                 e.preventDefault();
                 setMenu({ x: e.clientX, y: e.clientY, path: f, open: { url: sessionRawFileUrl(sessionId, f) } });
               }}
-              className="w-full text-left px-3 py-1 max-md:py-2.5 font-mono text-[12px] max-md:text-[13px] text-text-secondary hover:bg-surface-800 hover:text-text-primary truncate cursor-pointer"
+              className="w-full text-left px-3 py-1 max-md:py-2.5 font-mono md:text-meta max-md:text-[13px] text-text-secondary hover:bg-surface-800 hover:text-text-primary truncate cursor-pointer"
               title={f}
             >
               {f}

@@ -306,7 +306,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
                   {entry.name}
                 </span>
                 {entry.is_git_repo && (
-                  <span className="ml-auto text-[10px] font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
+                  <span className="ml-auto text-[10px] md:text-meta font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
                     repo
                   </span>
                 )}

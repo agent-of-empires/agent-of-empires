@@ -29,7 +29,7 @@ impl Drop for Starting {
     }
 }
 
-fn is_starting(session_id: &str) -> bool {
+pub(crate) fn is_starting(session_id: &str) -> bool {
     STARTING
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -73,19 +73,40 @@ pub(crate) enum Claim {
     Starting(String),
 }
 
-/// Claims the primary link of an item for the Session `session_id`, named before it
-/// is created. A link is taken over when its Session is not `is_live` (trashed or
-/// gone; asked inside the claim, so the answer is not older than the row) and its
-/// claim is no longer in flight.
+/// Where an auto-started Session came from: the kind that asked for it, and
+/// the Project path it was admitted under, which is what its limit counts.
+#[derive(Clone, Debug)]
+pub(crate) struct AutoOrigin {
+    pub criterion: String,
+    pub project_path: String,
+}
+
+/// The Session a create claims a link for, and how it came to exist.
+pub(crate) struct Start<'a> {
+    /// Named before the Session is created.
+    pub session_id: &'a str,
+    pub via: StartedVia,
+    /// `None` for a Session a user started.
+    pub auto_start: Option<&'a AutoOrigin>,
+}
+
+/// Claims the primary link of an item for `start`'s Session. A link is taken
+/// over when its Session is not `is_live` (trashed or gone; asked inside the
+/// claim, so the answer is not older than the row) and its claim is no longer in
+/// flight.
 pub(crate) fn claim_link(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     item_id: &str,
-    session_id: &str,
-    via: StartedVia,
+    start: Start<'_>,
     is_live: &dyn Fn(&str) -> bool,
 ) -> rusqlite::Result<Claim> {
+    let Start {
+        session_id,
+        via,
+        auto_start,
+    } = start;
     let tx = conn.unchecked_transaction()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO suggestion_links
@@ -101,6 +122,7 @@ pub(crate) fn claim_link(
         ],
     )?;
     if inserted == 1 {
+        record_auto(&tx, profile, provider_id, item_id, session_id, auto_start)?;
         tx.commit()?;
         return Ok(Claim::Won);
     }
@@ -137,8 +159,38 @@ pub(crate) fn claim_link(
             via.prompt()
         ],
     )?;
+    record_auto(&tx, profile, provider_id, item_id, session_id, auto_start)?;
     tx.commit()?;
     Ok(Claim::Won)
+}
+
+/// Records the Session an auto start made, by its own id: a Session the user
+/// started later can take the link over without taking the attribution with it.
+fn record_auto(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+    session_id: &str,
+    auto_start: Option<&AutoOrigin>,
+) -> rusqlite::Result<()> {
+    let Some(auto_start) = auto_start else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO suggestion_auto_sessions
+             (session_id, profile, provider_id, item_id, criterion, project_path, pending)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+        params![
+            session_id,
+            profile,
+            provider_id,
+            item_id,
+            auto_start.criterion,
+            auto_start.project_path
+        ],
+    )?;
+    Ok(())
 }
 
 /// A primary link: the item, its Session and how that Session was started.
@@ -185,6 +237,10 @@ pub(crate) fn settle_link(
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND holder = ?4",
         params![profile, provider_id, item_id, session_id],
     )?;
+    conn.execute(
+        "UPDATE suggestion_auto_sessions SET pending = 0 WHERE session_id = ?1",
+        params![session_id],
+    )?;
     Ok(())
 }
 
@@ -200,6 +256,10 @@ pub(crate) fn release_link(
         "DELETE FROM suggestion_links
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND holder = ?4",
         params![profile, provider_id, item_id, session_id],
+    )?;
+    conn.execute(
+        "DELETE FROM suggestion_auto_sessions WHERE session_id = ?1",
+        params![session_id],
     )?;
     Ok(())
 }
@@ -219,8 +279,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Start(None),
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
                 live,
             )
             .unwrap()
@@ -239,8 +302,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "b",
-                "s4",
-                StartedVia::Start(None),
+                Start {
+                    session_id: "s4",
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
                 &live
             )
             .unwrap(),
@@ -252,8 +318,11 @@ mod tests {
                 "q",
                 "acme.github",
                 "a",
-                "s5",
-                StartedVia::Start(None),
+                Start {
+                    session_id: "s5",
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
                 &live
             )
             .unwrap(),
@@ -279,8 +348,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Start(None),
+                Start {
+                    session_id: session,
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
                 &|_| false,
             )
             .unwrap()
@@ -304,8 +376,11 @@ mod tests {
                 "p",
                 "acme.github",
                 "a",
-                session,
-                StartedVia::Wizard,
+                Start {
+                    session_id: session,
+                    via: StartedVia::Wizard,
+                    auto_start: None,
+                },
                 &live,
             )
             .unwrap()
@@ -329,36 +404,98 @@ mod tests {
     #[test]
     fn a_link_remembers_how_it_was_started_and_a_takeover_replaces_it() {
         let conn = store();
-        let via = || links(&conn, "p").unwrap()[0].started_via.clone();
+        let link = || links(&conn, "p").unwrap()[0].started_via.clone();
+        let auto = || -> Vec<(String, String, String)> {
+            conn.prepare(
+                "SELECT session_id, criterion, project_path FROM suggestion_auto_sessions
+                 ORDER BY session_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
+        let auto_start = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+        };
         assert_eq!(
             claim_link(
                 &conn,
                 "p",
                 "acme.github",
                 "a",
-                "s1",
-                StartedVia::Start(Some("fix it".to_string())),
+                Start {
+                    session_id: "s1",
+                    via: StartedVia::Start(Some("fix it".to_string())),
+                    auto_start: Some(&auto_start),
+                },
                 &|_| false
             )
             .unwrap(),
             Claim::Won
         );
-        assert_eq!(via(), StartedVia::Start(Some("fix it".to_string())));
+        assert_eq!(link(), StartedVia::Start(Some("fix it".to_string())));
+        assert_eq!(
+            auto(),
+            [(
+                "s1".to_string(),
+                "assigned".to_string(),
+                "/repos/acme".to_string()
+            )]
+        );
         // The holder is gone: the next claim takes the row over and its own way.
+        // A user's start is not charged to the auto start limit, and the Session
+        // auto start made keeps its attribution even though it lost the link.
         assert_eq!(
             claim_link(
                 &conn,
                 "p",
                 "acme.github",
                 "a",
-                "s2",
-                StartedVia::Wizard,
+                Start {
+                    session_id: "s2",
+                    via: StartedVia::Wizard,
+                    auto_start: None,
+                },
                 &|_| false
             )
             .unwrap(),
             Claim::Won
         );
-        assert_eq!(via(), StartedVia::Wizard);
-        assert_eq!(via().prompt(), None, "the takeover drops the old prompt");
+        assert_eq!(link(), StartedVia::Wizard);
+        assert_eq!(link().prompt(), None, "the takeover drops the old prompt");
+        assert_eq!(auto().len(), 1, "only the Session auto start made");
+        assert_eq!(auto()[0].0, "s1");
+    }
+
+    #[test]
+    fn a_failed_start_takes_its_attribution_with_it() {
+        let conn = store();
+        let auto_start = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+        };
+        claim_link(
+            &conn,
+            "p",
+            "acme.github",
+            "a",
+            Start {
+                session_id: "s1",
+                via: StartedVia::Start(None),
+                auto_start: Some(&auto_start),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        release_link(&conn, "p", "acme.github", "a", "s1").unwrap();
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0, "no Session holds a slot after a failed create");
     }
 }

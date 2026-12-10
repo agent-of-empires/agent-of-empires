@@ -1,4 +1,4 @@
-//! Migration v077: move the Projects add form's fold from `projects_more_options_open` to
+//! Migration v079: move the Projects add form's fold from `projects_more_options_open` to
 //! `projects_more_options` in `state.toml`, so a saved open fold stays open.
 
 use anyhow::Result;
@@ -19,7 +19,7 @@ fn run_in(path: &Path) -> Result<()> {
         |content| match content.parse::<toml::Table>() {
             Ok(table) => Ok(Some(table)),
             Err(error) => {
-                warn!(target: "migrations.v077", path = %path.display(), %error, "Preserved unparseable state.toml; its Projects fold key stays as it is");
+                warn!(target: "migrations.v079", path = %path.display(), %error, "Preserved unparseable state.toml; its Projects fold key stays as it is");
                 Ok(None)
             }
         },
@@ -41,7 +41,7 @@ fn run_in(path: &Path) -> Result<()> {
         },
     )?;
     if let Ok((true, _)) = outcome {
-        info!(target: "migrations.v077", path = %path.display(), "moved the Projects add form's fold to projects_more_options");
+        info!(target: "migrations.v079", path = %path.display(), "moved the Projects add form's fold to projects_more_options");
     }
     Ok(())
 }

@@ -166,7 +166,7 @@ export function TopBar({
             {needsYouCount > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error shadow"
+                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error shadow"
               >
                 {needsYouCount}
               </span>
@@ -195,7 +195,7 @@ export function TopBar({
               <span className="absolute -top-1 -right-1" aria-hidden="true">
                 <Tooltip text={needsYouText}>
                   <span
-                    className="block min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error"
+                    className="block min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error"
                     data-testid="topbar-needs-you-badge"
                   >
                     {badge}
@@ -235,12 +235,12 @@ export function TopBar({
             <button
               type="button"
               onClick={page.onBack}
-              className="h-8 pl-1.5 pr-2.5 flex items-center gap-0.5 rounded-md text-[13px] text-text-secondary hover:text-text-primary hover:bg-surface-800/60 cursor-pointer transition-colors"
+              className="h-8 pl-1.5 pr-2.5 flex items-center gap-0.5 rounded-md text-[13px] md:text-body text-text-secondary hover:text-text-primary hover:bg-surface-800/60 cursor-pointer transition-colors"
             >
               <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden />
               Back
             </button>
-            <span className="text-[13px] font-medium text-text-primary truncate">{page.title}</span>
+            <span className="text-[13px] md:text-body font-medium text-text-primary truncate">{page.title}</span>
           </>
         )}
         {/* The left zone is content-sized unless the sidebar column is showing, so the chips are capped and hidden
@@ -263,7 +263,7 @@ export function TopBar({
           {activeSession && (
             <div
               data-testid="session-breadcrumb"
-              className="hidden md:flex items-center gap-1.5 min-w-0 flex-1 text-[13px]"
+              className="hidden md:flex items-center gap-1.5 min-w-0 flex-1 text-[13px] md:text-body"
               title={activeSession.project_path}
             >
               <Folder className="size-3.5 shrink-0 text-text-dim" strokeWidth={1.5} aria-hidden />
@@ -294,14 +294,14 @@ export function TopBar({
               }}
               className="md:hidden min-w-0 max-w-full h-10 px-4 flex flex-col items-center justify-center rounded-full float-control leading-tight cursor-pointer active:scale-[0.97] transition-transform disabled:cursor-default group-has-[[data-live-slow-notice]]/center:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
             >
-              <span className="max-w-full truncate text-[13px] font-semibold text-text-primary">
+              <span className="max-w-full truncate text-[13px] md:text-body font-semibold text-text-primary">
                 {activeSession.title}
               </span>
               {/* What the Session is doing, live, as clawbolt's header says what its assistant is doing; a view
                   other than the agent names itself instead. */}
               <span
                 data-testid="session-title-status"
-                className="max-w-full flex items-center gap-1.5 text-[11px] text-text-dim"
+                className="max-w-full flex items-center gap-1.5 text-[11px] md:text-meta text-text-dim"
               >
                 {!phoneViews?.label && (
                   <span
@@ -342,7 +342,7 @@ export function TopBar({
         <PluginStatusBarSegments />
         {isDevBuild && (
           <span
-            className={`font-mono text-[11px] px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30 ${
+            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30 ${
               phoneFloat ? "max-md:hidden" : ""
             }`}
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."
