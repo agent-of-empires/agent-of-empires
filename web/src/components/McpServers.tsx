@@ -69,7 +69,7 @@ function ServerRow({
     <div data-testid="mcp-server-row" data-mcp-key={s.name} className="py-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[15px] md:text-sm font-medium text-text-primary">{s.name}</span>
-        <span className="font-mono text-[11px] text-text-muted">({s.transport})</span>
+        <span className="font-mono text-[11px] md:text-meta text-text-muted">({s.transport})</span>
         <ProvenanceBadge label={s.provenance} />
         {off && <ProvenanceBadge label="Off" tone="primary" />}
         {((toggle && onToggle) || (onEdit && onDelete)) && (
@@ -102,9 +102,9 @@ function ServerRow({
           </span>
         )}
       </div>
-      <p className="mt-0.5 break-all font-mono text-[12px] text-text-secondary">{detail(s)}</p>
+      <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
       {s.shadowed && s.shadowed.length > 0 && (
-        <p className="mt-0.5 text-[12px] text-text-dim">shadows: {s.shadowed.join(", ")}</p>
+        <p className="mt-0.5 text-[12px] md:text-meta text-text-dim">shadows: {s.shadowed.join(", ")}</p>
       )}
       {toggle && (
         <div className="mt-0.5">
@@ -138,18 +138,18 @@ function ConflictModal({
         <h3 className="text-[15px] font-semibold text-text-primary mb-2">
           Conflict: <span className="font-mono">{conflict.name}</span>
         </h3>
-        <p className="text-[13px] leading-normal text-text-secondary mb-3">
+        <p className="text-[13px] md:text-body leading-normal text-text-secondary mb-3">
           This server's definition in the agent's native config changed since AoE last saw it. Pick which side wins. AoE
           never writes back to the native config; keeping AoE's version stores it in the global mcp.json.
         </p>
         <div className="space-y-2 mb-4">
           <div>
-            <span className="text-[12px] text-text-dim">AoE (last seen):</span>
-            <p className="break-all font-mono text-[12px] text-text-primary">{conflict.previous}</p>
+            <span className="text-[12px] md:text-meta text-text-dim">AoE (last seen):</span>
+            <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.previous}</p>
           </div>
           <div>
-            <span className="text-[12px] text-text-dim">native (now):</span>
-            <p className="break-all font-mono text-[12px] text-text-primary">{conflict.current}</p>
+            <span className="text-[12px] md:text-meta text-text-dim">native (now):</span>
+            <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.current}</p>
           </div>
         </div>
         <div className="flex justify-end gap-2">
@@ -504,7 +504,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
               <div key={s.name} className="flex items-center justify-between gap-3 py-3">
                 <div className="min-w-0">
                   <span className="text-[15px] md:text-sm text-text-primary">{s.name}</span>
-                  <p className="mt-0.5 break-all font-mono text-[12px] text-text-secondary">{detail(s)}</p>
+                  <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
                 </div>
                 {!readOnly && (
                   <div className="flex shrink-0 gap-1">

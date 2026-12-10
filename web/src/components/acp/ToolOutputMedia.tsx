@@ -30,7 +30,7 @@ const ICON = "h-3.5 w-3.5";
 
 function MediaPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
   return (
-    <div className="flex items-center gap-2 text-[11px] text-text-dim italic">
+    <div className="flex items-center gap-2 text-[11px] md:text-meta text-text-dim italic">
       <span className="text-text-dim">{icon}</span>
       {label}
     </div>

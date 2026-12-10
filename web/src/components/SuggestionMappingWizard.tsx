@@ -109,7 +109,7 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
           <span className="shrink-0 whitespace-pre text-text-dim"> · {row.count}</span>
         </span>
         {row.match && (
-          <span className="rounded border border-surface-700 px-1.5 text-[11px] text-text-dim">
+          <span className="rounded border border-surface-700 px-1.5 text-[11px] md:text-meta text-text-dim">
             {row.match === "origin" ? "git origin" : "same name"}
           </span>
         )}

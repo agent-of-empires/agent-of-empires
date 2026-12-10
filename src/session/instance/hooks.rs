@@ -630,24 +630,35 @@ impl Instance {
         }
     }
 
-    /// Refuses a host launch whose agent hooks the user has not approved. A create
-    /// calls it before `on_create`, so approving and retrying cannot rerun setup.
-    pub(crate) fn ensure_host_hooks_approved(&mut self) -> Result<()> {
+    /// The approval half of `ensure_disclosed_host_hook_path`, which a create checks before
+    /// it persists the row so the refusal reaches the form instead of the Session.
+    pub(crate) fn require_host_hook_approval(&mut self) -> Result<()> {
         self.with_hook_agent(|this, agent| {
-            let unapproved = agent.is_some_and(|agent| this.host_hook_install_required(agent))
-                && !host_hooks_acknowledged();
-            anyhow::ensure!(!unapproved, HostHookApprovalRequired);
-            Ok(())
+            let Some(agent) = agent else {
+                return Ok(());
+            };
+            let config = crate::session::config::profile_config::resolve_config_or_warn(
+                &this.effective_profile(),
+            );
+            this.host_hook_approval_check(agent, &config).map(|_| ())
         })
     }
 
-    fn host_hook_install_required(&self, agent: &crate::agents::AgentDef<'_>) -> bool {
-        !self.is_sandboxed() && {
-            let config = crate::session::config::profile_config::resolve_config_or_warn(
-                &self.effective_profile(),
-            );
-            crate::agents::hook_install_required(agent, config.session.agent_status_hooks)
+    /// `Ok(false)` when this launch installs no host hooks.
+    fn host_hook_approval_check(
+        &self,
+        agent: &crate::agents::AgentDef<'_>,
+        config: &crate::session::config::Config,
+    ) -> Result<bool> {
+        if self.is_sandboxed()
+            || !crate::agents::hook_install_required(agent, config.session.agent_status_hooks)
+        {
+            return Ok(false);
         }
+        if !host_hooks_acknowledged() {
+            return Err(HostHookApprovalRequired.into());
+        }
+        Ok(true)
     }
 
     fn ensure_disclosed_host_hook_path(
@@ -657,14 +668,11 @@ impl Instance {
         let Some(agent) = agent else {
             return Ok(());
         };
-        if !self.host_hook_install_required(agent) {
-            return Ok(());
-        }
         let config = crate::session::config::profile_config::resolve_config_or_warn(
             &self.effective_profile(),
         );
-        if !host_hooks_acknowledged() {
-            return Err(HostHookApprovalRequired.into());
+        if !self.host_hook_approval_check(agent, &config)? {
+            return Ok(());
         }
         let profile_environment = self.profile_host_environment();
         let resolved_environment = self.resolved_host_environment();

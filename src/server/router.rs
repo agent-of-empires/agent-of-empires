@@ -42,6 +42,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),
@@ -323,10 +324,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))
         .route(
-            "/api/git/clone",
-            post(api::clone_repo).layer(read_only.clone()),
-        )
-        .route(
             "/api/groups",
             get(api::list_groups)
                 .post(api::create_group)
@@ -525,16 +522,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_plugin_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/web-tour-seen",
-            post(api::mark_web_tour_seen),
-        )
-        .route(
             "/api/setup",
             get(api::get_setup)
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
         .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",
@@ -687,6 +679,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/acp/restart",
             post(api::restart_acp).layer(read_only.clone()),
+        )
+        .route(
+            "/api/acp/agents/{agent}/install",
+            post(api::install_adapter),
         )
         .route(
             "/api/sessions/{id}/acp/install-agent",

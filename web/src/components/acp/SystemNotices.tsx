@@ -7,7 +7,7 @@ import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 const RECONNECTING_GRACE_MS = 2000;
 
 const ACTION_BUTTON =
-  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
+  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] md:text-meta font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
 
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:

@@ -27,7 +27,7 @@ export function WrapToggle({ wrapped, onToggle }: { wrapped: boolean; onToggle: 
         onToggle();
       }}
       className={[
-        "inline-flex min-h-8 items-center gap-1 rounded px-2 text-[10px] uppercase tracking-wider",
+        "inline-flex min-h-8 items-center gap-1 rounded px-2 text-[10px] md:text-meta uppercase tracking-wider",
         wrapped ? "bg-brand-700/10 text-brand-400" : "text-text-dim hover:bg-surface-800 hover:text-text-secondary",
       ].join(" ")}
     >

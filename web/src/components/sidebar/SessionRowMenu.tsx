@@ -77,7 +77,7 @@ export function BulkTriageMenuItems({
                 type="button"
                 data-testid="sidebar-context-menu-bulk-snooze"
                 onClick={act(() => api.snooze(buckets.snoozable, preset.minutes))}
-                className="rounded-lg px-1 py-1.5 max-md:py-2.5 text-[12px] max-md:text-[13px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary cursor-pointer transition-colors"
+                className="rounded-lg px-1 py-1.5 max-md:py-2.5 md:text-meta max-md:text-[13px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary cursor-pointer transition-colors"
               >
                 {preset.label}
               </button>
@@ -150,7 +150,7 @@ function QuickAction({
       onClick={onClick}
       data-testid={testId}
       aria-pressed={pressed}
-      className={`flex flex-1 min-w-0 flex-col items-center gap-1 rounded-lg px-1 py-2 max-md:py-2.5 text-[11px] max-md:text-[12px] hover:text-text-primary cursor-pointer transition-colors ${
+      className={`flex flex-1 min-w-0 flex-col items-center gap-1 rounded-lg px-1 py-2 max-md:py-2.5 md:text-meta max-md:text-[12px] hover:text-text-primary cursor-pointer transition-colors ${
         pressed ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:bg-surface-700/60"
       }`}
     >
@@ -411,7 +411,7 @@ export function SingleRowMenuItems({
                   onClick={() => a.notify(preset)}
                   data-testid={`sidebar-context-menu-notify-${preset}`}
                   aria-pressed={model.notifyPreset === preset}
-                  className={`flex-1 rounded-md px-2 py-1 max-md:py-2 text-[12px] cursor-pointer transition-colors ${
+                  className={`flex-1 rounded-md px-2 py-1 max-md:py-2 text-[12px] md:text-meta cursor-pointer transition-colors ${
                     model.notifyPreset === preset
                       ? "bg-brand-600/20 text-text-primary"
                       : "text-text-secondary hover:text-text-primary"

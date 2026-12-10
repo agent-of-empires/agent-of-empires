@@ -5,7 +5,7 @@ import { usePushSubscription } from "../hooks/usePushSubscription";
 import { onDaemonChanged } from "../lib/connectionState";
 import { installHint } from "../lib/platform";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
-import { INSTALL_STEPS } from "../lib/tourSteps";
+import { INSTALL_STEPS } from "../lib/installSteps";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 export const INSTALL_BANNER_DISMISSED_KEY = "aoe-install-banner-dismissed";
@@ -54,7 +54,7 @@ export function InstallBanner({ hidden = false }: { hidden?: boolean }) {
     <div
       role="region"
       aria-label="Get notifications on this device"
-      className="relative grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 border-b border-brand-500/30 bg-brand-500/10 py-2 pl-3 pr-11 text-[13px] leading-[1.45] text-text-primary animate-fade-in"
+      className="relative grid grid-cols-[auto_minmax(0,1fr)] gap-x-2.5 border-b border-brand-500/30 bg-brand-500/10 py-2 pl-3 pr-11 text-[13px] md:text-body leading-[1.45] text-text-primary animate-fade-in"
     >
       <Bell className="mt-px h-4 w-4 text-brand-300" aria-hidden="true" />
       <p>

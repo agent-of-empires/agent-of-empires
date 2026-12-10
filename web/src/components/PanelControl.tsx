@@ -3,7 +3,6 @@ import { ChevronDown, PanelRight, SquareTerminal } from "lucide-react";
 
 import type { PaneDisplay } from "./Dock";
 import { PaneIcon } from "./PaneIcon";
-import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { DropdownMenu, MenuItem } from "./ContextMenu";
 import { useOutsideDismiss } from "./useOutsideDismiss";
 import { formatShortcut, IS_MAC, SHORTCUTS_BY_ID, type ShortcutId } from "../lib/shortcuts";
@@ -58,7 +57,6 @@ export function PanelControl({
         onClick={onToggle}
         aria-pressed={open}
         data-testid="right-dock-toggle"
-        {...tourAnchor(TOUR_ANCHORS.diffToggle)}
         className={`${half} w-7 rounded-l-md ${tone}`}
         title={titled(`${open ? "Hide" : "Show"} review panel`, "rightPanel")}
         aria-label={`Toggle review panel${shown > 0 ? `, ${shown} changed` : ""}`}
@@ -69,7 +67,7 @@ export function PanelControl({
             <span
               aria-hidden="true"
               data-testid="right-dock-badge"
-              className="absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
+              className="absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] md:text-meta font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
             >
               {shown > 99 ? "99+" : shown}
             </span>

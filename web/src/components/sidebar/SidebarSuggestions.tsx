@@ -67,12 +67,12 @@ export function SidebarSuggestions({
         aria-expanded={expanded}
         aria-controls={SUGGESTED_ROWS}
         {...{ [NAV_ITEM]: "" }}
-        className={`w-full flex items-center gap-2 py-1.5 text-[11px] font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+        className={`w-full flex items-center gap-2 py-1.5 text-[11px] md:text-meta font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
           compact ? "px-2" : "px-3 tracking-widest"
         }`}
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
-        <span className="truncate">Suggested{compact ? "" : ` (${active.length})`}</span>
+        <span className="truncate">Suggested{compact || expanded ? "" : ` (${active.length})`}</span>
       </button>
       <div id={SUGGESTED_ROWS} {...{ [ROWS]: "" }}>
         {expanded && (
@@ -98,7 +98,10 @@ export function SidebarSuggestions({
               View all ({active.length})
             </button>
             {notice && (
-              <p role="alert" className={`py-1 text-[11px] text-status-error ${compact ? "px-2" : "pl-7 pr-3"}`}>
+              <p
+                role="alert"
+                className={`py-1 text-[11px] md:text-meta text-status-error ${compact ? "px-2" : "pl-7 pr-3"}`}
+              >
                 {notice}
               </p>
             )}
@@ -165,15 +168,15 @@ function SuggestedRows({
                 className={`h-3 w-3 shrink-0 fill-current text-brand-500 ${compact ? "" : "absolute left-3 top-2.5"}`}
               />
               <span
-                className={`min-w-0 flex-1 truncate text-[13px] text-text-primary ${item.stale ? "opacity-[0.55]" : ""}`}
+                className={`min-w-0 flex-1 truncate text-[13px] md:text-body text-text-primary ${item.stale ? "opacity-[0.55]" : ""}`}
               >
                 {item.title}
               </span>
-              <span className="hidden shrink-0 text-[11px] text-brand-500 group-hover:inline group-has-[:focus-visible]:inline">
+              <span className="hidden shrink-0 text-[11px] md:text-meta text-brand-500 group-hover:inline group-has-[:focus-visible]:inline">
                 {startIn ? "Start in\u2026" : "Start"}
               </span>
             </span>
-            <span id={descId} className="block truncate text-[11px] text-text-muted">
+            <span id={descId} className="block truncate text-[11px] md:text-meta text-text-muted">
               {failure
                 ? failureText(failure)
                 : item.stale

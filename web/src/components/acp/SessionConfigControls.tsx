@@ -308,7 +308,7 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
         aria-label={`${option.name}: ${label}`}
         data-testid={`config-option-${option.id}`}
         className={[
-          "inline-flex items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[11px] font-medium",
+          "inline-flex items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[11px] md:text-meta font-medium",
           "text-text-secondary",
           "transition-colors hover:border-brand-600/60 hover:text-text-primary",
           "disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-surface-700 disabled:hover:text-text-secondary",
@@ -344,7 +344,7 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
           )}
           <div ref={menuRef} role="menu" aria-label={option.name} className="min-h-0 overflow-y-auto">
             {searchable && filteredOptions.length === 0 && (
-              <div role="status" className="px-3 py-2 text-[13px] text-text-dim">
+              <div role="status" className="px-3 py-2 text-[13px] md:text-body text-text-dim">
                 {query.trim() ? "No models match your search." : "No models available."}
               </div>
             )}
@@ -374,10 +374,14 @@ function ModelDropdown({ option, pending, onSelect, lockedReason, modelDefault }
                 >
                   <span className="min-w-0 flex-1">
                     <span className="block font-medium">{opt.name}</span>
-                    {opt.description && <span className="block text-[12px] text-text-dim">{opt.description}</span>}
+                    {opt.description && (
+                      <span className="block text-[12px] md:text-meta text-text-dim">{opt.description}</span>
+                    )}
                   </span>
-                  {isCurrent && !isPending && <span className="shrink-0 text-[11px] text-brand-500">Active</span>}
-                  {isPending && <span className="shrink-0 text-[11px] text-text-dim">…</span>}
+                  {isCurrent && !isPending && (
+                    <span className="shrink-0 text-[11px] md:text-meta text-brand-500">Active</span>
+                  )}
+                  {isPending && <span className="shrink-0 text-[11px] md:text-meta text-text-dim">…</span>}
                 </button>
               );
             })}
@@ -487,7 +491,7 @@ function ModelDefaultItem({
     >
       <span
         aria-hidden
-        className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border text-[10px] font-bold ${
+        className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border text-[10px] md:text-meta font-bold ${
           checked ? "border-surface-600 bg-surface-700 text-text-secondary" : "border-text-dim"
         }`}
       >
@@ -522,7 +526,7 @@ function ModelConfigToggle({ option, pending, onSelect }: SubProps) {
       title={option.description ?? `${option.name}: ${isOn ? "On" : "Off"}`}
       data-testid={`config-option-${option.id}`}
       className={[
-        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors",
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium transition-colors",
         isOn
           ? "border-brand-600/60 bg-brand-600/20 text-text-primary"
           : "border-surface-700 bg-surface-800/60 text-text-secondary hover:text-text-primary",
@@ -530,7 +534,7 @@ function ModelConfigToggle({ option, pending, onSelect }: SubProps) {
       ].join(" ")}
     >
       {option.name}
-      <span className="text-[10px] uppercase">{pending !== null ? "…" : isOn ? "On" : "Off"}</span>
+      <span className="text-[10px] md:text-meta uppercase">{pending !== null ? "…" : isOn ? "On" : "Off"}</span>
     </button>
   );
 }
@@ -560,7 +564,7 @@ function EffortSegmented({ option, pending, onSelect }: SubProps) {
             title={opt.description ?? `${option.name}: ${opt.name}`}
             data-testid={`config-option-${option.id}-value-${opt.value}`}
             className={[
-              "rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+              "rounded px-2 py-0.5 text-[11px] md:text-meta font-medium transition-colors",
               isCurrent ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:text-text-primary",
               isPending ? "cursor-not-allowed opacity-50" : "",
             ].join(" ")}
@@ -589,13 +593,13 @@ export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismi
     <div
       data-testid="config-option-switch-failed-notice"
       role="status"
-      className="flex items-start gap-3 rounded-md border border-amber-700/60 bg-amber-900/30 px-3 py-2 text-[12px] text-amber-100"
+      className="flex items-start gap-3 rounded-md border border-amber-700/60 bg-amber-900/30 px-3 py-2 text-[12px] md:text-meta text-amber-100"
     >
       <div className="flex-1">
         <div className="font-medium">
           {configLabel} could not switch to {optionLabel}
         </div>
-        <div className="text-[11px] text-amber-200/80">{failure.reason}</div>
+        <div className="text-[11px] md:text-meta text-amber-200/80">{failure.reason}</div>
       </div>
       <button
         type="button"

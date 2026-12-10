@@ -39,7 +39,7 @@ export function MainViewTabs({ filePath, fileShown, onShowAgent, onShowFile, onC
           className="flex items-center gap-1 pr-1 cursor-pointer"
         >
           <Sparkles className="size-3.5 shrink-0" aria-hidden />
-          <span className="text-[11px] font-medium">Agent</span>
+          <span className="text-[11px] md:text-meta font-medium">Agent</span>
         </button>
       </div>
       <div className={`${tab(fileShown)} min-w-0`}>
@@ -55,7 +55,7 @@ export function MainViewTabs({ filePath, fileShown, onShowAgent, onShowFile, onC
           className="flex items-center gap-1 min-w-0 cursor-pointer"
         >
           <FileText className="size-3.5 shrink-0" aria-hidden />
-          <span className="text-[11px] font-mono truncate max-w-[16rem]">{name}</span>
+          <span className="text-[11px] md:text-meta font-mono truncate max-w-[16rem]">{name}</span>
         </button>
         <button
           type="button"

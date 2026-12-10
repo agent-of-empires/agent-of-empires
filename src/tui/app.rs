@@ -391,7 +391,7 @@ impl App {
             }
         };
         let version = env!("CARGO_PKG_VERSION");
-        // Finishing or skipping the web setup ends the welcome too.
+        // Finishing or deferring first run on the dashboard ends the welcome too.
         let first_run =
             !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
         if first_run {

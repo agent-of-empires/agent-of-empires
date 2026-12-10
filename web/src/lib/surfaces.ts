@@ -4,7 +4,8 @@
 // menus. Phones get roomier rows and 16px inputs (below which iOS zooms a focused field) through `max-md:`.
 
 /** A group's caption above its card, as the session list and Settings caption theirs. */
-export const CAPTION = "block px-1 mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-text-dim";
+export const CAPTION =
+  "block px-1 mb-2 text-[12px] md:text-meta font-semibold uppercase tracking-[0.06em] text-text-dim";
 
 /** A raised card holding a group of rows, or a panel's own content. */
 export const CARD =
@@ -19,7 +20,7 @@ export const MENU = "rounded-xl border border-surface-700/60 bg-surface-800 shad
 
 /** One row of a menu; roomier on a phone, where it is a tap target. */
 export const MENU_ITEM =
-  "w-full flex items-center gap-2.5 px-3 py-1.5 max-md:py-3 text-left text-[13px] max-md:text-[15px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary focus-visible:bg-surface-700/60 focus-visible:outline-none cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
+  "w-full flex items-center gap-2.5 px-3 py-1.5 max-md:py-3 text-left md:text-body max-md:text-[15px] text-text-secondary hover:bg-surface-700/60 hover:text-text-primary focus-visible:bg-surface-700/60 focus-visible:outline-none cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
 
 /** A menu row with a description line under its label. */
 export const MENU_OPTION_ROW = MENU_ITEM.replace("items-center", "items-start");
@@ -34,7 +35,7 @@ export const MENU_ITEM_DANGER = MENU_ITEM.replace("text-text-secondary", "text-s
 export const MENU_SEPARATOR = "my-1 mx-3 border-t border-surface-700/50";
 
 /** A small heading's type, over a menu group or wherever a quiet label sits. */
-export const MENU_HEADING_TEXT = "text-[11px] font-semibold uppercase tracking-[0.06em] text-text-dim";
+export const MENU_HEADING_TEXT = "text-[11px] md:text-meta font-semibold uppercase tracking-[0.06em] text-text-dim";
 
 /** A small heading over a menu group. */
 export const MENU_HEADING = `px-3 pt-2 pb-1 ${MENU_HEADING_TEXT}`;
@@ -57,7 +58,7 @@ export const DIALOG = "rounded-2xl border border-surface-700/60 bg-surface-850 s
 
 /** A button's shape without its colours, for a caller that brings its own. */
 export const BUTTON =
-  "inline-flex items-center justify-center gap-1.5 h-9 max-md:h-11 px-4 rounded-lg text-[13px] max-md:text-[15px] font-medium cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
+  "inline-flex items-center justify-center gap-1.5 h-9 max-md:h-11 px-4 rounded-lg md:text-body max-md:text-[15px] font-medium cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
 
 /** The one action a surface is for. */
 export const BUTTON_PRIMARY = `${BUTTON} bg-brand-600 text-surface-950 font-semibold hover:bg-brand-500`;
@@ -74,7 +75,7 @@ export const BUTTON_DANGER = `${BUTTON} bg-status-error text-white hover:opacity
 // Class strings are rewritten rather than appended to, because two utilities for one property
 // resolve by stylesheet order, not by order in the attribute.
 const compact = (button: string) =>
-  button.replace("h-9", "h-7").replace("px-4", "px-2.5").replace("text-[13px]", "text-[12px]");
+  button.replace("h-9", "h-7").replace("px-4", "px-2.5").replace("md:text-body", "md:text-meta");
 
 /** An action inside a row or card. Phones keep the full-height tap target. */
 export const BUTTON_PRIMARY_SM = compact(BUTTON_PRIMARY);
@@ -112,13 +113,13 @@ export const ROWS = "divide-y divide-surface-700/40";
 
 /** A block of verbatim text: logs, output, an error, a bundle. */
 export const CODE_BLOCK =
-  "overflow-auto rounded-lg border border-surface-700/50 bg-surface-950 p-3 font-mono text-[12px] leading-relaxed text-text-secondary";
+  "overflow-auto rounded-lg border border-surface-700/50 bg-surface-950 p-3 font-mono text-[12px] md:text-meta leading-relaxed text-text-secondary";
 
 /** A form field's label, over its control. */
 export const FIELD_LABEL = "block text-[15px] md:text-sm text-text-primary mb-1";
 
 /** The line under a field's label that says what it does. */
-export const FIELD_DESCRIPTION = "text-[13px] leading-normal text-text-secondary mb-2";
+export const FIELD_DESCRIPTION = "text-[13px] md:text-body leading-normal text-text-secondary mb-2";
 
 /** A shorter note beside or under a field. */
 export const FIELD_HINT = "text-[13px] md:text-xs leading-normal text-text-dim";

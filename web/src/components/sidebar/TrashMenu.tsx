@@ -15,7 +15,7 @@ import { useOutsideDismiss } from "../useOutsideDismiss";
 import type { RowActivate } from "./types";
 
 const ACTION =
-  "inline-flex h-7 items-center rounded-md border px-2.5 text-[12px] font-medium cursor-pointer transition-colors";
+  "inline-flex h-7 items-center rounded-md border px-2.5 text-[12px] md:text-meta font-medium cursor-pointer transition-colors";
 const DANGER = `${ACTION} gap-1.5 border-status-error/30 bg-status-error/10 text-status-error/85 hover:border-status-error/50 hover:bg-status-error/15 hover:text-status-error`;
 
 /** Footer Trash control; kept outside the filtered list so recovery stays reachable while a filter hides every row. */
@@ -133,7 +133,7 @@ export function TrashMenu({
             <span
               data-testid="sidebar-trash-count"
               aria-hidden="true"
-              className="pointer-events-none absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
+              className="pointer-events-none absolute -top-1.5 -right-2.5 min-w-[1rem] rounded-full border border-surface-600 bg-surface-800 px-1 text-[10px] md:text-meta font-semibold leading-[0.875rem] tabular-nums text-text-secondary text-center"
             >
               {count > 99 ? "99+" : count}
             </span>
@@ -157,11 +157,13 @@ export function TrashMenu({
                 <div className="flex items-center gap-2">
                   <Trash2 className="h-4 w-4 shrink-0 text-text-muted" />
                   <h2 className="text-sm font-semibold text-text-primary">Trash</h2>
-                  <span className="rounded-full bg-surface-900 px-2 py-0.5 text-[11px] font-mono tabular-nums text-text-dim leading-none">
+                  <span className="rounded-full bg-surface-900 px-2 py-0.5 text-[11px] md:text-meta font-mono tabular-nums text-text-dim leading-none">
                     {count}
                   </span>
                 </div>
-                <p className="mt-1 text-[12px] text-text-dim">Restore sessions, or delete them permanently.</p>
+                <p className="mt-1 text-[12px] md:text-meta text-text-dim">
+                  Restore sessions, or delete them permanently.
+                </p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!readOnly && loaded && (
@@ -241,7 +243,9 @@ export function TrashMenu({
                   </Fragment>
                 ))}
                 {menuTargets.length === 0 && (
-                  <p className="px-3 py-2 text-[12px] text-text-dim">Recovery needs a current session identity.</p>
+                  <p className="px-3 py-2 text-[12px] md:text-meta text-text-dim">
+                    Recovery needs a current session identity.
+                  </p>
                 )}
               </>
             ) : (
@@ -318,13 +322,13 @@ function TrashRow({
         e.stopPropagation();
         onContextMenu(e.clientX, e.clientY);
       }}
-      className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] text-text-secondary"
+      className="rounded-md border border-surface-700/30 bg-surface-900/20 px-3 py-2.5 text-[13px] md:text-body text-text-secondary"
     >
       <div className="min-w-0">
         <div className="truncate font-medium text-text-primary" title={ws.displayName}>
           {ws.displayName}
         </div>
-        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-text-dim">
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] md:text-meta text-text-dim">
           <span className="max-w-full truncate font-mono" title={ws.projectPath}>
             {ws.projectPath}
           </span>

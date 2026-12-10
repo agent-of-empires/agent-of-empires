@@ -76,14 +76,14 @@ function Row({ tool }: { tool: ActivityTool }) {
           {tool.name}
         </span>
         {tool.target && <span className="min-w-0 flex-1 truncate font-mono text-text-dim">{tool.target}</span>}
-        {time && <span className="shrink-0 tabular-nums text-[11px] text-text-dim">{time}</span>}
+        {time && <span className="shrink-0 tabular-nums text-[11px] md:text-meta text-text-dim">{time}</span>}
       </button>
       {open && (
         <div className="border-l border-surface-700 pl-2 ml-3">
           {tool.call ? (
             <ToolCard tool={tool.call.tool} result={tool.call.result} nested />
           ) : (
-            <p className="whitespace-pre-wrap break-all px-2 py-1 font-mono text-[11px] text-text-dim">
+            <p className="whitespace-pre-wrap break-all px-2 py-1 font-mono text-[11px] md:text-meta text-text-dim">
               {tool.detail ?? tool.target ?? tool.name}
             </p>
           )}
@@ -132,7 +132,7 @@ function Nodes({ nodes, dashedFirstFold }: { nodes: ActivityNode[]; dashedFirstF
   );
 }
 
-const CHIP = "rounded px-1.5 py-0.5 text-[11px]";
+const CHIP = "rounded px-1.5 py-0.5 text-[11px] md:text-meta";
 
 export function ActivityFilters({
   tools,

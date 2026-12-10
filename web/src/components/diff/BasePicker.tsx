@@ -5,7 +5,7 @@ import { isImeComposing } from "../../lib/ime";
 import { INPUT, MENU, MENU_ITEM } from "../../lib/surfaces";
 import { MenuItem } from "../ContextMenu";
 
-const OPTION = MENU_ITEM.replace("text-[13px]", "font-mono text-[12px]");
+const OPTION = MENU_ITEM.replace("md:text-body", "font-mono md:text-meta");
 const OPTION_HIGHLIGHTED = `${OPTION.replace("text-text-secondary", "text-text-primary")} bg-surface-700/60`;
 
 interface BasePickerProps {
@@ -71,7 +71,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
         aria-expanded={open}
         aria-label={`Change diff base (current: ${currentBase})`}
         title="Change diff base"
-        className={`font-mono text-[10px] px-1.5 py-px rounded cursor-pointer transition-colors ${
+        className={`font-mono text-[10px] md:text-meta px-1.5 py-px rounded cursor-pointer transition-colors ${
           hasOverride
             ? "bg-brand-600/15 text-brand-500 hover:bg-brand-600/25"
             : "bg-surface-800 text-text-muted hover:bg-surface-700"
@@ -118,7 +118,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
           )}
           <ul role="listbox" aria-label="Branch suggestions" className="max-h-56 overflow-y-auto">
             {suggestions.length === 0 && (
-              <li className="px-3 py-1.5 text-[12px] text-text-dim">
+              <li className="px-3 py-1.5 text-[12px] md:text-meta text-text-dim">
                 {branches === null ? "Loading branches..." : "No matches."}
               </li>
             )}
@@ -135,7 +135,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
                 className={i === highlightIdx ? OPTION_HIGHLIGHTED : OPTION}
               >
                 <span className="min-w-0 truncate">{b.name}</span>
-                <span className="ml-auto shrink-0 text-[11px] text-text-dim">
+                <span className="ml-auto shrink-0 text-[11px] md:text-meta text-text-dim">
                   {b.is_current ? "current" : b.remote_only ? "remote" : "local"}
                 </span>
               </li>

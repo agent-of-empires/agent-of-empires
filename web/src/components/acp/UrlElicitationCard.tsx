@@ -102,19 +102,21 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       </div>
 
       <div className="flex flex-col gap-3 px-3 py-3">
-        <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
+        <p className="whitespace-pre-wrap break-words text-[13px] md:text-body text-text-primary">
+          {elicitation.message}
+        </p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
         {blocked && url && !stale ? (
           <a
             href={url.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="select-text break-all font-mono text-[12px] text-text-secondary underline"
+            className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary underline"
           >
             {url.href}
           </a>
         ) : (
-          <p className="select-text break-all font-mono text-[12px] text-text-secondary">
+          <p className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary">
             {url ? url.href : elicitation.url}
           </p>
         )}

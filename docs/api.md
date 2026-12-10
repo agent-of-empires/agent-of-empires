@@ -793,7 +793,7 @@ consuming both surfaces must not compare the two directly.
 | Value | Meaning |
 | --- | --- |
 | `Starting` | Session was just created or restarted; activity detection may lag an already-live agent pane. |
-| `Running` | Agent is actively working. |
+| `Running` | Agent is actively working, or its pane is live but its agent cannot report status (a shell, or a custom agent without detection). |
 | `Waiting` | Agent has stopped and is waiting for user input. This is the signal a dispatcher should treat as "needs a prompt". |
 | `Idle` | The agent's turn has finished with no pending question. This is the signal a dispatcher should treat as "task complete". |
 | `Error` | The agent's pane reported an error. |
@@ -995,6 +995,18 @@ Browser-created progress remains readable under ordinary HTTP authentication.
 Progress created through the owner Unix socket returns `404` to TCP clients,
 including loopback bearer clients; the Unix owner still receives it.
 This visibility follows creation origin, not secrecy of the public correlation key.
+Once the session's row exists, the progress also carries its `session_id`, so a
+client can open the session while the create still runs. The row exists as soon as
+the create is accepted, before worktree, image pull, hooks or the agent start. A create
+without `cli` that needs agent-hook approval is refused before its row, so it never names one. With
+`?wait=session_id` the progress holds its answer until it names the session or the create
+ends, for at most 10s; an answer without `session_id` means ask again. The key is registered as
+soon as the request holds it, but a progress request that arrives first still gets `404`.
+A key whose row is still `Creating` with no create behind it, as a Daemon restart leaves an
+unfinished create, answers `409` with `aoe-error-code: create_outcome_unknown`.
+`GET /api/sessions/{id}/creation` answers the same `409` by Session id, for a create sent
+without a key, and `204` otherwise. `DELETE /api/sessions/{id}` on such a row frees the
+unfinished create's Launch reservation, so the delete need not wait out its TTL.
 
 **Query parameters**
 

@@ -27,7 +27,7 @@ export interface WebSettings {
   structuredDesktopFontSize: number;
   /** Rows a structured view shows when a session opens. */
   structuredHistoryWindow: number;
-  /** A listed font name, or "" for the bundled default. */
+  /** The app font, terminal included: a listed font name, or "" for the bundled defaults. */
   terminalFontFamily: string;
   autoOpenKeyboard: boolean;
   persistentTerminals: boolean;

@@ -75,7 +75,11 @@ function SourceRef({ value }: { value: string }) {
   const scope = slash > 0 ? head.slice(0, slash + 1) : "";
   const name = slash > 0 ? head.slice(slash + 1) : head;
   return (
-    <p className="flex font-mono text-[11px] text-text-dim" title={value} data-testid="suggestion-source-ref">
+    <p
+      className="flex font-mono text-[11px] md:text-meta text-text-dim"
+      title={value}
+      data-testid="suggestion-source-ref"
+    >
       {scope && <span className="min-w-0 shrink-[100] truncate">{scope}</span>}
       <span className="min-w-0 truncate">{name}</span>
       {tail && <span className="shrink-0">{tail}</span>}
@@ -488,7 +492,7 @@ export function UndoBar({
   const undoRef = useRef<HTMLButtonElement>(null);
   const rememberForeverFocus = useForeverHandoff(undoRef);
   return (
-    <div className="mt-2 flex w-max max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-surface-800 px-3 py-1.5 text-[13px] text-text-secondary">
+    <div className="mt-2 flex w-max max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-surface-800 px-3 py-1.5 text-[13px] md:text-body text-text-secondary">
       {stopped ? (
         <>
           <span>Stopped suggesting {stopLabel}.</span>

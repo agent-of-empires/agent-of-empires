@@ -580,11 +580,7 @@ pub struct SpawnRequest {
 impl SpawnRequest {
     /// `Spawn` resumes a stored conversation; `SpawnFirst` starts one.
     pub(crate) fn resume_kind(&self) -> ResumeKind {
-        if self.stored_acp_session_id.is_some() {
-            ResumeKind::Spawn
-        } else {
-            ResumeKind::SpawnFirst
-        }
+        ResumeKind::spawn(self.stored_acp_session_id.is_some())
     }
 }
 
