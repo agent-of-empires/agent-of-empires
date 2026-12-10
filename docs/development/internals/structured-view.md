@@ -331,8 +331,7 @@ events) on open and after a lag, and pages older rows in front of them when the
 reader scrolls to the top, keeping the row at the top of the pane in place. A
 `transcript_snapshot` whose `base_seq` is below the rows held puts its older
 rows in front of them. One with `has_more_history` merges when the rows held
-reach its `base_seq` and its newest row; otherwise the TUI drops them and loads
-the tail again.
+reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
 
