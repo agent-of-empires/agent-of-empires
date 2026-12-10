@@ -2437,6 +2437,7 @@ function AppContent({
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
+    daemonPlatform: serverAbout?.platform,
     onOpenSettingsTab: openSettingsTab,
   });
   const { actions: pluginCommandActions, overlay: pluginLinkPicker } = usePluginCommands(
@@ -2834,6 +2835,7 @@ function AppContent({
             }}
             readOnly={caps.readOnly}
             cityhall={caps.cityhall}
+            daemonPlatform={serverAbout?.platform}
           />
         </SettingsRedirect>
       );
