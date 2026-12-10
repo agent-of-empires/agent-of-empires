@@ -498,6 +498,11 @@ test("systemd settings save machine-wide and refuse an invalid slice", async ({ 
 
   await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
   await expect(enabled).not.toBeChecked();
+  // The slice sits in Keep Sessions running's Advanced fold; Sleep has its own.
+  await page
+    .getByTestId("settings-keep-sessions-running")
+    .getByRole("button", { name: /Advanced/ })
+    .click();
   await expect(slice).toHaveValue("background-aoe-{profile}-{session}.slice");
   await slice.fill("aoe-{profile}-{session}.slice");
   const [sliceSaved] = await Promise.all([savePatch(), slice.press("Enter")]);
@@ -520,6 +525,10 @@ test("systemd settings save machine-wide and refuse an invalid slice", async ({ 
 
   await serve.restart();
   await page.reload();
+  await page
+    .getByTestId("settings-keep-sessions-running")
+    .getByRole("button", { name: /Advanced/ })
+    .click();
   await expect(slice).toHaveValue("aoe-{profile}-{session}.slice");
   await expect(survive).not.toBeChecked();
 });
