@@ -1179,6 +1179,7 @@ async fn a_retry_waits_for_the_cleanup_of_a_failed_login_and_keeps_a_usable_logi
         .unwrap();
     let retry_location = follow_authorization(&retry).await;
     let manager = m.manager.clone();
+    let exchanges = fake.code_exchanges();
     let retried = tokio::spawn(async move {
         manager
             .complete(
@@ -1187,6 +1188,16 @@ async fn a_retry_waits_for_the_cleanup_of_a_failed_login_and_keeps_a_usable_logi
             )
             .await
     });
+    eventually(
+        "the retry reaches the cleanup gate or the token endpoint",
+        || m.manager.exchange_waiting_on_cleanup(&id) || fake.code_exchanges() > exchanges,
+    )
+    .await;
+    assert!(
+        m.manager.exchange_waiting_on_cleanup(&id),
+        "the retry waits on the cleanup of the failed login"
+    );
+    assert_eq!(fake.code_exchanges(), exchanges);
     fake.release_token_requests();
     retried.await.unwrap().unwrap();
     let kept = m.stored(&id).token.unwrap();
