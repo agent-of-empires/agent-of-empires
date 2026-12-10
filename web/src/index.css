@@ -67,6 +67,21 @@
   font-display: swap;
 }
 
+/* Nerd Font icons and powerline symbols for any monospace font, fetched only when one is on screen. The range is the
+   font's icon coverage minus ☰ ♥ ⚡ ❬-❱, which terminals show as text (Claude Code's ❯ prompt) or emoji.
+   MIT, with per-icon-set licenses: /fonts/SymbolsNerdFont-LICENSE.txt */
+@font-face {
+  font-family: "Symbols Nerd Font";
+  src: url("/fonts/SymbolsNerdFont-Regular.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+23FB-23FE, U+2B58, U+E000-E00A, U+E0A0-E0A3, U+E0B0-E0C8, U+E0CA, U+E0CC-E0D2, U+E0D4, U+E0D6-E0D7, U+E200-E2A9,
+    U+E300-E3E3, U+E5FA-E6BB, U+E700-E958, U+EA60-EA88, U+EA8A-EA8C, U+EA8F-EAC7, U+EAC9, U+EACC-EB09, U+EB0B-EB4E,
+    U+EB50-EC5E, U+EC60-EC84, U+ED00-EFCF, U+F000-F385, U+F400-F533, U+F0001-F1AF0;
+}
+
 @import "tailwindcss";
 
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
@@ -75,6 +90,13 @@
    matches the resolved palette for zinc. Keep these values in
    sync with that TOML file. */
 @theme {
+  /* Desktop text sizes, matched to github.com: `md:text-body` for body and rows, `md:text-meta` for secondary text
+     and labels. Phones keep the size their own class sets. */
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-meta: 0.75rem;
+  --text-meta--line-height: 1.5;
+
   /* Elevation: layered shadows with a hairline edge and a faint top highlight, so cards, menus and dialogs sit
      above the canvas the way a native app's do. Every shadow-* utility in the app reads these. */
   --shadow-md: 0 0 0 1px rgb(255 255 255 / 0.03), 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 28px -14px rgb(0 0 0 / 0.55);
@@ -198,8 +220,11 @@
   --term-color-15: #fbbf24;
 
   /* Typography */
-  --font-sans: "Geist Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", monospace;
+  /* `--aoe-app-font` is the font picked under Settings > Theme; useAppFont sets it on <html> for the whole app. */
+  --font-sans: var(--aoe-app-font, "Geist Sans"), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--aoe-app-font, "Geist Mono"), "Symbols Nerd Font", ui-monospace, "SFMono-Regular", monospace;
+  /* Conversation prose. Kept on the UI face: transcripts mix prose with paths and inline code. */
+  --font-prose: var(--font-sans);
 
   /* Wide-screen steps above the default 2xl (96rem) */
   --breakpoint-3xl: 120rem;
@@ -259,14 +284,6 @@ body {
   overscroll-behavior: none;
   overscroll-behavior-x: none;
   touch-action: pan-y pinch-zoom;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-/* Grayscale smoothing thins monospace stems on macOS; terminal text uses the platform default like native terminals. */
-[data-live-terminal] {
-  -webkit-font-smoothing: auto;
-  -moz-osx-font-smoothing: auto;
 }
 
 #root {
@@ -319,6 +336,7 @@ html[data-ios-standalone]:not([data-editing]) {
   /* Fallback matches the previous fixed `text-sm` for transcript markdown
      rendered outside the structured-view root (e.g. the skills manager). */
   font-size: var(--acp-conversation-font-size, 0.875rem);
+  font-family: var(--font-prose);
 }
 .acp-markdown p {
   margin: 0.5rem 0;

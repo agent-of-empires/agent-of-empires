@@ -21,7 +21,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
     <ComposerPrimitive.Unstable_TriggerPopoverItems className="max-h-64 overflow-y-auto">
       {(items) =>
         items.length === 0 ? (
-          <div className="px-3 py-2 text-[13px] text-text-dim">No matches</div>
+          <div className="px-3 py-2 text-[13px] md:text-body text-text-dim">No matches</div>
         ) : (
           items.map((item, i) => {
             const source = skillIndex ? resolveSkillSource(skillIndex, item.id) : null;
@@ -39,7 +39,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
                     {source && <ProvenanceBadge label={badgeLabel(source)} tone={badgeTone(source)} />}
                   </span>
                   {item.description && (
-                    <span className="block truncate text-[12px] text-text-dim">{item.description}</span>
+                    <span className="block truncate text-[12px] md:text-meta text-text-dim">{item.description}</span>
                   )}
                 </span>
               </ComposerPrimitive.Unstable_TriggerPopoverItem>
@@ -64,7 +64,7 @@ export function AttachmentChips({
       {attachments.map((att, i) => (
         <div
           key={`${att.name ?? att.kind}-${i}`}
-          className="group/att relative flex items-center gap-2 rounded-md border border-surface-700 bg-surface-800 py-1 pl-1 pr-2 text-[11px] text-text-secondary"
+          className="group/att relative flex items-center gap-2 rounded-md border border-surface-700 bg-surface-800 py-1 pl-1 pr-2 text-[11px] md:text-meta text-text-secondary"
         >
           {att.kind === "image" ? (
             <img
@@ -114,7 +114,7 @@ export function ToolbarButton({
       disabled={disabled}
       onClick={onClick}
       className={[
-        "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-text-dim",
+        "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] md:text-meta text-text-dim",
         "hover:bg-surface-800 hover:text-text-secondary",
         "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-text-dim",
         "transition-colors",
@@ -211,7 +211,7 @@ export function ModePicker({
         onClick={() => setOpen((v) => !v)}
         title={current.description || `Mode: ${current.name}`}
         className={[
-          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium",
+          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
           "transition-colors",
           tone,
         ].join(" ")}
@@ -242,9 +242,11 @@ export function ModePicker({
                 />
                 <span className="min-w-0 flex-1">
                   <span className="block font-medium text-text-primary">{opt.name}</span>
-                  {opt.description && <span className="block text-[12px] text-text-dim">{opt.description}</span>}
+                  {opt.description && (
+                    <span className="block text-[12px] md:text-meta text-text-dim">{opt.description}</span>
+                  )}
                 </span>
-                {isPending && <span className="text-[11px] text-text-dim">…</span>}
+                {isPending && <span className="text-[11px] md:text-meta text-text-dim">…</span>}
               </button>
             );
           })}
@@ -298,7 +300,7 @@ export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["a
         data-auth-kind={authStatus.kind}
         role="img"
         tabIndex={0}
-        className="inline-flex max-w-[12rem] items-center gap-1 truncate text-[11px] text-text-dim"
+        className="inline-flex max-w-[12rem] items-center gap-1 truncate text-[11px] md:text-meta text-text-dim"
         aria-label={explanation}
       >
         <ShieldCheck className="size-3 shrink-0 opacity-70" aria-hidden />
@@ -322,7 +324,7 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
       <Tooltip text={explanation} multiline>
         <span
           data-testid="composer-usage"
-          className={`inline-flex items-center gap-1 text-[11px] tabular-nums ${tone}`}
+          className={`inline-flex items-center gap-1 text-[11px] md:text-meta tabular-nums ${tone}`}
           aria-label={explanation}
         >
           <span className="hidden sm:inline">
@@ -401,7 +403,7 @@ export function StopButton() {
       className={[
         "inline-flex items-center justify-center gap-1.5",
         "rounded-lg border border-surface-600 bg-surface-800",
-        "px-2.5 py-1.5 text-[12px] font-medium text-text-secondary",
+        "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
         "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
         "active:scale-[0.98] transition-all duration-100",
       ].join(" ")}

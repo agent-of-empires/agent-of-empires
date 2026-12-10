@@ -39,7 +39,7 @@ function toggleIn(set: Set<string>, key: string): Set<string> {
 
 const sum = (files: RichDiffFile[], key: "additions" | "deletions") => files.reduce((n, f) => n + f[key], 0);
 
-const CHIP = "font-mono text-[10px] px-1.5 py-px rounded bg-surface-800 text-text-muted";
+const CHIP = "font-mono text-[10px] md:text-meta px-1.5 py-px rounded bg-surface-800 text-text-muted";
 
 export function DiffFileList({
   files,
@@ -213,10 +213,10 @@ export function DiffFileList({
           )}
           {files.length > 0 && (
             <>
-              <span className="font-mono text-[11px] text-text-muted">
+              <span className="font-mono text-[11px] md:text-meta text-text-muted">
                 {files.length} file{files.length !== 1 ? "s" : ""}
               </span>
-              <span className="font-mono text-[11px]">
+              <span className="font-mono text-[11px] md:text-meta">
                 <span className="text-status-running">+{sum(files, "additions")}</span>{" "}
                 <span className="text-status-error">-{sum(files, "deletions")}</span>
               </span>
@@ -241,7 +241,7 @@ export function DiffFileList({
             </>
           )}
         </div>
-        {warning && <p className="text-[12px] text-status-warning mt-1">{warning}</p>}
+        {warning && <p className="text-[12px] md:text-meta text-status-warning mt-1">{warning}</p>}
       </div>
 
       <div ref={listRef} className="flex-1 overflow-y-auto" tabIndex={0} onKeyDown={handleKeyDown}>
@@ -302,10 +302,10 @@ function RepoGroup({
           className="min-w-0 flex-1 text-left cursor-pointer flex items-center gap-1.5"
         >
           <Chevron collapsed={collapsed} />
-          <span className="font-mono text-[12px] truncate">{repo.repo_name ?? "(default)"}</span>
+          <span className="font-mono text-[12px] md:text-meta truncate">{repo.repo_name ?? "(default)"}</span>
         </button>
         {repo.base_branch === undefined ? (
-          <span className="font-mono text-[10px] text-text-dim">not a git repository</span>
+          <span className="font-mono text-[10px] md:text-meta text-text-dim">not a git repository</span>
         ) : scope !== "branch" ? null : sessionId ? (
           <BasePicker
             sessionId={sessionId}
@@ -316,13 +316,13 @@ function RepoGroup({
             onChanged={onBaseBranchChanged}
           />
         ) : (
-          <span className="font-mono text-[10px] text-text-dim">vs {repo.base_branch}</span>
+          <span className="font-mono text-[10px] md:text-meta text-text-dim">vs {repo.base_branch}</span>
         )}
-        <span className="font-mono text-[11px] text-text-muted">{files.length}</span>
+        <span className="font-mono text-[11px] md:text-meta text-text-muted">{files.length}</span>
         <LineCounts additions={sum(files, "additions")} deletions={sum(files, "deletions")} />
       </div>
       {!collapsed && files.length === 0 && (
-        <div className="px-3 py-2 text-[12px] text-text-dim">No changes in this repo.</div>
+        <div className="px-3 py-2 text-[12px] md:text-meta text-text-dim">No changes in this repo.</div>
       )}
       {!collapsed &&
         files.length > 0 &&

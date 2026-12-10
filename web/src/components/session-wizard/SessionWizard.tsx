@@ -402,7 +402,7 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
     >
       <span className="font-mono font-medium">{source.label}</span>
       <span className="min-w-[200px] flex-1 text-text-primary">{source.title}</span>
-      <span className="text-[11px] text-text-dim">issue text not included</span>
+      <span className="text-[11px] md:text-meta text-text-dim">issue text not included</span>
       {/^https?:\/\//i.test(source.url) && (
         <a href={source.url} target="_blank" rel="noreferrer" className="text-brand-500 hover:underline">
           Open &#8599;
@@ -1683,13 +1683,16 @@ export function SessionWizard({
           />
         )}
         {promptUndeliverable && (
-          <p data-testid="wizard-prompt-undeliverable" className="px-4 md:px-3 pb-2 text-[11px] text-status-warning">
+          <p
+            data-testid="wizard-prompt-undeliverable"
+            className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-status-warning"
+          >
             {selectedAgent?.kind === "custom" ? "A custom agent" : "An agent with a command override"} won't receive
             this prompt; type it in the session once it starts.
           </p>
         )}
         {prefill?.template && onEditPreset && (
-          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] text-text-dim">
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-text-dim">
             From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
             {" \u00b7 "}
             <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>

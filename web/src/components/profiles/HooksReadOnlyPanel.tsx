@@ -24,7 +24,7 @@ export function HooksReadOnlyPanel({ groups }: { groups: EffectiveHookGroup[] })
             <li key={group.key}>
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-text-secondary">{group.label}</span>
-                <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                <span className={`rounded-md px-1.5 py-0.5 text-[11px] md:text-meta font-medium ${badge.className}`}>
                   {badge.label}
                 </span>
               </div>

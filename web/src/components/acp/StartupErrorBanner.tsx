@@ -471,11 +471,11 @@ function AgentLogDisclosure({ sessionId }: { sessionId: string }) {
           {log.kind === "ok" && log.exists && log.tail.length > 0 && (
             <>
               {log.truncated && (
-                <div className="mb-1 text-[11px] text-text-subtle">Log is large; showing the tail.</div>
+                <div className="mb-1 text-[11px] md:text-meta text-text-subtle">Log is large; showing the tail.</div>
               )}
               <pre
                 data-testid="acp-agent-log-pre"
-                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] text-text-subtle"
+                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-subtle"
               >
                 {log.tail}
               </pre>

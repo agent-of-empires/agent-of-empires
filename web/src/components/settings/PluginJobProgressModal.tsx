@@ -109,7 +109,7 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
 
       <pre
         ref={logRef}
-        className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/60 bg-surface-950 p-2 font-mono text-[11px] text-text-dim"
+        className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/60 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-dim"
         data-testid="plugin-job-log"
       >
         {job?.log.tail || (state === "running" ? "Starting…" : "")}

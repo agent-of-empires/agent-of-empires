@@ -328,7 +328,7 @@ export function DiffFileViewer({
       <>
         {staleComments.length > 0 && (
           <div className="px-3 py-2 bg-status-error/5 border-b border-status-error/30 shrink-0 overflow-auto max-h-48">
-            <div className="text-[11px] font-mono text-status-error mb-2">
+            <div className="text-[11px] md:text-meta font-mono text-status-error mb-2">
               {staleComments.length} stale comment
               {staleComments.length === 1 ? "" : "s"} (line range no longer in current diff)
             </div>

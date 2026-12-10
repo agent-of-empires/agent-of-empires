@@ -28,7 +28,7 @@ export function StopSessionDialog({ sessionTitle, onConfirm, onCancel }: Props) 
         </>
       }
     >
-      <p className="text-[13px] text-text-secondary">
+      <p className="text-[13px] md:text-body text-text-secondary">
         Are you sure you want to stop <span className="font-mono text-text-primary">{sessionTitle}</span>? The agent
         stops, but the session is kept and can be resumed later.
       </p>

@@ -11,6 +11,7 @@ import { SkillsManager } from "./SkillsManager";
 import { NotificationSettings } from "./NotificationSettings";
 import { SecuritySettings } from "./SecuritySettings";
 import { TerminalSettings } from "./TerminalSettings";
+import { FontSettings } from "./settings/FontSettings";
 import {
   fetchProfiles,
   getSettingsSchema,
@@ -700,14 +701,17 @@ export function SettingsView({
 
       case "theme":
         return (
-          <SchemaSection
-            section="theme"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.theme ?? {}}
-            onSaveField={saveThemeField}
-            hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
-          />
+          <div className="space-y-4">
+            <SchemaSection
+              section="theme"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={settings?.theme ?? {}}
+              onSaveField={saveThemeField}
+              hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
+            />
+            <FontSettings />
+          </div>
         );
       case "diff":
         return <DiffSettings />;
@@ -830,7 +834,7 @@ export function SettingsView({
             <div className="space-y-4">
               <div>
                 <h4 className={CAPTION}>Server defaults</h4>
-                <p className="px-1 -mt-1 text-[13px] text-text-dim">
+                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-dim">
                   Which session events send a push notification, for every browser.
                 </p>
               </div>
@@ -856,7 +860,7 @@ export function SettingsView({
             <div className="space-y-4">
               <div>
                 <h3 className={CAPTION}>Every browser</h3>
-                <p className="px-1 -mt-1 text-[13px] text-text-dim">
+                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-dim">
                   Saved by AoE, so each browser you use shows the same.
                 </p>
               </div>
@@ -978,7 +982,7 @@ export function SettingsView({
           {groupSidebar(sidebar).map((group) => (
             <div key={group.label ?? "top"} className="mb-5">
               {group.label && (
-                <div className="px-4 pb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-text-dim">
+                <div className="px-4 pb-2 text-[12px] md:text-meta font-semibold uppercase tracking-[0.06em] text-text-dim">
                   {group.label}
                 </div>
               )}
@@ -1018,7 +1022,7 @@ export function SettingsView({
             item.kind === "divider" ? (
               <div
                 key={item.label}
-                className={`px-3 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-text-dim ${i > 0 ? "pt-4" : "pt-1"}`}
+                className={`px-3 pb-1 text-[11px] md:text-meta font-semibold uppercase tracking-[0.06em] text-text-dim ${i > 0 ? "pt-4" : "pt-1"}`}
               >
                 {item.label}
               </div>
@@ -1027,7 +1031,7 @@ export function SettingsView({
                 key={item.id}
                 onClick={() => onSelectTab(item.id)}
                 aria-current={activeTab === item.id ? "page" : undefined}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-[13px] text-left cursor-pointer transition-colors ${
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-[13px] md:text-body text-left cursor-pointer transition-colors ${
                   activeTab === item.id
                     ? "bg-surface-700/70 text-text-primary"
                     : "text-text-secondary hover:text-text-primary hover:bg-surface-800/60"

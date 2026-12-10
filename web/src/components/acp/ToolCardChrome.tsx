@@ -130,16 +130,16 @@ function StatusDot({ status, neutral }: { status: Status; neutral?: boolean }) {
 function StatusBadge({ status }: { status: Status }) {
   if (status === "running") {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-text-dim">
+      <span className="inline-flex items-center gap-1 text-[11px] md:text-meta text-text-dim">
         <span className="h-1.5 w-1.5 rounded-full bg-brand-400 animate-pulse" />
         running
       </span>
     );
   }
   if (status === "err") {
-    return <span className="text-[11px] text-status-error">failed</span>;
+    return <span className="text-[11px] md:text-meta text-status-error">failed</span>;
   }
-  return <span className="text-[11px] text-text-dim">{status === "stopped" ? "stopped" : "done"}</span>;
+  return <span className="text-[11px] md:text-meta text-text-dim">{status === "stopped" ? "stopped" : "done"}</span>;
 }
 
 interface CardChromeProps {
@@ -197,7 +197,7 @@ export function CardChrome({
       >
         <StatusDot status={status} neutral={showNeutral} />
         <span className="text-text-dim">{icon}</span>
-        <span className="text-[11px] uppercase tracking-wider text-text-dim">{label}</span>
+        <span className="text-[11px] md:text-meta uppercase tracking-wider text-text-dim">{label}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{primary}</span>
         {meta}
         {showToolDurations && startedAt && <DurationLabel startedAt={startedAt} endedAt={endedAt} />}
@@ -232,7 +232,7 @@ function DurationLabel({ startedAt, endedAt }: { startedAt: string; endedAt?: st
     "counts from the agent's first tool_call frame, which can fire before the subprocess actually starts (upstream limitation)";
   return (
     <span
-      className="text-[11px] text-text-dim tabular-nums"
+      className="text-[11px] md:text-meta text-text-dim tabular-nums"
       title={running ? `running ${text}; ${caveat}` : `${text}; ${caveat}`}
     >
       {text}
@@ -265,7 +265,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
   const [wrapped, toggleWrap] = useWrapState();
   return (
     <div className="border-t border-surface-800 bg-surface-950 px-3 py-2">
-      <div className="mb-1 flex items-center justify-between text-[10px] uppercase tracking-wider text-text-dim">
+      <div className="mb-1 flex items-center justify-between text-[10px] md:text-meta uppercase tracking-wider text-text-dim">
         <span>{label}</span>
         <span className="flex items-center">
           <WrapToggle wrapped={wrapped} onToggle={toggleWrap} />
@@ -273,7 +273,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
         </span>
       </div>
       <pre
-        className={`font-mono text-[11px] ${label === "input" ? "text-text-muted" : "text-text-secondary"} ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
+        className={`font-mono text-[11px] md:text-meta ${label === "input" ? "text-text-muted" : "text-text-secondary"} ${wrapped ? "wrap-lines" : "overflow-x-auto whitespace-pre"}`}
       >
         {wrapped ? <WrapLines text={text} /> : text}
       </pre>
@@ -283,7 +283,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
 
 export function PlaceholderLine({ children }: { children: React.ReactNode }) {
   return (
-    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-[11px] text-text-dim italic">
+    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-[11px] md:text-meta text-text-dim italic">
       {children}
     </div>
   );
@@ -400,7 +400,7 @@ export function HighlightedBlock({
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-[11px] text-text-dim hover:bg-surface-800"
+          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-[11px] md:text-meta text-text-dim hover:bg-surface-800"
         >
           Show {truncated} more line{truncated === 1 ? "" : "s"}
         </button>

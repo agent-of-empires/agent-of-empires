@@ -78,7 +78,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
             disabled={disabled}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => insert(name)}
-            className={`h-7 items-center rounded-md border border-surface-700 px-2 font-mono text-[11px] text-text-secondary hover:bg-surface-800 disabled:opacity-50 ${
+            className={`h-7 items-center rounded-md border border-surface-700 px-2 font-mono text-[11px] md:text-meta text-text-secondary hover:bg-surface-800 disabled:opacity-50 ${
               i >= 3 && !showAll ? "hidden sm:inline-flex" : "inline-flex"
             }`}
           >
@@ -89,7 +89,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
           <button
             type="button"
             onClick={() => setShowAll(true)}
-            className="inline-flex h-7 items-center px-1 font-mono text-[11px] text-text-dim sm:hidden"
+            className="inline-flex h-7 items-center px-1 font-mono text-[11px] md:text-meta text-text-dim sm:hidden"
           >
             +{variables.length - 3}
           </button>
