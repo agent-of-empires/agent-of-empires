@@ -257,7 +257,9 @@ at a time, got there first.
 A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
 instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
 true, and older rows come from the replay endpoint with
-`before=base_seq+1`. Raw frames start after `base_seq` too. `bounded=0`
+`before=base_seq+1`. Replayed raw frames start after `base_seq` too, but live
+frames go out as queued, so one written during the connect can arrive at or
+below `base_seq` or repeat a replayed frame; clients dedupe frames by seq. `bounded=0`
 (sent by `aoe acp tail`) keeps the cursor instead. After broadcast
 lag, both projections rebuild the same way from the last seq the socket
 folded, as if it were the cursor, before processing queued frames.
