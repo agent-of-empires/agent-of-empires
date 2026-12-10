@@ -126,6 +126,10 @@ When a launch requests resume, AoE preserves an unknown stored ID and attempts i
 
 `launch_indeterminate` means AoE could not confirm that the agent is ready. This can happen when tmux cannot confirm which pane belongs to the launch or the pane still shows a shell at the readiness deadline. AoE preserves the existing runtime and conversation and does not send input or start fresh. Inspect the pane and restore tmux access before retrying. An explicit Stop remains available for an owned session.
 
+If local launch verification keeps failing after AoE stops retrying, inspect the existing pane.
+To replace its execution, use an explicit Restart, or Stop and then Start.
+If ownership remains unproven, verify the original execution independently before taking further action.
+
 A sandboxed resume that still has no idle-screen evidence at its deadline remains indeterminate even if the pane is alive. If the agent window is split or linked to another session, revival cannot safely replace it. Use Stop, then Start if you intend to stop the session and its panes.
 
 Same-ID observations, including binding qualification and OMP launch confirmation, preserve the durable failure marker. Capturing a different ID clears it; an explicit `set-session-id` assertion or a successful launch can also clear it.

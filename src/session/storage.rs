@@ -4412,27 +4412,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn local_deferred_release_retries_a_probe_error_until_the_marker_clears() {
-        let mut attempts = 0;
-        let mut marker = Some(41);
-        let mut waits = Vec::new();
-        retry_deferred_lifecycle_release(
-            true,
-            || {
-                attempts += 1;
-                if attempts == 1 {
-                    anyhow::bail!("transient pane birth probe failure");
-                }
-                marker = None;
-                Ok(())
-            },
-            |delay| waits.push(delay),
-        )
-        .unwrap();
-
-        assert_eq!(attempts, 2);
-        assert_eq!(waits, [std::time::Duration::from_secs(1)]);
-        assert!(marker.is_none());
+    fn deferred_release_backoff_is_bounded_and_plain_release_does_not_retry() {
+        for (retry, expected) in [(true, &[1, 2, 4, 8, 16, 32][..]), (false, &[][..])] {
+            let mut waits = Vec::new();
+            let mut attempts = 0;
+            let result = retry_deferred_lifecycle_release(
+                retry,
+                || {
+                    attempts += 1;
+                    anyhow::bail!("probe failed")
+                },
+                |delay| waits.push(delay.as_secs()),
+            );
+            assert_eq!(result.unwrap_err().to_string(), "probe failed");
+            assert_eq!(attempts, expected.len() + 1);
+            assert_eq!(waits, expected);
+        }
     }
 
     /// Freezes the reader clock one timestamp tick ahead.

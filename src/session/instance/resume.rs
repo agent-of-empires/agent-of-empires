@@ -2300,8 +2300,9 @@ mod tests {
             return;
         }
         use crate::session::instance::start::test_support::{FinalizeObserver, FinalizePhase};
+        use crate::session::{SessionStore, Storage};
         use crate::tmux::test_helpers::{only_pane_id, pane_field};
-        use crate::tmux::utils::owned_probe_test_support::Observer;
+        use crate::tmux::utils::owned_probe_test_support::{Observer, SharedObserver};
         use std::cell::{Cell, RefCell};
         use std::os::unix::process::ExitStatusExt;
         use std::rc::Rc;
@@ -2891,16 +2892,52 @@ mod tests {
                     assert_eq!(pending.cause, LaunchIndeterminateCause::ObservationFailed);
                     assert!(pending.probe_birth().is_err(), "the fault is still active");
                     drop(_observation);
-                    let birth_proven = pending.probe_birth().expect("tmux observation recovered");
-                    assert!(birth_proven, "the original pane remains provable");
-                    storage
-                        .update(|rows, _| {
-                            let row = rows.iter_mut().find(|row| row.id == stored.id).unwrap();
-                            pending.apply(row, birth_proven);
-                            Ok(())
-                        })
-                        .unwrap();
-                    let settled = storage.load().unwrap().remove(0);
+                    let probe_storage = Storage::new_unwatched(&stored.source_profile).unwrap();
+                    let (probe, probes) = std::sync::mpsc::channel();
+                    let mut attempts = 0;
+                    let _deferred_probe = SharedObserver::install(
+                        pending.evidence.1.pane.as_deref().unwrap(),
+                        move |output| {
+                            assert!(output.status.success());
+                            attempts += 1;
+                            let row = probe_storage.load().unwrap().remove(0);
+                            assert_eq!(
+                                row.unproven_native_birth_generation,
+                                Some(owned_generation)
+                            );
+                            assert!(row.lifecycle_reservation_is_owned(
+                                LifecycleOperation::Launch,
+                                owned_generation
+                            ));
+                            probe.send(()).unwrap();
+                            if attempts == 1 {
+                                output.status = std::process::ExitStatus::from_raw(1 << 8);
+                            }
+                        },
+                    );
+                    Storage::new_unwatched(&stored.source_profile)
+                        .unwrap()
+                        .defer_lifecycle_release(
+                            stored.id.clone(),
+                            crate::session::storage::LifecycleRelease::IndeterminateLaunch(
+                                pending.clone(),
+                            ),
+                            owned_generation,
+                            None,
+                        );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let settled = loop {
+                        let row = storage.load().unwrap().remove(0);
+                        if row.lifecycle_reservation.is_none() {
+                            break row;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "deferred local retry did not settle the launch"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    };
+                    assert_eq!(probes.try_iter().count(), 2);
                     assert_eq!(settled.lifecycle_generation, owned_generation);
                     assert!(settled.lifecycle_reservation.is_none());
                     assert!(settled.unproven_native_birth_generation.is_none());
