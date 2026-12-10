@@ -237,6 +237,23 @@ impl ControlStateCache {
         state
     }
 
+    /// The session's control state and the last seq folded into it, from its
+    /// checkpoint and the tail after it, without caching it. Leaves a
+    /// checkpoint behind as a hydrate does. A failed log read is an error.
+    pub fn seed(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+        agent: AgentName,
+        model: Option<String>,
+    ) -> rusqlite::Result<(AcpState, u64)> {
+        // Taken before the read, so a log cleared meanwhile is not checkpointed.
+        let gate = self.slot(session_id).gate.clone();
+        let cold = try_fold_cold(store, session_id, agent, model, None)?;
+        let (state, last_seq, _, _) = checkpoint_cold(store, session_id, &gate, cold);
+        Ok((state, last_seq))
+    }
+
     /// Whether the session has a hydrated fold, with no locking beyond the
     /// check itself. Lets a caller that can hydrate on demand (the live
     /// listener, via `SessionService::fold_control_state`) skip that work on
@@ -306,6 +323,7 @@ struct ColdFold {
     write: bool,
 }
 
+/// [`try_fold_cold`], folding nothing when the log read fails.
 fn fold_cold(
     store: &EventStore,
     session_id: &str,
@@ -313,6 +331,25 @@ fn fold_cold(
     model: Option<String>,
     mark: Option<u64>,
 ) -> ColdFold {
+    try_fold_cold(store, session_id, agent.clone(), model.clone(), mark).unwrap_or_else(|e| {
+        tracing::warn!(target: "acp.control_fold", session = %session_id, "read the log for a cold control fold: {e}");
+        ColdFold {
+            state: AcpState::new(AcpSessionId(session_id.to_string()), agent, model),
+            last_seq: 0,
+            since: 0,
+            at_mark: None,
+            write: false,
+        }
+    })
+}
+
+fn try_fold_cold(
+    store: &EventStore,
+    session_id: &str,
+    agent: AgentName,
+    model: Option<String>,
+    mark: Option<u64>,
+) -> rusqlite::Result<ColdFold> {
     let restored = store.load_checkpoint(session_id).and_then(|stored| {
         let state = parse_checkpoint(&stored);
         if state.is_none() {
@@ -329,20 +366,8 @@ fn fold_cold(
             model.clone(),
         )
     };
-    let (restored, events) = match cold_events(store, session_id, &agent, restored) {
-        Ok(read) => read,
-        // Fold nothing rather than trust or replace a checkpoint on a partial read.
-        Err(e) => {
-            tracing::warn!(target: "acp.control_fold", session = %session_id, "read the log for a cold control fold: {e}");
-            return ColdFold {
-                state: fresh(),
-                last_seq: 0,
-                since: 0,
-                at_mark: None,
-                write: false,
-            };
-        }
-    };
+    // A partial read neither replaces nor trusts the checkpoint.
+    let (restored, events) = cold_events(store, session_id, &agent, restored)?;
     let (mut state, since) = restored.unwrap_or_else(|| (fresh(), 0));
     let from_checkpoint = since > 0;
     let replayed = events.len() as u64;
@@ -378,13 +403,13 @@ fn fold_cold(
     } else {
         replayed > 0
     };
-    ColdFold {
+    Ok(ColdFold {
         state,
         last_seq,
         since,
         at_mark,
         write,
-    }
+    })
 }
 
 /// A restored checkpoint's fold and last seq.
@@ -907,6 +932,88 @@ mod tests {
     /// handshake events that carry `steering` sit near seq 1 and never
     /// repeat, so a partial fold would tell dispatch a steerable agent is not
     /// steerable and reintroduce #2805.
+    /// A connect seed equals a fold of the whole log under the Instance's
+    /// identity, reads only the tail after a usable checkpoint, and caches
+    /// nothing.
+    #[test]
+    fn a_seed_folds_from_the_checkpoint_as_a_full_fold_would() {
+        const CAP: usize = 20;
+        let fresh = |agent: &str, model: Option<&str>| {
+            AcpState::new(
+                AcpSessionId("s-1".into()),
+                AgentName(agent.into()),
+                model.map(str::to_owned),
+            )
+        };
+        // (cap, seed agent, seed model, checkpoint resumed)
+        for (cap, agent, model, resumed) in [
+            (0, "claude", None, true),
+            (0, "claude", Some("opus"), true),
+            (0, "codex", None, false),
+            (CAP, "claude", None, false),
+        ] {
+            let case = format!("cap {cap}, {agent}, {model:?}");
+            let store = EventStore::temporary_for_test(cap).unwrap();
+            store.record("s-1", 1, &prompt("go")).unwrap();
+            store.record("s-1", 2, &approval()).unwrap();
+            hydrate(
+                &store,
+                "s-1",
+                AgentName("claude".into()),
+                None,
+                None,
+                &CheckpointGate::default(),
+            );
+            let head = 3 + CAP as u64 + 5;
+            for seq in 3..=head {
+                store.record("s-1", seq, &chunk("x")).unwrap();
+            }
+            let mut full = fresh(agent, model);
+            for (seq, event) in store.replay_from("s-1", 0) {
+                let _ = full.apply_event(seq, event);
+            }
+
+            let cache = ControlStateCache::new();
+            let before = store.rows_read();
+            let (state, last_seq) = cache
+                .seed(
+                    &store,
+                    "s-1",
+                    AgentName(agent.into()),
+                    model.map(str::to_owned),
+                )
+                .unwrap();
+            let rows = store.rows_read() - before;
+            assert_eq!(last_seq, head, "{case}");
+            assert_eq!(comparable(&state), comparable(&full), "{case}");
+            assert_eq!(rows == head - 2, resumed, "{case}: rows read {rows}");
+            assert!(!cache.is_hydrated("s-1"), "{case}");
+            assert_eq!(
+                store.load_checkpoint("s-1").unwrap().last_seq,
+                if resumed { 2 } else { head },
+                "{case}: a full replay leaves a checkpoint"
+            );
+        }
+    }
+
+    /// A failed read is an error, not an empty fold, and leaves nothing cached.
+    #[test]
+    fn a_seed_whose_log_read_fails_is_an_error() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store.record("s-1", 1, &prompt("go")).unwrap();
+        let cache = ControlStateCache::new();
+        store.test_set_unavailable(true);
+        let seeded = cache.seed(&store, "s-1", AgentName("claude".into()), None);
+        store.test_set_unavailable(false);
+        assert!(seeded.is_err());
+        assert!(!cache.is_hydrated("s-1"));
+        let (state, last_seq) = cache
+            .seed(&store, "s-1", AgentName("claude".into()), None)
+            .unwrap();
+        assert_eq!(last_seq, 1);
+        assert!(state.turn_active);
+    }
+
     #[test]
     fn a_session_nothing_hydrated_stays_uncached() {
         let cache = ControlStateCache::new();
