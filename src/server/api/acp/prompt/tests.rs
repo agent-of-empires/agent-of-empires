@@ -139,39 +139,18 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
             .acp_supervisor
             .test_insert_worker_prompt_recording(id)
             .await;
-        if !after_publish {
-            let _fail = crate::server::test_support::fail_session_writes_for_test("default");
-            let result = state
-                .session_service
-                .send_turn(
-                    &SessionCaller::User,
-                    id,
-                    SendTurnRequest {
-                        resume_authority:
-                            crate::process::worker_registry::ResumeAuthority::Explicit,
-                        text: "new prompt",
-                        attachments: &[],
-                        woke_idle_dormant: false,
-                        prompt_ids: vec!["new".into()],
-                        synthesized: false,
-                        origin: crate::daemon::PromptOrigin::Unknown,
-                        no_revive: false,
-                        origin_session: None,
-                    },
-                )
-                .await;
-            assert!(matches!(
-                result,
-                Err(SendTurnError::PromptReceipt { published: false })
-            ));
-            assert!(state.instances.read().await[0]
-                .pending_initial_turn
-                .is_some());
-            continue;
-        }
-
         let gate = Arc::new(tokio::sync::Barrier::new(2));
-        state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        let after_read = Arc::new(tokio::sync::Barrier::new(2));
+        if after_publish {
+            state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        } else {
+            state.acp_supervisor.test_gate_agent_key(
+                crate::acp::supervisor::test_support::AgentKeyGate {
+                    before_read: gate.clone(),
+                    after_read: after_read.clone(),
+                },
+            );
+        }
         let handler = tokio::spawn({
             let state = state.clone();
             async move {
@@ -192,16 +171,28 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
         tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
-        state.acp_supervisor.test_remove_worker(id).await;
+        if after_publish {
+            state.acp_supervisor.test_remove_worker(id).await;
+        }
         let _fail = crate::server::test_support::fail_session_writes_for_test("default");
         tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
+        if !after_publish {
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(5), after_read.wait())
+                    .await
+                    .unwrap();
+            }
+        }
         let response = handler.await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(state.instances.read().await[0]
-            .pending_initial_turn
-            .is_none());
+        assert_eq!(
+            state.instances.read().await[0]
+                .pending_initial_turn
+                .is_none(),
+            after_publish
+        );
     }
 }
 

@@ -319,6 +319,7 @@ pub async fn reconcile_acp_workers(
     // entries would block legitimate spawns.
     sweep_orphan_workers(state, &live).await;
     readopt_orphan_runners(state, attempted).await;
+    state.session_service.retry_prompt_outcomes().await;
     drain_pending_initial_turns(state).await;
     drain_queued_prompts(state).await;
 

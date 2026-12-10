@@ -249,6 +249,12 @@ async function postQueuedRow(
       acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not save the queued prompt edit." });
       return true;
     }
+    if (typeof result === "object") {
+      entry.posted.add(row.id);
+      acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id: row.id, text: latest });
+      acknowledgeQueued(sessionId, { kind: "error", message: result.conflict });
+      return true;
+    }
     storedText = latest;
     latest = entry.edited.get(row.id);
   }
@@ -483,6 +489,7 @@ export function useAcpSession(
             dispatch({ kind: "dequeue_prompt", id: promptId });
             if (body.outcome === "delivery_unknown") {
               dispatch({ kind: "error", message: "The Daemon could not confirm delivery of this prompt." });
+              if (queuedPromptId) refreshQueue();
             }
           }
         }
@@ -668,6 +675,10 @@ export function useAcpSession(
         // An in-flight reconciliation can still write older text and must confirm the latest edit.
         if (result === "saved" && !queuePosts.has(sessionId)) {
           acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+        } else if (typeof result === "object") {
+          acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+          acknowledgeQueued(sessionId, { kind: "error", message: result.conflict });
+          refreshQueue();
         }
       });
       trackQueueWrite(sessionId, write);

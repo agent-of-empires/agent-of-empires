@@ -229,6 +229,12 @@ pub(crate) enum PromptAdmission {
     Recorded(PromptReceipt),
 }
 
+#[derive(Clone)]
+struct PendingPromptOutcome {
+    ids: Vec<String>,
+    receipt: Option<PromptReceipt>,
+}
+
 fn prompt_receipt_key(id: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -239,6 +245,21 @@ fn prompt_receipt_key(id: &str) -> String {
         let _ = write!(key, "{byte:02x}");
     }
     key
+}
+
+fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
+    inst.prompt_receipts
+        .as_ref()?
+        .get(&prompt_receipt_key(id))
+        .copied()
+}
+
+fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
+    inst.prompt_receipts.is_some()
+        && inst
+            .queued_prompts
+            .iter()
+            .any(|row| prompt_receipt(inst, &row.id) == Some(PromptReceipt::DeliveryUnknown))
 }
 
 /// Cap on a single queued prompt's text. Unlike `/acp/prompt`, which streams straight to the
@@ -259,6 +280,7 @@ pub(crate) enum QueueRoom {
 pub(crate) enum EditQueuedOutcome {
     Updated,
     PersistFailed,
+    DeliveryUnknown,
     /// No row with that `prompt_id` in the session's queue.
     NotFound,
     /// The edit would leave a row with neither text nor attachments, which the
@@ -349,6 +371,8 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Known handoff outcomes awaiting a write, at most one per Session.
+    pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
     unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
@@ -552,10 +576,10 @@ impl std::fmt::Display for SendTurnError {
             Self::LoginRequired(blocked) => write!(f, "{blocked}"),
             Self::HookFailed(message) => write!(f, "{message}"),
             Self::PromptReceipt { published: false } => {
-                write!(f, "could not record prompt handoff")
+                write!(f, "could not save prompt handoff state")
             }
             Self::PromptReceipt { published: true } => {
-                write!(f, "could not roll back prompt handoff")
+                write!(f, "could not save prompt handoff outcome")
             }
             Self::Send(e) => write!(f, "prompt forward failed: {e}"),
         }
@@ -596,6 +620,7 @@ impl SessionService {
             sandbox_login: Arc::default(),
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
@@ -1463,17 +1488,14 @@ impl SessionService {
             Some(profile) => profile,
             None => self.acp_supervisor.profile_for_session(id, text).await,
         };
-        // Keep a queued reset as an ordering barrier until the new context is confirmed.
-        let removed = self
-            .persist_prompt_receipts(
-                id,
-                &prompt_ids,
-                Some(PromptReceipt::DeliveryUnknown),
-                vec![],
-                profile.drives_reset(text),
-            )
-            .await
-            .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        if !prompt_ids.is_empty() {
+            self.flush_prompt_outcome(id)
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+            self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
         let receipt_ids = prompt_ids.clone();
         // Persist the transcript before forwarding it to the agent.
         let published = self
@@ -1578,48 +1600,35 @@ impl SessionService {
                     .publish_stopped_if_seq(id, "delivery_failed", seq);
             }
         }
+        use crate::acp::supervisor::SupervisorError;
+        if !receipt_ids.is_empty()
+            && !matches!(
+                outcome,
+                Err(SupervisorError::Acp(
+                    crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
+                ))
+            )
+        {
+            self.pending_prompt_outcomes
+                .lock()
+                .expect("pending prompt outcomes mutex poisoned")
+                .insert(
+                    id.to_string(),
+                    PendingPromptOutcome {
+                        ids: receipt_ids,
+                        receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
+                    },
+                );
+            self.flush_prompt_outcome(id)
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: true })?;
+        }
         match outcome {
-            Ok(()) => {
-                if let Ok(retired) = self
-                    .persist_prompt_receipts(
-                        id,
-                        &receipt_ids,
-                        Some(PromptReceipt::Delivered),
-                        vec![],
-                        false,
-                    )
-                    .await
-                {
-                    self.delete_queued_attachments(id, retired);
-                }
-                self.delete_queued_attachments(id, removed);
-                Ok(published.seq)
+            Ok(()) => Ok(published.seq),
+            Err(SupervisorError::UnknownSession(_)) if needs_resume => {
+                Err(SendTurnError::WorkerLostAfterPublish)
             }
-            // Intentional override of the canonical UnknownSession 404.
-            Err(e) => {
-                if matches!(
-                    &e,
-                    crate::acp::supervisor::SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
-                    )
-                ) {
-                    self.delete_queued_attachments(id, removed);
-                } else {
-                    self.persist_prompt_receipts(id, &receipt_ids, None, removed, false)
-                        .await
-                        .map_err(|_| SendTurnError::PromptReceipt { published: true })?;
-                }
-                if needs_resume
-                    && matches!(
-                        e,
-                        crate::acp::supervisor::SupervisorError::UnknownSession(_)
-                    )
-                {
-                    Err(SendTurnError::WorkerLostAfterPublish)
-                } else {
-                    Err(SendTurnError::Send(e))
-                }
-            }
+            Err(e) => Err(SendTurnError::Send(e)),
         }
     }
 
@@ -2524,8 +2533,16 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return EditQueuedOutcome::NotFound;
         };
+        if self.flush_prompt_outcome(id).await.is_err() {
+            return EditQueuedOutcome::PersistFailed;
+        }
         let outcome = self
             .mutate_instance_persisted_with(id, false, move |inst| {
+                if prompt_receipt(inst, &prompt_id) == Some(PromptReceipt::DeliveryUnknown)
+                    && inst.queued_prompts.iter().any(|row| row.id == prompt_id)
+                {
+                    return (EditQueuedOutcome::DeliveryUnknown, None);
+                }
                 match inst.queued_prompts.iter_mut().find(|q| q.id == prompt_id) {
                     Some(q) if text.trim().is_empty() && q.attachments.is_empty() => {
                         (EditQueuedOutcome::WouldEmpty, None)
@@ -2571,6 +2588,7 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return Ok(false);
         };
+        self.flush_prompt_outcome(id).await?;
         if !self
             .instances
             .read()
@@ -2592,6 +2610,7 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return Ok(());
         };
+        self.flush_prompt_outcome(id).await?;
         let ids: Vec<String> = self
             .queued_prompts_snapshot(id)
             .await
@@ -2607,7 +2626,7 @@ impl SessionService {
         ids: &[String],
     ) -> Result<(), QueuePersistFailed> {
         let removed = self
-            .persist_prompt_receipts(id, ids, Some(PromptReceipt::Cleared), vec![], false)
+            .persist_prompt_receipts(id, ids, Some(PromptReceipt::Cleared))
             .await?;
         self.delete_queued_attachments(id, removed);
         Ok(())
@@ -2629,12 +2648,8 @@ impl SessionService {
     ) -> Option<PromptAdmission> {
         let instances = self.instances.read().await;
         let row = instances.iter().find(|row| row.id == id)?;
-        if let Some(receipt) = row
-            .prompt_receipts
-            .as_ref()
-            .and_then(|m| m.get(&prompt_receipt_key(prompt_id)))
-        {
-            return Some(PromptAdmission::Recorded(*receipt));
+        if let Some(receipt) = prompt_receipt(row, prompt_id) {
+            return Some(PromptAdmission::Recorded(receipt));
         }
         row.queued_prompts
             .iter()
@@ -2643,15 +2658,66 @@ impl SessionService {
             .map(PromptAdmission::Queued)
     }
 
-    /// Advance receipts and retire any matching queue rows in the same durable write.
-    /// On a definite handoff failure, remove the markers and restore the saved rows.
+    pub(crate) async fn queue_has_unconfirmed_prompt(&self, id: &str) -> bool {
+        self.instances
+            .read()
+            .await
+            .iter()
+            .find(|inst| inst.id == id)
+            .is_some_and(has_unconfirmed_queued_prompt)
+    }
+
+    /// Retry a known outcome under the caller's submission guard.
+    pub(crate) async fn flush_prompt_outcome(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<(), QueuePersistFailed> {
+        let outcome = self
+            .pending_prompt_outcomes
+            .lock()
+            .expect("pending prompt outcomes mutex poisoned")
+            .get(id)
+            .cloned();
+        if let Some(outcome) = outcome {
+            let retired = self
+                .persist_prompt_receipts(id, &outcome.ids, outcome.receipt)
+                .await?;
+            self.delete_queued_attachments(id, retired);
+            self.pending_prompt_outcomes
+                .lock()
+                .expect("pending prompt outcomes mutex poisoned")
+                .remove(id);
+        }
+        Ok(())
+    }
+
+    /// Persist known outcomes even if their workers are now busy or stopped.
+    pub(super) async fn retry_prompt_outcomes(self: &Arc<Self>) {
+        let ids: Vec<_> = self
+            .pending_prompt_outcomes
+            .lock()
+            .expect("pending prompt outcomes mutex poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            if let Some(_submission) = self.try_prompt_submission(&id).await {
+                let _ = self.flush_prompt_outcome(&id).await;
+            } else if self.admits_turn(&SessionCaller::User, &id).await.is_err() {
+                self.pending_prompt_outcomes
+                    .lock()
+                    .expect("pending prompt outcomes mutex poisoned")
+                    .remove(&id);
+            }
+        }
+    }
+
+    /// Keep rows through reservation and retire them together with their final receipts.
     async fn persist_prompt_receipts(
         self: &Arc<Self>,
         id: &str,
         ids: &[String],
         receipt: Option<PromptReceipt>,
-        restore: Vec<QueuedPromptEntry>,
-        keep_queued_rows: bool,
     ) -> Result<Vec<QueuedPromptEntry>, QueuePersistFailed> {
         if ids.is_empty() {
             return Ok(vec![]);
@@ -2664,7 +2730,7 @@ impl SessionService {
                 for id in ids {
                     let key = prompt_receipt_key(id);
                     let previous = match receipt {
-                        // Dropping a held reset resolves the queue barrier. Its delivery is still uncertain.
+                        // Removing a held row does not establish its delivery outcome.
                         Some(PromptReceipt::Cleared)
                             if receipts.get(&key) == Some(&PromptReceipt::DeliveryUnknown) =>
                         {
@@ -2679,10 +2745,10 @@ impl SessionService {
                     inst.prompt_receipts = None;
                 }
                 let mut removed = Vec::new();
-                if receipt.is_none() {
-                    inst.queued_prompts.extend(restore);
-                    inst.queued_prompts.sort_by_key(|row| row.seq);
-                } else if !keep_queued_rows {
+                if matches!(
+                    receipt,
+                    Some(PromptReceipt::Delivered | PromptReceipt::Cleared)
+                ) {
                     inst.queued_prompts.retain(|row| {
                         if ids.contains(&row.id) {
                             removed.push(row.clone());
@@ -2953,12 +3019,7 @@ impl SessionService {
             {
                 return;
             }
-            if inst.prompt_receipts.as_ref().is_some_and(|receipts| {
-                inst.queued_prompts.iter().any(|row| {
-                    receipts.get(&prompt_receipt_key(&row.id))
-                        == Some(&PromptReceipt::DeliveryUnknown)
-                })
-            }) {
+            if has_unconfirmed_queued_prompt(inst) {
                 return;
             }
             let mut queue = inst.queued_prompts.clone();
@@ -5305,6 +5366,114 @@ mod tests {
         row.view = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         row
+    }
+
+    #[tokio::test]
+    async fn queue_handoffs_recover_when_the_outcome_write_fails() {
+        use std::time::Duration;
+
+        for confirmed_reset in [true, false] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let id = "queue-outcome-write";
+            let mut row = structured_idle_row(id, "claude");
+            row.source_profile = "default".into();
+            let stored = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+            let service = persisted_queue_service(row);
+            let _live = save_agent_record(id, "claude", true);
+            let commands = service
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await;
+            service.acp_supervisor.test_publish_worker_attached(id);
+            let text = if confirmed_reset {
+                "/clear"
+            } else {
+                "ordinary prompt"
+            };
+            service
+                .enqueue_prompt(
+                    id,
+                    "first".into(),
+                    text.into(),
+                    vec![],
+                    None,
+                    QueueSender::default(),
+                )
+                .await
+                .unwrap();
+            if confirmed_reset {
+                service
+                    .enqueue_prompt(
+                        id,
+                        "after".into(),
+                        "after the reset".into(),
+                        vec![],
+                        None,
+                        QueueSender::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            service
+                .acp_supervisor
+                .test_gate_prompt_publish(gate.clone());
+            let drain = tokio::spawn({
+                let service = service.clone();
+                async move { service.drain_queued_prompts_once(id).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), gate.wait())
+                .await
+                .unwrap();
+            if !confirmed_reset {
+                service.acp_supervisor.test_remove_worker(id).await;
+            }
+            let failure = stored.fail_writes_for_test();
+            tokio::time::timeout(Duration::from_secs(5), gate.wait())
+                .await
+                .unwrap();
+            drain.await.unwrap();
+            assert_eq!(stored.load().unwrap()[0].queued_prompts[0].text, text);
+            assert!(matches!(
+                service.prompt_admission(id, "first").await,
+                Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
+            ));
+
+            drop(failure);
+            service.retry_prompt_outcomes().await;
+            let commands = if confirmed_reset {
+                assert!(matches!(
+                    service.prompt_admission(id, "first").await,
+                    Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+                ));
+                assert_eq!(stored.load().unwrap()[0].queued_prompts[0].id, "after");
+                let seq = service.fold_control_state(id).await.last_seq;
+                service
+                    .acp_supervisor
+                    .publish_stopped_if_seq(id, "session_reset", seq);
+                commands
+            } else {
+                assert!(commands.lock().unwrap().is_empty());
+                assert!(matches!(
+                    service.prompt_admission(id, "first").await,
+                    Some(PromptAdmission::Queued(row)) if row.text == text
+                ));
+                service
+                    .acp_supervisor
+                    .test_insert_worker_cmd_recording(id)
+                    .await
+            };
+            service.drain_queued_prompts_once(id).await;
+            service.acp_supervisor.test_flush_worker_commands(id).await;
+            let expected: &[_] = if confirmed_reset {
+                &["reset_session", "prompt"]
+            } else {
+                &["prompt"]
+            };
+            assert_eq!(*commands.lock().unwrap(), expected);
+            assert!(stored.load().unwrap()[0].queued_prompts.is_empty());
+        }
     }
 
     #[tokio::test]

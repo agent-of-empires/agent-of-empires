@@ -16,8 +16,7 @@ use tokio::sync::{oneshot, Mutex, MutexGuard, Notify};
 
 use super::errors::acp_internal_error;
 use crate::acp::control_protocol::{
-    PromptCompletedMarker, SessionReplayed, DAEMON_GONE, MAX_CONTROL_QUEUE_BYTES,
-    MAX_CONTROL_QUEUE_FRAMES,
+    PromptCompletedMarker, SessionReplayed, MAX_CONTROL_QUEUE_BYTES, MAX_CONTROL_QUEUE_FRAMES,
 };
 use crate::acp::state::{AuthStatus, AUTH_STATUS_UPDATE_METHOD};
 
@@ -621,14 +620,16 @@ where
             let result = match result {
                 Ok(value) => Req::Response::from_json(&method, value)
                     .map_err(SessionRequestError::Unconfirmed),
-                Err(error)
+                Err(mut error) => {
                     if agent_client_protocol::is_connection_terminated(&error)
                         || agent_client_protocol::is_incoming_transport_closed(&error)
-                        || (through_runner && i64::from(i32::from(error.code)) == DAEMON_GONE) =>
-                {
-                    Err(SessionRequestError::Unconfirmed(error))
+                        || (through_runner && super::control::take_reset_unconfirmed(&mut error))
+                    {
+                        Err(SessionRequestError::Unconfirmed(error))
+                    } else {
+                        Err(SessionRequestError::Refused(error))
+                    }
                 }
-                Err(error) => Err(SessionRequestError::Refused(error)),
             };
             if let Ok(response) = result.as_ref() {
                 ingress.resolve(Some(generation), native_id(response));

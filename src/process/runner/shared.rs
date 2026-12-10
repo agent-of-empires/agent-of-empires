@@ -6,7 +6,9 @@ use super::jsonrpc::{
     parse_response_id,
 };
 use crate::acp::aoe_meta;
-use crate::acp::control_protocol::{self, ControlBody, PromptCompletedMarker, SessionReplayed};
+use crate::acp::control_protocol::{
+    self, AgentErrorOrigin, ControlBody, PromptCompletedMarker, SessionReplayed,
+};
 use crate::process::worker_registry;
 use agent_client_protocol::JsonRpcMessage;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -377,11 +379,13 @@ impl RunnerShared {
                         Err(error) => ControlBody::AgentError {
                             call_id: pending.call_id,
                             error,
+                            origin: Some(AgentErrorOrigin::Runner),
                         },
                     },
-                    Err(error) => ControlBody::AgentError {
+                    Err((error, origin)) => ControlBody::AgentError {
                         call_id: pending.call_id,
                         error,
+                        origin: Some(origin),
                     },
                 };
                 if pending.method == "session/new" {
@@ -686,6 +690,7 @@ impl RunnerShared {
                         control_protocol::DAEMON_GONE,
                         "agent exited before answering",
                     ),
+                    origin: Some(AgentErrorOrigin::Runner),
                 },
             )
             .await;
@@ -1079,6 +1084,7 @@ impl RunnerShared {
                         control_protocol::DAEMON_GONE,
                         format!("agent stdin write failed for {method}"),
                     ),
+                    origin: Some(AgentErrorOrigin::Runner),
                 },
             )
             .await;
@@ -1955,15 +1961,20 @@ mod tests {
         let req_id = sent["id"].as_i64().unwrap();
 
         let resp = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"error\":{{\"code\":-32000,\"message\":\"nope\"}}}}\n"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{req_id},\"error\":{{\"code\":-32001,\"message\":\"nope\"}}}}\n"
         );
         shared.deliver_line(resp.as_bytes(), &stdin).await;
 
         let q = queued(&shared).await;
         match &q[0] {
-            ControlBody::AgentError { call_id, error } => {
+            ControlBody::AgentError {
+                call_id,
+                error,
+                origin,
+            } => {
                 assert_eq!(*call_id, 5);
-                assert_eq!(error.code, -32000);
+                assert_eq!(*origin, Some(AgentErrorOrigin::Adapter));
+                assert_eq!(error.code, control_protocol::DAEMON_GONE);
                 assert_eq!(error.message, "nope");
             }
             other => panic!("expected AgentError, got {other:?}"),

@@ -1370,6 +1370,7 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))
         | PromptSubmitError::QueuedPromptGone
         | PromptSubmitError::QueuedPromptChanged
+        | PromptSubmitError::QueueDeliveryUnknown
         | PromptSubmitError::QueuedAttachmentsMissing => {
             tool_error("send_failed", "The prompt was refused")
         }

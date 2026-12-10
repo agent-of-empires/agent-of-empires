@@ -2300,10 +2300,11 @@ export async function editServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   text: string,
-): Promise<"saved" | "gone" | "failed"> {
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
   try {
     const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
     if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
     return response.status === 404 ? "gone" : "failed";
   } catch {
     return "failed";

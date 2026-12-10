@@ -224,11 +224,30 @@ test("a steered ID runs once and Send now can still consume an edited row", asyn
   expect(agentPrompts(serve)).toEqual(["start steerable turn"]);
 });
 
-for (const fault of ["malformed", "runner-error"]) {
+test("an adapter refusal using the runner's error code leaves the same reset ID retryable", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "refused-reset",
+    extraEnv: { FAKE_ACP_RESET_REPLY: "refused" },
+  });
+  const api = driver(serve, sessionId);
+  const reset = { prompt_id: "reset", text: "/clear" };
+  const refused = await api.prompt(reset);
+  expect(refused.status).toBe(500);
+  expect(await refused.text()).toContain("adapter refused the reset");
+
+  const accepted = await api.prompt(reset);
+  expect(accepted.status).toBe(202);
+  expect(await accepted.json()).toMatchObject({ disposition: "sent" });
+  expect(await (await api.prompt(reset)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+  const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+  expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(3);
+});
+
+for (const fault of ["malformed", "exit"]) {
   test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
     const { serve, sessionId } = await startAcpSession(spawnServe, {
       title: "unconfirmed-reset-with-follow-up",
-      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD), endTurn(chunk("follow-up delivered"))),
+      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
       extraEnv: { FAKE_ACP_RESET_REPLY: fault },
     });
     const api = driver(serve, sessionId);
@@ -241,7 +260,26 @@ for (const fault of ["malformed", "runner-error"]) {
     await expect
       .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
       .toBe("delivery_unknown");
-    expect(await api.queue()).toMatchObject([{ id: "reset" }, { id: "after" }]);
+    const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
+    const blocked = await api.prompt(sendNow);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.text()).toMatch(/remove/i);
+    const edit = await api.edit("reset", "replacement text");
+    expect(edit.status).toBe(409);
+    expect(await edit.text()).toMatch(/remove/i);
+    expect(await api.queue()).toMatchObject([
+      { id: "reset", text: "/clear" },
+      { id: "after", text: "after the reset" },
+    ]);
+
+    const expectedPrompts = ["start"];
+    if (fault === "malformed") {
+      // A new, explicit prompt can still use the live worker while the queue is held.
+      const fresh = { prompt_id: "fresh", text: "explicit prompt in the current context" };
+      expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
+      await waitForIdle(serve, sessionId, fresh.prompt_id);
+      expectedPrompts.push(fresh.text);
+    }
 
     await serve.restart();
     expect(await (await api.prompt(reset)).json()).toMatchObject({
@@ -249,13 +287,14 @@ for (const fault of ["malformed", "runner-error"]) {
       outcome: "delivery_unknown",
     });
     expect(await api.queue()).toMatchObject([{ id: "reset" }, { id: "after" }]);
-    expect(agentPrompts(serve)).toEqual(["start"]);
+    expect(agentPrompts(serve)).toEqual(expectedPrompts);
 
     expect((await api.remove("reset")).status).toBe(204);
-    await waitForReplayContains(serve.baseUrl, sessionId, "follow-up delivered");
-    expect(agentPrompts(serve)).toEqual(["start", "after the reset"]);
+    await waitForIdle(serve, sessionId, sendNow.prompt_id);
+    expect(agentPrompts(serve)).toEqual([...expectedPrompts, sendNow.text]);
     const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
-    expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    // If the runner exited, resuming it may mint a session. The held reset itself is never retried.
+    if (fault === "malformed") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
     expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
   });
 }

@@ -1661,6 +1661,8 @@ accepted IDs for the life of their Session, including after restart or transcrip
 pruning. A request refused before admission can retry with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
+If the Daemon returns `500` because the handoff outcome could not be saved,
+retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 
@@ -1669,14 +1671,18 @@ An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
   or confirmed a driven session reset. The worker may still be processing the command.
 - `cleared` means the row was removed without delivery.
 - `delivery_unknown` means the Daemon could not confirm a worker handoff.
-  The Daemon keeps the ID reserved. If the unknown outcome belongs to a queued reset,
-  it also keeps that row to hold the queue. Removing the row allows the queue to drain.
+  The Daemon keeps the ID reserved. If the prompt came from the queue, its row
+  holds the queue until the row is removed.
 
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.
 `PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.
+An edit to a row with unconfirmed delivery returns `409`. Remove the row and
+submit the edit under a fresh ID.
 To send a queued row now, pass its ID as `queued_prompt_id` and its current text as
-`text` on the ACP prompt endpoint. Refetch the row on `409 queued_prompt_changed`.
+`text` on the ACP prompt endpoint. Use the row ID as `prompt_id` for retry.
+Promoting another row returns `409` while a row with unconfirmed delivery holds the queue.
+Refetch the row on `409 queued_prompt_changed`.
 
 ## Driving a session as a subagent
 
