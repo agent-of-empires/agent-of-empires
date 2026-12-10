@@ -7,7 +7,6 @@ import {
 } from "../lib/persistentTerminals";
 import { FontSizeControl } from "./settings/FontSizeControl";
 import { MobileKeysSettings } from "./settings/MobileKeysSettings";
-import { TerminalFontPicker } from "./settings/TerminalFontPicker";
 
 export function TerminalSettings() {
   const { settings, update } = useWebSettings();
@@ -32,11 +31,6 @@ export function TerminalSettings() {
           value={settings.desktopFontSize}
           onChange={(value) => update({ desktopFontSize: value })}
           description="Font size for web terminal sessions on desktop, including tmux-backed sessions. Hold Ctrl and scroll over the terminal (or pinch on a trackpad) to zoom; the new size is saved here."
-        />
-
-        <TerminalFontPicker
-          value={settings.terminalFontFamily}
-          onChange={(terminalFontFamily) => update({ terminalFontFamily })}
         />
 
         <div>

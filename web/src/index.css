@@ -205,8 +205,9 @@
   --term-color-15: #fbbf24;
 
   /* Typography */
-  --font-sans: "Geist Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", monospace;
+  /* `--aoe-app-font` is the font picked under Settings > Theme; useAppFont sets it on <html> for the whole app. */
+  --font-sans: var(--aoe-app-font, "Geist Sans"), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--aoe-app-font, "Geist Mono"), ui-monospace, "SFMono-Regular", monospace;
   /* Conversation prose. Kept on the UI face: transcripts mix prose with paths and inline code. */
   --font-prose: var(--font-sans);
 

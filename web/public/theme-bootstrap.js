@@ -10,6 +10,18 @@
 // an inline <script>. Referenced from web/index.html via
 // `<script src="/theme-bootstrap.js"></script>`. See #1189.
 (function () {
+  // The app font, as useAppFont sets it, so a picked font doesn't swap in after the first paint.
+  try {
+    var font = JSON.parse(localStorage.getItem("aoe-web-settings") || "{}").terminalFontFamily;
+    if (typeof font === "string" && font.replace(/["']/g, "").trim()) {
+      document.documentElement.style.setProperty(
+        "--aoe-app-font",
+        '"' + font.replace(/["']/g, "").trim() + '", "Geist Mono"',
+      );
+    }
+  } catch (_) {
+    // Parse error; useAppFont applies the font once React boots.
+  }
   try {
     var raw = localStorage.getItem("aoe-resolved-theme");
     if (!raw) return;

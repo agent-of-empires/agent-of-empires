@@ -87,6 +87,8 @@ content. It is denser and quieter than the marketing site.
   menus (`md:text-body`) and 12px for secondary text and labels
   (`md:text-meta`). Phones keep their own sizes.
 - Conversation prose uses `--font-prose`, which is Geist Sans.
+- Settings > Theme > Font can replace both faces with one monospace font for
+  the whole dashboard.
 - Rows are 28 to 32px and buttons 32 to 40px on desktop; on a phone, tap
   targets are at least 44px and inputs use 16px text.
 - Draw surfaces from `web/src/lib/surfaces.ts` (cards, captions, inputs,
