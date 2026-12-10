@@ -185,6 +185,29 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> 
 
 // --- Sessions ---
 
+/**
+ * `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client.
+ * Each capability is `worker` where the Daemon carries it, `plugin` where the agent's
+ * integration observes or answers it, and `none` where nothing does.
+ */
+export interface SessionSurfaces {
+  runtime: "pane" | "worker";
+  /** Absent on a worker runtime, whose agent is a piped adapter with no terminal. */
+  terminal: { keys: boolean; live_send: string; attachment: string } | null;
+  structured: {
+    transcript: "worker" | "plugin" | "none";
+    prompt: "worker" | "plugin" | "none";
+    plan: "worker" | "plugin" | "none";
+    approvals: "control" | "plugin" | "none";
+    keys: boolean;
+  };
+}
+
+/** Read-only, so it also works under `--read-only`. Null when the read failed. */
+export function fetchSessionSurfaces(id: string, signal?: AbortSignal): Promise<SessionSurfaces | null> {
+  return fetchJson<SessionSurfaces>(`/api/sessions/${encodeURIComponent(id)}/surfaces`, { signal });
+}
+
 export interface RuntimeCursor {
   epoch: string;
   revision: bigint;
