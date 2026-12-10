@@ -845,14 +845,6 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_welcome: bool,
 
-    /// Whether the user has completed or skipped the web dashboard's
-    /// first-run interactive tour. Stored server-side (rather than in
-    /// per-browser localStorage) so a new browser or device does not
-    /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI welcome.
-    #[serde(default)]
-    pub has_seen_web_tour: bool,
-
     #[serde(default)]
     pub last_seen_version: Option<String>,
 
@@ -912,6 +904,11 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
+    /// The TUI Projects add form's More options was left open. Missing means folded, so older
+    /// state files need no rewrite.
+    #[serde(default)]
+    pub projects_more_options_open: bool,
+
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -950,6 +947,19 @@ pub struct AppStateConfig {
     /// Restored on subsequent opens so users don't re-navigate every time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_browse_dir: Option<PathBuf>,
+
+    /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_more_options: Option<bool>,
+
+    /// The agent last launched from the TUI New Session dialog, which it preselects next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_tool: Option<String>,
+
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
 
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out
@@ -1006,21 +1016,13 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub used_system_health: bool,
 
-    /// Web setup wizard steps the user chose to skip. See `GET /api/setup`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_skipped_steps: Vec<String>,
-    /// Optional web setup steps whose defaults the user kept.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_confirmed_steps: Vec<String>,
-    /// The user finished the web setup wizard.
+    /// First run is over: the dashboard opened its New Session form, or the TUI welcome
+    /// started a session. See `GET /api/setup`.
     #[serde(default)]
     pub setup_finished: bool,
-    /// The user left the wizard for the dashboard, so `/` stops redirecting.
+    /// First run was skipped from the TUI welcome.
     #[serde(default)]
     pub setup_deferred: bool,
-    /// The user closed the dashboard's "Finish setting up" banner.
-    #[serde(default)]
-    pub setup_banner_dismissed: bool,
     /// Where the first session starts, from either first-run surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_project_path: Option<String>,

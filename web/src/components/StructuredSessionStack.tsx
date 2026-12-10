@@ -5,6 +5,7 @@ import {
   normalizePersistentStructuredViewLimit,
 } from "../lib/persistentStructuredViews";
 import type { SessionResponse } from "../lib/types";
+import { CreatingSessionView } from "./CreatingSessionView";
 
 interface Props {
   /** False while the stack is covered (file viewer, other mobile pane). */
@@ -14,6 +15,8 @@ interface Props {
   persistent: boolean;
   maxPersistentViews?: number;
   renderSession: (session: SessionResponse, active: boolean, selected: boolean) => ReactNode;
+  /** Opens the delete confirmation for a Session whose create has no known outcome. */
+  onDeleteCreating?: (sessionIds: string[]) => void;
 }
 
 export function StructuredSessionStack({
@@ -23,12 +26,23 @@ export function StructuredSessionStack({
   persistent,
   maxPersistentViews = DEFAULT_PERSISTENT_STRUCTURED_VIEWS,
   renderSession,
+  onDeleteCreating,
 }: Props) {
   const limit = normalizePersistentStructuredViewLimit(maxPersistentViews);
   const sessionsById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
   const visibleIds = usePersistentSessionIds(activeSessionId, sessionsById, persistent, limit);
 
   if (!sessionsById.has(activeSessionId)) return null;
+
+  // A Session still being created sits in the stack, so opening one keeps the kept views mounted.
+  const creatingView = (session: SessionResponse, selected: boolean) =>
+    selected && (
+      <CreatingSessionView
+        sessionId={session.id}
+        idempotencyKey={session.idempotency_key}
+        onDelete={onDeleteCreating}
+      />
+    );
 
   return (
     <div className="flex-1 min-h-0 overflow-hidden relative">
@@ -48,7 +62,9 @@ export function StructuredSessionStack({
                 : "absolute inset-0 flex flex-col min-h-0 invisible pointer-events-none"
             }
           >
-            {renderSession(session, active && selected, selected)}
+            {session.status === "Creating"
+              ? creatingView(session, selected)
+              : renderSession(session, active && selected, selected)}
           </div>
         );
       })}

@@ -14,10 +14,12 @@ import {
 } from "../helpers/aoeServe";
 import { postPrompt, startAcpSession, waitForReplayContains, waitForStructuredView } from "../helpers/acp";
 import { gitEnv, initWorkingRepo } from "../helpers/gitFixture";
+import { keepMoreOptionsOpen, showMoreOptions } from "../helpers/wizard";
 
 const PALETTE_PLACEHOLDER = "Search actions, sessions, settings…";
 
 async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
+  await keepMoreOptionsOpen(page);
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.locator('[data-testid="session-wizard"]');
@@ -25,10 +27,10 @@ async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
   return wizard;
 }
 
-/** A fresh server has no remembered project, so the wizard opens on its picker. */
+/** A fresh server has no remembered project; its row opens the picker. */
 async function pickScratch(wizard: Locator) {
+  await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
-  await wizard.getByRole("button", { name: "Use a scratch folder" }).click();
 }
 
 /** The only session is a scratch session under the app data dir's `scratch/`. */
@@ -107,6 +109,7 @@ test.describe("wizard", () => {
     expect((recent.projects as { display_name: string }[]).map((p) => p.display_name)).toContain("frontend");
 
     const wizard = await openWizard(page, serve);
+    await wizard.getByTestId("wizard-project-row").click();
     await expect(wizard.getByText("frontend", { exact: true })).toBeVisible({
       timeout: 10_000,
     });
@@ -182,7 +185,7 @@ test.describe("scratch sessions", () => {
 
     const wizard = page.locator('[data-testid="session-wizard"]');
     await expect(wizard).toBeVisible({ timeout: 10_000 });
-    await expect(wizard.getByText("Scratch session")).toBeVisible();
+    await expect(wizard.getByTestId("wizard-project-row")).toContainText("Scratch");
     // Launch and its shortcut stay disabled until the profile defaults settle.
     await expect(wizard.getByRole("button", { name: /Launch session/ })).toBeEnabled({ timeout: 10_000 });
     await page.keyboard.press("ControlOrMeta+Enter");
@@ -211,6 +214,7 @@ test("the wizard's Worktree settings link lands on Settings › Worktree with a 
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
   await pickScratch(wizard);
+  await showMoreOptions(page);
   await wizard.getByRole("button", { name: "What's a worktree?" }).click();
   await page
     .getByRole("dialog", { name: "What's a worktree?" })
@@ -249,6 +253,7 @@ test.describe("directory browser", () => {
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     await page.keyboard.press("n");
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("wizard-project-row").click();
   }
 
   test("DirectoryBrowser: home -> projects -> repo-a -> persisted last dir", async ({ page, spawnServe }) => {
@@ -267,7 +272,7 @@ test.describe("directory browser", () => {
     const { path: homePath } = (await homeRes.json()) as { path: string };
     expect(homePath).toBeTruthy();
 
-    // With no recent sessions the wizard opens on Browse.
+    // With no recent sessions the picker opens on Browse.
     await openWizardWithShortcut(page);
     await expect(option(page, "projects")).toBeVisible({ timeout: 10_000 });
     // #3430: hidden folders are filtered server-side until requested.
@@ -288,7 +293,7 @@ test.describe("directory browser", () => {
     await expect(option(page, "repo-b")).toHaveAccessibleName(/^repo-b$/);
 
     await option(page, "repo-a").click();
-    await expect(page.getByTestId("wizard-project-row")).toContainText(`${homePath}/projects/repo-a`);
+    await expect(page.getByTestId("wizard-project-row")).toHaveAttribute("title", `${homePath}/projects/repo-a`);
     expect(await page.evaluate(() => window.localStorage.getItem("aoe-last-browse-dir"))).toBe(`${homePath}/projects`);
 
     await page.getByRole("button", { name: "Close" }).click();

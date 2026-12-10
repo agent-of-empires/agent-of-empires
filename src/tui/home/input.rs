@@ -2205,7 +2205,9 @@ impl HomeView {
                 if self.is_creation_pending() {
                     self.cancel_creation();
                 } else {
-                    self.new_dialog = None;
+                    if let Some(dialog) = self.new_dialog.take() {
+                        dialog.remember_choices();
+                    }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
                     // earned). Submit skips the pop so creation isn't interrupted and
@@ -3926,7 +3928,7 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            let has_prefilled_path = prefill_path.is_some();
+            dialog.set_recent_sessions(self.instances());
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
             }
@@ -3940,12 +3942,6 @@ impl HomeView {
                 .and_then(|id| self.get_instance(id))
             {
                 dialog.inherit_session(inst);
-            }
-            // Skip to the title whenever the path is genuinely prefilled, inherited or
-            // borrowed, so the user lands on naming. Only an empty group leaves focus on
-            // the default cwd to be confirmed.
-            if has_prefilled_path {
-                dialog.focus_title();
             }
             self.new_dialog = Some(dialog);
             // The user just used N, so they've discovered it; suppress the tip
@@ -4219,6 +4215,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -4228,7 +4225,6 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
-        dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
 
@@ -6243,12 +6239,9 @@ impl HomeView {
         let current_profile = self.config_profile();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        self.new_dialog = Some(NewSessionDialog::new(
-            tools,
-            existing_groups,
-            &current_profile,
-            profiles,
-        ));
+        let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
+        dialog.set_recent_sessions(self.instances());
+        self.new_dialog = Some(dialog);
     }
 
     /// Open the tips overlay from `crate::tips`, shared by the palette, the `?` screen

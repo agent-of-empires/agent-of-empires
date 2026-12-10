@@ -353,6 +353,38 @@ pub fn prune_retention(
     }
 }
 
+/// Whether no unpinned row at or below `seq` survives. Retention deletes every
+/// unpinned row up to its cutoff, so a surviving one proves no prune passed `seq`.
+pub fn pruned_past(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    seq: u64,
+    pinned_prefixes: &[&str],
+) -> bool {
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let sql = format!(
+        "SELECT 1 FROM {} WHERE session_id = ? AND seq <= ? {clauses}
+         ORDER BY seq DESC LIMIT 1",
+        schema.events_table()
+    );
+    let mut values = vec![
+        Value::Text(topic.to_owned()),
+        Value::Integer(i64::try_from(seq).unwrap_or(i64::MAX)),
+    ];
+    values.extend(patterns.into_iter().map(Value::Text));
+    match conn
+        .query_row(&sql, params_from_iter(values), |_| Ok(()))
+        .optional()
+    {
+        Ok(found) => found.is_none(),
+        Err(e) => {
+            warn!(target: "events", "check pruning of {topic}: {e}");
+            true
+        }
+    }
+}
+
 /// `try_scan` that logs a failure and returns no rows.
 pub fn scan(
     conn: &Connection,
@@ -496,11 +528,10 @@ pub fn replay_floor(
     Ok(Some(if below == first - 1 { 1 } else { first as u64 }))
 }
 
+/// Walks the distinct topics with one index seek each, so the cost follows the
+/// number of topics rather than the number of events.
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
-    let sql = format!(
-        "SELECT session_id, MAX(seq) FROM {} GROUP BY session_id",
-        schema.events_table()
-    );
+    let sql = all_topic_seqs_sql(schema);
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
         Err(e) => {
@@ -520,6 +551,20 @@ pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> 
         }
     };
     rows.filter_map(|r| r.ok()).collect()
+}
+
+fn all_topic_seqs_sql(schema: &Schema) -> String {
+    format!(
+        "WITH RECURSIVE topics(id) AS (
+             SELECT MIN(session_id) FROM {events}
+             UNION ALL
+             SELECT (SELECT MIN(session_id) FROM {events} WHERE session_id > topics.id)
+             FROM topics WHERE topics.id IS NOT NULL
+         )
+         SELECT id, (SELECT MAX(seq) FROM {events} WHERE session_id = id)
+         FROM topics WHERE id IS NOT NULL",
+        events = schema.events_table()
+    )
 }
 
 /// Latest `created_at` per topic, ignoring the `excluded` discriminants. One indexed
@@ -944,6 +989,22 @@ mod tests {
         let mut seqs = all_topic_seqs(&conn, &schema);
         seqs.sort();
         assert_eq!(seqs, vec![("a".into(), 3), ("b".into(), 1)]);
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                all_topic_seqs_sql(&schema)
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN demo_events")),
+            "all_topic_seqs must seek per topic, not scan the log: {plan:?}"
+        );
 
         assert_eq!(delete_topic(&conn, &schema, "a"), 3);
         assert_eq!(highest_seq(&conn, &schema, "a"), 0);

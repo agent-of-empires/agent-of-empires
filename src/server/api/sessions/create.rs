@@ -610,6 +610,28 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
     .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolIdentity {
+    Configured,
+    Bundled,
+}
+
+/// What `tool` names for a create. A configured agent wins over the bundled one of the
+/// same name, since the agent list offers only the configured row then.
+pub(super) fn session_tool_identity(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Option<ToolIdentity> {
+    if validate_session_tool_identity(tool, profile, project_path) {
+        Some(ToolIdentity::Configured)
+    } else if tool == crate::acp::quickstart::BUNDLED_AGENT {
+        Some(ToolIdentity::Bundled)
+    } else {
+        None
+    }
+}
+
 pub(super) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
@@ -707,6 +729,43 @@ pub async fn cancel_creation(
             "No creation is in flight for this request",
         )
     }
+}
+
+/// `GET /api/sessions/{id}/creation`: `409 create_outcome_unknown` when the
+/// row is still `Creating` with no create behind it, as a Daemon restart
+/// leaves it; `204` otherwise. Unlike create progress it needs no
+/// `idempotency_key`, which plugin and MCP creates may not send.
+pub async fn creation_outcome(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Some(response) = cityhall_block_non_structured(&state, &id).await {
+        return response;
+    }
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    let creating = || async {
+        state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.status == Status::Creating)
+    };
+    let Some(was_creating) = creating().await else {
+        return crate::server::api::session_not_found();
+    };
+    if was_creating
+        && !state.session_service.has_active_creation(&id)
+        && creating().await == Some(true)
+    {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn read_creation_trust(
@@ -1107,14 +1166,15 @@ pub(super) async fn cityhall_block_any_non_structured(
 /// Query params for `POST /api/sessions`. `wait=ready` blocks the response
 /// until the new session's status leaves `Starting` (or a bounded timeout
 /// elapses), so a caller that sends a message immediately after create
-/// doesn't race the agent's own startup. See #3156.
+/// doesn't race the agent's own startup. See #3156. Its progress route
+/// takes `wait=session_id`.
 #[derive(Deserialize)]
 pub struct CreateSessionQuery {
     pub wait: Option<String>,
 }
 
-/// Bound on `?wait=ready`: how long `create_session` will block before
-/// returning whatever status the session has reached.
+/// Bound on `?wait=ready` and the progress route's `?wait=session_id`: how long
+/// either blocks before answering with what it has.
 const WAIT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn current_instance(state: &Arc<AppState>, id: &str) -> Option<Instance> {
@@ -1548,6 +1608,19 @@ pub(crate) async fn create_session_with(
             );
         }
     }
+    // Registered after the idempotency lock, so a retry waiting on it cannot replace the
+    // entry the in-flight create is writing to, and before validation, so a client's
+    // long-poll finds it at once.
+    let registration = body.idempotency_key.as_deref().map(|key| {
+        state.create_progress.register(
+            key,
+            if local_owner {
+                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
+            } else {
+                crate::server::create_progress::CreateProgressVisibility::WebReadable
+            },
+        )
+    });
     let namespace = state.profile_namespace.read().await;
     let default_profile = state.served_profile().to_string();
     let (mut body, mut resolution_warnings) = match super::cli_create::resolve_cli_creation(
@@ -1815,27 +1888,39 @@ pub(crate) async fn create_session_with(
     }
 
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
-
+    let Some(identity) = session_tool_identity(
+        &body.tool,
+        validation_profile,
+        std::path::Path::new(&body.path),
+    ) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!("Unknown agent '{}'", body.tool),
+        );
+    };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
     // fork keeps the terminal view an omitted view has always meant.
     //
     // Such a view is a default rather than a request, so the adapter fallback below treats
     // it as a preference.
-    let implicit_view = body.view.is_none();
+    // The bundled agent is an ACP registry entry with no terminal UI, so its view is never
+    // a fallback-eligible default.
+    let bundled = identity == ToolIdentity::Bundled;
+    let implicit_view = body.view.is_none() && !bundled;
     if body.view.is_none() {
-        body.view = Some(resolve_omitted_view(&body, validation_profile).await);
+        body.view = Some(if bundled {
+            crate::session::View::Structured
+        } else {
+            resolve_omitted_view(&body, validation_profile).await
+        });
     }
-
-    if !validate_session_tool_identity(
-        &body.tool,
-        validation_profile,
-        std::path::Path::new(&body.path),
-    ) {
+    if bundled && body.view != Some(crate::session::View::Structured) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+            format!("{} runs only in Structured view", body.tool),
         );
     }
 
@@ -2141,18 +2226,6 @@ pub(crate) async fn create_session_with(
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
     // at `validation_profile` checked against, so the two cannot disagree.
-    // Registered after the idempotency lock, so a retry waiting on it cannot
-    // replace the entry the in-flight create is writing to.
-    let registration = body.idempotency_key.as_deref().map(|key| {
-        state.create_progress.register(
-            key,
-            if local_owner {
-                crate::server::create_progress::CreateProgressVisibility::UnixOwnerOnly
-            } else {
-                crate::server::create_progress::CreateProgressVisibility::WebReadable
-            },
-        )
-    });
     let progress = registration
         .as_ref()
         .map_or_else(Default::default, |r| Arc::clone(&r.progress));
@@ -2506,17 +2579,44 @@ pub(super) fn create_failure(
 }
 
 /// `GET /api/sessions/create-progress/{key}`: stage and hook output of an
-/// in-flight create sent with this `idempotency_key`. 404 when none is running.
+/// in-flight create sent with this `idempotency_key`. 404 when none is running,
+/// or `409 create_outcome_unknown` when its row is still `Creating` with no
+/// create behind it, as a Daemon restart leaves it.
+/// `?wait=session_id` holds the answer until the create names its Session or ends.
 pub async fn create_session_progress(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CreateSessionQuery>,
     local: Option<axum::Extension<crate::server::principal::Principal>>,
 ) -> impl IntoResponse {
-    match state.create_progress.snapshot(&key, local.as_deref()) {
-        Some(snapshot) => Json(snapshot).into_response(),
-        None => bare_not_found(),
+    let snapshot = if query.wait.as_deref() == Some("session_id") {
+        state
+            .create_progress
+            .snapshot_once_named(&key, local.as_deref(), WAIT_READY_TIMEOUT)
+            .await
+    } else {
+        state.create_progress.snapshot(&key, local.as_deref())
+    };
+    if let Some(snapshot) = snapshot {
+        return Json(snapshot).into_response();
     }
+    // A create registers before it adds its row and drops the registration only after the row
+    // leaves Creating, so: Creating, then unregistered, then still Creating is an orphan.
+    // CityHall hides terminal rows, so it can't tell their orphans apart either.
+    let creating = || async {
+        find_by_idempotency_key(&state.instances.read().await, &key).is_some_and(|row| {
+            row.status == Status::Creating && (!state.cityhall_mode || row.is_structured())
+        })
+    };
+    if creating().await && !state.create_progress.is_registered(&key) && creating().await {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::CreateOutcomeUnknown,
+            "This session's creation did not finish, so whether it was created is unknown.",
+        );
+    }
+    bare_not_found()
 }
+
 /// A local owner also sees why a requested image pull failed; the replayed failure stays public.
 pub(super) fn with_local_pull_detail(
     failure: crate::server::create_progress::CreateFailure,
