@@ -309,6 +309,7 @@ async fn handle(
                             false,
                             identity.clone(),
                         );
+                        drain.fresh = false;
                         while drain.next_page(&mut folds).await.is_some() {}
                         if drain.incomplete {
                             replay_incomplete = true;
@@ -392,6 +393,8 @@ struct ReplayDrain {
     identity: (AgentName, Option<String>),
     /// Whether this pass's folds hold their seeds.
     seeded: bool,
+    /// A `since` of 0 is a client with no rows, not a lag rebuild from base 0.
+    fresh: bool,
     /// Seq of the rung the transcript was seeded from, or 0.
     rung_seq: u64,
     page_rows: usize,
@@ -437,6 +440,7 @@ impl ReplayDrain {
             forward_frames,
             identity,
             seeded: false,
+            fresh: since == 0,
             rung_seq: 0,
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
@@ -473,9 +477,9 @@ impl ReplayDrain {
         let store = Arc::clone(&self.store);
         let cache = Arc::clone(&self.cache);
         let session = self.session_id.clone();
-        let (since, identity) = (self.since, self.identity.clone());
+        let (since, fresh, identity) = (self.since, self.fresh, self.identity.clone());
         let start = tokio::task::spawn_blocking(move || {
-            pass_start(&store, &cache, &session, since, identity)
+            pass_start(&store, &cache, &session, since, fresh, identity)
         })
         .await??;
         let (rung_seq, transcript) = start.rung.unwrap_or_default();
@@ -617,7 +621,7 @@ struct PassStart {
     control_seq: u64,
     /// The newest rung at or below the cursor, or at or below the head on a reset.
     rung: Option<(u64, TranscriptModel)>,
-    /// The cursor is new or more than [`CATCHUP_BUDGET`] behind, so the pass starts at `rung`.
+    /// The cursor is fresh or more than [`CATCHUP_BUDGET`] behind, so the pass starts at `rung`.
     reset: bool,
 }
 
@@ -628,6 +632,7 @@ fn pass_start(
     cache: &crate::acp::control_cache::ControlStateCache,
     session_id: &str,
     since: u64,
+    fresh: bool,
     (agent, model): (AgentName, Option<String>),
 ) -> anyhow::Result<PassStart> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
@@ -642,7 +647,7 @@ fn pass_start(
         });
     }
     let head = store.highest_seq_checked(session_id)?;
-    let reset = since == 0 || head.saturating_sub(since) > CATCHUP_BUDGET;
+    let reset = fresh || head.saturating_sub(since) > CATCHUP_BUDGET;
     let at_most = if reset { head } else { since.min(head) };
     let mut rung = transcript_rung::load(store, session_id, at_most)?;
     let stale = rung
@@ -1882,13 +1887,13 @@ mod tests {
     #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         let _home = crate::session::test_support::isolate_app_dir();
-        for query in ["frames=0"] {
+        {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             state
                 .acp_event_store
                 .record("s-1", 1, &Event::ThinkingStarted)
                 .unwrap();
-            let (mut socket, server) = connect_test_socket_query(state.clone(), query).await;
+            let (mut socket, server) = connect_test_socket_query(state.clone(), "frames=0").await;
             let initial = receive_kind(&mut socket, "reduced_state").await;
             assert_eq!(initial["state"]["turn_active"], true);
             receive_kind(&mut socket, "transcript_snapshot").await;
@@ -2316,6 +2321,49 @@ mod tests {
         assert_eq!((drain.restarts, drain.incomplete), (1, false));
         assert_eq!(folds.last_applied_seq, 8);
         assert_eq!(folds.reduced.available_commands.len(), 1);
+    }
+
+    /// Retention passing the control seed before the first page seeds the pass again.
+    #[tokio::test]
+    async fn paged_drain_restarts_when_retention_passes_the_control_seed() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Default::default(),
+            "s-1",
+            0,
+            true,
+            seed.clone(),
+        );
+        let writer = Arc::clone(&store);
+        let once = std::sync::atomic::AtomicBool::new(true);
+        drain.before_baseline = Some(Arc::new(move || {
+            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                for seq in 5..=10 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        }));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let mut forwarded = Vec::new();
+        while let Some(page) = drain.next_page(&mut folds).await {
+            forwarded.extend(page.into_iter().map(|(seq, _)| seq));
+        }
+        assert_eq!((drain.restarts, drain.incomplete), (1, false));
+        assert_eq!(folds.last_applied_seq, 10);
+        assert_eq!(forwarded, vec![7, 8, 9, 10]);
     }
 
     #[tokio::test]
@@ -2949,6 +2997,15 @@ mod tests {
         }
     }
 
+    /// [`varied_event`] without agent switches, which make every control seed of an
+    /// Instance-less session a full replay.
+    fn steady_event(seq: u64) -> Event {
+        match varied_event(seq) {
+            Event::AgentSwitched { .. } => crate::acp::state::test_support::chunk("x"),
+            event => event,
+        }
+    }
+
     fn record_varied(
         store: &crate::acp::event_store::EventStore,
         seqs: std::ops::RangeInclusive<u64>,
@@ -3032,51 +3089,98 @@ mod tests {
 
     /// A seeded connect sends what an unseeded fold of the whole log sends for the
     /// snapshot's `base_seq`, and starts a new or far-behind cursor at the newest rung.
+    /// Without switches the control seed resumes from its checkpoint.
     #[tokio::test]
     async fn a_seeded_connect_matches_a_whole_log_fold() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
         let head = 3_250;
-        record_varied(&store, 1..=head);
+        for event in [varied_event as fn(u64) -> Event, steady_event] {
+            let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+            for seq in 1..=head {
+                store.record("s-1", seq, &event(seq)).unwrap();
+            }
+            let state = state_with_store(store);
+            // (since, base_seq, has_more_history)
+            for (since, base, more) in [
+                (0, 3_000, true),
+                (900, 3_000, true),
+                (1_999, 1_999, false),
+                (2_000, 2_000, false),
+                (2_001, 2_001, false),
+                (head - 1, head - 1, false),
+                (head, head, false),
+            ] {
+                let (reduced, snapshot, raw, _) =
+                    connect_snapshots(&state, &format!("since={since}")).await;
+                assert_eq!(
+                    (
+                        &snapshot["seq"],
+                        &snapshot["base_seq"],
+                        &snapshot["has_more_history"]
+                    ),
+                    (&head.into(), &base.into(), &more.into()),
+                    "since {since}"
+                );
+                assert_eq!(
+                    raw.first().copied(),
+                    (base < head).then_some(base + 1),
+                    "since {since}"
+                );
+                let (expected_state, expected_rows) =
+                    unseeded_connect(&state.acp_event_store, base);
+                assert_eq!(
+                    masked(reduced["state"].clone()),
+                    expected_state,
+                    "since {since}"
+                );
+                assert_eq!(
+                    masked(snapshot["rows"].clone()),
+                    expected_rows,
+                    "since {since}"
+                );
+            }
+        }
+    }
+
+    /// A socket that connected with no rows keeps them through a lag rebuild within budget.
+    #[tokio::test]
+    async fn a_lag_rebuild_from_base_zero_keeps_every_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 990;
+        for seq in 1..=head {
+            store.record("s-1", seq, &steady_event(seq)).unwrap();
+        }
         let state = state_with_store(store);
-        // (since, base_seq, has_more_history)
-        for (since, base, more) in [
-            (0, 3_000, true),
-            (900, 3_000, true),
-            (1_999, 1_999, false),
-            (2_000, 2_000, false),
-            (2_001, 2_001, false),
-            (head - 1, head - 1, false),
-            (head, head, false),
-        ] {
-            let (reduced, snapshot, raw, _) =
-                connect_snapshots(&state, &format!("since={since}")).await;
-            assert_eq!(
-                (
-                    &snapshot["seq"],
-                    &snapshot["base_seq"],
-                    &snapshot["has_more_history"]
-                ),
-                (&head.into(), &base.into(), &more.into()),
-                "since {since}"
-            );
-            assert_eq!(
-                raw.first().copied(),
-                (base < head).then_some(base + 1),
-                "since {since}"
-            );
-            let (expected_state, expected_rows) = unseeded_connect(&state.acp_event_store, base);
-            assert_eq!(
-                masked(reduced["state"].clone()),
-                expected_state,
-                "since {since}"
-            );
-            assert_eq!(
-                masked(snapshot["rows"].clone()),
-                expected_rows,
-                "since {since}"
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        let initial = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(initial["base_seq"], 0);
+        // No await in this burst: the current-thread receiver cannot drain its eight slots.
+        for seq in head + 1..=head + 16 {
+            let event = steady_event(seq);
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
             );
         }
+        receive_kind(&mut socket, "lagged").await;
+        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(
+            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
+            (&0.into(), &false.into())
+        );
+        let (_, rows) = unseeded_connect(&state.acp_event_store, 0);
+        assert_eq!(masked(rebuilt["rows"].clone()), rows);
+        drop(socket);
+        server.abort();
+        let _ = server.await;
     }
 
     /// A store that prunes keeps no rungs: the connect folds the retained log and
@@ -3125,13 +3229,8 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
         let head = 2_500;
-        // A switch away from the Instance's agent makes every control seed a full replay.
-        let event = |seq| match varied_event(seq) {
-            Event::AgentSwitched { .. } => crate::acp::state::test_support::chunk("x"),
-            event => event,
-        };
         for seq in 1..=head {
-            store.record("s-1", seq, &event(seq)).unwrap();
+            store.record("s-1", seq, &steady_event(seq)).unwrap();
         }
         let state = state_with_store(store);
         let (mut socket, server) = connect_test_socket_since(state.clone(), head).await;
@@ -3139,7 +3238,7 @@ mod tests {
         let before = state.acp_event_store.rows_read();
         // No await in this burst: the current-thread receiver cannot drain its eight slots.
         for seq in head + 1..=head + 16 {
-            let event = event(seq);
+            let event = steady_event(seq);
             state.acp_event_store.record("s-1", seq, &event).unwrap();
             publish(
                 &state,
