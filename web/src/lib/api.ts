@@ -2257,11 +2257,29 @@ export interface QueueAttachmentUpload {
 
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
+type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
+
+async function queueWrite(sessionId: string, init: RequestInit, successStatus: number): Promise<QueueWriteOutcome> {
+  try {
+    const response = await fetch(queuePath(sessionId), {
+      ...init,
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    if (response.status === successStatus) return "accepted";
+    if (
+      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
+      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
+    ) {
+      return "refused";
+    }
+  } catch {
+    // The request may have reached the Daemon.
+  }
+  return "unconfirmed";
+}
+
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id that identifies the optimistic row. Both queueing and prior delivery return 200. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2270,9 +2288,9 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
-    queuePath(sessionId),
+): Promise<QueueWriteOutcome> {
+  return queueWrite(
+    sessionId,
     jsonInit(
       "POST",
       {
@@ -2288,13 +2306,17 @@ export async function enqueueServerPrompt(
       },
       { "X-Aoe-Prompt-Origin": "dashboard" },
     ),
+    200,
   );
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or
  *  the body isn't an array, so a failure is never mistaken for an empty queue. */
 export async function listServerQueue(sessionId: string): Promise<ServerQueuedPrompt[] | null> {
-  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId));
+  const rows = await fetchJson<ServerQueuedPrompt[]>(queuePath(sessionId), {
+    cache: "no-store",
+    signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+  });
   return Array.isArray(rows) ? rows : null;
 }
 
@@ -2308,9 +2330,30 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
   return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
 }
 
-/** Remove the supplied row ids from a session's queue (DELETE /queue). */
-export async function clearServerQueue(sessionId: string, ids: readonly string[]): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), jsonInit("DELETE", { ids }));
+/** Retry an unconfirmed Clear once with its original scope. */
+export async function clearServerQueue(
+  sessionId: string,
+  ids: readonly string[],
+): Promise<QueueWriteOutcome | "unsupported"> {
+  const request = jsonInit("DELETE", { ids });
+  const sendClear = async () => {
+    try {
+      // An open dashboard can outlive the Daemon that served its assets.
+      const probe = await fetch(queuePath(sessionId), {
+        method: "HEAD",
+        cache: "no-store",
+        signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+      });
+      if (!probe.ok) return "refused" as const;
+      if (probe.headers.get("AoE-Queue-Clear-Scope") !== "ids") return "unsupported" as const;
+    } catch {
+      return "refused" as const;
+    }
+    return queueWrite(sessionId, request, 204);
+  };
+  const first = await sendClear();
+  if (first !== "unconfirmed") return first;
+  return (await sendClear()) === "accepted" ? "accepted" : "unconfirmed";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---

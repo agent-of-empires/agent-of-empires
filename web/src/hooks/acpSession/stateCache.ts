@@ -146,18 +146,18 @@ function pendingRowsOf(state: AcpState): QueuedPrompt[] {
 }
 
 // Per session, the ids this tab saw pending at its last sync (so it removes only rows it removed itself) and
-// the text it has durably written for each (so a failed write is retried and an edit is rewritten).
+// what it has durably written for each (so a failed write is retried and an edit is rewritten).
 const knownPendingIds = new Map<string, ReadonlySet<string>>();
-const writtenPendingText = new Map<string, Map<string, string>>();
+const writtenPendingRows = new Map<string, Map<string, QueuedPrompt>>();
 
 function writePendingRow(sessionId: string, row: QueuedPrompt): boolean {
   const key = pendingPrefix(sessionId) + row.id;
   const body = JSON.stringify({ savedAt: Date.now(), row } satisfies PendingEntry);
   const ok = safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
   if (ok) {
-    const written = writtenPendingText.get(sessionId) ?? new Map<string, string>();
-    written.set(row.id, row.text);
-    writtenPendingText.set(sessionId, written);
+    const written = writtenPendingRows.get(sessionId) ?? new Map<string, QueuedPrompt>();
+    written.set(row.id, row);
+    writtenPendingRows.set(sessionId, written);
   }
   return ok;
 }
@@ -172,7 +172,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const rows = pendingRowsOf(state);
   const ids = new Set(rows.map((q) => q.id));
-  const written = writtenPendingText.get(sessionId);
+  const written = writtenPendingRows.get(sessionId);
   const known = new Set(ids);
   try {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
@@ -187,7 +187,7 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
     }
     for (const row of rows) {
       const stored = written?.get(row.id);
-      if (stored === row.text) continue;
+      if (stored?.text === row.text && stored.clearPending === row.clearPending) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
       writePendingRow(sessionId, row);
@@ -217,10 +217,10 @@ function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
   const rows = pendingRowsOf(live);
   knownPendingIds.set(sessionId, new Set(rows.map((q) => q.id)));
   const stored = new Set(readPendingRows(sessionId).map((q) => q.id));
-  const written = new Map<string, string>();
-  writtenPendingText.set(sessionId, written);
+  const written = new Map<string, QueuedPrompt>();
+  writtenPendingRows.set(sessionId, written);
   for (const row of rows) {
-    if (stored.has(row.id)) written.set(row.id, row.text);
+    if (stored.has(row.id)) written.set(row.id, row);
     else writePendingRow(sessionId, row);
   }
   return live;
@@ -460,14 +460,14 @@ export function clearAcpCache(sessionId?: string): void {
   if (sessionId === undefined) {
     stateCache.clear();
     knownPendingIds.clear();
-    writtenPendingText.clear();
+    writtenPendingRows.clear();
     removePersisted(persistedKeys);
     removePersisted(() => keysWithPrefix(PENDING_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
   } else {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
-    writtenPendingText.delete(sessionId);
+    writtenPendingRows.delete(sessionId);
     removePersisted(() => [
       storageKey(sessionId),
       ...keysWithPrefix(pendingPrefix(sessionId)),

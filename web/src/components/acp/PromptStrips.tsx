@@ -345,7 +345,7 @@ export function QueuedPromptsStrip({
             onClick={() => onClear(visible.map((q) => q.id))}
             className="shrink-0 uppercase tracking-wider text-text-subtle hover:text-text-secondary transition-colors"
           >
-            Clear all
+            {layout.collapsed ? "Clear shown" : "Clear all"}
           </button>
         )}
       </div>

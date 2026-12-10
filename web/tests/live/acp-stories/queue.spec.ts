@@ -67,7 +67,7 @@ test.describe("collapsed phone queue", () => {
     request,
     spawnServe,
   }) => {
-    // The collapsed phone queue shows one row and offers Clear all when a second row is hidden.
+    // The phone queue shows one row while collapsed.
     const { serve, sessionId, queue } = await startHeldTurn(
       page,
       spawnServe,
@@ -88,6 +88,12 @@ test.describe("collapsed phone queue", () => {
     await expect(row("visible before Clear")).toBeVisible();
     await expect(page.getByRole("button", { name: "Show 1 more", exact: true })).toBeVisible();
     await expect(row("hidden before Clear")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Clear shown", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Show 1 more", exact: true }).click();
+    await expect(row("hidden before Clear")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear all", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Show less", exact: true }).click();
+    await expect(row("hidden before Clear")).toHaveCount(0);
     await expect
       .poll(async () => (await readQueue()).map((q) => q.text))
       .toEqual(["visible before Clear", "hidden before Clear"]);
@@ -102,7 +108,7 @@ test.describe("collapsed phone queue", () => {
       }
       await route.continue();
     });
-    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    await page.getByRole("button", { name: "Clear shown", exact: true }).click();
     const original = await intercepted.promise;
 
     await openStructuredView(page, serve, sessionId);

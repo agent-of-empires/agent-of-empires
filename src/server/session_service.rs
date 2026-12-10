@@ -213,9 +213,11 @@ impl Drop for PersistedMutation {
     }
 }
 
-/// A queue mutation could not be written to disk and was undone.
 #[derive(Debug)]
-pub(crate) struct QueuePersistFailed;
+pub(crate) enum QueuePersistFailed {
+    RolledBack,
+    Unconfirmed,
+}
 
 /// Cap on queue depth per session. The queue lives on the `Instance` and every mutation
 /// rewrites the whole profile session file, so depth costs disk I/O on each enqueue rather
@@ -1600,7 +1602,7 @@ impl SessionService {
                 )
             })
             .await;
-        if !(eligible && matches!(claim, Some((true, true)))) {
+        if !(eligible && matches!(claim, Some((true, Ok(()))))) {
             return text.to_string();
         }
         let loaded = tokio::task::spawn_blocking(move || {
@@ -1649,7 +1651,7 @@ impl SessionService {
                     ((), None)
                 })
                 .await,
-                Some(((), true))
+                Some(((), Ok(())))
             )
         {
             self.unpersisted_instruction_claims
@@ -1901,7 +1903,7 @@ impl SessionService {
                 ((), None)
             })
             .await;
-        if matches!(outcome, Some(((), false))) {
+        if matches!(outcome, Some(((), Err(_)))) {
             tracing::warn!(
                 target: "tmux.command",
                 "failed to persist initial prompt error; a daemon restart retries the prompt"
@@ -2139,7 +2141,7 @@ impl SessionService {
                     ((), None)
                 })
                 .await;
-            if !matches!(outcome, Some(((), false))) {
+            if !matches!(outcome, Some(((), Err(_)))) {
                 return;
             }
         }
@@ -2219,7 +2221,7 @@ impl SessionService {
         id: &str,
         clear_pending_turn_on_disk: bool,
         mutate: F,
-    ) -> Option<(T, bool)>
+    ) -> Option<(T, Result<(), QueuePersistFailed>)>
     where
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance) -> (T, Option<Undo>),
@@ -2267,9 +2269,9 @@ impl SessionService {
         let id_persist = id.to_string();
         let persisted = tokio::task::spawn_blocking(move || {
             let _transaction = transaction;
-            let written = match crate::session::Storage::new(&profile, service.file_watch.clone()) {
-                Ok(storage) => storage
-                    .update(|instances, _groups| {
+            let written = crate::session::Storage::new(&profile, service.file_watch.clone())
+                .and_then(|storage| {
+                    storage.update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
                             if mirrored.pending_turn_cleared {
                                 inst.pending_initial_turn = None;
@@ -2297,14 +2299,9 @@ impl SessionService {
                         }
                         Ok(())
                     })
-                    .is_ok(),
-                Err(e) => {
-                    tracing::warn!(target: "acp.queue", session = %id_persist, "failed to open storage for queue mutation: {e}");
-                    false
-                }
-            };
-            if !written {
-                tracing::warn!(target: "acp.queue", session = %id_persist, "queue mutation was not persisted; a later reload may discard it");
+                });
+            written.map_err(|error| {
+                tracing::warn!(target: "acp.queue", session = %id_persist, %error, "queue persistence failed");
                 if let Some(undo) = undo {
                     if let Some(inst) = service
                         .instances
@@ -2316,11 +2313,15 @@ impl SessionService {
                     }
                     service.invalidate_disk_snapshots();
                 }
-            }
-            written
+                if error.is::<crate::session::SessionCommitApplied>() {
+                    QueuePersistFailed::Unconfirmed
+                } else {
+                    QueuePersistFailed::RolledBack
+                }
+            })
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(Err(QueuePersistFailed::Unconfirmed));
         Some((result, persisted))
     }
 
@@ -2434,8 +2435,7 @@ impl SessionService {
             .await;
         match outcome {
             None => Ok(None),
-            Some((entry, true)) => Ok(Some(entry)),
-            Some((_, false)) => Err(QueuePersistFailed),
+            Some((entry, persisted)) => persisted.map(|()| Some(entry)),
         }
     }
 
@@ -2590,9 +2590,7 @@ impl SessionService {
             else {
                 return Ok(());
             };
-            if !persisted {
-                return Err(QueuePersistFailed);
-            }
+            persisted?;
             for prompt_id in &cleared_ids {
                 service
                     .acp_event_store
@@ -2607,7 +2605,7 @@ impl SessionService {
             Ok(())
         })
         .await
-        .unwrap_or(Err(QueuePersistFailed))
+        .unwrap_or(Err(QueuePersistFailed::Unconfirmed))
     }
 
     /// Snapshot the session's queue, ordered by `seq`.
@@ -9638,11 +9636,8 @@ blocked_markers = ["reached the concurrent session limit"]
             .is_none());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn clear_queued_prompts_keeps_rows_and_blobs_if_persistence_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("clear", "/tmp/aoe-clear");
         inst.view = crate::session::View::Structured;
@@ -9683,13 +9678,11 @@ blocked_markers = ["reached the concurrent session limit"]
                 .map(|row| row.id.clone())
                 .collect::<Vec<_>>()
         };
-        let dir = storage.sessions_path().parent().unwrap();
-        let original = std::fs::metadata(dir).unwrap().permissions();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let fail_writes = storage.fail_writes_for_test();
         let failed = service.clear_queued_prompts(&id, vec!["a".into()]).await;
-        std::fs::set_permissions(dir, original).unwrap();
+        drop(fail_writes);
 
-        assert!(failed.is_err());
+        assert!(matches!(failed, Err(QueuePersistFailed::RolledBack)));
         assert_eq!(disk_ids(), ["a", "b"]);
         let memory = service.queued_prompts_snapshot(&id).await;
         assert_eq!(

@@ -293,7 +293,7 @@ const requestCases: RequestCase[] = [
         attachments: [{ kind: "image", mime_type: "image/png", data: "AA", name: "a.png" }],
       },
       respond: json({ id: "q1", seq: 3 }),
-      result: { id: "q1", seq: 3 },
+      result: "accepted",
     },
   ],
   [
@@ -307,11 +307,6 @@ const requestCases: RequestCase[] = [
     { body: { text: "edited" }, result: true },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  [
-    "DELETE /api/sessions/a%2Fb/queue",
-    () => api.clearServerQueue("a/b", ["q/1", "q 2"]),
-    { body: { ids: ["q/1", "q 2"] }, result: true },
-  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -955,7 +950,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
     { required: false, authenticated: true, elevated: true, elevated_until_secs: null },
   ],
   ["verifyToken", () => api.verifyToken(), false],
-  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), null],
+  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), "unconfirmed"],
   ["listServerQueue", () => api.listServerQueue("s1"), null],
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
@@ -976,6 +971,48 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("queue Clear receipts", () => {
+  const supported = () => new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+  const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
+
+  it("probes the Daemon before sending an encoded URL and explicit scope", async () => {
+    fetchSpy.mockResolvedValueOnce(supported()).mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.clearServerQueue("a/b", ["q/1", "q 2"])).toBe("accepted");
+    expect(fetchSpy.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      ["/api/sessions/a%2Fb/queue", "HEAD"],
+      ["/api/sessions/a%2Fb/queue", "DELETE"],
+    ]);
+    expect(bodyOf(lastCall().init)).toEqual({ ids: ["q/1", "q 2"] });
+  });
+
+  it("sends no DELETE to a Daemon lacking scoped Clear support", async () => {
+    fetchSpy.mockResolvedValueOnce(empty());
+    expect(await api.clearServerQueue("s1", ["q1"])).toBe("unsupported");
+    expect(lastCall().init?.method).toBe("HEAD");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an explicit rollback without a transport retry", async () => {
+    fetchSpy.mockResolvedValueOnce(supported()).mockResolvedValueOnce(refusal());
+    expect(await api.clearServerQueue("s1", ["q1"])).toBe("refused");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["accepted", () => new Response(null, { status: 204 })],
+    ["unconfirmed", refusal],
+  ])("reports %s after a lost receipt and a retry of the original scope", async (expected, secondResponse) => {
+    fetchSpy.mockResolvedValueOnce(supported());
+    offline().mockResolvedValueOnce(supported()).mockResolvedValueOnce(secondResponse());
+    const ids = ["q1"];
+    const clear = api.clearServerQueue("s1", ids);
+    ids.push("q2");
+    expect(await clear).toBe(expected);
+    const deletes = fetchSpy.mock.calls.filter(([, init]) => init?.method === "DELETE");
+    expect(deletes.map(([, init]) => bodyOf(init))).toEqual([{ ids: ["q1"] }, { ids: ["q1"] }]);
   });
 });
 

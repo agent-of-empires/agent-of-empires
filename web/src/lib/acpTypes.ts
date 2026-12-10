@@ -936,6 +936,8 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** A Clear covering this local row may have reached the Daemon. Pause automatic replay. */
+  clearPending?: boolean;
 }
 
 export interface ActivityRow {

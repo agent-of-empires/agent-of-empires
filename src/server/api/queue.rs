@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::acp::validate_attachments;
 use super::read_only_block;
 use crate::acp::protocol::PromptAttachmentUpload;
-use crate::daemon::PromptAttachmentRef;
+use crate::daemon::{ApiErrorCode, PromptAttachmentRef};
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
     EditQueuedOutcome, QueuePersistFailed, QueueRoom, QueueSender, MAX_QUEUED_PROMPTS_PER_SESSION,
@@ -307,7 +307,7 @@ pub(super) async fn buffer_and_enqueue(
             drop_blobs();
             Err((StatusCode::NOT_FOUND, "session not found".to_string()))
         }
-        Err(QueuePersistFailed) => {
+        Err(_) => {
             drop_blobs();
             for blob in &replaced_blobs {
                 state
@@ -330,7 +330,11 @@ pub async fn queue_list(
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
     }
-    Json(state.session_service.queued_prompts_snapshot(&id).await).into_response()
+    (
+        [crate::acp::SCOPED_QUEUE_CLEAR_HEADER],
+        Json(state.session_service.queued_prompts_snapshot(&id).await),
+    )
+        .into_response()
 }
 
 /// `PATCH /api/sessions/{id}/queue/{promptId}`: replace a queued prompt's text.
@@ -417,11 +421,14 @@ pub async fn queue_clear(
     };
     match state.session_service.clear_queued_prompts(&id, ids).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(QueuePersistFailed) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+        Err(QueuePersistFailed::RolledBack) => super::text_error_with_code_header(
+            ApiErrorCode::QueueClearNotSaved,
             "the queue clear could not be saved; try again",
-        )
-            .into_response(),
+        ),
+        Err(QueuePersistFailed::Unconfirmed) => super::text_error_with_code_header(
+            ApiErrorCode::OutcomeUnconfirmed,
+            "the queue clear could not be confirmed; check the queue",
+        ),
     }
 }
 
@@ -511,6 +518,10 @@ mod tests {
                 rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
             }
         };
+        let probe = request(Method::HEAD, "target", None).await.unwrap();
+        let (header, scope) = crate::acp::SCOPED_QUEUE_CLEAR_HEADER;
+        assert_eq!(probe.status(), StatusCode::OK);
+        assert_eq!(probe.headers().get(header).unwrap(), scope);
 
         for (body, expected) in [
             (None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
@@ -537,6 +548,18 @@ mod tests {
                 StatusCode::NO_CONTENT
             );
         }
+        assert_eq!(list_ids("target").await, ["a", "b"]);
+
+        let storage =
+            crate::session::Storage::new_unwatched(&session("target").source_profile).unwrap();
+        let fail_writes = storage.fail_writes_for_test();
+        let refused = request(Method::DELETE, "target", Some(r#"{"ids":["a"]}"#))
+            .await
+            .unwrap();
+        drop(fail_writes);
+        let [(code, value)] = ApiErrorCode::QueueClearNotSaved.header();
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(refused.headers().get(code).unwrap(), value);
         assert_eq!(list_ids("target").await, ["a", "b"]);
 
         for _ in 0..2 {

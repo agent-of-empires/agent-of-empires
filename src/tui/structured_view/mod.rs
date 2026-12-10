@@ -2380,22 +2380,33 @@ mod tests {
         use axum::{http::StatusCode, routing::get, Json, Router};
         use crossterm::event::{KeyCode, KeyEvent};
 
-        for status in [StatusCode::NO_CONTENT, StatusCode::INTERNAL_SERVER_ERROR] {
+        for (supports_scope, status) in [
+            (true, StatusCode::NO_CONTENT),
+            (true, StatusCode::INTERNAL_SERVER_ERROR),
+            (false, StatusCode::NO_CONTENT),
+        ] {
             let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let mut state = test_state();
             state.queue.push("shown".into());
             let mut remote = queue::QueueMirror::default();
             remote.push("shown".into());
             remote.push("from another client".into());
-            let rows = remote.entries()[usize::from(status.is_success())..].to_vec();
+            let cleared = supports_scope && status.is_success();
+            let rows = remote.entries()[usize::from(cleared)..].to_vec();
             let app = Router::new().route(
                 "/api/sessions/s-1/queue",
-                get(move || async move { Json(rows) }).delete(
-                    move |Json(body): Json<serde_json::Value>| async move {
-                        sent.send(body).unwrap();
-                        status
-                    },
-                ),
+                get(move || async move {
+                    let mut headers = axum::http::HeaderMap::new();
+                    if supports_scope {
+                        let (name, scope) = crate::acp::SCOPED_QUEUE_CLEAR_HEADER;
+                        headers.insert(name, scope.parse().unwrap());
+                    }
+                    (headers, Json(rows))
+                })
+                .delete(move |Json(body): Json<serde_json::Value>| async move {
+                    sent.send(body).unwrap();
+                    status
+                }),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             state.http = HttpClient::new(DaemonEndpoint::new(
@@ -2414,11 +2425,14 @@ mod tests {
             let _ = server.await;
 
             assert!(!result.unwrap());
-            assert_eq!(
-                requests.try_recv().unwrap(),
-                serde_json::json!({"ids":["test-0"]})
-            );
-            let expected = if status.is_success() {
+            if supports_scope {
+                assert_eq!(
+                    requests.try_recv().unwrap(),
+                    serde_json::json!({"ids":["test-0"]})
+                );
+            }
+            assert!(requests.try_recv().is_err());
+            let expected = if cleared {
                 vec!["from another client"]
             } else {
                 vec!["shown", "from another client"]
@@ -2433,10 +2447,11 @@ mod tests {
                 expected
             );
             assert_eq!(composer_text(&state), "keep this draft");
-            assert_eq!(
-                matches!(state.toast.unwrap().kind, ToastKind::Error),
-                !status.is_success()
-            );
+            let toast = state.toast.unwrap();
+            assert_eq!(matches!(toast.kind, ToastKind::Error), !cleared);
+            if !supports_scope {
+                assert!(toast.text.contains("upgrade or restart"));
+            }
         }
     }
 
