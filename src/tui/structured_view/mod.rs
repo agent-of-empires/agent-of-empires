@@ -536,15 +536,22 @@ async fn apply_ws_message(
                 t.merge_server_rows(rows);
             } else {
                 state.transcript.drop_rows();
-                if load_tail_rows(state).await.is_none() {
+                match load_tail_rows(state).await {
                     // The snapshot rows that the tail lacks are older than it.
-                    state.transcript.prepend_older_rows(rows);
-                } else {
-                    // Without the tail, `base_seq` is the only hint of where
-                    // older history ends.
-                    state.transcript.merge_server_rows(rows);
-                    state.transcript.oldest_seq = base_seq + 1;
-                    state.transcript.has_more_older = true;
+                    None => state.transcript.prepend_older_rows(rows),
+                    Some(e) => {
+                        set_toast(
+                            state,
+                            toast_deadline,
+                            format!("replay failed: {e}"),
+                            ToastKind::Error,
+                        );
+                        // Without the tail, `base_seq` is the only hint of where
+                        // older history ends.
+                        state.transcript.merge_server_rows(rows);
+                        state.transcript.oldest_seq = base_seq + 1;
+                        state.transcript.has_more_older = true;
+                    }
                 }
             }
         }
@@ -3887,6 +3894,8 @@ mod tests {
         });
         apply_ws_message(&mut state, &mut None, snapshot).await;
         assert_eq!(row_ids(&state), ["msg-2499", "msg-2500"]);
+        let toast = state.toast.take().expect("tail failure toasted");
+        assert!(toast.text.starts_with("replay failed:"), "{}", toast.text);
         assert_eq!(
             (state.transcript.oldest_seq, state.transcript.has_more_older),
             (2499, true)
