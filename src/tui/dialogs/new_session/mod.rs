@@ -1054,6 +1054,16 @@ impl NewSessionDialog {
             .collect()
     }
 
+    /// Rows the open Path picker is showing, after its filter.
+    #[cfg(test)]
+    pub fn recent_picker_items(&self) -> Vec<String> {
+        self.recent_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn group_value(&self) -> &str {
         self.group.value()
@@ -2507,7 +2517,15 @@ impl NewSessionDialog {
     /// Seeds the Path picker from [`Self::set_recent_sessions`] and the project registry; with
     /// neither, Ctrl+P browses directories as before.
     fn open_recent_picker(&mut self) {
-        let projects = crate::session::projects::load_merged(&self.profile).unwrap_or_default();
+        // A registry that cannot be read must not pass for one with no
+        // projects; the picker still opens over the recent sessions, or browse.
+        let projects = match crate::session::projects::load_merged(&self.profile) {
+            Ok(projects) => projects,
+            Err(error) => {
+                self.error_message = Some(format!("Could not load registered Projects: {error}"));
+                Vec::new()
+            }
+        };
         let items = recent_projects(&self.recent_sessions, &projects);
         if items.is_empty() {
             self.open_path_browser();
