@@ -48,7 +48,6 @@ pub struct PluginCommandView {
 #[derive(Clone, Copy)]
 enum ReplayKind {
     Live,
-    Rows,
     /// Retained pages pinned to one history identity; an append is a 409.
     Retained,
     /// Retained pages bounded by the first page's high-water mark; appends
@@ -283,9 +282,7 @@ impl HttpClient {
         let mut any_lost = false;
         let mut expected_identity: Option<String> = None;
         loop {
-            let page = if matches!(kind, ReplayKind::Rows) {
-                self.replay_rows_page(session_id, cursor, page_size).await?
-            } else if matches!(kind, ReplayKind::RetainedSnapshot) {
+            let page = if matches!(kind, ReplayKind::RetainedSnapshot) {
                 self.replay_retained_page(session_id, cursor, page_size, None)
                     .await?
             } else if matches!(kind, ReplayKind::Retained) {
@@ -363,26 +360,6 @@ impl HttpClient {
         })
     }
 
-    /// Fetch one page of server-folded transcript rows through the same
-    /// authenticated, path-encoded and deadline-bounded path as raw replay.
-    async fn replay_rows_page(
-        &self,
-        session_id: &str,
-        since: u64,
-        limit: u64,
-    ) -> Result<ReplayResponse, HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}&view=rows",
-            self.endpoint.base_url,
-            path_segment(session_id)?,
-            since,
-            limit
-        );
-        let res = self.execute(self.http.get(&url)).await?;
-        let res = check_status(res, session_id)?;
-        decode_replay(res).await
-    }
-
     /// One page of folded rows ending below seq `before` (`u64::MAX` for the
     /// newest). `next_cursor` is the `before` for the next older page.
     pub async fn replay_rows_before(
@@ -401,25 +378,6 @@ impl HttpClient {
         let res = self.execute(self.http.get(&url)).await?;
         let res = check_status(res, session_id)?;
         decode_replay(res).await
-    }
-
-    /// Reconcile server-folded rows by ID across page seams, retaining the
-    /// snapshot cap and reporting gaps without dropping later retained pages.
-    pub async fn replay_rows_paged(
-        &self,
-        session_id: &str,
-        since: u64,
-        page_size: u64,
-    ) -> Result<(Vec<crate::acp::transcript::TranscriptRow>, bool), HttpError> {
-        let mut rows = Vec::new();
-        let (_, _, lost) = self
-            .replay_pages(session_id, since, page_size, ReplayKind::Rows, |page, _| {
-                if let Some(page_rows) = page.rows {
-                    crate::acp::transcript::merge_transcript_rows(&mut rows, page_rows);
-                }
-            })
-            .await?;
-        Ok((rows, lost))
     }
 
     /// Fold retained raw events once, preserving reducer state across pages.
@@ -1688,7 +1646,6 @@ mod tests {
     #[tokio::test]
     async fn replay_streams_large_pages_and_individual_tool_rows() {
         use crate::acp::state::{Event, ToolOutputBlock};
-        use crate::acp::transcript::TranscriptRowKind;
         use axum::{middleware, response::IntoResponse, routing::get, Router};
         use futures_util::StreamExt;
 
@@ -1804,15 +1761,6 @@ mod tests {
                 matches!(&*replay.frames[64].event, Event::Stopped { reason } if reason == "prompt_complete")
             );
             drop(replay);
-            let (rows, lost) = client.replay_rows_paged(&baseline_id, 0, 64).await.unwrap();
-            assert!(!lost);
-            assert_eq!(rows.len(), 64);
-            for (index, row) in rows.iter().enumerate() {
-                assert_eq!(row.id, format!("msg-{}", index + 1));
-                assert_eq!(row.text, text);
-            }
-
-            drop(rows);
             let replay = client.replay_page(&large_id, 0, 1).await.unwrap();
             assert_eq!(replay.frames.len(), 1);
             assert_eq!(replay.frames[0].seq, 1);
@@ -1835,18 +1783,6 @@ mod tests {
             assert_eq!(*actual_time, completed_at);
             assert!(!async_subagent);
             drop(replay);
-            let (rows, lost) = client.replay_rows_paged(&large_id, 0, 1).await.unwrap();
-            assert!(!lost);
-            let row = rows
-                .iter()
-                .find(|row| row.kind == TranscriptRowKind::ToolComplete)
-                .unwrap();
-            assert_eq!(row.text, content);
-            assert_eq!(row.output, output);
-            assert_eq!(row.tool_call_id.as_deref(), Some("tool"));
-            assert_eq!(row.at, completed_at);
-
-            drop(rows);
             let response = client
                 .execute(client.http.get(format!(
                     "http://{address}/api/sessions/{baseline_id}/acp/replay?since=0&limit=64"
@@ -1868,49 +1804,6 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
-    }
-
-    #[tokio::test]
-    async fn row_replay_keeps_later_pages_after_retention_gap() {
-        use crate::acp::state::Event;
-        use axum::{routing::get, Router};
-        let mut inst = crate::session::Instance::new("retained", "/tmp");
-        inst.trashed_at = Some(crate::time::Timestamp::now());
-        let id = inst.id.clone();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        for seq in 10..=16 {
-            state
-                .acp_event_store
-                .record(
-                    &id,
-                    seq,
-                    &Event::AgentMessageChunk {
-                        text: format!("retained-{seq}"),
-                        message_id: None,
-                    },
-                )
-                .unwrap();
-        }
-        let app = Router::new()
-            .route(
-                "/api/sessions/{id}/acp/replay",
-                get(crate::server::api::acp_replay),
-            )
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("replay-fixture-token"))).unwrap();
-        let (rows, lost) = client.replay_rows_paged(&id, 0, 2).await.unwrap();
-        assert!(lost);
-        assert_eq!(
-            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-            (10..=16)
-                .map(|seq| format!("retained-{seq}"))
-                .collect::<Vec<_>>()
-        );
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]
