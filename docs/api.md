@@ -1384,6 +1384,50 @@ curl -sS \
   "http://localhost:8080/api/sessions/abc123/output?lines=80&format=text"
 ```
 
+## GET /api/sessions/{id}/surfaces
+
+What this Session's runtime can serve each Client, so a Client attaches to a
+surface that exists instead of inferring one from the view. Every value comes
+from the runtime and the agent's `[[agent_integrations]]` declaration, and the
+read touches no instance directory.
+
+**Response fields**
+
+| Field | Notes |
+| --- | --- |
+| `runtime` | `pane` or `worker`. One of them owns the agent process. |
+| `terminal` | `{keys, live_send, attachment}` on a `pane` runtime, and `null` on a `worker` runtime, whose agent is a piped adapter with no terminal. |
+| `structured` | `{transcript, prompt, plan, approvals, keys}`. |
+
+`terminal.keys` is true when raw keys reach the agent's own program.
+`live_send` is `single` because one Client holds the key writer and another
+takes over from it, and `attachment` is `many` because every viewer reads the
+one stream the pane forwards.
+
+`structured.transcript`, `prompt` and `plan` name `worker` where the Daemon's
+event log and ACP dispatch carry them, and `none` where nothing does. `approvals`
+is `control` on a `worker` runtime, `plugin` on a `pane` runtime whose agent
+integration owns replies, and `none` otherwise. `keys` is false, because a
+structured surface carries no raw keys.
+
+**Responses**
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | the document above | Session found |
+| `403` | CityHall refusal | CityHall mode and the id is not a structured Session |
+| `404` | `{"error": "not_found"}` | No session with that id |
+
+`surfaces` does not require write access, so it works under `--read-only`.
+
+**Example**
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $AOE_TOKEN" \
+  "http://localhost:8080/api/sessions/abc123/surfaces"
+```
+
 ## GET /api/sessions/{id}/acp/replay?view=retained
 
 Read durable ACP history without starting a worker or preparing a pane. Missing
