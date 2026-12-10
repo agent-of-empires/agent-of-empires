@@ -1298,7 +1298,9 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
             anchor = anchor.min(pos);
             continue;
         };
-        let stays = anchor < pos || prev_tool.started_at == start.started_at;
+        let stays = anchor < pos
+            || (prev_tool.started_at == start.started_at
+                && prev_tool.name != PLACEHOLDER_TOOL_NAME);
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
@@ -3529,6 +3531,18 @@ mod tests {
             prepend_transcript_rows(&mut rows, older);
             assert_eq!(ids(&rows), want);
         }
+    }
+
+    /// A placeholder whose completion time equals the real start time still moves.
+    #[test]
+    fn a_placeholder_start_at_the_real_start_time_moves() {
+        let mut real = tool("t", "Bash");
+        real.started_at = at(200);
+        let older = page([(1, started(real)), chunk_at(2)]);
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        assert_eq!(tool_of_rows(&rows, "start-t").started_at, at(200));
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
     }
 
     /// An older page that repeats the rows held moves none of them, including
