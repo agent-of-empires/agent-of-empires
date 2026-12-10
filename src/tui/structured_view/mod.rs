@@ -509,12 +509,22 @@ async fn apply_ws_message(
             base_seq,
             has_more_history,
         }) => {
-            // Server-folded rows on connect / reconnect. Reconcile by id, so an
-            // overlap with the initial replay is idempotent. A bounded reset
-            // hands over only the newest rows: the rows held may leave a gap
-            // below it, so rebuild from the tail instead.
-            if !has_more_history {
-                state.transcript.merge_server_rows(rows);
+            // Server-folded rows on connect, reconnect or lag rebuild, reconciled
+            // by id. A snapshot starting below the held rows brings older rows,
+            // which go in front. A bounded reset the held rows do not run
+            // through is rebuilt from the tail, since they may leave a gap.
+            let t = &mut state.transcript;
+            let covers = t.oldest_seq != 0
+                && t.oldest_seq <= base_seq + 1
+                && rows
+                    .last()
+                    .is_some_and(|last| t.rows().iter().any(|r| r.id == last.id));
+            if !has_more_history && t.oldest_seq > base_seq + 1 {
+                t.prepend_older_rows(rows);
+                t.oldest_seq = base_seq + 1;
+                t.has_more_older = base_seq > 0;
+            } else if !has_more_history || covers {
+                t.merge_server_rows(rows);
             } else {
                 state.transcript.drop_rows();
                 if load_tail_rows(state).await.is_none() {
@@ -2291,8 +2301,7 @@ async fn ws_connect_projections_only(
 
 /// Load the newest page of server-folded rows via `?view=rows&before=` and
 /// reconcile it into the row buffer; older rows page in on scroll. Used on
-/// open, after a lag (a lag does not reconnect the socket, so no fresh
-/// `transcript_snapshot` arrives) and on a bounded reset.
+/// open, after a lag and on a bounded reset.
 /// Best-effort: a transient failure leaves the buffer for the WS snapshot or
 /// the next load to fill, and is returned so the caller can surface it.
 async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
@@ -3784,6 +3793,74 @@ mod tests {
             (1501, true)
         );
         assert_eq!(queries.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    /// A snapshot reaching below the tail held puts the rows the tail lacks in
+    /// front: a lag rebuild after the tail reload, or a capped-retention open.
+    #[tokio::test]
+    async fn a_snapshot_reaching_below_the_tail_lands_in_front() {
+        // (history, after a lag, base_seq, paging state after)
+        for (last, lagged, base, paging) in [
+            (5000, true, 3500, (3501, true)),
+            (2300, false, 0, (1, false)),
+        ] {
+            let (mut state, _queries, server) = history_server(last).await;
+            let mut deadline = None;
+            if lagged {
+                apply_ws_message(&mut state, &mut deadline, Ok(WsMessage::Lagged)).await;
+            } else {
+                assert_eq!(load_tail_rows(&mut state).await, None);
+            }
+            let snapshot = Ok(WsMessage::TranscriptSnapshot {
+                rows: (base + 1..=last).map(chunk_row).collect(),
+                base_seq: base,
+                has_more_history: false,
+            });
+            apply_ws_message(&mut state, &mut deadline, snapshot).await;
+            let want: Vec<String> = (base + 1..=last).map(|seq| format!("msg-{seq}")).collect();
+            assert_eq!(row_ids(&state), want, "lagged {lagged}");
+            assert_eq!(
+                (state.transcript.oldest_seq, state.transcript.has_more_older),
+                paging,
+                "lagged {lagged}"
+            );
+            server.abort();
+        }
+    }
+
+    /// A bounded reset whose base the tail held already reaches merges instead
+    /// of loading the tail again; one the held rows end below reloads.
+    #[tokio::test]
+    async fn a_bounded_reset_the_tail_covers_loads_nothing() {
+        let (mut state, queries, server) = history_server(2500).await;
+        assert_eq!(load_tail_rows(&mut state).await, None);
+        let mut deadline = None;
+        let snapshot = |rows: Vec<u64>| {
+            Ok(WsMessage::TranscriptSnapshot {
+                rows: rows.into_iter().map(chunk_row).collect(),
+                base_seq: 2000,
+                has_more_history: true,
+            })
+        };
+        apply_ws_message(&mut state, &mut deadline, snapshot((2001..=2500).collect())).await;
+        let ids = row_ids(&state);
+        assert_eq!(
+            (ids.len(), ids[0].as_str(), ids[999].as_str()),
+            (1000, "msg-1501", "msg-2500")
+        );
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1501, true)
+        );
+        assert_eq!(queries.lock().unwrap().len(), 1);
+
+        apply_ws_message(&mut state, &mut deadline, snapshot(vec![2600])).await;
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            2,
+            "a gap above the held rows reloads"
+        );
         server.abort();
     }
 
