@@ -383,6 +383,26 @@ impl HttpClient {
         decode_replay(res).await
     }
 
+    /// One page of folded rows ending below seq `before` (`u64::MAX` for the
+    /// newest). `next_cursor` is the `before` for the next older page.
+    pub async fn replay_rows_before(
+        &self,
+        session_id: &str,
+        before: u64,
+        limit: u64,
+    ) -> Result<ReplayResponse, HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/replay?before={}&limit={}&view=rows",
+            self.endpoint.base_url,
+            path_segment(session_id)?,
+            before,
+            limit
+        );
+        let res = self.execute(self.http.get(&url)).await?;
+        let res = check_status(res, session_id)?;
+        decode_replay(res).await
+    }
+
     /// Reconcile server-folded rows by ID across page seams, retaining the
     /// snapshot cap and reporting gaps without dropping later retained pages.
     pub async fn replay_rows_paged(

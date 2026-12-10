@@ -82,7 +82,14 @@ pub enum WsMessage {
     /// Connect (and reconnect) snapshot of the server-folded transcript
     /// rows. The consumer reconciles these into its row buffer by id, so an
     /// overlap with an initial `?view=rows` replay is idempotent.
-    TranscriptSnapshot(Vec<TranscriptRow>),
+    /// `rows` are what the events in `(base_seq, seq]` render. With
+    /// `has_more_history` the consumer drops the rows it holds and pages the
+    /// older ones over `?view=rows&before=`; without it, it keeps them.
+    TranscriptSnapshot {
+        rows: Vec<TranscriptRow>,
+        base_seq: u64,
+        has_more_history: bool,
+    },
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
     /// bloat every `WsMessage` (and the `EmbeddedEvent` that wraps it).
@@ -425,6 +432,10 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     #[derive(serde::Deserialize)]
     struct TranscriptSnapshotFrame {
         rows: Vec<TranscriptRow>,
+        #[serde(default)]
+        base_seq: u64,
+        #[serde(default)]
+        has_more_history: bool,
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
@@ -452,7 +463,11 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             Some("transcript_snapshot") => {
                 let frame: TranscriptSnapshotFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
-                return Ok(Some(WsMessage::TranscriptSnapshot(frame.rows)));
+                return Ok(Some(WsMessage::TranscriptSnapshot {
+                    rows: frame.rows,
+                    base_seq: frame.base_seq,
+                    has_more_history: frame.has_more_history,
+                }));
             }
             Some("transcript_delta") => {
                 let frame: TranscriptDeltaFrame =

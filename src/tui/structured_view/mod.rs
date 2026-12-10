@@ -243,11 +243,11 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
         });
     }
 
-    // Seed the server-owned transcript rows via `?view=rows` so the pane paints
-    // history instead of blank; the WS snapshot reconciles by id. Capture the
-    // error rather than toasting, so a shared root cause folds into one message
-    // with the WS error below.
-    let replay_err = reseed_server_rows(&mut state).await;
+    // Seed the newest server-owned transcript rows via `?view=rows` so the pane
+    // paints history instead of blank; the WS snapshot reconciles by id. Capture
+    // the error rather than toasting, so a shared root cause folds into one
+    // message with the WS error below.
+    let replay_err = load_tail_rows(&mut state).await;
     // `reconcile_selection` also focus-grabs a pending approval (modal). A
     // pending elicitation is auto-presented by the caller.
     state.reconcile_selection();
@@ -504,10 +504,30 @@ async fn apply_ws_message(
                 refresh_queue(state).await;
             }
         }
-        Ok(WsMessage::TranscriptSnapshot(rows)) => {
+        Ok(WsMessage::TranscriptSnapshot {
+            rows,
+            base_seq,
+            has_more_history,
+        }) => {
             // Server-folded rows on connect / reconnect. Reconcile by id, so an
-            // overlap with the initial replay is idempotent.
-            state.transcript.merge_server_rows(rows);
+            // overlap with the initial replay is idempotent. A bounded reset
+            // hands over only the newest rows: the rows held may leave a gap
+            // below it, so rebuild from the tail instead.
+            if !has_more_history {
+                state.transcript.merge_server_rows(rows);
+            } else {
+                state.transcript.drop_rows();
+                if load_tail_rows(state).await.is_none() {
+                    // The snapshot rows that the tail lacks are older than it.
+                    state.transcript.prepend_older_rows(rows);
+                } else {
+                    // Without the tail, `base_seq` is the only hint of where
+                    // older history ends.
+                    state.transcript.merge_server_rows(rows);
+                    state.transcript.oldest_seq = base_seq + 1;
+                    state.transcript.has_more_older = true;
+                }
+            }
         }
         Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
@@ -522,7 +542,7 @@ async fn apply_ws_message(
             // no reconnect happens on a lag.
             state.snapshot_fresh = false;
             state.transcript.drop_rows();
-            if let Some(e) = reseed_server_rows(state).await {
+            if let Some(e) = load_tail_rows(state).await {
                 set_toast(
                     state,
                     toast_deadline,
@@ -854,6 +874,9 @@ async fn handle_terminal_event(
                 apply_pane_scroll(state, delta);
             } else {
                 apply_scroll(state, delta);
+                if delta < 0 && state.scroll_offset.get() == 0 && state.transcript.has_more_older {
+                    load_older_rows(state, toast_deadline).await;
+                }
             }
             Ok(false)
         }
@@ -2266,22 +2289,24 @@ async fn ws_connect_projections_only(
     ws_connect_with(endpoint, session_id, since, false).await
 }
 
-/// Fetch the server-folded transcript rows via `?view=rows` and reconcile
-/// them into the row buffer. Used on open and after a lag (a lag does not
-/// reconnect the socket, so no fresh `transcript_snapshot` arrives).
+/// Load the newest page of server-folded rows via `?view=rows&before=` and
+/// reconcile it into the row buffer; older rows page in on scroll. Used on
+/// open, after a lag (a lag does not reconnect the socket, so no fresh
+/// `transcript_snapshot` arrives) and on a bounded reset.
 /// Best-effort: a transient failure leaves the buffer for the WS snapshot or
-/// the next reseed to fill, and is returned so the caller can surface it.
-async fn reseed_server_rows(state: &mut StructuredViewState) -> Option<String> {
+/// the next load to fill, and is returned so the caller can surface it.
+async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
     match state
         .http
-        .replay_rows_paged(&state.session_id, 0, REPLAY_PAGE_SIZE)
+        .replay_rows_before(&state.session_id, u64::MAX, REPLAY_PAGE_SIZE)
         .await
     {
-        Ok((rows, lost)) => {
-            if lost {
-                state.transcript.set_lagged();
-            }
-            state.transcript.merge_server_rows(rows);
+        Ok(page) => {
+            state
+                .transcript
+                .merge_server_rows(page.rows.unwrap_or_default());
+            state.transcript.oldest_seq = page.next_cursor.unwrap_or(0);
+            state.transcript.has_more_older = page.has_more;
             None
         }
         Err(e) => {
@@ -2291,6 +2316,36 @@ async fn reseed_server_rows(state: &mut StructuredViewState) -> Option<String> {
             );
             Some(e.to_string())
         }
+    }
+}
+
+/// Page the next older batch of rows in front of the ones held. The row at the
+/// top of the pane is anchored first, so the next frame keeps the reader on it
+/// instead of letting the new rows push it down.
+async fn load_older_rows(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
+    let before = state.transcript.oldest_seq;
+    match state
+        .http
+        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
+        .await
+    {
+        Ok(page) => {
+            let next = page.next_cursor.unwrap_or(before);
+            if state.scroll_offset.get() != u16::MAX {
+                state.anchor_scroll_to_top_line();
+            }
+            state
+                .transcript
+                .prepend_older_rows(page.rows.unwrap_or_default());
+            state.transcript.oldest_seq = next;
+            state.transcript.has_more_older = page.has_more && next < before;
+        }
+        Err(e) => set_toast(
+            state,
+            toast_deadline,
+            format!("older history failed: {e}"),
+            ToastKind::Error,
+        ),
     }
 }
 
@@ -2359,6 +2414,8 @@ mod tests {
     use super::*;
     use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use state::ScrollAnchor;
 
     fn test_state() -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -3499,5 +3556,253 @@ mod tests {
         )));
         draw(&mut state);
         assert!(state.mouse_targets.borrow().buttons.is_empty());
+    }
+
+    /// A daemon whose replay endpoint serves `last` one-chunk events, one row
+    /// each, paged like `?before=`, with the query of every call recorded.
+    async fn history_server(
+        last: u64,
+    ) -> (
+        StructuredViewState,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::acp::protocol::ReplayResponse;
+        use crate::acp::state::Event;
+        use crate::acp::transcript::TranscriptModel;
+        use axum::{extract::RawQuery, routing::get, Json, Router};
+
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = queries.clone();
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/replay",
+            get(move |RawQuery(query): RawQuery| {
+                let seen = seen.clone();
+                async move {
+                    let query = query.unwrap_or_default();
+                    let param = |name: &str| {
+                        query
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+                            .and_then(|v| v.parse::<u64>().ok())
+                    };
+                    let (before, limit) = (param("before").unwrap(), param("limit").unwrap());
+                    seen.lock().unwrap().push(query);
+                    let high = before.saturating_sub(1).min(last);
+                    let low = (high + 1).saturating_sub(limit).max(1);
+                    let mut model = TranscriptModel::new();
+                    for seq in low..=high {
+                        model.apply_event(
+                            seq,
+                            &Event::AgentMessageChunk {
+                                text: format!("m{seq}"),
+                                message_id: None,
+                            },
+                        );
+                    }
+                    Json(ReplayResponse {
+                        frames: Vec::new(),
+                        lost: false,
+                        highest_seq: last,
+                        lowest_seq: Some(1),
+                        next_cursor: Some(low),
+                        has_more: low > 1,
+                        rows: Some(model.rows().to_vec()),
+                        history_identity: None,
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        (
+            StructuredViewState::new("s-1".into(), endpoint, http, None),
+            queries,
+            server,
+        )
+    }
+
+    fn row_ids(state: &StructuredViewState) -> Vec<String> {
+        state
+            .transcript
+            .rows()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    fn chunk_row(seq: u64) -> crate::acp::transcript::TranscriptRow {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        model.apply_event(
+            seq,
+            &crate::acp::state::Event::AgentMessageChunk {
+                text: format!("m{seq}"),
+                message_id: None,
+            },
+        );
+        model.rows()[0].clone()
+    }
+
+    fn page_up() -> CrosstermEvent {
+        CrosstermEvent::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE))
+    }
+
+    #[tokio::test]
+    async fn scrolling_to_the_top_pages_older_rows_in_front_until_history_ends() {
+        let (mut state, queries, server) = history_server(2300).await;
+        assert_eq!(load_tail_rows(&mut state).await, None);
+        assert_eq!(state.transcript.rows().len(), 1000);
+        assert_eq!(row_ids(&state)[0], "msg-1301");
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1301, true)
+        );
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            1,
+            "one bounded read, no walk from seq 0"
+        );
+
+        let mut deadline = None;
+        // Away from the top, a scroll step loads nothing.
+        state.last_scroll_max.set(50);
+        state.scroll_offset.set(40);
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(queries.lock().unwrap().len(), 1);
+
+        // Reaching the top loads the next page in front, anchored on the row
+        // that was at the top of the pane.
+        state.scroll_offset.set(0);
+        let top = ScrollAnchor {
+            group: "g1".into(),
+            row: 0,
+            pane_row: 0,
+            text: "m1301".into(),
+        };
+        state.note_top_row(Some(top.clone()));
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        let ids = row_ids(&state);
+        assert_eq!(
+            (ids.len(), ids[0].as_str(), ids[1000].as_str()),
+            (2000, "msg-301", "msg-1301")
+        );
+        assert_eq!(state.take_scroll_anchor(), Some(top));
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (301, true)
+        );
+
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        let ids = row_ids(&state);
+        let want: Vec<String> = (1..=2300).map(|seq| format!("msg-{seq}")).collect();
+        assert_eq!(ids, want, "every page lands in seq order");
+        assert!(!state.transcript.has_more_older);
+
+        // Nothing is left to ask for.
+        handle_terminal_event(&mut state, page_up(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(queries.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reader_stuck_to_the_bottom_is_not_anchored_by_an_older_page() {
+        let (mut state, _queries, server) = history_server(1500).await;
+        load_tail_rows(&mut state).await;
+        state.note_top_row(Some(ScrollAnchor {
+            group: "g1".into(),
+            row: 0,
+            pane_row: 0,
+            text: "m501".into(),
+        }));
+        state.scroll_offset.set(u16::MAX);
+        load_older_rows(&mut state, &mut None).await;
+        assert_eq!(state.take_scroll_anchor(), None);
+        assert_eq!(state.transcript.rows().len(), 1500);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lag_rebuilds_from_one_bounded_read() {
+        let (mut state, queries, server) = history_server(5000).await;
+        state.transcript.merge_server_rows(vec![chunk_row(2)]);
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, Ok(WsMessage::Lagged)).await;
+        let ids = row_ids(&state);
+        assert_eq!((ids.len(), ids[0].as_str()), (1000, "msg-4001"));
+        assert!(state.transcript.has_more_older);
+        let queries = queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert!(
+            queries[0].contains(&format!("before={}", u64::MAX)),
+            "{queries:?}"
+        );
+        assert!(!queries[0].contains("since="), "{queries:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_bounded_reset_snapshot_drops_held_rows_and_keeps_them_otherwise() {
+        let (mut state, queries, server) = history_server(2500).await;
+        let snapshot = |has_more_history| {
+            Ok(WsMessage::TranscriptSnapshot {
+                rows: vec![chunk_row(2499), chunk_row(2500)],
+                base_seq: 2498,
+                has_more_history,
+            })
+        };
+        let mut deadline = None;
+
+        // Without the flag the rows held stay and the server is not asked.
+        state.transcript.merge_server_rows(vec![chunk_row(2)]);
+        apply_ws_message(&mut state, &mut deadline, snapshot(false)).await;
+        assert_eq!(row_ids(&state), ["msg-2", "msg-2499", "msg-2500"]);
+        assert!(queries.lock().unwrap().is_empty());
+
+        // With it they go, and the tail takes their place.
+        apply_ws_message(&mut state, &mut deadline, snapshot(true)).await;
+        let ids = row_ids(&state);
+        assert_eq!(
+            (ids.len(), ids[0].as_str(), ids[999].as_str()),
+            (1000, "msg-1501", "msg-2500")
+        );
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1501, true)
+        );
+        assert_eq!(queries.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_bounded_reset_without_the_tail_pages_from_the_snapshot_base() {
+        let mut state = test_state();
+        let endpoint = DaemonEndpoint::new("http://127.0.0.1:1".into(), None, Source::Env);
+        state.http = HttpClient::new(endpoint).unwrap();
+        state.transcript.merge_server_rows(vec![chunk_row(2)]);
+        let snapshot = Ok(WsMessage::TranscriptSnapshot {
+            rows: vec![chunk_row(2499), chunk_row(2500)],
+            base_seq: 2498,
+            has_more_history: true,
+        });
+        apply_ws_message(&mut state, &mut None, snapshot).await;
+        assert_eq!(row_ids(&state), ["msg-2499", "msg-2500"]);
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (2499, true)
+        );
     }
 }

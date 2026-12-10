@@ -1981,12 +1981,6 @@ fn render_status(
             Style::default().fg(theme.error),
         ));
     }
-    if state.transcript.lagged {
-        spans.push(Span::styled(
-            " broadcast lagged; refetching ",
-            Style::default().fg(theme.error),
-        ));
-    }
     if compaction_reminder_due(state) {
         spans.push(Span::styled(
             " context filling; /compact ",

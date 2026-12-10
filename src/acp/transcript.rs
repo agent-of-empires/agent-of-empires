@@ -1192,6 +1192,45 @@ pub(crate) fn merge_transcript_rows(
     }
 }
 
+/// Insert an older page's rows in front of `rows`, in page order. A row id
+/// already held stays where it is: a tool start the newer page synthesized
+/// from its completion takes the older page's real start time and richer data,
+/// any other repeat keeps the newer row.
+pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
+    use std::collections::{HashMap, HashSet};
+
+    let held: HashMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, row)| (row.id.clone(), idx))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut front = Vec::with_capacity(older.len());
+    for row in older {
+        if !seen.insert(row.id.clone()) {
+            continue;
+        }
+        let Some(&idx) = held.get(&row.id) else {
+            front.push(row);
+            continue;
+        };
+        let (prev, start) = (&rows[idx], row.tool.as_ref());
+        if let (TranscriptRowKind::ToolStart, Some(prev_tool), Some(start)) =
+            (&prev.kind, prev.tool.as_ref(), start)
+        {
+            // The placeholder carries the completion time, which would zero the duration.
+            let mut merged = merge_tool_start(prev_tool, start);
+            merged.started_at = start.started_at;
+            let row = &mut rows[idx];
+            row.text = merged.name.clone();
+            row.at = merged.started_at;
+            row.tool = Some(merged);
+        }
+    }
+    rows.splice(0..0, front);
+}
+
 /// The row to store for `incoming`: itself, or an existing row updated from a
 /// repeated tool start, which carries richer data than the repeat does.
 fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
@@ -3141,5 +3180,80 @@ mod tests {
             "a steered prompt keeps the turn's output"
         );
         assert_eq!(count(&m, TranscriptRowKind::UserPrompt), 2);
+    }
+
+    /// Folds `events` as the replay endpoint does: a fresh model per page.
+    fn page(events: impl IntoIterator<Item = (u64, Event)>) -> Vec<TranscriptRow> {
+        let mut m = TranscriptModel::new();
+        for (seq, event) in events {
+            m.apply_event(seq, &event);
+        }
+        m.rows().to_vec()
+    }
+
+    fn ids(rows: &[TranscriptRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    fn chunk_at(seq: u64) -> (u64, Event) {
+        (
+            seq,
+            Event::AgentMessageChunk {
+                text: format!("m{seq}"),
+                message_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn prepending_pages_keeps_seq_order_and_drops_repeated_ids() {
+        let mut rows = page([chunk_at(7), chunk_at(8)]);
+        let tail = rows.clone();
+        prepend_transcript_rows(&mut rows, page([chunk_at(5), chunk_at(6)]));
+        assert_eq!(ids(&rows), ["msg-5", "msg-6", "msg-7", "msg-8"]);
+
+        // An overlapping older page and a repeat inside it add nothing twice.
+        let mut older = page([chunk_at(4), chunk_at(5)]);
+        older.push(older[0].clone());
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(
+            ids(&rows),
+            ["msg-4", "msg-5", "msg-6", "msg-7", "msg-8"],
+            "a held row is not replaced or moved"
+        );
+        assert_eq!(&rows[3..], &tail[..], "the newer rows are untouched");
+
+        prepend_transcript_rows(&mut rows, Vec::new());
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn a_tool_straddling_pages_keeps_one_card_with_the_real_start() {
+        let mut started_tool = tool("t", "Bash");
+        started_tool.started_at = at(100);
+        started_tool.args_preview = r#"{"command":"ls"}"#.into();
+        let older = page([chunk_at(1), (2, started(started_tool))]);
+        // The newer page holds only the completion, so it synthesizes the start.
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        assert_eq!(tool_of_rows(&rows, "start-t").name, "tool call");
+        assert!(tool_of_rows(&rows, "start-t").started_at > at(100));
+
+        prepend_transcript_rows(&mut rows, older);
+
+        assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"]);
+        let card = tool_of_rows(&rows, "start-t");
+        assert_eq!(
+            (card.name.as_str(), card.args_preview.as_str()),
+            ("Bash", r#"{"command":"ls"}"#)
+        );
+        assert_eq!(card.started_at, at(100), "the real start time wins");
+        assert_eq!(rows[1].at, at(100));
+    }
+
+    fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {
+        rows.iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.tool.as_ref())
+            .unwrap()
     }
 }

@@ -34,8 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    merge_transcript_rows, patch_transcript_row, upsert_transcript_row, TranscriptDelta,
-    TranscriptRow, TranscriptRowKind,
+    merge_transcript_rows, patch_transcript_row, prepend_transcript_rows, upsert_transcript_row,
+    TranscriptDelta, TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -135,9 +135,11 @@ pub struct AcpTranscript {
     /// repeated progress updates render as one sticky summary instead of a
     /// growing stack of near-identical checklists.
     pub current_plan: Vec<PlanLine>,
-    /// Set when the WS layer reports `{"kind":"lagged"}`; the view layer
-    /// rebuilds the rows via `?view=rows`. See [`Self::drop_rows`].
-    pub lagged: bool,
+    /// Seq to pass as `before` for the next older page of rows; 0 when no
+    /// page has been loaded. Meaningful with [`Self::has_more_older`].
+    pub oldest_seq: u64,
+    /// Older history remains to page in over `?view=rows&before=`.
+    pub has_more_older: bool,
     /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
     /// Used as the `since` cursor for reconnect and to drop stale frames.
     pub last_seq: u64,
@@ -267,7 +269,8 @@ impl AcpTranscript {
             subagents: Vec::new(),
             usage: None,
             current_plan: Vec::new(),
-            lagged: false,
+            oldest_seq: 0,
+            has_more_older: false,
             last_seq: 0,
         }
     }
@@ -278,6 +281,13 @@ impl AcpTranscript {
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
         merge_transcript_rows(&mut self.server_rows, rows);
+        self.projection_revision += 1;
+    }
+
+    /// Insert older rows in front of the ones held, in order. A row already
+    /// held keeps its place and data.
+    pub fn prepend_older_rows(&mut self, rows: Vec<TranscriptRow>) {
+        prepend_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
     }
 
@@ -336,6 +346,8 @@ impl AcpTranscript {
     /// pushes a corrected `reduced_state`, so the next frame is authoritative.
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
+        self.oldest_seq = 0;
+        self.has_more_older = false;
         self.projection_revision += 1;
     }
 
@@ -362,13 +374,6 @@ impl AcpTranscript {
     pub fn resolve_elicitation_locally(&mut self, nonce: &str) {
         self.pending_elicitations.retain(|p| p.nonce != nonce);
         self.locally_resolved.push(nonce.to_string());
-    }
-
-    /// Mark `lagged = true`. The view layer notices this (the status line
-    /// shows a "broadcast lagged" banner) and triggers a /replay refetch,
-    /// which reseeds `server_rows` via `?view=rows`.
-    pub fn set_lagged(&mut self) {
-        self.lagged = true;
     }
 
     /// The newest running subagent that accepts `session/cancel`.
@@ -1144,10 +1149,10 @@ mod tests {
         }]));
         assert!(!t.server_rows.is_empty());
 
-        t.set_lagged();
-        assert!(t.lagged);
-        assert!(!t.server_rows.is_empty(), "flagging a lag keeps the rows");
+        t.oldest_seq = 7;
+        t.has_more_older = true;
         t.drop_rows();
+        assert_eq!((t.oldest_seq, t.has_more_older), (0, false));
         assert!(t.server_rows.is_empty());
         assert!(t.turn_active, "a lag does not end the running turn");
         assert_eq!(t.pending_approvals.len(), 1, "the shelf survives a lag");
