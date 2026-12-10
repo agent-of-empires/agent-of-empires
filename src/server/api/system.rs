@@ -204,11 +204,10 @@ fn install_offered(
     launched: Option<&str>,
     data_dir: Option<&std::path::Path>,
 ) -> bool {
-    let Some(binary) = adapter_binary(advertised).filter(|b| crate::acp::adapters::is_bundled(b))
-    else {
-        return false;
-    };
-    let Some(launched) = launched else {
+    let (Some(binary), Some(launched)) = (
+        adapter_binary(advertised).filter(|b| crate::acp::adapters::is_bundled(b)),
+        launched,
+    ) else {
         return false;
     };
     launched == binary
@@ -4572,23 +4571,7 @@ primitive_schema_version = 3
             let config = crate::session::config::profile_config::resolve_config_or_warn("default");
             crate::session::builder::structured::launched_adapter_command("claude", &config)
         };
-        let advertised = Some("claude-agent-acp");
-        let app_dir = crate::session::get_app_dir().ok();
-        let installed_path = |data_dir: &std::path::Path| {
-            crate::acp::adapters::bundled_adapters_dir(data_dir)
-                .join("claude-agent-acp")
-                .join("node_modules")
-                .join(".bin")
-                .join(if cfg!(windows) {
-                    "claude-agent-acp.cmd"
-                } else {
-                    "claude-agent-acp"
-                })
-        };
-        let placeholder_install_path = format!(
-            "${{aoe_data_dir}}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{}",
-            if cfg!(windows) { ".cmd" } else { "" }
-        );
+        assert_eq!(launched().as_deref(), Some("claude-agent-acp"));
         let set_launch = |command: &str| {
             crate::session::update_config(|config| {
                 config
@@ -4598,86 +4581,97 @@ primitive_schema_version = 3
             })
             .unwrap();
         };
-        assert_eq!(launched().as_deref(), advertised);
-        assert!(install_offered(
-            advertised,
-            launched().as_deref(),
-            app_dir.as_deref()
-        ));
-
-        set_launch("/missing/custom-acp");
-        assert_eq!(launched().as_deref(), Some("/missing/custom-acp"));
-        assert!(!install_offered(
-            advertised,
-            launched().as_deref(),
-            app_dir.as_deref()
-        ));
-
-        set_launch("${aoe_data_dir}/wrong/claude-agent-acp");
-        assert_eq!(
-            launched().as_deref(),
-            Some("${aoe_data_dir}/wrong/claude-agent-acp")
+        let installable = || async {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let Ok(Json(agents)) =
+                list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+            else {
+                panic!("list_agents failed");
+            };
+            agents
+                .into_iter()
+                .find(|agent| agent.name == "claude")
+                .expect("the takeover row is listed")
+                .acp_installable
+        };
+        let install_path = format!(
+            "${{aoe_data_dir}}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{}",
+            if cfg!(windows) { ".cmd" } else { "" }
         );
-        assert!(!install_offered(
-            advertised,
-            launched().as_deref(),
-            app_dir.as_deref()
-        ));
+        for (command, offered) in [
+            ("/missing/custom-acp", false),
+            ("${aoe_data_dir}/wrong/claude-agent-acp", false),
+            (install_path.as_str(), true),
+        ] {
+            set_launch(command);
+            assert_eq!(launched().as_deref(), Some(command));
+            assert_eq!(installable().await, offered, "{command}");
+        }
+    }
 
-        set_launch(&placeholder_install_path);
-        assert_eq!(
-            launched().as_deref(),
-            Some(placeholder_install_path.as_str())
-        );
-        assert!(install_offered(
-            advertised,
-            launched().as_deref(),
-            app_dir.as_deref()
-        ));
-
-        let data = std::path::Path::new("/data");
-        let absolute_install_path = installed_path(data).to_string_lossy().into_owned();
-        let cases = [
+    #[test]
+    fn install_is_offered_for_the_bare_name_or_the_exact_install_path() {
+        let ext = if cfg!(windows) { ".cmd" } else { "" };
+        let install_path = |root: &str| {
+            format!("{root}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{ext}")
+        };
+        let data = Some(std::path::Path::new("/data"));
+        let bundled = Some("claude-agent-acp");
+        for (case, advertised, launched, data_dir, offered) in [
             (
-                "bare name that is not bundled",
-                Some("claude"),
-                Some("claude"),
-                app_dir.as_deref(),
-                false,
-            ),
-            (
-                "same name at a path Install never writes",
-                advertised,
-                Some("/opt/custom/claude-agent-acp"),
-                app_dir.as_deref(),
-                false,
-            ),
-            (
-                "install path without a data dir",
-                advertised,
-                Some(placeholder_install_path.as_str()),
-                None,
-                false,
+                "bare bundled name",
+                bundled,
+                "claude-agent-acp".into(),
+                data,
+                true,
             ),
             (
                 "bare name without a data dir",
-                advertised,
-                Some("claude-agent-acp"),
+                bundled,
+                "claude-agent-acp".into(),
                 None,
                 true,
             ),
             (
-                "absolute spelling of the install path",
-                advertised,
-                Some(absolute_install_path.as_str()),
-                Some(data),
+                "bare name aoe doesn't bundle",
+                Some("claude"),
+                "claude".into(),
+                data,
+                false,
+            ),
+            (
+                "same name outside the data dir",
+                bundled,
+                "/opt/custom/claude-agent-acp".into(),
+                data,
+                false,
+            ),
+            (
+                "absolute install path",
+                bundled,
+                install_path("/data"),
+                data,
                 true,
             ),
-        ];
-        for (case, advertised, launched, data_dir, expected) in cases {
+            (
+                "unnormalized install path",
+                bundled,
+                install_path("${aoe_data_dir}//."),
+                data,
+                true,
+            ),
+            (
+                "install path without a data dir",
+                bundled,
+                install_path("${aoe_data_dir}"),
+                None,
+                false,
+            ),
+        ] {
             assert_eq!(
-                install_offered(advertised, launched, data_dir),
-                expected,
+                install_offered(advertised, Some(launched.as_str()), data_dir),
+                offered,
                 "{case}"
             );
         }
