@@ -54,6 +54,13 @@ class FakeWS {
   }
 }
 
+/** The claim frames `ws` sent, in order. */
+const claims = (ws: FakeWS) =>
+  ws
+    .json()
+    .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+    .map(({ type }) => type);
+
 beforeEach(() => {
   auth.token = null;
   FakeWS.sockets.length = 0;
@@ -299,6 +306,26 @@ describe("reconnect", () => {
     }
   });
 
+  it("holds the resume grace for a probed socket, so a pageshow sends no second probe", () => {
+    vi.useFakeTimers();
+    try {
+      const { ws } = mount();
+      suspendAndReturn();
+      // The socket answered the probe, so its transport, grid and claim stand.
+      ws.deliver(frame(2, "a\nb\nc\n"));
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+
+      // Still one resume: its pageshow asks the socket nothing more.
+      act(() => vi.advanceTimersByTime(1_000));
+      act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("redials a resumed socket that stays silent, and its replacement waits for a vacant claim", () => {
     vi.useFakeTimers();
     try {
@@ -379,7 +406,8 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
 
-      // The pageshow of the same resume arrives before that dial opens and must not replace it.
+      // The pageshow of the same resume arrives while that dial is younger than the grace, so it must
+      // not replace it.
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
@@ -765,11 +793,6 @@ describe("size owner", () => {
       ws.readyState = FakeWS.CLOSED;
       act(() => ws.onclose?.(new CloseEvent("close")));
     };
-    const claims = (ws: FakeWS) =>
-      ws
-        .json()
-        .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-        .map(({ type }) => type);
     const { result, ws } = mount();
     act(() => result.current.reconnectAndClaim());
     redial(ws);
@@ -788,11 +811,6 @@ describe("size owner", () => {
   it("keeps a Take control claim across retry dials that fail before opening", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { result } = mount();
       act(() => result.current.reconnectAndClaim());
       act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
@@ -815,11 +833,6 @@ describe("size owner", () => {
   it("keeps a resumed replacement waiting for a vacant claim when it dies before opening", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { ws } = mount();
       setVisibility("hidden");
       act(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -848,11 +861,6 @@ describe("size owner", () => {
   it("drops a claim the session teardown outlived, so the next session does not take the pane", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { result, rerender } = renderHook(
         ({ id }: { id: string | null }) => useLiveTerminal(id, false, "live-ws"),
         {
@@ -876,11 +884,6 @@ describe("size owner", () => {
   it("keeps the claim of a Take control tap that closes a CONNECTING socket", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { result } = mount(false);
       // The unopened close settles no claim on its own; this redial asked for one.
       act(() => result.current.reconnectAndClaim());
@@ -899,11 +902,6 @@ describe("size owner", () => {
   it("keeps the claim Take control arms inside a resume probe's window", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { result } = mount();
       setVisibility("hidden");
       act(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -933,11 +931,6 @@ describe("size owner", () => {
   it("keeps the claim of a Take control tap taken while a resume redial waits for its close", () => {
     vi.useFakeTimers();
     try {
-      const claims = (ws: FakeWS) =>
-        ws
-          .json()
-          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-          .map(({ type }) => type);
       const { result, ws } = mount();
       setVisibility("hidden");
       act(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -961,11 +954,6 @@ describe("size owner", () => {
   });
 
   it("keeps a Take control claim when Reconnect is pressed before the retry dials", () => {
-    const claims = (ws: FakeWS) =>
-      ws
-        .json()
-        .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
-        .map(({ type }) => type);
     const { result } = mount(false);
     act(() => result.current.reconnectAndClaim());
     act(() => result.current.manualReconnect());

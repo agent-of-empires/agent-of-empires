@@ -33,6 +33,7 @@ describe("useSessionStatusStream", () => {
 
   afterEach(() => {
     setServerDown(false);
+    Reflect.deleteProperty(document, "visibilityState");
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -164,7 +165,6 @@ describe("useSessionStatusStream", () => {
 
     expect(ws.close).not.toHaveBeenCalled();
     expect(FakeSocket.all).toHaveLength(1);
-    Reflect.deleteProperty(document, "visibilityState");
   });
 
   it("redials a stream the browser never closed once the page is resumed, and only once per resume", () => {
@@ -185,7 +185,6 @@ describe("useSessionStatusStream", () => {
     expect(FakeSocket.all).toHaveLength(2);
     expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
     expect(handlers.onResync).not.toHaveBeenCalled();
-    Reflect.deleteProperty(document, "visibilityState");
   });
 
   it("redials a suspend-length hide's stream on a pageshow or an online alone", () => {
@@ -205,8 +204,30 @@ describe("useSessionStatusStream", () => {
       expect(ws.close).toHaveBeenCalled();
       expect(FakeSocket.all, event).toHaveLength(2);
       unmount();
-      Reflect.deleteProperty(document, "visibilityState");
     }
+  });
+
+  it("does not answer a later network event with the resume a fresh dial absorbed", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    // The stream drops while hidden and its backoff dial comes up inside the resume's grace.
+    act(() => ws.onclose?.());
+    act(() => void vi.advanceTimersByTime(200));
+    expect(FakeSocket.all).toHaveLength(2);
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(FakeSocket.all).toHaveLength(2);
+
+    // An hour later a Wi-Fi flap must not inherit that absorbed resume.
+    act(() => void vi.advanceTimersByTime(3_600_000));
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(handlers.onResync).not.toHaveBeenCalled();
   });
 
   it("leaves a live stream alone when the network returns without a suspend", () => {

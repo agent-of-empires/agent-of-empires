@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
-import { listen } from "./domEvents";
+import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import { getOrCreateDeviceBindingSecret } from "../lib/deviceBinding";
 import { getToken } from "../lib/token";
 import { buttonMouseBytes, wheelMouseBytes } from "../lib/liveMouse";
@@ -18,14 +18,10 @@ const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
-// A resume fires visibilitychange, pageshow and online together; only the first may redial.
-const RESUME_DIAL_GRACE_MS = 2000;
 // A resumed socket that never answers a one-frame probe is dead, whatever its readyState claims. A
 // cellular wake can take a few seconds to deliver the answer, and replacing a live socket costs its
 // pane claim, so the window is generous.
 const RESUME_PROBE_MS = 3000;
-// A shorter hide leaves the socket intact, so closing it would cost a resync and the pane's claim.
-const RESUME_HIDDEN_MIN_MS = 5000;
 
 export interface LiveStats {
   frames: number;
@@ -484,7 +480,7 @@ export function useLiveTerminal(
       if (document.visibilityState !== "visible") return;
       // Only a hide long enough to suspend the page can have left an OPEN socket dead, and only its resume or a
       // network resume replaces a dial that never opened.
-      const suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
+      const suspended = hiddenLongEnough(hiddenAt);
       hiddenAt = 0;
       tryAutoReconnect(suspended);
     };

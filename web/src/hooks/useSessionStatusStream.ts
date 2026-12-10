@@ -5,7 +5,7 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
-import { listen } from "./domEvents";
+import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
@@ -18,11 +18,6 @@ export interface SessionStatusStreamHandlers {
 }
 
 const SOUND_EVENTS: readonly string[] = ["waiting", "idle", "error"];
-
-// A resume fires visibilitychange, pageshow and online together; only the first may redial.
-const RESUME_DIAL_GRACE_MS = 2000;
-// A shorter hide leaves the stream intact, so redialing it would cost a needless resync.
-const RESUME_HIDDEN_MIN_MS = 5000;
 
 /** Null while the stream is open. */
 export interface StreamOutage {
@@ -132,9 +127,12 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     // redials it. The events of one wake arrive together, so the redial they cause is the only one.
     const resume = () => {
       if (document.visibilityState !== "visible") return;
-      if (hiddenAt === 0 || Date.now() - hiddenAt < RESUME_HIDDEN_MIN_MS) return;
-      if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      if (hiddenAt === 0) return;
+      const suspended = hiddenLongEnough(hiddenAt);
+      // Consume the hide even when the grace absorbs this resume, so a later network event cannot answer it.
       hiddenAt = 0;
+      if (!suspended) return;
+      if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
       redial();
     };
     const onVisibility = () => {
@@ -143,8 +141,6 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
         return;
       }
       if (document.visibilityState !== "visible") return;
-      // A shorter hide leaves the stream intact, so it leaves no resume for a network event to answer.
-      if (hiddenAt !== 0 && Date.now() - hiddenAt < RESUME_HIDDEN_MIN_MS) hiddenAt = 0;
       resume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
