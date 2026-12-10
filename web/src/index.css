@@ -259,14 +259,6 @@ body {
   overscroll-behavior: none;
   overscroll-behavior-x: none;
   touch-action: pan-y pinch-zoom;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-/* Grayscale smoothing thins monospace stems on macOS; terminal text uses the platform default like native terminals. */
-[data-live-terminal] {
-  -webkit-font-smoothing: auto;
-  -moz-osx-font-smoothing: auto;
 }
 
 #root {
