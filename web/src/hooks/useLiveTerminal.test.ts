@@ -784,7 +784,7 @@ describe("size owner", () => {
     expect(claims(next)).toEqual(["claim_if_vacant"]);
   });
 
-  it("drops a claim whose replacement dial never opened, so a later socket does not steal the pane", () => {
+  it("keeps a Take control claim across retry dials that fail before opening", () => {
     vi.useFakeTimers();
     try {
       const claims = (ws: FakeWS) =>
@@ -792,19 +792,80 @@ describe("size owner", () => {
           .json()
           .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
           .map(({ type }) => type);
-      const { result, ws } = mount();
+      const { result } = mount();
       act(() => result.current.reconnectAndClaim());
-      act(() => ws.onclose?.(new CloseEvent("close")));
+      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
       const failed = FakeWS.sockets[1]!;
 
-      // The replacement dies before it opens, so its claim is stale by the time a socket opens.
+      // The replacement dies before it opens, and the retry still owes the user the pane.
       failed.readyState = FakeWS.CLOSED;
       act(() => failed.onclose?.(new CloseEvent("close", { code: 1006 })));
       act(() => vi.advanceTimersByTime(retryDelayMs(1)));
       const retried = FakeWS.sockets[2]!;
       expect(retried).not.toBe(failed);
       retried.open();
+      expect(claims(retried)).toEqual(["claim"]);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a resumed replacement waiting for a vacant claim when it dies before opening", () => {
+    vi.useFakeTimers();
+    try {
+      const claims = (ws: FakeWS) =>
+        ws
+          .json()
+          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+          .map(({ type }) => type);
+      const { ws } = mount();
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => vi.advanceTimersByTime(5_000));
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      // Nothing answers the probe, so the resumed socket is replaced.
+      act(() => vi.advanceTimersByTime(3_001));
+      act(() => ws.onclose?.(new CloseEvent("close")));
+      const failed = FakeWS.sockets[1]!;
+
+      // A replacement that dies before it opens settles no claim, and its retry inherits none.
+      failed.readyState = FakeWS.CLOSED;
+      act(() => failed.onclose?.(new CloseEvent("close", { code: 1006 })));
+      act(() => vi.advanceTimersByTime(retryDelayMs(1)));
+      const retried = FakeWS.sockets[2]!;
+      retried.open();
       expect(claims(retried)).toEqual(["claim_if_vacant"]);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a claim the session teardown outlived, so the next session does not take the pane", () => {
+    vi.useFakeTimers();
+    try {
+      const claims = (ws: FakeWS) =>
+        ws
+          .json()
+          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+          .map(({ type }) => type);
+      const { result, rerender } = renderHook(
+        ({ id }: { id: string | null }) => useLiveTerminal(id, false, "live-ws"),
+        {
+          initialProps: { id: "s1" as string | null },
+        },
+      );
+      // The tap closed a CONNECTING socket whose close never reached the hook before the session went away.
+      act(() => result.current.reconnectAndClaim());
+      rerender({ id: null });
+      rerender({ id: "s2" });
+
+      const next = FakeWS.sockets.at(-1)!;
+      next.open();
+      expect(claims(next)).toEqual(["claim_if_vacant"]);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

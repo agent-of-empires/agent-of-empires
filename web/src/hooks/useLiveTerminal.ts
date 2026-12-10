@@ -99,10 +99,9 @@ export function useLiveTerminal(
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
-  // The next socket takes control outright instead of waiting for a vacant lock.
+  // The next socket that opens takes control outright instead of waiting for a vacant lock. A tap armed
+  // it, so a dial that fails before opening keeps it for the retry.
   const claimOnOpenRef = useRef(false);
-  // The redial that closed an unopened socket asked for this claim, so its close keeps it.
-  const claimThroughCloseRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
     resize: { cols: number; rows: number } | null;
@@ -267,10 +266,8 @@ export function useLiveTerminal(
         for (const data of pending) ws.send(data);
       };
 
-      let opened = false;
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
-        opened = true;
         if (!readOnlyRef.current && !telemetrySeenRef.current) {
           telemetrySeenRef.current = true;
           reportTelemetrySeen("web_terminal");
@@ -407,12 +404,6 @@ export function useLiveTerminal(
         disposeInflater();
         if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
-        // A dial that never opened settles no claim, so a later one must not steal the pane, unless the
-        // redial that closed it asked for the claim its replacement is about to make.
-        if (!opened) {
-          claimOnOpenRef.current = claimThroughCloseRef.current;
-          claimThroughCloseRef.current = false;
-        }
         const paneDead = event.code === CLOSE_CODE_PTY_DEAD;
         const redial = redialRef.current === ws;
         redialRef.current = null;
@@ -504,6 +495,8 @@ export function useLiveTerminal(
 
     return () => {
       disposed = true;
+      // A claim armed for this session's socket must not reach the next session's dial.
+      claimOnOpenRef.current = false;
       disposeInflater();
       stopProbe();
       stopVisibility();
@@ -655,12 +648,8 @@ export function useLiveTerminal(
         reconnecting: true,
         retryCount: 0,
       }));
-      if (!ws || ws.readyState === WebSocket.CLOSED) {
-        connectRef.current?.();
-      } else {
-        claimThroughCloseRef.current = claim;
-        ws.close();
-      }
+      if (!ws || ws.readyState === WebSocket.CLOSED) connectRef.current?.();
+      else ws.close();
     },
     [setState, closeAndRedial],
   );
