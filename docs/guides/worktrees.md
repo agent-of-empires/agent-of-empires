@@ -16,7 +16,7 @@ aoe remove <session> [--delete-worktree]
 
 `-b` is what switches between creating a branch and attaching to an existing one. `--base-branch` only matters with `-b`, and is resolved against the remotes first, then a local branch, so a teammate's not-yet-fetched branch works without a manual `git fetch`. Remote selection scores every configured remote, not just `origin`: in a fork plus `upstream` layout where `upstream/main` is ahead, aoe fetches and branches from there even when you typed `main`. Ties break toward `origin`. Without `--base-branch`, the branch starts from the repo's default.
 
-In the TUI, enable the Worktree checkbox in the new-session dialog (`n`); the directory is derived from the session title. `Ctrl+P` on the Worktree field sets an explicit name, attaches to an existing branch, picks a base branch, or configures extra repos, and `Ctrl+P` on the Base field opens a branch picker over local and remote-tracking branches. The web wizard's **Worktree** switch enables its row of controls, including branch and directory name, a base-branch typeahead, and **Attach to existing branch**. Attaching reuses an existing worktree for that branch, or checks it out into a new worktree.
+In the TUI, enable the Worktree checkbox under **More options** in the new-session dialog (`n`); the directory is derived from the session title. `Ctrl+P` on the Worktree field sets an explicit name, attaches to an existing branch, picks a base branch, or configures extra repos, and `Ctrl+P` on the Base field opens a branch picker over local and remote-tracking branches. The web wizard's **Worktree** switch, under **More options**, enables its row of controls, including branch and directory name, a base-branch typeahead, and **Attach to existing branch**. Attaching reuses an existing worktree for that branch, or checks it out into a new worktree.
 
 ## Naming
 
@@ -26,7 +26,7 @@ By default, a managed worktree session's title and directory stay tied (`session
 - The git branch is never renamed by default, since it may carry an upstream or an open PR. Opt in with the TUI rename dialog's "Also rename git branch", `--rename-branch`, or `rename_branch: true`. The TUI warns when the branch tracks a remote, because the remote branch and any open PR do not follow.
 - A rename that would relocate the checkout or re-point its branch needs a stopped session and is refused while it runs. A title-only rename whose slug leaves the directory unchanged is allowed on a running session from the CLI and REST (the TUI still asks for a stopped session), and leaves a live structured-view worker alone.
 
-`aoe add -w <branch>` names the session and directory after the branch. Pass `--generated-name` to get a generated name instead (as the TUI and web do without a branch): the title is a civilization name unused by any session, and it fills `{branch}` in the worktree path template, choosing a name whose resulting path is free. The git branch stays exactly as given. A template without `{branch}`, such as `../wt/{session-id}`, never contains the name.
+`aoe add -w <branch>` names the session and directory after the branch. Pass `--generated-name` to get a generated name instead (as the TUI and web do without a branch, except that a Structured session created with a first message takes its title and worktree name from that message): the title is a civilization name unused by any session, and it fills `{branch}` in the worktree path template, choosing a name whose resulting path is free. The git branch stays exactly as given. A template without `{branch}`, such as `../wt/{session-id}`, never contains the name.
 
 ```bash
 aoe add . -w feat/my-feature -b --generated-name
@@ -38,7 +38,7 @@ Disable `session.tie_workdir_to_name` in settings or configuration to relabel ru
 
 ## Editing the Workdir Name After Creation
 
-With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify; refusal changes nothing. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
+With `session.tie_workdir_to_name` off, `git worktree move` changes only the final directory component to a path-safe slug. Only AoE-managed worktrees of stopped sessions qualify. A conflict leaves Git and the session record unchanged, but the Daemon may already have stopped a structured worker or discarded a stopped sandbox. The title is unchanged, branch rename is opt-in, and successful changes persist across reload and restart.
 
 | Surface | How |
 |---------|-----|
@@ -47,9 +47,11 @@ With `session.tie_workdir_to_name` off, `git worktree move` changes only the fin
 | Web | Right-click the row and choose **More > Rename workdir** |
 | REST | `PATCH /api/sessions/{id}/worktree-name` with `{ "name": "<new-name>", "rename_branch": false }` |
 
+Use `--profile` to select the session's profile. If omitted, the CLI uses the Daemon's default profile. You can omit `<session>` only from a local AoE agent pane; remote Daemons require a session ID or title.
+
 ### When the Directory Moves Outside aoe
 
-AoE records a worktree's path and reconciles it against `git worktree list` by branch. The Daemon owns canonical session rows; the TUI displays its snapshots rather than writing the session store. CLI workdir edits can also reconcile paths. Exactly one matching live worktree permits repair; multiple matches leave the recorded path unchanged rather than guessing. A snapshot may briefly retain the old path.
+AoE records a worktree's path and reconciles it against `git worktree list` by branch. The Daemon owns canonical session rows and can find a moved checkout during a workdir edit. Exactly one matching live worktree permits repair; multiple matches leave the recorded path unchanged rather than guessing. A snapshot may briefly retain the old path.
 
 - aoe locks the worktrees it creates, so an out-of-band `git worktree move` needs `git worktree unlock <path>` first.
 - A plain `mv` is not recoverable on its own. It leaves git's record naming the old path, which is indistinguishable from a deleted checkout, so aoe reports the worktree as missing and changes nothing. Run `git worktree repair <new-path>` from the repo to bring git's record up to date, and aoe will then find it.

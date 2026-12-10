@@ -2122,6 +2122,7 @@ method = "{tool}.session_id"
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["runtime.worker".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

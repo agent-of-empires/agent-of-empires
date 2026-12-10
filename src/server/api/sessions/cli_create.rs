@@ -23,15 +23,16 @@ pub(crate) enum CliParentRefused {
     /// Missing, or trashed: HTTP answers both `parent_not_found`.
     #[error("{0}")]
     NotFound(String),
+    /// A sandboxed parent takes only sandboxed children.
     #[error("{0}")]
-    SubSession(String),
+    Sandboxed(String),
 }
 
 impl CliParentRefused {
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::NotFound(_) => "parent_not_found",
-            Self::SubSession(_) => "parent_is_sub_session",
+            Self::Sandboxed(_) => "parent_sandboxed",
         }
     }
 }
@@ -42,6 +43,7 @@ pub(crate) fn resolve_cli_parent<'a>(
     rows: &'a [Instance],
     profile: &str,
     selector: &str,
+    sandboxed: Option<bool>,
 ) -> std::result::Result<&'a Instance, CliParentRefused> {
     let parent = resolve_cli_session(rows, profile, selector)
         .map_err(|error| CliParentRefused::NotFound(error.to_string()))?;
@@ -51,9 +53,12 @@ pub(crate) fn resolve_cli_parent<'a>(
             parent.title
         )));
     }
-    parent
-        .ensure_can_parent()
-        .map_err(|nested| CliParentRefused::SubSession(nested.to_string()))?;
+    if parent.is_sandboxed() && sandboxed == Some(false) {
+        return Err(CliParentRefused::Sandboxed(format!(
+            "Session '{}' is sandboxed, so a session under it must be sandboxed too. Pass --sandbox.",
+            parent.title
+        )));
+    }
     Ok(parent)
 }
 
@@ -77,7 +82,7 @@ pub(super) async fn resolve_cli_creation(
     let mut inherited_tool = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
-            body.view == crate::session::View::Terminal && body.agent_name.is_none(),
+            body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
             "--fork-from cannot be combined with --structured-view or --agent"
         );
         anyhow::ensure!(
@@ -97,7 +102,7 @@ pub(super) async fn resolve_cli_creation(
     }
     if let Some(selector) = options.parent.as_deref() {
         let rows = state.instances.read().await;
-        let parent = resolve_cli_parent(&rows, profile, selector)?;
+        let parent = resolve_cli_parent(&rows, profile, selector, None)?;
         body.group = parent.group_path.clone();
         options.parent = Some(parent.id.clone());
     }
@@ -106,7 +111,9 @@ pub(super) async fn resolve_cli_creation(
     } else {
         String::new()
     };
-    tokio::task::spawn_blocking(move || {
+    let profile = profile.to_owned();
+    let parent = options.parent.clone();
+    let (body, warnings) = tokio::task::spawn_blocking(move || {
         resolve_host_creation(body, options, inherited_tool, &default_profile)
     })
     .await
@@ -114,7 +121,12 @@ pub(super) async fn resolve_cli_creation(
         anyhow::Error::new(crate::server::session_spawn::SessionBuildPanicked(
             error.to_string(),
         ))
-    })?
+    })??;
+    if let Some(parent) = parent.as_deref() {
+        let rows = state.instances.read().await;
+        resolve_cli_parent(&rows, &profile, parent, Some(body.sandbox))?;
+    }
+    Ok((body, warnings))
 }
 
 fn resolve_host_creation(
@@ -408,7 +420,7 @@ fn resolve_host_creation(
                 .resolve_image(body.sandbox_image.take().as_deref()),
         );
     }
-    if body.view == crate::session::View::Structured {
+    if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
             preparation_hooks_apply, validate_structured_choice, StructuredChoice,
         };
@@ -442,7 +454,7 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = crate::session::View::Terminal;
+            body.view = Some(crate::session::View::Terminal);
         }
     }
     if body
@@ -452,7 +464,25 @@ fn resolve_host_creation(
     {
         bail!("--effort cannot be empty");
     }
-    if body.agent_effort.is_some() && body.view != crate::session::View::Structured {
+    // An omitted view takes the Agent's configured default, so `--effort` is judged against
+    // the view the Session will open in rather than the one the caller left unset.
+    let starts_structured = match body.view {
+        Some(view) => view == crate::session::View::Structured,
+        // A fork keeps the terminal view an omitted view has always meant.
+        None => {
+            let agent = body
+                .agent_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&body.tool);
+            !super::names_a_fork_source(&body)
+                && config
+                    .acp
+                    .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+                && crate::session::builder::structured::tool_acp_capable(agent, &config)
+        }
+    };
+    if body.agent_effort.is_some() && !starts_structured {
         bail!("--effort needs the structured view; pass --agent or --structured-view");
     }
     if let Some(effort) = body.agent_effort.as_deref() {
@@ -515,6 +545,7 @@ provider_versions = ["^18"]
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -785,5 +816,34 @@ mod workspace_tests {
                 "{flag:?} generated={generated} worktree={worktree} new_branch={new_branch} default={default}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod parent_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn a_sandboxed_parent_is_refused_only_for_a_known_host_child() {
+        let mut boxed = Instance::new("boxed", "/repo");
+        boxed.id = "boxed-id".into();
+        boxed.source_profile = "work".into();
+        boxed.sandbox_info = Some(
+            serde_json::from_value(
+                serde_json::json!({"enabled": true, "image": "img", "container_name": "boxed"}),
+            )
+            .unwrap(),
+        );
+        let rows = [boxed];
+        let resolve = |sandboxed| resolve_cli_parent(&rows, "work", "boxed-id", sandboxed);
+        assert!(
+            resolve(None).is_ok(),
+            "the child's sandbox is not resolved yet"
+        );
+        assert!(resolve(Some(true)).is_ok());
+        assert!(matches!(
+            resolve(Some(false)),
+            Err(CliParentRefused::Sandboxed(_))
+        ));
     }
 }

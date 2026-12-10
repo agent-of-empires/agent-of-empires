@@ -25,15 +25,12 @@ export function SettingRow({
   descriptor: d,
   placement,
   group = false,
-  hideKey = false,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
-  /** The setup wizard leaves out config keys. */
-  hideKey?: boolean;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
@@ -80,22 +77,20 @@ export function SettingRow({
           </span>
         )}
       </Text>
-      {!hideKey && (
-        <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
-          <span className="truncate">{key}</span>
-          <button
-            type="button"
-            aria-label="Copy config key"
-            onClick={() => void copy(key)}
-            className={COMPACT_COPY_BUTTON_CLASS}
-          >
-            {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-          </button>
-          <span aria-live="polite" className="sr-only">
-            {copied ? "Copied" : ""}
-          </span>
-        </div>
-      )}
+      <div className={`col-start-1 flex items-center gap-1.5 font-mono text-[11.5px] text-text-dim ${KEY_REVEAL}`}>
+        <span className="truncate">{key}</span>
+        <button
+          type="button"
+          aria-label="Copy config key"
+          onClick={() => void copy(key)}
+          className={COMPACT_COPY_BUTTON_CLASS}
+        >
+          {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+        </button>
+        <span aria-live="polite" className="sr-only">
+          {copied ? "Copied" : ""}
+        </span>
+      </div>
       <div className={CONTROL_CLASS[placement]}>{children(row)}</div>
     </div>
   );

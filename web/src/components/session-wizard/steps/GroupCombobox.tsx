@@ -42,7 +42,10 @@ export function GroupCombobox({
   const [open, setOpen] = useState(false);
   // By option identity, so groups arriving after typing don't move it onto another row.
   const [highlight, setHighlight] = useState<string | null>(null);
-  const [placement, setPlacement] = useState<{ up: boolean; maxHeight: number }>({ up: true, maxHeight: LIST_MAX });
+  const [placement, setPlacement] = useState<{ up: boolean; maxHeight: number }>({
+    up: true,
+    maxHeight: LIST_MAX,
+  });
   const [edited, setEdited] = useState(!showAllUntilEdited);
   const listFor = (text: string, isEdited: boolean) => {
     const result = groupOptions(groups, isEdited ? text : "");

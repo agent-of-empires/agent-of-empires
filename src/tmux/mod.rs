@@ -20,10 +20,11 @@ pub(crate) mod vt;
 pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
-pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
+pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
 pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
 pub use session::{
-    PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
+    PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
+    VT_OWNER_TTL,
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub use status_detection::{detect_status_from_content_in, DetectionPlan};
@@ -58,6 +59,7 @@ pub mod test_support {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 #[cfg(test)]
@@ -116,45 +118,73 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            if let Some(explicit) = std::env::var_os(TMUX_SOCKET_ENV) {
-                if !explicit.is_empty() {
-                    return Some(TmuxSocket::Path(PathBuf::from(explicit)));
-                }
-            }
-            if let Some(path) = build_isolation_socket() {
-                return Some(TmuxSocket::Path(path));
-            }
-            socket_from_config_name(configured_socket_name())
+            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            // Per-process so concurrent test binaries never share a server.
+            #[cfg(test)]
+            let env = env.filter(|v| !v.is_empty()).or_else(|| {
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                        .into_os_string(),
+                )
+            });
+            resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
 }
 
-/// The build-specific isolation socket path, if this build forces one. Test
-/// and debug builds get their own server so they can never poison an installed
-/// release build's shared tmux server (#2608). Release builds return `None` so
-/// the user's `tmux.socket_name` setting (or the default socket) applies.
-fn build_isolation_socket() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        // Per-process so concurrent test binaries never share a server.
-        return Some(
-            std::env::temp_dir().join(format!("aoe-unit-test-tmux-{}.sock", std::process::id())),
-        );
+/// Which socket namespace this binary belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildKind {
+    Release,
+    Debug,
+}
+
+const BUILD_KIND: BuildKind = if cfg!(debug_assertions) {
+    BuildKind::Debug
+} else {
+    BuildKind::Release
+};
+
+/// The pure resolution behind [`tmux_socket`]: `env_socket` is the
+/// `AOE_TMUX_SOCKET` value, `app_dir` yields the debug build's app directory
+/// (`None` if unavailable) and `configured_name` yields the `tmux.socket_name`
+/// setting. Each provider is called only when no higher-priority socket wins.
+fn resolve_socket(
+    env_socket: Option<OsString>,
+    kind: BuildKind,
+    app_dir: impl FnOnce() -> Option<PathBuf>,
+    configured_name: impl FnOnce() -> Option<String>,
+) -> Option<TmuxSocket> {
+    if let Some(explicit) = env_socket.filter(|v| !v.is_empty()) {
+        return Some(TmuxSocket::Path(PathBuf::from(explicit)));
     }
-    #[cfg(all(not(test), debug_assertions))]
-    {
-        match crate::session::get_app_dir() {
-            Ok(dir) => return Some(dir.join("tmux.sock")),
-            Err(e) => tracing::warn!(
+    if kind == BuildKind::Debug {
+        if let Some(dir) = app_dir() {
+            return Some(TmuxSocket::Path(dir.join("tmux.sock")));
+        }
+    }
+    socket_from_config_name(configured_name())
+}
+
+/// The app directory a debug build isolates its tmux socket in. `None` for
+/// release and unit-test builds, or when the directory cannot be resolved.
+fn debug_app_dir() -> Option<PathBuf> {
+    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+        return None;
+    }
+    match crate::session::get_app_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(
                 target: "tmux.socket",
                 error = %e,
                 "get_app_dir() failed; debug build falling back to tmux's default socket, \
                  which a dev build can share with (and poison for) release (#2608)"
-            ),
+            );
+            None
         }
     }
-    #[allow(unreachable_code)]
-    None
 }
 
 /// The user-configured tmux socket name (`tmux.socket_name`), if any.
@@ -273,27 +303,35 @@ fn tmux_query_command_for_socket(socket: &str) -> Command {
     cmd
 }
 
+struct Prefixes {
+    session: &'static str,
+    terminal: &'static str,
+    container_terminal: &'static str,
+    tool: &'static str,
+}
+
+const fn prefixes(kind: BuildKind) -> Prefixes {
+    match kind {
+        BuildKind::Release => Prefixes {
+            session: "aoe_",
+            terminal: "aoe_term_",
+            container_terminal: "aoe_cterm_",
+            tool: "aoe_tool_",
+        },
+        BuildKind::Debug => Prefixes {
+            session: "aoe_dev_",
+            terminal: "aoe_dev_term_",
+            container_terminal: "aoe_dev_cterm_",
+            tool: "aoe_dev_tool_",
+        },
+    }
+}
+
 // Debug builds use a separate socket and prefix so dev and release sessions never mix.
-pub const SESSION_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_"
-} else {
-    "aoe_"
-};
-pub const TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_term_"
-} else {
-    "aoe_term_"
-};
-pub const CONTAINER_TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_cterm_"
-} else {
-    "aoe_cterm_"
-};
-pub const TOOL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_tool_"
-} else {
-    "aoe_tool_"
-};
+pub const SESSION_PREFIX: &str = prefixes(BUILD_KIND).session;
+pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
+pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
+pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -703,11 +741,15 @@ pub(crate) fn marked_names(
 /// scopes (see [`parse_session_scan`]) followed by one line per live session.
 fn session_scan_command() -> Command {
     let mut command = tmux_query_command();
+    append_session_scan_args(&mut command);
+    command
+}
+
+fn append_session_scan_args(command: &mut Command) {
     for flags in INHERITABLE_KIND_SCOPES {
         command.args(["show-options", flags, session_kind::KIND_OPTION, ";"]);
     }
     command.args(["list-sessions", "-F", SESSION_SCAN_FORMAT]);
-    command
 }
 
 /// The server-wide option scopes a `list-sessions` `#{@aoe_kind}` reads, as
@@ -2745,6 +2787,12 @@ pub(crate) struct CurrentTmuxSession {
 
 /// Resolve the caller's pane on its server and retain its kind marker if AoE manages it.
 pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<CurrentTmuxSession>> {
+    current_session_for_current_pane_on(None)
+}
+
+pub(crate) fn current_session_for_current_pane_on(
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
     let Some(pane_id) = std::env::var_os("TMUX_PANE") else {
         if std::env::var_os("TMUX").is_some() {
             return Err(anyhow::anyhow!(
@@ -2761,11 +2809,20 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
     let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
+    anyhow::ensure!(
+        required_socket.is_none_or(|socket| socket == expected_socket),
+        "Current tmux server does not match the Daemon. Specify a session ID or title."
+    );
 
     let deadline = TmuxCommandDeadline::new();
     let format = "#{pane_id}|#{session_name}|#{socket_path}|#{pid}";
     let mut command = tmux_query_command_for_socket(expected_socket);
     command.args(["display-message", "-p", "-t", pane_id, "-F", format]);
+    if required_socket.is_some() {
+        // Read the pane and the marker from the same Daemon tmux connection.
+        command.arg(";");
+        append_session_scan_args(&mut command);
+    }
     let output = deadline
         .run(&mut command)
         .map_err(|error| anyhow::anyhow!("failed to inspect caller pane: {error}"))?;
@@ -2777,7 +2834,8 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.trim_end_matches(['\r', '\n']);
+    let (line, scan) = stdout.split_once('\n').unwrap_or((&stdout, ""));
+    let line = line.trim_end_matches('\r');
     let (reported_pane, tail) = line.split_once('|').ok_or_else(|| {
         anyhow::anyhow!("tmux returned an invalid context for caller pane {pane_id:?}")
     })?;
@@ -2796,24 +2854,27 @@ pub(crate) fn current_session_for_current_pane() -> anyhow::Result<Option<Curren
         ));
     }
 
-    let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)? else {
-        return Ok(None);
+    let sessions = if required_socket.is_some() {
+        parse_session_scan(scan)
+    } else {
+        let Some((managed_socket, managed_pid)) = configured_tmux_server_identity(&deadline)?
+        else {
+            return Ok(None);
+        };
+        if managed_socket != expected_socket || managed_pid != expected_pid {
+            return Ok(None);
+        }
+        let sessions_output = deadline.run(&mut session_scan_command()).map_err(|error| {
+            anyhow::anyhow!("failed to list the caller's tmux session: {error}")
+        })?;
+        if !sessions_output.status.success() {
+            return Err(anyhow::anyhow!(
+                "tmux could not list the caller's session: {}",
+                String::from_utf8_lossy(&sessions_output.stderr).trim()
+            ));
+        }
+        parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout))
     };
-    if managed_socket != expected_socket || managed_pid != expected_pid {
-        return Ok(None);
-    }
-
-    let mut scan = session_scan_command();
-    let sessions_output = deadline
-        .run(&mut scan)
-        .map_err(|error| anyhow::anyhow!("failed to list the caller's tmux session: {error}"))?;
-    if !sessions_output.status.success() {
-        return Err(anyhow::anyhow!(
-            "tmux could not list the caller's session: {}",
-            String::from_utf8_lossy(&sessions_output.stderr).trim()
-        ));
-    }
-    let sessions = parse_session_scan(&String::from_utf8_lossy(&sessions_output.stdout));
     let session = sessions
         .get(session_name)
         .ok_or_else(|| anyhow::anyhow!("tmux no longer lists the caller's session"))?;
@@ -4868,6 +4929,100 @@ mod tests {
         ] {
             let got = socket_from_config_name(configured.map(str::to_string));
             assert_eq!(got, want, "{configured:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_socket_picks_the_namespace_per_build_kind() {
+        use BuildKind::{Debug, Release};
+        let path = |p: &str| Some(TmuxSocket::Path(PathBuf::from(p)));
+        let name = |n: &str| Some(TmuxSocket::Name(n.to_string()));
+        let dir = || Some(PathBuf::from("/app"));
+        let cfg = || Some("work".to_string());
+        let env = |v: &str| Some(OsString::from(v));
+        for (label, env_socket, kind, app_dir, configured, want) in [
+            (
+                "env wins, release",
+                env("/e.sock"),
+                Release,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "env wins, debug",
+                env("/e.sock"),
+                Debug,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "empty env, debug",
+                env(""),
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "empty env, release",
+                env(""),
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            (
+                "debug uses app dir",
+                None,
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "debug without app dir",
+                None,
+                Debug,
+                None,
+                cfg(),
+                name("work"),
+            ),
+            (
+                "release ignores app dir",
+                None,
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            ("release without config", None, Release, dir(), None, None),
+            ("debug without anything", None, Debug, None, None, None),
+        ] {
+            let env_wins = env_socket.as_ref().is_some_and(|v| !v.is_empty());
+            let app_dir_wins = kind == Debug && app_dir.is_some();
+            let app_dir_calls = std::cell::Cell::new(0);
+            let configured_calls = std::cell::Cell::new(0);
+            let got = resolve_socket(
+                env_socket,
+                kind,
+                || {
+                    app_dir_calls.set(app_dir_calls.get() + 1);
+                    app_dir
+                },
+                || {
+                    configured_calls.set(configured_calls.get() + 1);
+                    configured
+                },
+            );
+            assert_eq!(got, want, "{label}");
+            if env_wins || kind == Release {
+                assert_eq!(app_dir_calls.get(), 0, "{label}: app dir not needed");
+            }
+            if env_wins || app_dir_wins {
+                assert_eq!(configured_calls.get(), 0, "{label}: config not needed");
+            }
         }
     }
 

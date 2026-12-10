@@ -6,6 +6,8 @@ use serde::{de, Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+pub type McpToggles = BTreeMap<String, bool>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuxiliaryTarget {
@@ -160,6 +162,65 @@ impl ProjectScope {
     }
 }
 
+/// How far a session's `/mcp` credential reaches. `Inherit` defers to the next layer up and
+/// is never an effective level.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccess {
+    #[default]
+    Inherit,
+    Tree,
+    Profile,
+    Full,
+}
+
+impl McpAccess {
+    pub fn is_inherit(&self) -> bool {
+        matches!(self, McpAccess::Inherit)
+    }
+
+    /// `Tree` for `Inherit`: the level a chain of `Inherit` layers ends at.
+    pub fn effective(self) -> McpAccess {
+        match self {
+            McpAccess::Inherit => McpAccess::Tree,
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            McpAccess::Inherit => "inherit",
+            McpAccess::Tree => "tree",
+            McpAccess::Profile => "profile",
+            McpAccess::Full => "full",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            McpAccess::Inherit | McpAccess::Tree => 0,
+            McpAccess::Profile => 1,
+            McpAccess::Full => 2,
+        }
+    }
+
+    /// The lower of the two levels, `Inherit` counting as `Tree`.
+    pub fn min(self, other: McpAccess) -> McpAccess {
+        if self.rank() <= other.rank() {
+            self.effective()
+        } else {
+            other.effective()
+        }
+    }
+
+    /// Whether `self` reaches at least as far as `other`.
+    pub fn covers(self, other: McpAccess) -> bool {
+        self.rank() >= other.rank()
+    }
+}
+
 /// Per-project overrides for otherwise-global settings. Every field is
 /// `None` when the project doesn't override that setting, so resolution
 /// falls through to the global/profile default. Add a field here to make
@@ -186,9 +247,15 @@ pub struct ProjectOverrides {
     /// repo-denied, so this user-owned entry is how a project picks its agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tool: Option<String>,
+    /// Overrides `mcp.access`: how far the `/mcp` credential of a session started in this
+    /// project reaches. A session can still pin its own level.
+    #[serde(default, skip_serializing_if = "McpAccess::is_inherit")]
+    pub mcp_access: McpAccess,
     /// Plugin settings declared `per_project`, keyed by plugin id then setting key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_toggles: McpToggles,
 }
 
 impl ProjectOverrides {
@@ -197,7 +264,9 @@ impl ProjectOverrides {
             && self.smart_rename.is_none()
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
+            && self.mcp_access.is_inherit()
             && self.plugin_settings.is_empty()
+            && self.mcp_toggles.is_empty()
     }
 
     /// Set (`Some`) or clear (`None`) one plugin setting, dropping emptied plugin entries.
@@ -237,7 +306,10 @@ pub struct ProjectPatch {
     pub sandbox_enabled: Option<Option<bool>>,
     /// Absent preserves the override; present None restores inheritance.
     pub default_tool: Option<Option<String>>,
+    /// Absent preserves the override; present `Inherit` restores inheritance.
+    pub mcp_access: Option<McpAccess>,
     pub plugin_settings: BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+    pub mcp_toggles: BTreeMap<String, Option<bool>>,
 }
 
 impl Serialize for ProjectPatch {
@@ -252,8 +324,12 @@ impl Serialize for ProjectPatch {
             sandbox_enabled: Option<&'a Option<bool>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             default_tool: Option<&'a Option<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mcp_access: Option<&'a McpAccess>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             plugin_settings: &'a BTreeMap<String, BTreeMap<String, Option<serde_json::Value>>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            mcp_toggles: &'a BTreeMap<String, Option<bool>>,
         }
         #[derive(Serialize)]
         struct Body<'a> {
@@ -268,13 +344,17 @@ impl Serialize for ProjectPatch {
             || self.smart_rename.is_some()
             || self.sandbox_enabled.is_some()
             || self.default_tool.is_some()
-            || !self.plugin_settings.is_empty())
+            || self.mcp_access.is_some()
+            || !self.plugin_settings.is_empty()
+            || !self.mcp_toggles.is_empty())
         .then_some(Overrides {
             worktree_enabled: self.worktree_enabled.as_ref(),
             smart_rename: self.smart_rename.as_ref(),
             sandbox_enabled: self.sandbox_enabled.as_ref(),
             default_tool: self.default_tool.as_ref(),
+            mcp_access: self.mcp_access.as_ref(),
             plugin_settings: &self.plugin_settings,
+            mcp_toggles: &self.mcp_toggles,
         });
         Body {
             default_base_branch: self.base_branch.as_ref(),
@@ -514,4 +594,41 @@ where
     }
 
     deserializer.deserialize_any(Visitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_overrides_mcp_toggles_serde() {
+        let empty = serde_json::to_value(ProjectOverrides::default()).unwrap();
+        assert_eq!(empty, serde_json::json!({}));
+
+        let overrides = ProjectOverrides {
+            mcp_toggles: [("docs".to_string(), false)].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.is_empty());
+        let json = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(json, serde_json::json!({"mcp_toggles": {"docs": false}}));
+        let back: ProjectOverrides = serde_json::from_value(json).unwrap();
+        assert_eq!(back, overrides);
+    }
+
+    #[test]
+    fn project_patch_serializes_mcp_toggle_sets_and_clears() {
+        let patch = ProjectPatch {
+            mcp_toggles: [
+                ("docs".to_string(), Some(false)),
+                ("gone".to_string(), None),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({"overrides": {"mcp_toggles": {"docs": false, "gone": null}}})
+        );
+    }
 }

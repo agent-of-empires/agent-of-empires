@@ -41,6 +41,16 @@ priority = 980
 contains_any = ["do you want to", "would you like to proceed"]
 line_regex = ['^\s*\x{276F}\s*[1-9]\.']
 
+# A tool-permission prompt with bare `Yes`/`No` options. The row is indented,
+# unlike a typed reply at column 0, and the dialog's own footer must follow it,
+# so prose quoting the dialog does not match.
+[[rules]]
+extends = "approval_prompt"
+id = "approval_prompt_unnumbered"
+priority = 980
+contains_any = ["do you want to", "would you like to proceed"]
+regex = ['(?ms)^[ \t]+\x{276F}[ \t]*(?:Yes|No)\b.*^[^\n]*(?i:esc to cancel)']
+
 # The `AskUserQuestion` selection UI.
 [[rules]]
 id = "ask_user_question"
@@ -90,7 +100,7 @@ state = "running"
 priority = 970
 region = "last_non_empty_above_prompt_box"
 visible = true
-line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+waiting for \d+ background agents? to finish\s*$']
+line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+waiting for \d+ background agents? to finish(?:\s+\x{b7}.*)?\s*$']
 
 # `✻ Sautéed for 39s · 1 monitor still running`: a monitor the agent armed
 # outlives the turn and resumes it when it reports. Only the status slot counts,
@@ -101,7 +111,7 @@ state = "running"
 priority = 970
 region = "last_non_empty_above_prompt_box"
 visible = true
-line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+monitors? still running\s*$']
+line_regex = ['(?i)^\s*[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+monitors? still running(?:\s+\x{b7}.*)?\s*$']
 
 # There is deliberately no rule for the footer's `· N shells ·` segment: it
 # counts live children of the pane's shell, which a user can attach to for the
@@ -114,7 +124,7 @@ state = "running"
 priority = 970
 region = "bottom_non_empty_lines(12)"
 visible = true
-line_regex = ['(?i)^[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+MCP tasks? still running\s*$']
+line_regex = ['(?i)^[\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}*\x{25CF}]\s+\S.*\x{b7}\s*[1-9]\d*\s+MCP tasks? still running(?:\s+\x{b7}.*)?\s*$']
 not = [
   { contains_any = [
     "do you want to proceed?",

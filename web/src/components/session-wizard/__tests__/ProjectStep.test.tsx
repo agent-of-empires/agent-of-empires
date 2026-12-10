@@ -18,7 +18,6 @@ vi.mock("../../../lib/api", () => ({
   fetchSessions: vi.fn(),
   fetchRecentProjects: vi.fn(),
   fetchProjects: vi.fn(),
-  cloneRepo: vi.fn(),
   getHomePath: vi.fn(),
   browseFilesystem: vi.fn(),
   listImportableSessions: vi.fn(),
@@ -52,7 +51,12 @@ afterEach(() => {
 
 function renderStep(
   data: Partial<WizardData> = {},
-  props: { initialTab?: "import"; agents?: AgentInfo[]; profile?: string; wizardOpener?: HTMLElement | null } = {},
+  props: {
+    initialTab?: "import";
+    agents?: AgentInfo[];
+    profile?: string;
+    wizardOpener?: HTMLElement | null;
+  } = {},
 ) {
   const onChange = vi.fn();
   const onPicked = vi.fn();
@@ -71,9 +75,11 @@ function renderStep(
 }
 
 const sessions = (...list: ReturnType<typeof mockSession>[]) =>
-  vi
-    .mocked(fetchSessions)
-    .mockResolvedValue({ sessions: list, workspace_ordering: [], cursor: { epoch: "boot", revision: 1n } });
+  vi.mocked(fetchSessions).mockResolvedValue({
+    sessions: list,
+    workspace_ordering: [],
+    cursor: { epoch: "boot", revision: 1n },
+  });
 const savedProjects = (...paths: string[]) =>
   vi
     .mocked(fetchProjects)
@@ -126,11 +132,19 @@ describe("initial focus", () => {
   });
 });
 
-describe("scratch tab", () => {
-  it("sets scratch and reports the pick", async () => {
+describe("scratch", () => {
+  it("clicking Recent with Scratch picked focuses the search field", async () => {
+    savedProjects("/repo/one");
+    renderStep({ scratch: true });
+    const recent = await screen.findByRole("button", { name: "Recent" });
+    recent.focus();
+    fireEvent.click(recent);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText("Search projects")));
+  });
+
+  it("picks a scratch folder in one click", async () => {
     const { onChange, onPicked } = renderStep();
     fireEvent.click(await screen.findByRole("button", { name: "Scratch" }));
-    fireEvent.click(screen.getByRole("button", { name: "Use a scratch folder" }));
     expect(onChange.mock.calls).toEqual([["scratch", true]]);
     expect(onPicked).toHaveBeenCalledTimes(1);
   });
@@ -178,7 +192,13 @@ describe("recent and saved projects", () => {
 
   it("reports each selection's saved overrides, undefined when there are none", async () => {
     vi.mocked(fetchProjects).mockResolvedValue([
-      { name: "alpha", path: "/repo/alpha", scope: "global", pinned: false, overrides: { worktree_enabled: true } },
+      {
+        name: "alpha",
+        path: "/repo/alpha",
+        scope: "global",
+        pinned: false,
+        overrides: { worktree_enabled: true },
+      },
       { name: "beta", path: "/repo/beta", scope: "global", pinned: false },
     ] as ProjectInfo[]);
     const onSelectSavedProject = vi.fn();
@@ -436,7 +456,9 @@ describe("Import session tab", () => {
             fireEvent.click(screen.getByLabelText("Show sessions with missing directories"));
             await row("Old work");
             expect(notice!.textContent?.match(/\d+/g)).toEqual(["2"]);
-            fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "zzznomatch" } });
+            fireEvent.change(screen.getByLabelText("Filter sessions"), {
+              target: { value: "zzznomatch" },
+            });
             expect(screen.getByRole("list", { name: "Importable sessions" }).querySelectorAll("button")).toHaveLength(
               0,
             );
@@ -455,8 +477,20 @@ describe("Import session tab", () => {
   it("asks before importing a recent session or one with unknown activity", async () => {
     const recent = new Date(Date.now() - 60_000).toISOString();
     listed([
-      { session_id: "recent", cwd: "/p", title: "Recent work", updated_at: recent, cwd_exists: true },
-      { session_id: "unknown", cwd: "/p", title: "Unknown work", updated_at: null, cwd_exists: true },
+      {
+        session_id: "recent",
+        cwd: "/p",
+        title: "Recent work",
+        updated_at: recent,
+        cwd_exists: true,
+      },
+      {
+        session_id: "unknown",
+        cwd: "/p",
+        title: "Unknown work",
+        updated_at: null,
+        cwd_exists: true,
+      },
     ]);
     const confirm = vi.spyOn(window, "confirm");
     for (const title of ["Recent work", "Unknown work"]) {

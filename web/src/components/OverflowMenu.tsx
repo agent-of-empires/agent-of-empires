@@ -1,12 +1,14 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { type TourAnchorId } from "../lib/tourSteps";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
 
 export interface OverflowItem {
   label: string;
-  onClick: () => void;
+  /** For a `keepOpen` item, a returned note replaces its detail, and is announced, until the next tap without one. */
+  onClick: () => void | string;
+  /** Identity across renders, when the label alone could name another Session's item. Defaults to the label. */
+  id?: string;
   /** A second line under the label, such as the branch Copy branch copies. */
   detail?: string;
   icon?: LucideIcon;
@@ -14,6 +16,12 @@ export interface OverflowItem {
   separated?: boolean;
   /** Makes the item one of a set of choices; true marks the current one. */
   checked?: boolean;
+  /** The menu stays open after a tap, and a change to `detail` after one is announced. */
+  keepOpen?: boolean;
+  /** Announced when a tap's item loses its detail, which would otherwise go silently. */
+  detailClearedText?: string;
+  /** What a change of `detail` after a tap announces, when not the detail itself; null announces nothing. */
+  spoken?: string | null;
 }
 
 /** Opens the menu whose `openOn` names it, as a phone's left swipe opens the header's ⋯. */
@@ -23,15 +31,42 @@ interface Props {
   items: OverflowItem[];
   /** Phones show the trigger as a round floating control and the menu as a larger frosted list. */
   phoneFloating?: boolean;
-  /** Tour anchor attached to the trigger button (the stable, always-rendered
-   *  element), so the tour can point at the menu without it being open. */
-  triggerDataTour?: TourAnchorId;
+  /** Marks the app's ⋯ so the symbol legend can open beside whichever one is shown. */
+  appMenu?: boolean;
   /** A window event that opens the menu. */
   openOn?: string;
 }
 
-export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
+/** How long the live region stays blank before a repeated note is restored, so it is announced again. */
+export const REPEAT_ANNOUNCE_GAP_MS = 100;
+
+export function OverflowMenu({ items, appMenu = false, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
+  // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
+  // its tap returned. Each later detail is compared with the last one said, so A, B, then A again announces A.
+  // `hold` blanks the region while a repeat of the note it holds waits to be restored.
+  const [tapped, setTapped] = useState<{
+    id: string;
+    detail?: string;
+    said: string;
+    note?: string;
+    hold?: boolean;
+  } | null>(null);
+  const repeatTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(repeatTimer.current), []);
+  const tappedItem = tapped ? items.find((i) => (i.id ?? i.label) === tapped.id) : undefined;
+  // Closed, or the item is gone, as when the Session changed: nothing later is this tap's result.
+  if (tapped && (!open || !tappedItem)) setTapped(null);
+  else if (tapped && tappedItem && !tapped.note && tappedItem.detail !== tapped.detail)
+    setTapped({
+      ...tapped,
+      detail: tappedItem.detail,
+      said:
+        tappedItem.spoken === null
+          ? tapped.said
+          : (tappedItem.spoken ?? tappedItem.detail ?? tappedItem.detailClearedText ?? ""),
+    });
+  const announcement = tapped?.hold ? "" : (tapped?.note ?? tapped?.said ?? "");
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -62,7 +97,7 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpen((o) => !o)}
-        data-tour={triggerDataTour}
+        data-app-menu={appMenu || undefined}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating
             ? "max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:text-text-secondary"
@@ -97,17 +132,25 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
               : ""
           }`}
         >
-          {items.map(({ label, onClick, detail, icon: Icon, separated, checked }) => (
-            <Fragment key={label}>
+          {items.map(({ label, id = label, onClick, detail, icon: Icon, separated, checked, keepOpen }) => (
+            <Fragment key={id}>
               {separated && <MenuSeparator />}
               <MenuItem
                 role={checked === undefined ? "menuitem" : "menuitemradio"}
                 checked={checked}
                 icon={Icon && <Icon strokeWidth={1.6} />}
-                detail={detail}
+                detail={(tapped?.id === id && tapped.note) || detail}
                 onClick={() => {
-                  setOpen(false);
-                  onClick();
+                  const note = onClick();
+                  if (!keepOpen) return setOpen(false);
+                  clearTimeout(repeatTimer.current);
+                  const repeat = !!note && note === announcement;
+                  setTapped({ id, detail, said: "", note: note || undefined, hold: repeat });
+                  if (repeat)
+                    repeatTimer.current = setTimeout(
+                      () => setTapped((t) => t && { ...t, hold: false }),
+                      REPEAT_ANNOUNCE_GAP_MS,
+                    );
                 }}
               >
                 {label}
@@ -116,6 +159,9 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
           ))}
         </DropdownMenu>
       )}
+      <span className="sr-only" aria-live="polite" aria-atomic="true" data-testid="overflow-menu-live-region">
+        {announcement}
+      </span>
     </div>
   );
 }

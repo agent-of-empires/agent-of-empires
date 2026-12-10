@@ -17,6 +17,7 @@ import {
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
 import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { listen } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -422,6 +423,7 @@ export function useSessions() {
   }, [syncTrash]);
 
   const refreshList = useRef<(() => void) | null>(null);
+  const retryList = useRef<(() => void) | null>(null);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -459,9 +461,24 @@ export function useSessions() {
         void readList(false);
       }
     };
+    // A read still in flight may be the one hanging, so it is dropped rather than waited on.
+    const retry = () => {
+      refreshQueued = false;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      const active = controller;
+      controller = undefined;
+      active?.abort();
+      void readList(false);
+    };
+    retryList.current = retry;
+    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
+    const stopOnline = listen(retry, [window, "online"]);
     void readList(true);
     return () => {
+      stopOnline();
       refreshList.current = null;
+      retryList.current = null;
       clearTimeout(timer);
       clearTimeout(deadline);
       const active = controller;
@@ -475,6 +492,9 @@ export function useSessions() {
     refreshList.current?.();
     void syncTrash();
   }, [syncTrash]);
+
+  /** Reads the list now, dropping a read still in flight instead of queueing behind it. */
+  const retry = useCallback(() => retryList.current?.(), []);
 
   // The server sends a move only after publishing a snapshot that includes it, and stamps it with that cursor.
   const applyPushedStatus = useCallback((id: string, status: SessionResponse["status"], cursor: RuntimeCursor) => {
@@ -583,6 +603,7 @@ export function useSessions() {
     applySession,
     applySessionMutation,
     refresh,
+    retry,
     applyPushedStatus,
   };
 }

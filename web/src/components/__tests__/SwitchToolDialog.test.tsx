@@ -353,6 +353,31 @@ describe("SwitchToolDialog", () => {
     }
   });
 
+  it("hides a structured-only agent, which has no terminal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async () =>
+        jsonResponse([
+          agent("claude", true),
+          agent("codex", true),
+          { ...agent("aoe-agent", true), structured_only: true },
+        ]),
+      ),
+    );
+    render(
+      <SwitchToolDialog
+        sessionId="s1"
+        sessionTitle="work"
+        currentTool="claude"
+        isSandboxed={false}
+        profile="work-profile"
+        onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
+    expect(screen.queryByTestId("switch-tool-option-aoe-agent")).toBeNull();
+  });
+
   it("hides host-only agents for a worktree session", async () => {
     vi.stubGlobal(
       "fetch",

@@ -103,6 +103,12 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe mcp add`↴](#aoe-mcp-add)
 * [`aoe mcp edit`↴](#aoe-mcp-edit)
 * [`aoe mcp remove`↴](#aoe-mcp-remove)
+* [`aoe mcp enable`↴](#aoe-mcp-enable)
+* [`aoe mcp disable`↴](#aoe-mcp-disable)
+* [`aoe mcp reset`↴](#aoe-mcp-reset)
+* [`aoe mcp login`↴](#aoe-mcp-login)
+* [`aoe mcp logout`↴](#aoe-mcp-logout)
+* [`aoe mcp auth`↴](#aoe-mcp-auth)
 * [`aoe mcp config`↴](#aoe-mcp-config)
 * [`aoe skill`↴](#aoe-skill)
 * [`aoe skill list`↴](#aoe-skill-list)
@@ -187,7 +193,7 @@ Run without arguments to launch the TUI dashboard.
 * `skill` — Query and manage agent skills
 * `hooks` — Let AoE write agent hooks into each agent's own config, for every agent and every profile
 * `serve` — Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that embed it
-* `daemon` — Control the background aoe daemon; each verb is the matching `aoe serve` flag (`--daemon`, `--stop`, `--status`, `--restart`)
+* `daemon` — Control the background aoe daemon; `start` is `aoe serve --no-open`, the other verbs are its `--stop`, `--status` and `--restart` flags
 * `url` — Print the URL of a running `aoe serve` daemon
 * `acp` — Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `uninstall` — Uninstall Agent of Empires
@@ -219,7 +225,7 @@ Add a new session
 
 ###### **Options:**
 
-* `-t`, `--title <TITLE>` — Session title (defaults to a civilization name, or the worktree branch)
+* `-t`, `--title <TITLE>` — Session title (defaults to the worktree branch, else the first message of a Structured session, else a civilization name)
 * `-i`, `--interactive` — Prompt for the session name, mirroring the TUI `n` flow. Shows the generated default; press Enter to accept it. Ignored when --title is given. Requires an interactive terminal
 * `-g`, `--group <GROUP>` — Group path (defaults to parent folder)
 * `-c`, `--cmd <COMMAND>` — Command to run (e.g., 'claude' or any other supported agent)
@@ -245,7 +251,8 @@ Add a new session
 * `--skip-on-create` — Create the session without running its on_create hooks, so a failing setup script does not roll the session back. on_launch hooks still run
 * `--extra-args <EXTRA_ARGS>` — Extra arguments to append after the agent binary
 * `--cmd-override <CMD_OVERRIDE>` — Override the agent binary command
-* `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the default terminal view. `aoe add` defaults to the terminal (raw tmux/PTY) so the CLI matches the TUI; pass this (or `--agent`) to opt into the structured rendering. Ignored for tools with no ACP adapter
+* `--structured-view` — Render this session in the structured view (ACP-based native rendering) instead of the Agent's default view. Without this (or `--agent`) the session opens in the view configured for its Agent: `acp.structured_view_agents` first, then `acp.structured_view`, and terminal view for an Agent that cannot run structured view. Ignored for tools with no ACP adapter
+* `--terminal-view` — Render this session in the terminal view even when its Agent's configured default view is structured
 * `--prompt <PROMPT>` — First turn sent to the agent once it is ready. A structured session gets it when `aoe serve` starts the worker. A terminal session keeps it until the agent starts (`--launch`, or later from the dashboard or TUI) and types it into a known agent: one with a ready marker, or one without, which gets 5 seconds to start. A shell and a `--cmd-override` command are refused here, with nothing created. A terminal session whose agent times out or shows a dialog carries `initial_prompt_error`
 * `--prompt-file <PATH>` — Read the first turn from a file. Same rules as `--prompt`
 * `--agent <AGENT>` — Pick a specific ACP agent for the structured view (e.g., claude-code, codex)
@@ -1600,13 +1607,21 @@ Inspect the effective MCP server set (provenance, conflicts, drift)
 * `add` — Add an AoE-owned MCP server to the global mcp.json
 * `edit` — Edit an AoE-owned MCP server. Secrets you do not mention keep their stored value
 * `remove` — Remove an AoE-owned MCP server
+* `enable` — Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `disable` — Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `reset` — Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer
+* `login` — Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`
+* `logout` — Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+* `auth` — List the stored MCP logins without any secret
 * `config` — Print an MCP client config for the running daemon's `/mcp` server, ready to paste into an agent's `mcpServers` (for example a Claude Code `.mcp.json`)
 
 
 
 ## `aoe mcp list`
 
-List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config
+List the merged effective MCP server set with provenance, plus any conflicts and servers kept after removal from a native config.
+
+Toggle state and plugin-served servers come from the local daemon. When it cannot answer, or `--daemon-url` names a remote one, the list prints without them and says why.
 
 **Usage:** `aoe mcp list [OPTIONS]`
 
@@ -1675,6 +1690,112 @@ Remove an AoE-owned MCP server
 ###### **Arguments:**
 
 * `<NAME>` — Name of the AoE-owned server to remove
+
+
+
+## `aoe mcp enable`
+
+Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp enable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp disable`
+
+Turn an MCP server off. Sets the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp disable [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp reset`
+
+Clear a server's toggle in one layer so it inherits from the wider layers. Clears the global default unless `-p/--profile`, `--project` or `--session` names a narrower layer.
+
+Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
+
+**Usage:** `aoe mcp reset [OPTIONS] <KEY>`
+
+###### **Arguments:**
+
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
+* `--session <ID>` — Write the layer of this session
+
+
+
+## `aoe mcp login`
+
+Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`.
+
+When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
+
+**Usage:** `aoe mcp login [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp list` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, for a server that comes from that project's `.mcp.json`
+* `--paste` — Paste the address the browser ends up on instead of waiting for the browser to return to the daemon
+
+
+
+## `aoe mcp logout`
+
+Delete the stored login of an MCP server and revoke its tokens when the server offers revocation
+
+**Usage:** `aoe mcp logout [OPTIONS] <NAME>`
+
+###### **Arguments:**
+
+* `<NAME>` — Server name as `aoe mcp auth` shows it
+
+###### **Options:**
+
+* `--project <PATH_OR_NAME>` — Registered project, by path or name, to pick the login of a project's server when several logins share the name
+* `--global` — Pick the login of the global server when a profile's or a project's server shares the name. Not combinable with `-p/--profile`, which picks that profile's login
+* `--id <ID>` — Pick one login by the `id` that `aoe mcp auth --json` shows, for logins that share name and scope
+
+
+
+## `aoe mcp auth`
+
+List the stored MCP logins without any secret
+
+**Usage:** `aoe mcp auth [OPTIONS]`
+
+###### **Options:**
+
+* `--json` — Output machine-readable JSON instead of a table
 
 
 
@@ -1873,14 +1994,15 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
   Possible values: `443`, `8443`, `10000`
 
 * `--tailnet` — Serve HTTPS at `https://<machine>.<tailnet>.ts.net`, reachable only from inside your tailnet, with `tailscale serve` (not Funnel). Binds loopback and removes the route on stop. Refuses to start when port 443 already has any Tailscale Serve or Funnel config
-* `--daemon` — Run as a background daemon (detach from terminal)
+* `--daemon` — Deprecated: the Daemon starts in the background by default
+* `--foreground` — Stay attached to this terminal instead of starting the Daemon in the background. Use it under systemd, launchd or a container
 * `--stop` — Stop a running daemon
 * `--status` — Print the local daemon's PID, mode, URLs, and log path. With `AOE_DAEMON_URL` set, report the remote daemon's reachability and token state instead. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
 
-   `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
+   `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
 * `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
 * `--passphrase-stdin` — Read the passphrase from one line of piped stdin; a terminal is refused. Recommended over --passphrase, which is visible in shell history and process listings
-* `--no-open` — Do not open the dashboard in the default browser at startup. It never opens in a build with no dashboard bundle, under --daemon or --remote, or when no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides that check on platforms whose launcher reads it, which excludes macOS
+* `--no-open` — Do not open the dashboard in the default browser at startup. It never opens in a build with no dashboard bundle, under --daemon, --remote or --tailnet, or when no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides that check on platforms whose launcher reads it, which excludes macOS
 * `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
 * `--rollback` — Restore the retained managed launch, including a core replaced by the dashboard
 
@@ -1888,13 +2010,13 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 
 ## `aoe daemon`
 
-Control the background aoe daemon; each verb is the matching `aoe serve` flag (`--daemon`, `--stop`, `--status`, `--restart`)
+Control the background aoe daemon; `start` is `aoe serve --no-open`, the other verbs are its `--stop`, `--status` and `--restart` flags
 
 **Usage:** `aoe daemon <COMMAND>`
 
 ###### **Subcommands:**
 
-* `start` — Start the daemon in the background (`aoe serve --daemon`)
+* `start` — Start the daemon in the background without opening a browser (`aoe serve --no-open`); a service manager or container init that owns this process keeps it in the foreground
 * `stop` — Stop the running daemon (`aoe serve --stop`)
 * `status` — Print the daemon's PID, mode, URLs and log path, or remote reachability with `AOE_DAEMON_URL` (`aoe serve --status`)
 * `restart` — Restart the daemon with its persisted launch config (`aoe serve --restart`)
@@ -1903,7 +2025,7 @@ Control the background aoe daemon; each verb is the matching `aoe serve` flag (`
 
 ## `aoe daemon start`
 
-Start the daemon in the background (`aoe serve --daemon`)
+Start the daemon in the background without opening a browser (`aoe serve --no-open`); a service manager or container init that owns this process keeps it in the foreground
 
 **Usage:** `aoe daemon start`
 

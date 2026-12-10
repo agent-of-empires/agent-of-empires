@@ -22,7 +22,6 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
@@ -212,7 +211,6 @@ export function Composer(props: Props) {
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
       <div
         data-session-composer
-        {...tourAnchor(TOUR_ANCHORS.composer)}
         className={TRANSCRIPT_COLUMN}
         onDragOver={(e) => {
           if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
@@ -229,7 +227,6 @@ export function Composer(props: Props) {
             className={[
               "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
               "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
-              "focus-within:border-brand-600/70 focus-within:shadow-[inset_0_1px_0_rgba(255,255,255,0.02),0_0_0_3px_rgba(217,119,6,0.12)]",
               "transition-colors duration-150",
             ].join(" ")}
           >

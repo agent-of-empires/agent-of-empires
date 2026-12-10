@@ -553,6 +553,7 @@ impl HomeView {
                 crate::daemon::SetWorktreeNameBody {
                     name: new_name.to_owned(),
                     rename_branch,
+                    expected_profile: None,
                 },
             ),
         )
@@ -662,6 +663,22 @@ impl HomeView {
             id,
             crate::daemon::SessionMutation::Pin(crate::daemon::UpdatePinBody::Unscoped {
                 pinned: !pinned,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Queue the level the menu row named for the session the menu was opened on; only
+    /// canonical snapshots update the row.
+    pub(super) fn set_mcp_access_for(
+        &mut self,
+        id: String,
+        level: aoe_daemon_client::McpAccess,
+    ) -> anyhow::Result<()> {
+        self.session_feed.submit(
+            id,
+            crate::daemon::SessionMutation::McpAccess(crate::daemon::UpdateMcpAccessBody {
+                mcp_access: level,
             }),
         )?;
         Ok(())

@@ -52,9 +52,7 @@ function renderFailed(
         state={state}
         startingAgent={isNewSessionStarting(state, connection, "absent", true) ? "Claude" : null}
         canRestart={canRestart}
-        onRestarted={(epoch, stoppedSent, retriedError) =>
-          send({ kind: "restart_started", epoch, stoppedSent, retriedError })
-        }
+        onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
         acpWorkerState="absent"
         trashedAt={null}
         archivedAt={null}

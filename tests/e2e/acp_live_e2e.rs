@@ -388,7 +388,6 @@ fn start_daemon(h: &TuiTestHarness) -> u16 {
     let port = pick_free_port();
     let start = h.run_cli(&[
         "serve",
-        "--daemon",
         "--port",
         &port.to_string(),
         "--no-auth",
@@ -678,18 +677,14 @@ fn wizard_created_structured_session_opens_structured_view() {
     h.wait_for_runtime_ready();
     h.send_keys("n");
     h.wait_for(" New Session ");
+    // Path has focus; Shift+Tab wraps to the folded More options.
     h.send_keys("C-u");
     h.type_text(project.to_str().unwrap());
+    h.send_keys("BTab");
+    h.send_keys("Space");
+    h.wait_for("▾ More options");
     h.send_keys("Tab");
     h.type_text("wizstruct");
-    // Arrows mark the focused Tool row when several tools are installed.
-    h.send_keys("Tab");
-    if h.capture_screen()
-        .lines()
-        .any(|line| line.contains("Tool:") && line.contains('←'))
-    {
-        h.send_keys("Tab");
-    }
     h.assert_screen_contains("[x] Structured view");
     h.send_keys("Enter");
 
@@ -708,12 +703,15 @@ fn keyboard_confirmed_view_switch_fires_immediately() {
     require_node!();
     let mut h = structured_tui_harness("structured_switch");
     let project = h.project_path();
+    // The fixture defaults new Sessions to structured view, so the switch needs a
+    // terminal Session to start from.
     h.add_session(&[
         project.to_str().unwrap(),
         "-t",
         "switchme",
         "-c",
         "fake-agent",
+        "--terminal-view",
     ]);
 
     h.spawn_tui();

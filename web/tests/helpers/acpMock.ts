@@ -4,6 +4,7 @@
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 
 import { CLAUDE_PROFILE } from "../../src/lib/__tests__/agentProfileFixtures";
+import { RUNTIME_PROTOCOL_VERSION } from "../../src/lib/generated/runtimeProtocol";
 
 /** `prompt_id` is the client-minted id echoed on `UserPromptSent`. */
 export interface AcpPromptBody {
@@ -83,6 +84,15 @@ function foldEventToRow(event: unknown, seq: number, nextGroup: () => string, op
     };
   }
   openMessageGroup.id = null;
+  if (ev.AgentThoughtChunk) {
+    return {
+      id: `think-${seq}`,
+      group_id: nextGroup(),
+      kind: "thinking",
+      at: now,
+      text: String(ev.AgentThoughtChunk.text ?? ""),
+    };
+  }
   if (ev.UserPromptSent) {
     const promptId = ev.UserPromptSent.prompt_id;
     return {
@@ -331,6 +341,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
     ws = route;
+    route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");
     for (const frame of frameLog) {
       // pushEvents owns these serialized sequence envelopes.

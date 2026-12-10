@@ -1763,6 +1763,7 @@ mod tests {
             new,
             at: crate::time::Timestamp::parse_rfc3339("2026-10-03T12:00:00Z").unwrap(),
             restores_prior: false,
+            boot_seed: false,
         }
     }
 
@@ -3548,6 +3549,7 @@ variables = []
                                 manifest.as_bytes(),
                             ),
                             capabilities: vec!["runtime.worker".to_string()],
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

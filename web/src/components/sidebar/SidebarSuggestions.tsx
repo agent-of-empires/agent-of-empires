@@ -1,7 +1,7 @@
 import { useContext } from "react";
 import { useReportFeatureOnce } from "../../hooks/useReportFeatureOnce";
 import { Play } from "lucide-react";
-import { dismissSuggestion } from "../../lib/api";
+import { dismissSuggestion, restoreSuggestion } from "../../lib/api";
 import { failureText, lockTitle, shortRef, STALE_REASON, startMenuFor } from "../../lib/suggestionPlan";
 import { SidebarCompactContext } from "../../lib/sidebarCompact";
 import { toastBus } from "../../lib/toastBus";
@@ -72,7 +72,7 @@ export function SidebarSuggestions({
         }`}
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
-        <span className="truncate">Suggested{compact ? "" : ` (${active.length})`}</span>
+        <span className="truncate">Suggested{compact || expanded ? "" : ` (${active.length})`}</span>
       </button>
       <div id={SUGGESTED_ROWS} {...{ [ROWS]: "" }}>
         {expanded && (
@@ -135,11 +135,16 @@ function SuggestedRows({
   const { busy, failures, start } = ctrl;
 
   const dismiss = async (item: SuggestionItem) => {
-    if (!(await ctrl.act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, true)))) return;
+    if (
+      !(await ctrl.act(suggestionKey(item), () =>
+        dismissSuggestion(item.provider_id, item.id, "trigger", item.trigger),
+      ))
+    )
+      return;
     toastBus.handler?.infoAction?.(
       `Dismissed \u201c${item.title}\u201d`,
       "Undo",
-      () => void ctrl.act(suggestionKey(item), () => dismissSuggestion(item.provider_id, item.id, false)),
+      () => void ctrl.act(suggestionKey(item), () => restoreSuggestion(item.provider_id, item.id)),
     );
   };
 

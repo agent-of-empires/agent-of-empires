@@ -95,12 +95,16 @@ describe("ProjectsSection", () => {
   it("hides add and disables create for read-only viewers", () => {
     const h = renderSection({ readOnly: true });
     expect(screen.queryByTestId("sidebar-projects-add")).toBeNull();
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-keyshortcuts")).toBeNull();
     fireEvent.click(screen.getByTitle("New session in alpha"));
     expect(h.onCreateSession).not.toHaveBeenCalled();
   });
 
   it("opens the context menu on right-click and fires edit / remove", () => {
     const h = renderSection();
+    // Its popup is not a menu (no menu role or arrow keys), so the row names its shortcut, as the group header does.
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-haspopup")).toBeNull();
+    expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-keyshortcuts")).toBe("Shift+F10");
     fireEvent.contextMenu(screen.getByTestId("sidebar-project-row"));
     fireEvent.click(screen.getByTestId("sidebar-project-context-menu-edit"));
     expect(h.onEditProject).toHaveBeenCalledWith(expect.objectContaining({ path: "/work/alpha" }));
@@ -128,16 +132,18 @@ describe("ProjectsSection", () => {
     expect(menu.className).toContain("overflow-y-auto");
   });
 
-  it("names what it lists, with a count that matches the rows, and stays short in the rail", () => {
-    for (const paths of [[], ["/work/alpha"], ["/work/alpha", "/work/beta"]]) {
+  it("names what it lists, counts the rows only while folded, and stays short in the rail", () => {
+    const spans = () =>
+      Array.from(screen.getByTestId("sidebar-projects-toggle").querySelectorAll("span"), (span) => span.textContent);
+    for (const paths of [["/work/alpha"], ["/work/alpha", "/work/beta"]]) {
       renderSection({ projects: paths.map((p) => emptyProject(p)) });
-      const toggle = screen.getByTestId("sidebar-projects-toggle");
-      expect(Array.from(toggle.querySelectorAll("span"), (span) => span.textContent)).toEqual([
-        "Projects, no sessions",
-        `(${paths.length})`,
-      ]);
+      expect(spans()).toEqual(["Projects, no sessions"]);
       expect(screen.queryAllByTestId("sidebar-project-row")).toHaveLength(paths.length);
+      fireEvent.click(screen.getByTestId("sidebar-projects-toggle"));
+      expect(spans()).toEqual(["Projects, no sessions", `(${paths.length})`]);
+      expect(screen.queryAllByTestId("sidebar-project-row")).toHaveLength(0);
       cleanup();
+      localStorage.clear();
     }
     render(
       <SidebarCompactContext.Provider value={true}>
@@ -186,11 +192,22 @@ describe("ProjectsSection", () => {
     }
   });
 
-  it("shows the empty hint, and nothing when there is no way to add", () => {
-    renderSection({ projects: [] });
-    expect(screen.getByText(/No registered Projects\./)).toBeTruthy();
-    cleanup();
-    renderSection({ projects: [], readOnly: true });
-    expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
+  it("renders nothing without registered Projects, even where it could add one", () => {
+    for (const readOnly of [false, true]) {
+      renderSection({ projects: [], readOnly });
+      expect(screen.queryByTestId("sidebar-projects-section"), String(readOnly)).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("drops the header once it lists nothing: every Project shown above, or none the filter matches", () => {
+    for (const [projects, query] of [
+      [[], ""],
+      [[emptyProject("/work/web-shop")], "alpha"],
+    ] as [RepoGroup[], string][]) {
+      renderSection({ projects, query });
+      expect(screen.queryByTestId("sidebar-projects-section"), query).toBeNull();
+      cleanup();
+    }
   });
 });

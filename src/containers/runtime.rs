@@ -267,12 +267,19 @@ impl ContainerRuntime {
     }
 
     pub fn is_container_running(&self, name: &str) -> Result<bool> {
+        self.is_container_running_with_command(name, &mut self.base.command())
+    }
+
+    pub(super) fn is_container_running_with_command(
+        &self,
+        name: &str,
+        cmd: &mut std::process::Command,
+    ) -> Result<bool> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 // `container inspect`, not `docker inspect`: the two word a missing container differently.
-                let mut cmd = self.base.command();
                 cmd.args(["container", "inspect", "-f", "{{.State.Running}}", name]);
-                let output = self.base.probe_output(&mut cmd)?;
+                let output = self.base.probe_output(cmd)?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -283,9 +290,8 @@ impl ContainerRuntime {
                 Ok(stdout.trim() == "true")
             }
             RuntimeKind::AppleContainer => {
-                let mut cmd = self.base.command();
                 cmd.args(["inspect", name]);
-                let output = self.base.probe_output(&mut cmd)?;
+                let output = self.base.probe_output(cmd)?;
 
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -321,7 +327,14 @@ impl ContainerRuntime {
     }
 
     pub(super) fn inspect_container_id(&self, name: &str) -> Result<String> {
-        let mut cmd = self.base.command();
+        self.inspect_container_id_with_command(name, &mut self.base.command())
+    }
+
+    pub(super) fn inspect_container_id_with_command(
+        &self,
+        name: &str,
+        cmd: &mut std::process::Command,
+    ) -> Result<String> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 cmd.args(["container", "inspect", "-f", "{{.Id}}", name]);
@@ -330,7 +343,7 @@ impl ContainerRuntime {
                 cmd.args(["inspect", name]);
             }
         }
-        let output = self.base.probe_output(&mut cmd)?;
+        let output = self.base.probe_output(cmd)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             self.base.classify_probe_failure(&stderr)?;

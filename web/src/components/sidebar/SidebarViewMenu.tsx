@@ -112,7 +112,7 @@ export function SidebarViewMenu({
   };
   return (
     <div className="relative">
-      <Tooltip text={name} open={open ? false : undefined}>
+      <Tooltip text={name} multiline open={open ? false : undefined}>
         <button
           ref={triggerRef}
           type="button"

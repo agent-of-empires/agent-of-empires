@@ -37,6 +37,15 @@ impl ProfileConfig {
     fn overrides_value(&self) -> serde_json::Value {
         serde_json::Value::Object(self.overrides.clone())
     }
+
+    /// The profile's own `session.default_tool`; `None` when it inherits the global one.
+    pub fn default_tool(&self) -> Option<&str> {
+        self.overrides
+            .get("session")?
+            .get("default_tool")?
+            .as_str()
+            .filter(|tool| !tool.is_empty())
+    }
 }
 
 /// Load profile-specific config. Returns empty config if file doesn't exist.
@@ -65,6 +74,33 @@ fn load_profile_config_via(profile: &str, read: super::ReadFile) -> Result<Profi
         // the caller warns and falls back to defaults.
         validate_overrides_typecheck(&config.overrides_value())?;
         Ok(config)
+    })();
+    result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
+}
+
+/// The profile's `[mcp.toggles]` alone, so an unrelated wrong-typed override does not hide it.
+pub fn load_profile_mcp_toggles(
+    profile: &str,
+) -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+    let path = crate::session::get_profile_dir_path(profile)?.join("config.toml");
+    let result = (|| {
+        let Some(content) = super::read_optional_config(&path, &super::read_file)? else {
+            return Ok(Default::default());
+        };
+        if content.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        let table: toml::Table = toml::from_str(&content)?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in the profile config is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => Ok(toggles.clone().try_into()?),
+        }
     })();
     result.map_err(|error: anyhow::Error| error.context(crate::session::LoadSource(path)))
 }
@@ -201,6 +237,19 @@ fn resolve_config_via(profile: &str, read: super::ReadFile) -> Result<Config> {
     // `[[agents.<name>.status_rules]]` edits become visible.
     crate::tmux::status_rules::install_from_config(profile, &config);
     Ok(config)
+}
+
+/// The `mcp.access` a profile resolves to (global setting with the profile's override),
+/// without the side effects of [`resolve_config`]. `None` when a config cannot be read, and a
+/// profile that sets `inherit` keeps the global value.
+pub fn mcp_access_for(profile: &str) -> Option<super::McpAccess> {
+    let global = Config::load().ok()?;
+    let profile_config = load_profile_config(profile).ok()?;
+    let global_access = global.mcp.access;
+    Some(match merge_configs(global, &profile_config).mcp.access {
+        super::McpAccess::Inherit => global_access,
+        level => level,
+    })
 }
 
 /// Like [`resolve_config`], but logs a warning on failure instead of
@@ -547,6 +596,23 @@ mod tests {
             status_map.get("Stop"),
             Some(&crate::agents::HookStatus::Error)
         );
+    }
+
+    #[test]
+    fn default_tool_is_only_the_profiles_own() {
+        let cases = [
+            (json!({}), None),
+            (json!({"session": {"yolo_mode_default": true}}), None),
+            (json!({"session": {"default_tool": ""}}), None),
+            (json!({"session": {"default_tool": "codex"}}), Some("codex")),
+        ];
+        for (overrides, want) in cases {
+            assert_eq!(
+                profile_from(overrides.clone()).default_tool(),
+                want,
+                "{overrides}"
+            );
+        }
     }
 
     #[test]
@@ -967,6 +1033,32 @@ mod tests {
         assert_eq!(merged.acp.node_path, "/opt/node");
         // Not overridden: inherits global default.
         assert!(merged.acp.show_tool_durations);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_access_keeps_the_global_level_on_profile_inherit_and_fails_closed() {
+        use crate::session::config::McpAccess::{Full, Tree};
+        let _guard = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| config.mcp.access = Full).unwrap();
+        assert_eq!(mcp_access_for("work"), Some(Full), "no profile override");
+
+        save_profile_config("work", &profile_from(json!({"mcp": {"access": "inherit"}}))).unwrap();
+        assert_eq!(
+            mcp_access_for("work"),
+            Some(Full),
+            "explicit inherit defers upward"
+        );
+
+        save_profile_config("work", &profile_from(json!({"mcp": {"access": "tree"}}))).unwrap();
+        assert_eq!(mcp_access_for("work"), Some(Tree), "an explicit level wins");
+
+        std::fs::write(get_profile_config_path("work").unwrap(), "mcp = [").unwrap();
+        assert_eq!(
+            mcp_access_for("work"),
+            None,
+            "an unreadable profile resolves to nothing"
+        );
     }
 
     #[test]

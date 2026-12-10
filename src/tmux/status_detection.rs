@@ -2068,6 +2068,76 @@ report the issue.
         }
     }
 
+    /// A parallel MCP tool call's prompt: unnumbered options, `No` first.
+    const CLAUDE_UNNUMBERED_MCP_PROMPT: &str = "\
+ ⏺ Deleting the 132 artifacts in items 1–3 (A1–A24, B1–B86, U1–U22). You'll get a confirmation prompt
+   for each one. Starting with A.
+
+   Calling Claude Artifacts 8 times…
+
+ ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  Tool use
+  Claude Artifacts — Delete this artifact Tool: (MCP)
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  slug: \"073593ee-0b37-47d9-bad4-5ad1ddc76fff\"
+  artifact_title: \"What our data says about AI\"
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  About the Claude Artifacts — Delete this artifact Tool:
+  │ Permanently delete an artifact the user owns. Every version and file is removed, and its link
+  │ stops working for everyone it was shared with. This cannot be undone. Call it only when the…
+  (ctrl+o to expand description)
+
+  Do you want to proceed?
+  ❯ No
+    Yes
+
+  tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+";
+
+    #[test]
+    fn claude_unnumbered_permission_prompt_reads_waiting() {
+        let hooks = [
+            None,
+            stale_wait(),
+            hook(Status::Running, secs(120)),
+            hook(Status::Idle, None),
+        ];
+        for observed in hooks {
+            for title in ["", "\u{2733} artifact cleanup"] {
+                assert_eq!(
+                    detect_via_manifest("claude", CLAUDE_UNNUMBERED_MCP_PROMPT, title, observed),
+                    Status::Waiting,
+                    "title {title:?}, hook {observed:?}"
+                );
+            }
+        }
+        let typed_reply = "\
+⏺ Do you want to merge it?\n\
+──────────────────────────────\n\
+❯ No, wait for CI\n\
+──────────────────────────────\n\
+  ? for shortcuts";
+        let quoted = "● The permission dialog reads:\n  Do you want to proceed?\n  ❯ No\n    Yes\n";
+        let cases = [
+            (typed_reply.to_string(), Status::Idle),
+            (
+                format!("{quoted}✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt"),
+                Status::Running,
+            ),
+            (
+                format!("{quoted}✻ Worked for 12s\n──────\n❯ \n──────\n  ? for shortcuts"),
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_UNNUMBERED_MCP_PROMPT}\n✶ Herding… (53s · ↓ 7.0k tokens)"),
+                Status::Waiting,
+            ),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_claude_status(&pane), expected, "{pane}");
+        }
+    }
+
     const CLAUDE_FOLDER_TRUST_PROMPT: &str = "\
  Accessing workspace:
  /tmp/scratch/exp
@@ -2835,6 +2905,43 @@ enter to select · esc to cancel";
             detect_via_manifest("claude", &stale, "", idle_hook()),
             Status::Idle
         );
+    }
+
+    #[test]
+    fn test_claude_background_work_survives_focus_mode_suffix() {
+        for (rule, status) in [
+            (
+                "background_agent_wait",
+                "✻ Waiting for 1 background agent to finish",
+            ),
+            (
+                "background_monitor",
+                "✻ Sautéed for 39s · 1 monitor still running",
+            ),
+            (
+                "background_mcp_task",
+                "✻ Ran 3 tools · 2 MCP tasks still running",
+            ),
+        ] {
+            for suffix in [
+                " · 1 message hidden (/focus to show)",
+                " · 3 messages hidden (/focus to show)",
+            ] {
+                let pane = format!(
+                    "{status}{suffix}\n\
+──────────────────────────────\n\
+❯ \n\
+──────────────────────────────\n\
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage"
+                );
+                assert!(claude_rule_matches(rule, &pane), "{rule}: {pane}");
+                assert_eq!(
+                    detect_via_manifest("claude", &pane, "", hook(Status::Idle, None)),
+                    Status::Running,
+                    "{rule}: {pane}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ mkdir -p $XDG_CONFIG_HOME/agent-of-empires-dev $CLAUDE_CONFIG_DIR
 printf '[session.custom_agents]\nshell = "bash"\n' > $XDG_CONFIG_HOME/agent-of-empires-dev/config.toml
 ln -sf ~/.claude/.credentials.json $CLAUDE_CONFIG_DIR/.credentials.json
 echo '{"hasCompletedOnboarding":true,"theme":"dark"}' > $CLAUDE_CONFIG_DIR/.claude.json
-nohup aoe serve > $DEMO/serve.log 2>&1 &
+nohup aoe serve --foreground > $DEMO/serve.log 2>&1 &
 aoe hooks approve   # isolated install only; the real ~/.claude is untouched
 ```
 

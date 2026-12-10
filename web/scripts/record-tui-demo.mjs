@@ -85,7 +85,7 @@ const text = () => page.evaluate(() => document.body.innerText);
 
 await page.goto(url, { waitUntil: "domcontentloaded" });
 await sleep(4200);
-// Skip the first-run walkthrough if it shows.
+// Skip the first-run welcome if it shows.
 if (/Welcome to Agent of Empires/i.test(await text())) {
   await page.keyboard.press("Escape");
   await sleep(900);

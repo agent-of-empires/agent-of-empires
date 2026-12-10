@@ -25,12 +25,14 @@ pub enum ApiErrorCode {
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
-    /// A turn-conditioned cancel or stop named a turn that is no longer the live one.
+    /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
     TlsRequired,
+    /// A native client did not name the Daemon's runtime protocol version.
+    ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
     ManagedResumeRefused(ManagedResumeCause),
@@ -59,8 +61,16 @@ pub enum ApiErrorCode {
     /// A Group created with `sessions` must name at least one Session.
     GroupSessionsRequired,
     SessionNotRunning,
+    SessionRunning,
+    DuplicateSession,
+    WorktreeTied,
+    WorktreeNotManaged,
+    WorktreeNameUnchanged,
+    WorktreeEditConflict,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
+    /// The terminal agent is showing a dialog of its own instead of accepting input.
+    AgentBlocked,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -89,6 +99,20 @@ pub enum ApiErrorCode {
     WorktreeRestoreFailed,
     /// The profile's default snooze duration is out of range.
     InvalidSnoozeDuration,
+    SessionNotFound,
+    ProjectNotFound,
+    ProfileNotFound,
+    InvalidMcpToggleKey,
+    McpServerNotFound,
+    McpServerUnsupported,
+    McpServerNotOwned,
+    McpServerNoLoginNeeded,
+    McpProjectRequired,
+    McpLoginNotFound,
+    McpLoginExpired,
+    McpLoginInvalid,
+    McpLoginRateLimited,
+    McpAuthFailed,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -117,6 +141,7 @@ impl ApiErrorCode {
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
             Self::PurgeFailed => "purge_failed",
             Self::TlsRequired => "tls_required",
+            Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
@@ -138,7 +163,14 @@ impl ApiErrorCode {
             Self::GroupNotEmpty => "group_not_empty",
             Self::GroupSessionsRequired => "group_sessions_required",
             Self::SessionNotRunning => "session_not_running",
+            Self::SessionRunning => "session_running",
+            Self::DuplicateSession => "duplicate_session",
+            Self::WorktreeTied => "tied",
+            Self::WorktreeNotManaged => "worktree_not_managed",
+            Self::WorktreeNameUnchanged => "worktree_name_unchanged",
+            Self::WorktreeEditConflict => "worktree_edit_failed",
             Self::InputLineBusy => "input_line_busy",
+            Self::AgentBlocked => "agent_blocked",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -162,6 +194,20 @@ impl ApiErrorCode {
             Self::ProviderQueueFull => "provider_queue_full",
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
+            Self::SessionNotFound => "session_not_found",
+            Self::ProjectNotFound => "project_not_found",
+            Self::ProfileNotFound => "profile_not_found",
+            Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
+            Self::McpServerNotFound => "mcp_server_not_found",
+            Self::McpServerUnsupported => "mcp_server_unsupported",
+            Self::McpServerNotOwned => "mcp_server_not_owned",
+            Self::McpServerNoLoginNeeded => "mcp_server_no_login_needed",
+            Self::McpProjectRequired => "mcp_project_required",
+            Self::McpLoginNotFound => "mcp_login_not_found",
+            Self::McpLoginExpired => "mcp_login_expired",
+            Self::McpLoginInvalid => "mcp_login_invalid",
+            Self::McpLoginRateLimited => "mcp_login_rate_limited",
+            Self::McpAuthFailed => "mcp_auth_failed",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -194,7 +240,12 @@ impl ApiErrorCode {
             | Self::PluginAlreadyInstalled
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
+            | Self::SessionRunning
+            | Self::DuplicateSession
+            | Self::WorktreeTied
+            | Self::WorktreeEditConflict
             | Self::InputLineBusy
+            | Self::AgentBlocked
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -213,20 +264,35 @@ impl ApiErrorCode {
             Self::ProviderNoWorker | Self::ProviderQueueFull => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::ProviderSuperseded => StatusCode::CONFLICT,
-            Self::TlsRequired => StatusCode::UPGRADE_REQUIRED,
+            Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::WorkingDirMissing
             | Self::BranchNotFound
+            | Self::WorktreeNotManaged
+            | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
             | Self::UnknownAgent
-            | Self::InvalidSnoozeDuration => StatusCode::BAD_REQUEST,
-            Self::SmartRenameSkipped => StatusCode::CONFLICT,
+            | Self::InvalidSnoozeDuration
+            | Self::InvalidMcpToggleKey
+            | Self::McpServerUnsupported
+            | Self::McpServerNotOwned
+            | Self::McpProjectRequired
+            | Self::McpLoginInvalid => StatusCode::BAD_REQUEST,
+            Self::SessionNotFound
+            | Self::ProjectNotFound
+            | Self::ProfileNotFound
+            | Self::McpServerNotFound
+            | Self::McpLoginNotFound => StatusCode::NOT_FOUND,
+            Self::McpLoginExpired => StatusCode::GONE,
+            Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
             | Self::PluginReservedNamespace
             | Self::PluginVersionUnpinned
-            | Self::PluginTreeHashMismatch => StatusCode::BAD_GATEWAY,
+            | Self::PluginTreeHashMismatch
+            | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
@@ -286,6 +352,7 @@ impl ApiErrorCode {
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
             b"tls_required" => Self::TlsRequired,
+            b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
             b"create_outcome_unknown" => Self::CreateOutcomeUnknown,
             b"pin_selection_refused" => Self::PinSelectionRefused,
@@ -311,7 +378,14 @@ impl ApiErrorCode {
             b"group_not_empty" => Self::GroupNotEmpty,
             b"group_sessions_required" => Self::GroupSessionsRequired,
             b"session_not_running" => Self::SessionNotRunning,
+            b"session_running" => Self::SessionRunning,
+            b"duplicate_session" => Self::DuplicateSession,
+            b"tied" => Self::WorktreeTied,
+            b"worktree_not_managed" => Self::WorktreeNotManaged,
+            b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
+            b"worktree_edit_failed" => Self::WorktreeEditConflict,
             b"input_line_busy" => Self::InputLineBusy,
+            b"agent_blocked" => Self::AgentBlocked,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -335,6 +409,20 @@ impl ApiErrorCode {
             b"provider_queue_full" => Self::ProviderQueueFull,
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
+            b"session_not_found" => Self::SessionNotFound,
+            b"project_not_found" => Self::ProjectNotFound,
+            b"profile_not_found" => Self::ProfileNotFound,
+            b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
+            b"mcp_server_not_found" => Self::McpServerNotFound,
+            b"mcp_server_unsupported" => Self::McpServerUnsupported,
+            b"mcp_server_not_owned" => Self::McpServerNotOwned,
+            b"mcp_server_no_login_needed" => Self::McpServerNoLoginNeeded,
+            b"mcp_project_required" => Self::McpProjectRequired,
+            b"mcp_login_not_found" => Self::McpLoginNotFound,
+            b"mcp_login_expired" => Self::McpLoginExpired,
+            b"mcp_login_invalid" => Self::McpLoginInvalid,
+            b"mcp_login_rate_limited" => Self::McpLoginRateLimited,
+            b"mcp_auth_failed" => Self::McpAuthFailed,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -768,6 +856,93 @@ mod tests {
                 Some(ApiErrorCode::InvalidSnoozeDuration),
             ),
             (StatusCode::CONFLICT, "invalid_snooze_duration", false, None),
+            (
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                false,
+                Some(ApiErrorCode::SessionNotFound),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "project_not_found",
+                false,
+                Some(ApiErrorCode::ProjectNotFound),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "profile_not_found",
+                false,
+                Some(ApiErrorCode::ProfileNotFound),
+            ),
+            (StatusCode::BAD_REQUEST, "profile_not_found", false, None),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_mcp_toggle_key",
+                false,
+                Some(ApiErrorCode::InvalidMcpToggleKey),
+            ),
+            (StatusCode::NOT_FOUND, "invalid_mcp_toggle_key", false, None),
+            (
+                StatusCode::NOT_FOUND,
+                "mcp_server_not_found",
+                false,
+                Some(ApiErrorCode::McpServerNotFound),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "mcp_server_unsupported",
+                false,
+                Some(ApiErrorCode::McpServerUnsupported),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "mcp_server_not_owned",
+                false,
+                Some(ApiErrorCode::McpServerNotOwned),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "mcp_project_required",
+                false,
+                Some(ApiErrorCode::McpProjectRequired),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "mcp_login_not_found",
+                false,
+                Some(ApiErrorCode::McpLoginNotFound),
+            ),
+            (
+                StatusCode::CONFLICT,
+                "mcp_server_no_login_needed",
+                false,
+                Some(ApiErrorCode::McpServerNoLoginNeeded),
+            ),
+            (
+                StatusCode::GONE,
+                "mcp_login_expired",
+                false,
+                Some(ApiErrorCode::McpLoginExpired),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "mcp_login_invalid",
+                false,
+                Some(ApiErrorCode::McpLoginInvalid),
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "mcp_login_rate_limited",
+                false,
+                Some(ApiErrorCode::McpLoginRateLimited),
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "mcp_auth_failed",
+                false,
+                Some(ApiErrorCode::McpAuthFailed),
+            ),
+            (StatusCode::CONFLICT, "mcp_auth_failed", false, None),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(ERROR_CODE_HEADER, HeaderValue::from_static(value));
@@ -940,6 +1115,7 @@ mod tests {
             SandboxMigrationFailed,
             PurgeFailed,
             TlsRequired,
+            ProtocolMismatch,
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
@@ -962,6 +1138,7 @@ mod tests {
             GroupSessionsRequired,
             SessionNotRunning,
             InputLineBusy,
+            AgentBlocked,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
@@ -982,9 +1159,29 @@ mod tests {
             ProviderRejected,
             ProviderQueueFull,
             WorktreeRestoreFailed,
+            SessionRunning,
+            DuplicateSession,
+            WorktreeTied,
+            WorktreeNotManaged,
+            WorktreeNameUnchanged,
+            WorktreeEditConflict,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             InvalidSnoozeDuration,
+            SessionNotFound,
+            ProjectNotFound,
+            ProfileNotFound,
+            InvalidMcpToggleKey,
+            McpServerUnsupported,
+            McpServerNotOwned,
+            McpServerNotFound,
+            McpProjectRequired,
+            McpLoginInvalid,
+            McpLoginNotFound,
+            McpLoginExpired,
+            McpLoginRateLimited,
+            McpAuthFailed,
+            McpServerNoLoginNeeded,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

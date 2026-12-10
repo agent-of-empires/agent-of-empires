@@ -5,19 +5,15 @@ use crate::daemon::SetBaseRefusal;
 use crate::server::api::api_error_with_code_header;
 use crate::session::diff_base::{apply_diff_base_update, DiffBaseUpdateError};
 
-pub(super) fn apply_session_group(inst: &mut Instance, group: String) {
-    inst.group_path = group;
-}
-
-/// `PATCH /api/sessions/:id/group`. Moves an existing session to another
-/// group, creates a new group by assigning its path, or clears the group
-/// (empty string). Web parity with the TUI rename dialog and `aoe session
-/// rename --group`, which already support post-create group edits.
+/// Assign an implicit group, or move a Session and persist its destination.
 pub async fn update_session_group(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Result<Json<UpdateGroupBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    use crate::daemon::{ApiErrorCode, MoveSessionGroupOutcome, RUNTIME_EPOCH_HEADER};
+
     if state.read_only {
         return crate::server::api::read_only_response();
     }
@@ -25,23 +21,38 @@ pub async fn update_session_group(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    let group = body.group;
-    // Match `create_session`'s group handling exactly: display-label check on a
-    // non-empty path, no trimming or slash normalization. The empty string is
-    // the ungroup sentinel and skips validation.
-    if !group.is_empty() {
-        if let Err(msg) = validate_display_label(&group, "group") {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "message": msg })),
-            )
-                .into_response();
+    let (group, selection) = match body {
+        UpdateGroupBody::Assign { group } => {
+            if let Err(message) = validate_display_label(&group, "group") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "message": message })),
+                )
+                    .into_response();
+            }
+            (group, None)
         }
-    }
+        UpdateGroupBody::Move {
+            destination,
+            identifier,
+        } => {
+            if !headers.contains_key(RUNTIME_EPOCH_HEADER) {
+                return api_error_with_code_header(
+                    ApiErrorCode::RuntimeEpochMismatch,
+                    "An epoch is required to persist a Session's group.",
+                );
+            }
+            if !destination.path.is_empty() {
+                if let Err(response) = crate::server::api::groups::validate_location(&destination) {
+                    return response;
+                }
+            }
+            (destination.path, Some((destination.profile, identifier)))
+        }
+    };
 
-    let namespace = state.profile_namespace.read().await;
-    let lock = state.instance_lock(&id).await;
-    let _guard = lock.lock().await;
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    let guard = state.instance_lock(&id).await.lock_owned().await;
     if let Some(response) = cityhall_block_non_structured(&state, &id).await {
         return response;
     }
@@ -53,27 +64,153 @@ pub async fn update_session_group(
         };
         inst.source_profile.clone()
     };
+    let stale_target =
+        || api_error_with_code_header(ApiErrorCode::StaleTarget, "Session selection changed");
+    if selection
+        .as_ref()
+        .is_some_and(|(selected, _)| *selected != profile)
+    {
+        return stale_target();
+    }
+    let identifier = selection.map(|(_, identifier)| identifier);
+    let cityhall = state.cityhall_mode;
 
     let persist_id = id.clone();
     let value = group.clone();
-    let committed = commit_profile_update(
+    let committed = commit_profile_update_with_store(
         &state,
         profile,
         "group update",
+        move |rows, groups| {
+            let Some(identifier) = identifier else {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == persist_id) {
+                    row.group_path = group;
+                }
+                return Ok(None);
+            };
+            let (index, _) = aoe_daemon_client::lookup_session(
+                &identifier,
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| !cityhall || row.is_structured()),
+            )
+            .ok()
+            .filter(|(_, row)| row.id == persist_id)
+            .ok_or_else(stale_target)?;
+            let persist_group = !group.is_empty();
+            let previous_group = std::mem::replace(&mut rows[index].group_path, group);
+            if persist_group {
+                *groups = crate::session::GroupTree::new_with_groups(rows, groups).get_all_groups();
+            }
+            Ok(Some(MoveSessionGroupOutcome { previous_group }))
+        },
+        None,
+        None,
+        (guard, namespace),
+    )
+    .await;
+    let outcome = match committed {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+    tracing::info!(target: "session.sync", session = %id, field = "group", %value, "session updated");
+    match outcome {
+        Some(outcome) => match state.runtime.publish(&state).await {
+            Ok(snapshot) => {
+                crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
+            }
+            Err(_) => outcome_unconfirmed_response(),
+        },
+        None => crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await,
+    }
+}
+
+/// Holds the profile namespace and each session's lock in id order, so a caller can re-check its authority
+/// against the committed state and then write with no other write in between.
+pub(crate) async fn lock_sessions_for_write<'a>(
+    state: &'a Arc<AppState>,
+    ids: &[&str],
+) -> impl Sized + use<'a> {
+    let namespace = state.profile_namespace.read().await;
+    let mut ordered: Vec<&str> = ids.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    let mut guards = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        guards.push(state.instance_lock(id).await.lock_owned().await);
+    }
+    (namespace, guards)
+}
+
+/// Stores the session's own `mcp.access` layer. The caller has already decided it may.
+pub(crate) async fn commit_session_mcp_access(
+    state: &Arc<AppState>,
+    id: &str,
+    level: aoe_daemon_client::McpAccess,
+) -> Result<(), axum::response::Response> {
+    let _held = lock_sessions_for_write(state, &[id]).await;
+    commit_session_mcp_access_locked(state, id, level).await
+}
+
+/// [`commit_session_mcp_access`] for a caller that already holds [`lock_sessions_for_write`].
+pub(crate) async fn commit_session_mcp_access_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    level: aoe_daemon_client::McpAccess,
+) -> Result<(), axum::response::Response> {
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return Err(crate::server::api::session_not_found());
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.to_string();
+    commit_profile_update(
+        state,
+        profile,
+        "mcp access update",
         move |instances| {
             if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
-                apply_session_group(inst, group);
+                inst.mcp_access = level;
             }
         },
         None,
     )
-    .await;
-    if let Err(response) = committed {
-        return response;
+    .await?;
+    tracing::info!(target: "session.sync", session = %id, field = "mcp_access", value = level.as_str(), "session updated");
+    Ok(())
+}
+
+/// `PATCH /api/sessions/:id/mcp-access`. Sets the session's own `mcp.access` layer; the
+/// route needs a recent passphrase like every other write of that setting.
+pub async fn update_session_mcp_access(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateMcpAccessBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
     }
-    tracing::info!(target: "session.sync", session = %id, field = "group", %value, "session updated");
-    drop(_guard);
-    drop(namespace);
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let (task_state, task_id, level) = (state.clone(), id.clone(), body.mcp_access);
+    let committed =
+        tokio::spawn(async move { commit_session_mcp_access(&task_state, &task_id, level).await })
+            .await;
+    match committed {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "The level write did not finish.",
+            )
+        }
+    }
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
 }
 
@@ -161,7 +298,16 @@ where
     F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
     R: Send + 'static,
 {
-    commit_profile_update_with_store(state, profile, label, mutate, status_id, None, ()).await
+    commit_profile_update_with_store(
+        state,
+        profile,
+        label,
+        move |rows, _| mutate(rows),
+        status_id,
+        None,
+        (),
+    )
+    .await
 }
 
 async fn commit_profile_update_with_store<F, R>(
@@ -174,7 +320,12 @@ async fn commit_profile_update_with_store<F, R>(
     exclusion: impl Send + 'static,
 ) -> Result<R, axum::response::Response>
 where
-    F: FnOnce(&mut Vec<Instance>) -> Result<R, axum::response::Response> + Send + 'static,
+    F: FnOnce(
+            &mut Vec<Instance>,
+            &mut Vec<crate::session::Group>,
+        ) -> Result<R, axum::response::Response>
+        + Send
+        + 'static,
     R: Send + 'static,
 {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
@@ -197,9 +348,9 @@ where
         };
         let mut mutate = Some(mutate);
         let mut refusal = None;
-        let result = (&store as &dyn crate::session::SessionStore).update(|rows, _| {
+        let result = (&store as &dyn crate::session::SessionStore).update(|rows, groups| {
             let mutate = mutate.take().expect("profile mutation invoked twice");
-            match mutate(rows) {
+            match mutate(rows, groups) {
                 Ok(value) => Ok(value),
                 Err(response) => {
                     refusal = Some(response);
@@ -350,6 +501,59 @@ pub async fn update_session_notifications(
     drop(_guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+pub(crate) async fn set_session_mcp_toggle(
+    state: &Arc<AppState>,
+    id: String,
+    key: String,
+    enabled: Option<bool>,
+) -> axum::response::Response {
+    let unknown = || {
+        api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SessionNotFound,
+            "Session not found",
+        )
+    };
+    let namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(&id).await;
+    let _guard = lock.lock().await;
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return unknown();
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.clone();
+    let committed = commit_profile_update_with_refusal(
+        state,
+        profile,
+        "mcp toggle update",
+        move |instances| {
+            let inst = instances
+                .iter_mut()
+                .find(|i| i.id == persist_id)
+                .ok_or_else(unknown)?;
+            match enabled {
+                Some(enabled) => {
+                    inst.mcp_toggles.insert(key, enabled);
+                }
+                None => {
+                    inst.mcp_toggles.remove(&key);
+                }
+            }
+            Ok(())
+        },
+        None,
+    )
+    .await;
+    if let Err(response) = committed {
+        return response;
+    }
+    drop(_guard);
+    drop(namespace);
+    crate::server::runtime::session_mutation_response(state, &id, None::<()>).await
 }
 
 fn diff_base_refusal(error: DiffBaseUpdateError) -> axum::response::Response {
@@ -684,7 +888,7 @@ pub async fn set_session_diff_base(
         &state,
         profile,
         "strict diff-base update",
-        move |rows| {
+        move |rows, _| {
             let target = select(rows, &id, repo.as_deref(), selected_repo.as_deref())?;
             check_validated_target(validated.as_ref(), &target)?;
             let generation = apply_diff_base_update(
@@ -1326,7 +1530,7 @@ mod set_base_target_tests {
             &state,
             "default".into(),
             "set-base bound profile test",
-            |rows| {
+            |rows, _| {
                 rows[0].title = "must not commit".into();
                 Ok(())
             },

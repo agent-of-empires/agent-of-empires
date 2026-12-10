@@ -51,6 +51,9 @@ pub(crate) struct NativeRuntime {
     /// Inputs the last projection started from, and when.
     projected: std::sync::Mutex<Option<(ProjectionInputs, Instant)>>,
     hooks: crate::status_hooks::StatusHooks,
+    /// Boot seed corrections since the last publish: the boot status and the seeded one.
+    boot_seeded:
+        std::sync::Mutex<HashMap<String, (crate::session::Status, crate::session::Status)>>,
     pub(crate) work: Arc<RuntimeWork>,
 }
 
@@ -261,6 +264,7 @@ impl NativeRuntime {
             projection_generation: std::sync::atomic::AtomicU64::new(0),
             projected: std::sync::Mutex::new(None),
             hooks: Default::default(),
+            boot_seeded: Default::default(),
             work,
         }
     }
@@ -325,6 +329,12 @@ impl NativeRuntime {
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
         let _publication = state.publication.read().await;
+        let boot_seeded = std::mem::take(
+            &mut *self
+                .boot_seeded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let inputs = self.projection_inputs(state).await;
         let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
@@ -441,6 +451,9 @@ impl NativeRuntime {
                 else {
                     continue;
                 };
+                if boot_seeded.get(&row.id) == Some(&(old, new)) {
+                    continue;
+                }
                 let context = crate::status_hooks::StatusHookContext {
                     session_id: row.id.clone(),
                     session_title: row.title.clone(),
@@ -525,6 +538,20 @@ impl NativeRuntime {
         self.creation_progress.send_replace(Arc::new(progress));
     }
 
+    /// Keep a boot seed's status correction out of status hooks. Call under the
+    /// `publication` write guard, so the next publish projects the seeded row.
+    pub(crate) fn note_boot_seed(
+        &self,
+        id: String,
+        boot: crate::session::Status,
+        seeded: crate::session::Status,
+    ) {
+        self.boot_seeded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (boot, seeded));
+    }
+
     pub(crate) fn request_publish(&self) {
         self.wake.notify_one();
     }
@@ -564,6 +591,7 @@ impl NativeRuntime {
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
             cli_set_base_selection: true,
+            cli_set_worktree_name: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),

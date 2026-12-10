@@ -371,6 +371,46 @@ describe("read-only policy", () => {
     expect(ws.bytes()).toEqual(["fresh"]);
   });
 
+  it("sends a Compose paste only to a confirmed owner, never queueing it while ownership is pending", () => {
+    const { result, ws } = mount();
+    expect(result.current.state.connected).toBe(true);
+    act(() => expect(result.current.submitPaste("pending")).toBe(false));
+    ws.deliver({ type: "size_owner", is_owner: false });
+    act(() => expect(result.current.submitPaste("observer")).toBe(false));
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([]);
+    ws.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.submitPaste("owner")).toBe(true));
+    expect(ws.json().filter(({ type }) => type === "paste")).toEqual([{ type: "paste", text: "owner", submit: true }]);
+  });
+
+  it("sends never-queued keys only to a confirmed owner, and replays none tapped while the socket was down", () => {
+    const { result, ws } = mount();
+    act(() => expect(result.current.sendKeysNow("\x1b[Z")).toBe(false));
+    ws.deliver({ type: "size_owner", is_owner: true });
+    act(() => expect(result.current.sendKeysNow("\x1b[Z")).toBe(true));
+    expect(ws.bytes()).toEqual(["\x1b[Z"]);
+    ws.readyState = FakeWS.CLOSED;
+    act(() => {
+      expect(result.current.sendKeysNow("\x1b[Z")).toBe(false);
+      expect(result.current.sendKeysNow("\x1b[Z")).toBe(false);
+    });
+    act(() => window.dispatchEvent(new Event("online")));
+    const next = FakeWS.sockets[1]!;
+    next.open();
+    next.deliver({ type: "size_owner", is_owner: true });
+    expect(next.bytes()).toEqual([]);
+  });
+
+  it("forgets the old socket's owner when a reconnect replaces it before its close", () => {
+    const { result, ws } = mount();
+    ws.deliver({ type: "size_owner", is_owner: false, owner: "tui" });
+    expect(result.current.state).toMatchObject({ ownerKnown: true, isOwner: false, ownerKind: "tui" });
+    ws.readyState = FakeWS.CLOSING;
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeWS.sockets).toHaveLength(2);
+    expect(result.current.state).toMatchObject({ ownerKnown: false, isOwner: false, ownerKind: null });
+  });
+
   it("does not replay a writable grid or unsent input when reconnecting as an observer", () => {
     const { result, rerender } = renderHook(({ readOnly }) => useLiveTerminal("s1", readOnly, "live-ws"), {
       initialProps: { readOnly: false },

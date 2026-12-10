@@ -617,7 +617,7 @@ export async function spawnAoeServe(opts: SpawnOptions): Promise<ServeHandle> {
   const spawnTimeoutMs = opts.spawnTimeoutMs ?? 10_000;
 
   function buildArgs(boundPort: number): string[] {
-    const args = ["serve", "--no-open", "--host", "127.0.0.1", "--port", String(boundPort)];
+    const args = ["serve", "--foreground", "--no-open", "--host", "127.0.0.1", "--port", String(boundPort)];
     if (authMode === "none") args.push("--no-auth", "--behind-proxy", "--allowed-host", "127.0.0.1");
     if (authMode === "token") args.push("--auth", "token");
     if (authMode === "passphrase") {

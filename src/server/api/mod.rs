@@ -13,6 +13,7 @@ pub(crate) use groups::place_at_entering_edge;
 mod log_level;
 mod logs;
 mod mcp;
+mod mcp_auth;
 mod mutation_guard;
 pub(crate) mod plugin_settings;
 pub mod plugins;
@@ -34,9 +35,10 @@ pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
-    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, switch_acp_agent, switch_acp_provider,
+    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_adapter,
+    install_agent, list_acp_agents, list_importable_sessions, resolve_approval,
+    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
+    switch_acp_provider,
 };
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
@@ -46,13 +48,17 @@ pub(crate) use acp::{
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 
 pub use client_log::post_client_log;
-pub use git::{clone_repo, is_git_repo, list_branches, list_worktrees};
+pub use git::{is_git_repo, list_branches, list_worktrees};
 pub use groups::{collapse_group, create_group, delete_group, move_group, reorder};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    keep_mcp_server, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
+};
+pub use mcp_auth::{
+    cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,
+    mcp_login_attempt, mcp_login_callback, start_mcp_login,
 };
 pub use plugin_settings::resolve_options;
 pub use plugins::{
@@ -79,7 +85,7 @@ pub use sandbox_login::{
 };
 pub use sessions::{
     abandon_purge, attach_session_project, cancel_creation, create_session,
-    create_session_progress, delete_session, delete_workspace, empty_trash,
+    create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
     read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
@@ -89,14 +95,15 @@ pub use sessions::{
     set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
     summarize_session, touch_session_access, trash_session, update_session_archive,
     update_session_diff_base, update_session_group, update_session_ignored,
-    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
-    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
+    update_session_mcp_access, update_session_notifications, update_session_pin,
+    update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
+    OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
-pub use setup::{get_setup, get_setup_runtimes, patch_setup};
+pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
@@ -116,10 +123,9 @@ pub use system::{
     get_cityhall_bundle, get_current_theme, get_profile_settings, get_resolved_theme,
     get_session_agent_default_model, get_settings, get_settings_resolved, get_settings_schema,
     get_tips, get_update_status, get_web_ui_state, list_agents, list_groups, list_profiles,
-    list_themes, mark_tip_seen, mark_volume_ignores_globs_acknowledged, mark_web_tour_seen,
-    patch_web_ui_state, post_dashboard_presence, rename_profile, serve_sound,
-    set_agent_default_model, set_show_tips, system_health, update_profile_settings,
-    update_settings, update_theme,
+    list_themes, mark_tip_seen, mark_volume_ignores_globs_acknowledged, patch_web_ui_state,
+    post_dashboard_presence, rename_profile, serve_sound, set_agent_default_model, set_show_tips,
+    system_health, update_profile_settings, update_settings, update_theme,
 };
 pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
@@ -454,16 +460,7 @@ pub(super) fn validate_no_shell_injection(value: &str, field_name: &str) -> Resu
     Ok(())
 }
 
-/// Unicode bidirectional-format characters (category Cf): `char::is_control()`
-/// only covers Cc, so these pass through unblocked otherwise. Left in a
-/// display label, they let the rendered text reorder relative to what's
-/// stored (Trojan-Source-style spoofing, e.g. CVE-2021-42574) in shared UI
-/// surfaces. This is the same set rustc's own bidi lint blocks in source
-/// literals.
-const BIDI_CONTROL_CHARS: &[char] = &[
-    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', // LRE RLE PDF LRO RLO
-    '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', // LRI RLI FSI PDI
-];
+use crate::session::BIDI_CONTROL_CHARS;
 
 /// Validate a pure display label (session title, group path): these are
 /// never passed to a shell or interpreted as a path (#2624), so unlike
@@ -588,6 +585,7 @@ mod tests {
                 "set_session_diff_base",
                 "update_session_diff_base",
                 "update_session_group",
+                "update_session_mcp_access",
                 "update_session_notifications",
             ],
         ),
@@ -622,7 +620,6 @@ mod tests {
             include_str!("sessions/list.rs"),
             &["update_sidebar_view", "update_workspace_ordering"],
         ),
-        ("git.rs", include_str!("git.rs"), &["clone_repo"]),
         (
             "mcp.rs",
             include_str!("mcp.rs"),
@@ -632,7 +629,18 @@ mod tests {
                 "drop_mcp_server",
                 "edit_mcp_server",
                 "keep_mcp_server",
+                "put_mcp_toggle",
                 "resolve_mcp_conflict",
+            ],
+        ),
+        (
+            "mcp_auth.rs",
+            include_str!("mcp_auth.rs"),
+            &[
+                "cancel_mcp_login_attempt",
+                "complete_mcp_login",
+                "delete_mcp_login",
+                "start_mcp_login",
             ],
         ),
         (
@@ -654,7 +662,11 @@ mod tests {
                 "sandbox_image_dismiss",
             ],
         ),
-        ("setup.rs", include_str!("setup.rs"), &["patch_setup"]),
+        (
+            "setup.rs",
+            include_str!("setup.rs"),
+            &["approve_agent_hooks", "patch_setup"],
+        ),
         (
             "sandbox_login.rs",
             include_str!("sandbox_login.rs"),
@@ -676,7 +688,6 @@ mod tests {
                 "dismiss_update",
                 "mark_tip_seen",
                 "mark_volume_ignores_globs_acknowledged",
-                "mark_web_tour_seen",
                 "patch_web_ui_state",
                 "rename_profile",
                 "set_agent_default_model",
@@ -809,7 +820,7 @@ mod tests {
         (
             "acp/install.rs",
             include_str!("acp/install.rs"),
-            &["install_agent"],
+            &["install_adapter", "install_agent"],
         ),
     ];
 
@@ -966,6 +977,30 @@ mod tests {
             "/mcp/plugins/{plugin}/{server}",
             "super::mcp_plugins::service(state.clone())",
             "Read-only daemons run no plugin host, so the endpoint forwards nothing there.",
+        ),
+        (
+            "POST",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PUT",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "PATCH",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
+        ),
+        (
+            "DELETE",
+            "/mcp/oauth/{key_id}",
+            "super::mcp_oauth_proxy::service(state.clone())",
+            "Forwards a live session's MCP traffic; it only keeps an existing MCP login fresh.",
         ),
     ];
 
@@ -2018,6 +2053,7 @@ mod tests {
             ("POST", "/api/mcp/servers/work/resolve"),
             ("POST", "/api/mcp/servers/work/keep"),
             ("POST", "/api/mcp/servers/work/drop"),
+            ("PUT", "/api/mcp/toggles/global"),
             ("PATCH", "/api/sessions/missing/group"),
             ("PUT", "/api/sessions/missing/file"),
             ("POST", "/api/sessions/missing/send"),
@@ -2038,7 +2074,6 @@ mod tests {
             ("PATCH", "/api/profiles/work/settings"),
             ("PATCH", "/api/profiles/work/rename"),
             ("PATCH", "/api/default-profile"),
-            ("POST", "/api/git/clone"),
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),

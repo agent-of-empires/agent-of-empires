@@ -12,6 +12,7 @@ const {
   prepareSuggestion,
   refreshSuggestions,
   dismissSuggestion,
+  restoreSuggestion,
   startSuggestion,
   startSuggestions,
   fetchProjects,
@@ -24,6 +25,7 @@ const {
   prepareSuggestion: vi.fn(),
   refreshSuggestions: vi.fn(),
   dismissSuggestion: vi.fn(),
+  restoreSuggestion: vi.fn(),
   startSuggestion: vi.fn(),
   startSuggestions: vi.fn(),
   fetchProjects: vi.fn(),
@@ -42,6 +44,7 @@ vi.mock("../../lib/api", () => ({
   prepareSuggestion,
   refreshSuggestions,
   dismissSuggestion,
+  restoreSuggestion,
   fetchSuggestionProjects: fetchProjects,
   fetchSuggestionPresets: fetchPresets,
   trashSession,
@@ -705,10 +708,49 @@ describe("SuggestionsView", () => {
     const button = await screen.findByRole("button", { name: "Dismiss" });
     fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true }] }));
     fireEvent.click(button);
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", true));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
+    restoreSuggestion.mockResolvedValue(ok);
     fireEvent.click(await screen.findByRole("button", { name: "Dismissed 1" }));
     fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
-    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", false));
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
+  });
+
+  it("makes a dismissed row permanent from the dismissed list", async () => {
+    dismissSuggestion.mockResolvedValue(ok);
+    await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
+    const forever = await screen.findByRole("button", { name: "Dismiss forever" });
+    forever.focus();
+    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }));
+    fireEvent.click(forever);
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // The button that had focus unmounts; Restore takes it rather than the body.
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect(document.activeElement).toBe(restore));
+  });
+
+  it("hides Forever on a dismissal that is already permanent", async () => {
+    await open(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }), { initialDismissed: true });
+    expect(await screen.findByRole("button", { name: "Restore" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Dismiss forever" })).toBeNull();
+  });
+
+  it("makes the undo bar's dismissal permanent and leaves Undo in reach", async () => {
+    dismissSuggestion.mockResolvedValue(ok);
+    restoreSuggestion.mockResolvedValue(ok);
+    await open(snapshot());
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "trigger", undefined));
+    const forever = screen.getByRole("button", { name: "Dismiss forever, even when its trigger changes" });
+    forever.focus();
+    fireEvent.click(forever);
+    await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", "item", undefined));
+    // A permanent dismissal drops the offer, not the bar: Undo still restores the
+    // item, and it takes the focus the unmounted button held.
+    const undo = screen.getByRole("button", { name: "Undo" });
+    expect(screen.queryByRole("button", { name: "Dismiss forever, even when its trigger changes" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(undo));
+    fireEvent.click(undo);
+    await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
   });
 
   describe("edge states", () => {
@@ -1017,8 +1059,9 @@ describe("SuggestionsView", () => {
       fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
       expect(await screen.findByText(/Dismissed/)).toBeTruthy();
       expect(screen.getByRole("button", { name: "Stop suggesting assigned issues" })).toBeTruthy();
+      restoreSuggestion.mockResolvedValue(ok);
       fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-      await waitFor(() => expect(dismissSuggestion).toHaveBeenCalledWith("github", "issue-1", false));
+      await waitFor(() => expect(restoreSuggestion).toHaveBeenCalledWith("github", "issue-1"));
     });
   });
 

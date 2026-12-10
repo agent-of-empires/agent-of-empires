@@ -9,8 +9,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
-    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
+    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentIntegrationContribution,
+    AgentKeyDeclaration, AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue,
+    AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -192,6 +193,39 @@ fn launch_declaration_applies(
         return false;
     }
     true
+}
+
+/// Whether `entry`'s `acp` part of an active `plugin` may provide its tool's ACP agent.
+/// Built-in tool names stay reserved; a bundled fallback's own name is open only to a
+/// reserved-namespace plugin, as for launch declarations.
+pub(crate) fn acp_declaration_applies(
+    plugin: &super::LoadedPlugin,
+    entry: &AgentIntegrationContribution,
+) -> bool {
+    let (reserved, reason) = if super::bundled_agents::contains(&entry.tool) {
+        (
+            (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str()),
+            "only plugin ids in the reserved aoe.* or agent-of-empires.* namespace can replace a bundled fallback",
+        )
+    } else {
+        (reserved_builtin(&entry.tool), NAME_COLLISION)
+    };
+    if let Some(builtin) = reserved {
+        warn_reserved(plugin.id(), &entry.tool, builtin, reason);
+    }
+    reserved.is_none() && takeover_keeps_builtin_id(entry)
+}
+
+/// A takeover of a bundled tool keeps the built-in id, because sessions, profiles and pins
+/// key on it. An `acp` table on any other tool is not a takeover.
+pub(crate) fn takeover_keeps_builtin_id(entry: &AgentIntegrationContribution) -> bool {
+    let id_differs = entry.acp.as_ref().is_some_and(|acp| acp.id != entry.tool);
+    let ok = !(super::bundled_agents::contains(&entry.tool) && id_differs);
+    if !ok {
+        tracing::warn!(target: "plugin.agents", tool = %entry.tool,
+            "a takeover of a bundled agent must use the tool name as its acp id; ignoring it");
+    }
+    ok
 }
 
 /// An active plugin-provided agent that does not collide with a built-in or custom agent.
@@ -540,6 +574,60 @@ pub fn display_command(command: &str) -> String {
     out
 }
 
+/// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
+pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
+        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
+    });
+    (claims_bundled(integration) || acp_takeover)
+        && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
+}
+
+/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
+/// so a grant is bound to it. `None` when no takeover inherits.
+pub(crate) fn inherited_env_policy(
+    plugin_id: &str,
+    integrations: &[AgentIntegrationContribution],
+) -> Option<String> {
+    let inherited: Vec<(String, AcpEnv)> = integrations
+        .iter()
+        .filter(|integration| {
+            integration
+                .acp
+                .as_ref()
+                .is_some_and(|acp| acp.env == AcpEnv::default())
+                && takes_over(plugin_id, integration)
+        })
+        .filter_map(|integration| {
+            let env = crate::acp::AgentRegistry::builtin_env_for(&integration.tool)?;
+            Some((integration.tool.clone(), env))
+        })
+        .collect();
+    inherited_env_digest(inherited)
+}
+
+/// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
+pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
+    if inherited.is_empty() {
+        return None;
+    }
+    inherited.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, env) in &mut inherited {
+        env.allowlist.sort();
+        env.host_only.sort();
+    }
+    let bytes = serde_json::to_vec(&inherited).expect("env serializes");
+    Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+}
+
+/// A literal in double quotes, so a value holding `, ` can't read as two.
+fn quoted(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        display_command(&value.replace('\\', "\\\\").replace('"', "\\\""))
+    )
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -554,8 +642,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     if let Some(name) = &integration.display_name {
         lines.push(format!("  display name: {}", display_command(name)));
     }
-    let takes_over = claims_bundled(integration)
-        && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace());
+    let takes_over = takes_over(plugin_id, integration);
     if let Some(bundled) =
         super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
     {
@@ -595,6 +682,17 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 "  ready markers: {}",
                 launch
                     .ready_markers
+                    .iter()
+                    .map(|value| display_command(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !launch.blocked_markers.is_empty() {
+            lines.push(format!(
+                "  blocked markers: {}",
+                launch
+                    .blocked_markers
                     .iter()
                     .map(|value| display_command(value))
                     .collect::<Vec<_>>()
@@ -783,6 +881,129 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
+    if let Some(acp) = &integration.acp {
+        let inherited = takes_over
+            .then(|| crate::acp::AgentRegistry::builtin_env_for(&integration.tool))
+            .flatten();
+        lines.extend(acp_consent_lines(acp, inherited));
+    }
+    lines
+}
+
+/// `inherited` is the bundled adapter's env a takeover keeps when it declares none.
+fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  Provides ACP agent {} ({}) through proxy {}",
+        display_command(&acp.id),
+        display_command(&acp.display_name),
+        display_command(&acp.proxy.command)
+    )];
+    if !acp.aliases.is_empty() {
+        lines.push(format!(
+            "    ACP aliases: {}",
+            acp.aliases
+                .iter()
+                .map(|alias| display_command(alias))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(adapter) = &acp.adapter {
+        lines.push(format!(
+            "    ACP adapter: {}@{}",
+            display_command(&adapter.upstream_package),
+            display_command(&adapter.upstream_pin)
+        ));
+        lines.push(format!(
+            "    ACP adapter directory: {}",
+            display_command(&adapter.package_dir)
+        ));
+        if let Some(binary) = &adapter.binary {
+            lines.push(format!(
+                "    ACP adapter binaries: {}; digests from {}",
+                binary
+                    .assets
+                    .iter()
+                    .map(|(target, asset)| format!(
+                        "{} = {}",
+                        display_command(target),
+                        display_command(asset)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                match binary.digests {
+                    AcpDigestSource::Sha256Asset => "sha256 asset",
+                    AcpDigestSource::ReleaseApi => "release API",
+                }
+            ));
+        }
+    }
+    let kept = (acp.env == AcpEnv::default())
+        .then_some(inherited)
+        .flatten();
+    let env = kept.as_ref().unwrap_or(&acp.env);
+    let origin = if kept.is_some() {
+        " (kept from the bundled adapter)"
+    } else {
+        ""
+    };
+    if !env.allowlist.is_empty() {
+        let keys = env.allowlist.iter().map(|key| {
+            let shown = display_command(key);
+            if env.host_only.contains(key) {
+                format!("{shown} (host only)")
+            } else {
+                shown
+            }
+        });
+        lines.push(format!(
+            "    ACP env forwarded{origin}: {}",
+            keys.collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !env.defaults.is_empty() {
+        lines.push(format!(
+            "    ACP env defaults{origin}: {}",
+            env.defaults
+                .iter()
+                .map(|(key, value)| format!("{}={}", display_command(key), display_command(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(compat) = &acp.compat {
+        let mut parts = Vec::new();
+        if let Some(name) = &compat.expected_agent_name {
+            parts.push(format!("name {}", display_command(name)));
+        }
+        if let Some(min) = &compat.min_version {
+            parts.push(format!("min version {}", display_command(min)));
+        }
+        parts.extend(
+            compat.capability_min_versions.iter().map(|(name, min)| {
+                format!("{} from {}", display_command(name), display_command(min))
+            }),
+        );
+        lines.push(format!("    ACP compat: {}", parts.join("; ")));
+    }
+    if !acp.profile.modes.is_empty() {
+        lines.push(format!(
+            "    ACP modes: {}",
+            acp.profile
+                .modes
+                .iter()
+                .map(|mode| format!("{} ({:?})", display_command(&mode.id), mode.approval_class))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    lines.push(format!(
+        "    ACP failure policy: {}",
+        match acp.failure_policy {
+            AcpFailurePolicy::NeutralBoot => "start on the neutral boot",
+            AcpFailurePolicy::Refuse => "refuse the session",
+        }
+    ));
     lines
 }
 
@@ -844,6 +1065,18 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             display_command(regex)
         ));
     }
+    if let Some(options) = &profile.free_text_options {
+        lines.push(format!(
+            "    free-text options (highlighted by {}): {}",
+            quoted(&options.selected),
+            options
+                .labels
+                .iter()
+                .map(|label| quoted(label))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     lines
 }
 
@@ -873,14 +1106,44 @@ pub fn agent_command<'a>(
 }
 
 fn eligible(instance: &Instance) -> bool {
+    eligible_at(instance, instance.status)
+}
+
+fn eligible_at(instance: &Instance, status: crate::session::Status) -> bool {
     !instance.is_structured()
         && !instance.is_archived()
         && !matches!(
-            instance.status,
+            status,
             crate::session::Status::Stopped
                 | crate::session::Status::Deleting
                 | crate::session::Status::Creating
         )
+}
+
+/// Whether a plugin owns this session's status the way `owned_status` decides, including
+/// while its configuration or report is unavailable. `alias` is the detection alias.
+/// `status` is the one being shown, which the row may have moved past, as when a Stop
+/// follows a notified Idle.
+pub(crate) fn owns_status(
+    instance: &Instance,
+    alias: &str,
+    status: crate::session::Status,
+) -> bool {
+    if !eligible_at(instance, status) {
+        return false;
+    }
+    let registry = super::registry();
+    match provider(&registry, &instance.tool) {
+        Ok(None) if alias == instance.tool => false,
+        Ok(None) => match provider(&registry, alias) {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            // Two claims on a custom wrapper's alias leave nothing to read.
+            Err(_) => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+        },
+        // A custom wrapper under the plugin's name is a different program, so the pane decides.
+        _ => custom_ownership(instance, &instance.tool) != CustomOwnership::Custom,
+    }
 }
 
 pub fn configured(instance: &Instance) -> bool {
@@ -2149,6 +2412,7 @@ send_keys_enter_delay_ms = {delay_ms}
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -2195,6 +2459,7 @@ oneshot_flag = "-p"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2280,6 +2545,7 @@ oneshot_flag = "-p"
                                 manifest.as_bytes(),
                             ),
                             capabilities: Vec::new(),
+                            env_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -2451,6 +2717,7 @@ mode = "native_only"
                             manifest.as_bytes(),
                         ),
                         capabilities: vec!["session.integration".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2546,6 +2813,7 @@ sandbox = "unsupported"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2820,7 +3088,7 @@ sandbox = "unsupported"
 id = "acme.marker"
 name = "Marker"
 version = "1.0.0"
-api_version = 31
+api_version = 36
 
 [[agent_integrations]]
 tool = "marker-helper"
@@ -2828,6 +3096,7 @@ command = "marker-helper"
 
 [agent_integrations.launch]
 ready_markers = ["Ask anything", "type a message"]
+blocked_markers = ["Reached the concurrent session limit"]
 "#,
         );
         install_test_manifest(
@@ -2880,14 +3149,26 @@ oneshot_flag = "-p"
             ["ask anything", "type a message"]
         );
 
-        // A declaration with no markers cannot tell its input box from a dialog.
+        // The blocked list is resolved the same way and lowercased too, so the
+        // host can match it against a capture and refuse a prompt the ready
+        // markers would have let through.
+        assert_eq!(
+            instance("marker-helper").blocked_markers(),
+            ["reached the concurrent session limit"]
+        );
+
+        // A declaration with no markers cannot tell its input box from a dialog,
+        // and declares nothing that blocks input either.
         assert!(instance("markerless-helper").ready_markers().is_empty());
+        assert!(instance("markerless-helper").blocked_markers().is_empty());
 
         // A built-in keeps the compiled-in table and gains nothing from a plugin.
         assert_eq!(
             instance("claude").ready_markers(),
             crate::agents::ready_markers("claude")
         );
+        // Its dialogs stay in the host's own blocker rules, not in a manifest.
+        assert!(instance("claude").blocked_markers().is_empty());
 
         // The `aoe add --prompt` gate answers the same way before any row exists.
         let declared = |tool: &str| {
@@ -2924,6 +3205,7 @@ oneshot_flag = "-p"
         super::super::reload_registry();
         assert_eq!(declared_launch("marker-helper", std::iter::empty()), None);
         assert!(instance("marker-helper").ready_markers().is_empty());
+        assert!(instance("marker-helper").blocked_markers().is_empty());
     }
 
     /// Two approved providers make the own-name claim ambiguous. A readable
@@ -2967,6 +3249,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&instance, false), None);
+        assert!(!owns_status(&instance, "shadow-agent", instance.status));
         assert!(!replies_configured(&instance));
 
         // An ambiguity on the detection alias alone leaves a readable wrapper
@@ -2988,6 +3271,7 @@ oneshot_flag = "-p"
             CustomOwnership::Custom
         );
         assert_eq!(owned_status(&wrapper, false), None);
+        assert!(!owns_status(&wrapper, "shadow-agent", wrapper.status));
     }
 
     /// Repo config cannot select a custom command, so a malformed one must not
@@ -3197,6 +3481,29 @@ oneshot_flag = "-p"
         );
     }
 
+    /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep
+    /// seeing Unknown rather than the detector-less Running fallback.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn unreadable_config_keeps_an_own_name_claim_unknown_for_clients() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_test_integration("acme.own-unreadable", "own-unreadable");
+        super::super::reload_registry();
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+
+        let mut instance = Instance::new("unreadable-own", "/tmp");
+        instance.tool = "own-unreadable".into();
+        instance.status = crate::session::Status::Unknown;
+        assert_eq!(
+            owned_status(&instance, false),
+            Some((crate::session::Status::Unknown, false))
+        );
+        assert_eq!(instance.shown_status(), crate::session::Status::Unknown);
+    }
+
     /// A metadata-only change (`chmod`) must invalidate a warm entry for a
     /// non-root user: content, mtime and size are unchanged, but a fresh read
     /// now fails, so ownership must stop granting the cached answer.
@@ -3363,6 +3670,7 @@ command = "acme-omp-shim"
                             manifest.as_bytes(),
                         ),
                         capabilities: Vec::new(),
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3667,6 +3975,74 @@ command = "acme-omp-shim"
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
+    #[test]
+    fn consent_lines_disclose_and_escape_the_acp_declaration() {
+        use aoe_plugin_api::agent_integration::{
+            AcpAdapter, AcpCompat, AcpEnv, AcpMode, AcpProfile, AcpProxy,
+        };
+        let integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            acp: Some(AcpDeclaration {
+                id: "helper-acp".into(),
+                aliases: vec!["helper-cli".into()],
+                display_name: "Helper\u{202e}".into(),
+                proxy: AcpProxy {
+                    command: "bin/pro\u{1b}xy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: Some(AcpAdapter {
+                    upstream_package: "@acme/helper-acp".into(),
+                    upstream_pin: "2.1.0".into(),
+                    package_dir: "adapter".into(),
+                    binary: None,
+                }),
+                env: AcpEnv {
+                    allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
+                    host_only: vec!["HELPER_HOME".into()],
+                    defaults: [("HELPER_REGION".to_string(), "eu".to_string())].into(),
+                },
+                compat: Some(AcpCompat {
+                    expected_agent_name: Some("@acme/helper-acp".into()),
+                    min_version: Some("2.0.0".into()),
+                    capability_min_versions: [("steering".to_string(), "2.1.0".to_string())].into(),
+                }),
+                profile: AcpProfile {
+                    modes: vec![AcpMode {
+                        id: "auto".into(),
+                        approval_class: aoe_plugin_api::acp::ApprovalClass::Unattended,
+                    }],
+                },
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..Default::default()
+        };
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        for expected in [
+            "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
+            "ACP aliases: helper-cli",
+            "ACP adapter: @acme/helper-acp@2.1.0",
+            "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
+            "ACP env defaults: HELPER_REGION=eu",
+            "ACP compat: name @acme/helper-acp; min version 2.0.0; steering from 2.1.0",
+            "ACP modes: auto (Unattended)",
+            "ACP failure policy: refuse the session",
+        ] {
+            assert!(
+                lines.contains(expected),
+                "{expected:?} missing from\n{lines}"
+            );
+        }
+        assert!(!lines.contains('\u{202e}') && !lines.contains('\u{1b}'));
+        let plain = AgentIntegrationContribution {
+            acp: None,
+            ..integration
+        };
+        assert!(!consent_lines("acme.helper", &plain)
+            .join("\n")
+            .contains("ACP"));
+    }
+
     /// A delay-only declaration change re-prompts for consent, so the prompt
     /// must show the pause the user is approving.
     #[test]
@@ -3693,13 +4069,14 @@ command = "acme-omp-shim"
     /// A marker-only declaration change re-prompts for consent, so the prompt
     /// must show the screen text the user is approving.
     #[test]
-    fn consent_lines_disclose_ready_markers() {
+    fn consent_lines_disclose_marker_text() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
         let integration = AgentIntegrationContribution {
             tool: "helper".into(),
             command: Some("helper".into()),
             launch: Some(AgentLaunchDeclaration {
                 ready_markers: vec!["ask anything".into()],
+                blocked_markers: vec!["reached the limit".into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -3709,6 +4086,14 @@ command = "acme-omp-shim"
             lines
                 .iter()
                 .any(|line| line.contains("ready markers: ask anything")),
+            "{lines:?}"
+        );
+        // A blocked list decides when the host refuses to type, so the install
+        // prompt has to disclose it the same way.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("blocked markers: reached the limit")),
             "{lines:?}"
         );
     }
@@ -3729,6 +4114,12 @@ command = "acme-omp-shim"
             skills: true,
             subagent_tool_names: vec!["Task".into()],
             memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            free_text_options: Some(
+                aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
+                    selected: ">".into(),
+                    labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
+                },
+            ),
             ..Default::default()
         });
         let lines = consent_lines("acme.helper", &integration);
@@ -3736,6 +4127,7 @@ command = "acme-omp-shim"
             "  profile: todos, skills",
             "    subagent tools: Task",
             "    memory path regex (runs in the browser):",
+            r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
@@ -3782,6 +4174,109 @@ command = "acme-omp-shim"
         assert!(consent_lines("acme.x", &named)
             .iter()
             .any(|line| line == "  display name: Z\\u{1b}eta"));
+    }
+
+    #[test]
+    fn consent_text_changes_with_adapter_directory_and_binary_metadata() {
+        use aoe_plugin_api::agent_integration::{AcpAdapter, AcpAdapterBinary, AcpProxy};
+        let build = |dir: &str, asset: &str, digests: AcpDigestSource| {
+            let integration = AgentIntegrationContribution {
+                tool: "helper".into(),
+                acp: Some(AcpDeclaration {
+                    id: "helper-acp".into(),
+                    aliases: Vec::new(),
+                    display_name: "Helper".into(),
+                    proxy: AcpProxy {
+                        command: "bin/proxy".into(),
+                        protocol_version: 1,
+                        primitive_schema_version: 3,
+                    },
+                    adapter: Some(AcpAdapter {
+                        upstream_package: "@acme/helper-acp".into(),
+                        upstream_pin: "2.1.0".into(),
+                        package_dir: dir.into(),
+                        binary: Some(AcpAdapterBinary {
+                            assets: [("aarch64-apple-darwin".to_string(), asset.to_string())]
+                                .into(),
+                            digests,
+                        }),
+                    }),
+                    env: Default::default(),
+                    compat: None,
+                    profile: Default::default(),
+                    failure_policy: AcpFailurePolicy::Refuse,
+                }),
+                ..Default::default()
+            };
+            consent_lines("acme.helper", &integration)
+        };
+        let base = build("adapter", "helper-darwin", AcpDigestSource::Sha256Asset);
+        assert!(base.contains(&"    ACP adapter directory: adapter".to_string()));
+        assert!(base.contains(
+            &"    ACP adapter binaries: aarch64-apple-darwin = helper-darwin; digests from sha256 asset"
+                .to_string()
+        ));
+        for changed in [
+            build("other", "helper-darwin", AcpDigestSource::Sha256Asset),
+            build("adapter", "helper-mac", AcpDigestSource::Sha256Asset),
+            build("adapter", "helper-darwin", AcpDigestSource::ReleaseApi),
+        ] {
+            assert_ne!(base, changed);
+        }
+    }
+
+    #[test]
+    fn consent_names_a_replaced_bundled_agent_for_an_acp_takeover() {
+        use aoe_plugin_api::agent_integration::{AcpProxy, AgentLaunchDeclaration};
+        let acp = |tool: &str, launch: bool| AgentIntegrationContribution {
+            tool: tool.into(),
+            command: launch.then(|| format!("{tool}-next")),
+            launch: launch.then(AgentLaunchDeclaration::default),
+            acp: Some(AcpDeclaration {
+                id: tool.into(),
+                aliases: Vec::new(),
+                display_name: tool.into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: None,
+                env: Default::default(),
+                compat: None,
+                profile: Default::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..Default::default()
+        };
+        let count = |id: &str, entry: &AgentIntegrationContribution| {
+            consent_lines(id, entry)
+                .iter()
+                .filter(|line| line.contains("Replaces bundled"))
+                .count()
+        };
+        assert_eq!(count("aoe.x", &acp("claude", false)), 1);
+        assert_eq!(count("aoe.x", &acp("claude", true)), 1);
+        assert_eq!(count("acme.x", &acp("claude", false)), 0);
+        assert_eq!(count("aoe.x", &acp("zeta", false)), 0);
+        // An id other than the tool is ignored at launch, so the approval does not promise it.
+        let mut renamed = acp("claude", false);
+        renamed.acp.as_mut().unwrap().id = "claude-next".into();
+        assert_eq!(count("aoe.x", &renamed), 0);
+        assert!(!consent_lines("aoe.x", &renamed)
+            .iter()
+            .any(|line| line.contains("kept from the bundled adapter")));
+
+        // A takeover with no env table keeps the bundled adapter's, and says so.
+        let inherited = |id: &str, tool: &str| {
+            consent_lines(id, &acp(tool, false))
+                .into_iter()
+                .find(|line| line.contains("ACP env forwarded"))
+        };
+        let shown = inherited("aoe.x", "claude").unwrap();
+        assert!(shown.contains("(kept from the bundled adapter)"));
+        assert!(shown.contains("ANTHROPIC_API_KEY"));
+        assert_eq!(inherited("acme.x", "claude"), None);
     }
 
     #[test]
@@ -4527,7 +5022,7 @@ command = "acme-omp-shim"
 
     fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 35\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 38\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -4623,11 +5118,15 @@ command = "acme-omp-shim"
 
     #[test]
     fn approval_classification_reads_the_core_profile_only() {
-        use crate::acp::agent_profiles::resolve;
         use crate::plugin::automation_policy::{classify_mode, ModeDecision};
         use aoe_plugin_api::acp::ApprovalClass::{Interactive, Unattended};
-        // Admission and the mode lists classify with `resolve(tool)`, so a plugin profile
-        // declared for the same tool id does not enter the decision.
+        // A plugin profile declared for the same tool id does not make an agent reviewed.
+        let plugins = test_registry(&[(
+            profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
+            true,
+        )]);
+        let registry = crate::acp::AgentRegistry::with_snapshot(&plugins);
+        let session = crate::session::config::SessionConfig::default();
         let cases = [
             ("fresh", None, Unattended),
             ("fresh", Some("default"), Unattended),
@@ -4636,7 +5135,7 @@ command = "acme-omp-shim"
         ];
         for (tool, mode, expected) in cases {
             assert_eq!(
-                classify_mode(resolve(tool), mode, None),
+                classify_mode(tool, mode, None, &registry, &session, "claude"),
                 ModeDecision::Class(expected),
                 "{tool} {mode:?}"
             );
@@ -4647,7 +5146,12 @@ command = "acme-omp-shim"
     fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
         use crate::acp::agent_profiles::{client_profile, resolve_for, ProfileSource};
         let registry = test_registry(&[(
-            profile_manifest("aoe.fresh", "fresh", "subagent_tool_names = [\"Reset\"]\n"),
+            profile_manifest(
+                "aoe.fresh",
+                "fresh",
+                "subagent_tool_names = [\"Reset\"]\n\
+                 free_text_options = { selected = \">\", labels = [\"Other\"] }\n",
+            ),
             true,
         )]);
         let plugin = resolve_for(registry.clone(), "fresh", std::iter::empty());
@@ -4681,8 +5185,15 @@ command = "acme-omp-shim"
             )
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
+        assert!(wire(&session).free_text_options.is_none());
         let plugin_only = crate::session::config::SessionConfig::default();
         assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert_eq!(
+            wire(&plugin_only)
+                .free_text_options
+                .map(|options| options.labels),
+            Some(vec!["Other".to_string()])
+        );
         assert!(wire(&plugin_only).memory_path_bounded);
     }
 

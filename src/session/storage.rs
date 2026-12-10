@@ -2006,20 +2006,81 @@ impl Storage {
         self.cleanup_protection_inner(excluded, true)
     }
 
+    fn resolve_registry(path: &Path) -> Result<super::anchored_fs::ResolvedDataFile> {
+        let parent = path
+            .parent()
+            .context("registry directory missing")?
+            .canonicalize()?;
+        super::anchored_fs::ResolvedDataFile::open(
+            &parent.join(path.file_name().context("registry file name missing")?),
+        )
+    }
+
+    pub(crate) fn checkout_claimed_elsewhere(
+        selected: &Path,
+        id: &str,
+        checkout: &Path,
+        include_descendants: bool,
+    ) -> Result<bool> {
+        let profile_dir = selected.parent().context("profile directory missing")?;
+        let paths =
+            super::sandbox_store_reclaim::registry_paths(app_dir_for_profile_dir(profile_dir))?;
+        let selected = Self::resolve_registry(selected)?;
+        let mut selected_seen = false;
+        let mut seen: Vec<super::anchored_fs::ResolvedDataFile> = Vec::new();
+        for path in paths {
+            let bound = Self::resolve_registry(&path)?;
+            let is_selected = bound.same_target(&selected)?;
+            selected_seen |= is_selected;
+            let mut duplicate = false;
+            for prior in &seen {
+                duplicate |= prior.same_target(&bound)?;
+            }
+            if duplicate {
+                continue;
+            }
+            let content = bound
+                .read()?
+                .with_context(|| format!("Registry disappeared: {}", path.display()))?;
+            for row in serde_json::from_str::<Vec<Instance>>(&content)? {
+                if is_selected && row.id == id {
+                    continue;
+                }
+                let paths = std::iter::once(row.project_path)
+                    .chain(row.pre_trash_project_path)
+                    .chain(row.workspace_info.into_iter().flat_map(|workspace| {
+                        std::iter::once(workspace.workspace_dir)
+                            .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
+                    }));
+                for claim in paths {
+                    match Path::new(&claim).canonicalize() {
+                        Ok(path)
+                            if path == checkout
+                                || (include_descendants && path.starts_with(checkout)) =>
+                        {
+                            return Ok(true)
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            seen.push(bound);
+        }
+        anyhow::ensure!(selected_seen, "Selected session registry is unavailable");
+        Ok(false)
+    }
+
     fn cleanup_protection_inner(
         &self,
         excluded: &[Instance],
         require_match: bool,
     ) -> Result<super::path_identity::CleanupProtection> {
-        fn resolve_registry(path: &Path) -> Result<super::anchored_fs::ResolvedDataFile> {
-            let parent = path
-                .parent()
-                .context("registry directory missing")?
-                .canonicalize()?;
-            super::anchored_fs::ResolvedDataFile::open(
-                &parent.join(path.file_name().context("registry file name missing")?),
-            )
-        }
         let exclusions = excluded
             .iter()
             .map(|row| {
@@ -2029,7 +2090,7 @@ impl Storage {
                     super::get_profile_dir_path(&row.source_profile)?.join("sessions.json")
                 };
                 Ok((
-                    resolve_registry(&path)?,
+                    Self::resolve_registry(&path)?,
                     row.id.as_str(),
                     row.lifecycle_generation,
                 ))
@@ -2042,12 +2103,12 @@ impl Storage {
             .context("profile directory missing")?;
         let paths =
             super::sandbox_store_reclaim::registry_paths(app_dir_for_profile_dir(profile_dir))?;
-        let selected = resolve_registry(&self.sessions_path)?;
+        let selected = Self::resolve_registry(&self.sessions_path)?;
         let mut selected_seen = false;
         let mut seen: Vec<super::anchored_fs::ResolvedDataFile> = Vec::new();
         let mut protection = super::path_identity::CleanupProtection::default();
         for path in paths {
-            let bound = resolve_registry(&path)?;
+            let bound = Self::resolve_registry(&path)?;
             selected_seen |= bound.same_target(&selected)?;
             let mut duplicate = false;
             for prior in &seen {
