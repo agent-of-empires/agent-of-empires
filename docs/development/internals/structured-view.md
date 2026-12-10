@@ -250,7 +250,9 @@ only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. While `acp.replay_events`
 is 0, that prefix state is stored every 1,000 events (a rung), and a connect
 observes only the events after the newest rung at or below its cursor. A
-session without one builds it on that connect.
+session without one builds it on that connect, unless the daemon's boot
+warm-up, which builds missing rungs and control checkpoints one long session
+at a time, got there first.
 
 A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
 instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is

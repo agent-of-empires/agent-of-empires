@@ -689,6 +689,93 @@ fn pass_start(
     })
 }
 
+/// Build the seeds a connect reads, a current control checkpoint and, with full
+/// retention, a transcript rung, for each structured session whose log is at
+/// least a checkpoint interval long and lacks one. Most recently active first,
+/// one session at a time; a connect meanwhile waits on the same single-flights.
+pub(crate) async fn warm_connect_seeds(state: Arc<AppState>) {
+    let ids: Vec<String> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|i| i.is_structured())
+        .map(|i| i.id.clone())
+        .collect();
+    let store = Arc::clone(&state.acp_event_store);
+    let cold = tokio::task::spawn_blocking(move || cold_connect_seeds(&store, ids))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|cold| Ok(cold?));
+    let cold = match cold {
+        Ok(cold) => cold,
+        Err(e) => {
+            warn!(target: "acp.ws", "list the sessions to warm: {e:#}");
+            return;
+        }
+    };
+    for (id, control, rung) in cold {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        let (agent, model) = seed_identity(&state, &id).await;
+        let store = Arc::clone(&state.acp_event_store);
+        let cache = Arc::clone(&state.acp_control_cache);
+        let session = id.clone();
+        let warmed = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            if control {
+                cache.seed(&store, &session, agent, model)?;
+            }
+            if rung {
+                cache.ensure_transcript_rung(&store, &session)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|warmed| warmed);
+        if let Err(e) = warmed {
+            warn!(target: "acp.ws", session = %id, "warm the connect seeds: {e:#}");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The sessions among `ids` a connect would fold a checkpoint interval or more
+/// of, with whether the control checkpoint and the transcript rung need building.
+fn cold_connect_seeds(
+    store: &crate::acp::event_store::EventStore,
+    ids: Vec<String>,
+) -> rusqlite::Result<Vec<(String, bool, bool)>> {
+    use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::state::FOLD_VERSION;
+    let heads: std::collections::HashMap<_, _> = store.all_session_seqs().into_iter().collect();
+    let checkpoints = store.checkpoint_heads();
+    let rungs = store.transcript_rung_heads()?;
+    let active = store.last_event_at_for_sessions(&ids);
+    let mut cold: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let head = *heads
+                .get(&id)
+                .filter(|head| **head >= CHECKPOINT_INTERVAL)?;
+            let behind = |seq: Option<u64>| {
+                seq.is_none_or(|seq| seq > head || head - seq >= CHECKPOINT_INTERVAL)
+            };
+            let control = behind(
+                checkpoints
+                    .get(&id)
+                    .filter(|c| c.fold_version == FOLD_VERSION)
+                    .map(|c| c.last_seq),
+            );
+            let rung = store.keeps_full_history() && behind(rungs.get(&id).copied());
+            (control || rung).then_some((id, control, rung))
+        })
+        .collect();
+    cold.sort_by_key(|(id, ..)| std::cmp::Reverse(active.get(id).copied()));
+    Ok(cold)
+}
+
 async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64>, highest: u64) {
     let frame = serde_json::json!({
         "kind": "cursor_outside_retained_history",
@@ -3593,5 +3680,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn warm_up_state(
+        cap: usize,
+        heads: &[(&str, u64)],
+    ) -> (Arc<AppState>, Arc<crate::acp::event_store::EventStore>) {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(cap).unwrap());
+        let instances = heads
+            .iter()
+            .map(|(id, head)| {
+                for seq in 1..=*head {
+                    store.record(id, seq, &steady_event(seq)).unwrap();
+                }
+                let mut inst = crate::session::Instance::new(id, "/tmp/s");
+                inst.id = id.to_string();
+                inst.view = crate::session::View::Structured;
+                inst
+            })
+            .collect();
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            instances,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::clone(&store)),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        (state, store)
+    }
+
+    /// The warm-up folds only long sessions lacking connect seeds, so a first
+    /// connect then reads about a checkpoint interval and a second boot reads nothing.
+    #[tokio::test]
+    async fn the_boot_warm_up_seeds_only_long_cold_sessions() {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        let _home = crate::session::test_support::isolate_app_dir();
+        // (retention cap, rows read: a control fold of s-1, and a rung build with full history)
+        for (cap, warm_rows) in [(0, 2_500 + 2_000), (10_000, 2_500)] {
+            let (state, store) =
+                warm_up_state(cap, &[("s-1", 2_500), ("short", 500), ("warm", 2_500)]);
+            let (agent, model) = seed_identity(&state, "warm").await;
+            let cache = &state.acp_control_cache;
+            cache.seed(&store, "warm", agent, model).unwrap();
+            cache.ensure_transcript_rung(&store, "warm").unwrap();
+            for (boot, rows) in [("first", warm_rows), ("second", 0)] {
+                let before = store.rows_read();
+                warm_connect_seeds(Arc::clone(&state)).await;
+                assert_eq!(store.rows_read() - before, rows, "cap {cap}, {boot} boot");
+            }
+            if cap == 0 {
+                let before = store.rows_read();
+                let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
+                receive_kind(&mut socket, "transcript_snapshot").await;
+                let rows = store.rows_read() - before;
+                assert!(
+                    rows <= CHECKPOINT_INTERVAL,
+                    "rows read by the connect: {rows}"
+                );
+                drop(socket);
+                server.abort();
+                let _ = server.await;
+            }
+        }
+    }
+
+    /// A connect racing the warm-up waits on its folds instead of repeating them.
+    #[tokio::test]
+    async fn a_connect_racing_the_warm_up_folds_the_log_once() {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, store) = warm_up_state(0, &[("s-1", 2_500)]);
+        let before = store.rows_read();
+        let warm_up = tokio::spawn(warm_connect_seeds(Arc::clone(&state)));
+        let (mut socket, server) = connect_test_socket(Arc::clone(&state)).await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        warm_up.await.unwrap();
+        let rows = store.rows_read() - before;
+        assert!(
+            rows <= 2_500 + 2_000 + CHECKPOINT_INTERVAL,
+            "rows read: {rows}"
+        );
+        drop(socket);
+        server.abort();
+        let _ = server.await;
     }
 }

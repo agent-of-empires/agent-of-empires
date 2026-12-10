@@ -2,6 +2,8 @@
 //! events after the newest one instead of the whole log. Kept only while
 //! retention keeps every event; deleting the log or a prune deletes them.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::EventStore;
@@ -55,6 +57,19 @@ impl EventStore {
                 |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
             )
             .optional()
+    }
+
+    /// The newest current-version rung's seq per session.
+    pub fn transcript_rung_heads(&self) -> rusqlite::Result<HashMap<String, u64>> {
+        let conn = self.reader();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT session_id, MAX(last_seq) FROM {TABLE}
+             WHERE fold_version = ?1 GROUP BY session_id"
+        ))?;
+        let rows = stmt.query_map([TRANSCRIPT_FOLD_VERSION], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        rows.collect()
     }
 
     /// Store a rung at `last_seq`, keeping the newest few. Refused (`false`)
