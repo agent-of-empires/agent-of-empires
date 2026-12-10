@@ -107,7 +107,7 @@ Each `HookEvent` carries:
 
 ## Common pitfalls
 
-- **No hook metadata on the `AgentDef`**: without `hook_config` or `sidecar_hooks` the launch sets no `AOE_INSTANCE_ID`, and hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
+- **No hook metadata on the `AgentDef`**: without `hook_config` or `sidecar_hooks` a host launch sets no `AOE_INSTANCE_ID`, and hooks write nothing. Test by sending a message and checking `/tmp/aoe-hooks-$(id -u)/*/status` on the host, or `/tmp/aoe-hooks/*/status` inside the sandbox.
 - **Sandbox hooks are separate**: host installation skips containers, so wire into `build_container_config` too.
 - **Waiting status needs its own event**: not every agent exposes an approval event. Document the gap and consider filing upstream.
 - **Sidebar quick permission response**: the TUI's `a` / `A` action needs each agent's exact keystroke sequence, not detection. Set `AgentDef.permission_response` only once you have confirmed by hand how the agent's prompt is answered (bare digit, arrow plus Enter, no assumed trailing Enter). Set `allow_always: None` when the prompt offers no "don't ask again" choice, and leave the whole field `None` until verified: the action then tells the user the agent is not supported yet.
