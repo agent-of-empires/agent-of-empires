@@ -1,6 +1,5 @@
 //! Runtime endpoints, inspected mounts, and transport for a checked launch.
 
-use anyhow::Context as _;
 use serde_json::Value;
 
 use super::runtime::RuntimeKind;
@@ -98,14 +97,6 @@ impl RuntimeExecutionSnapshot {
         command
     }
 
-    pub(crate) fn container_running(&self, id: &str) -> anyhow::Result<bool> {
-        let runtime = self.runtime();
-        if runtime.kind == RuntimeKind::AppleContainer && !self.container_exists(id)? {
-            return Ok(false);
-        }
-        Ok(runtime.is_container_running_with_command(id, &mut self.command(&[]))?)
-    }
-
     /// Stops container `id` on this endpoint; an absent container is already stopped.
     pub(crate) fn stop_container(&self, id: &str) -> anyhow::Result<()> {
         let runtime = self.runtime();
@@ -159,114 +150,6 @@ impl RuntimeExecutionSnapshot {
             Err(DockerError::ContainerNotFound(_)) => Ok(false),
             Err(error) => Err(error.into()),
         }
-    }
-
-    /// An ambient miss does not establish that the container is gone.
-    pub(crate) fn verify_stop_container_id(
-        &self,
-        id: &str,
-        original_endpoint: bool,
-    ) -> anyhow::Result<bool> {
-        let runtime = self.runtime();
-        if runtime.kind == RuntimeKind::AppleContainer {
-            anyhow::ensure!(
-                original_endpoint,
-                "An Apple sandbox requires a pinned runtime or launch identity"
-            );
-            return self.container_exists(id);
-        }
-        let observed = match runtime.inspect_container_id_with_command(id, &mut self.command(&[])) {
-            Ok(observed) => observed,
-            Err(super::error::DockerError::ContainerNotFound(_)) if original_endpoint => {
-                return Ok(false);
-            }
-            Err(super::error::DockerError::ContainerNotFound(_)) => anyhow::bail!(
-                "Recorded sandbox container is missing from the current runtime; the original sandbox may still be running"
-            ),
-            Err(error) => return Err(error.into()),
-        };
-        anyhow::ensure!(
-            observed == id,
-            "sandbox container ID does not match the recorded ID"
-        );
-        Ok(true)
-    }
-
-    /// A legacy candidate's name only locates it. Its session-specific hook bind proves ownership.
-    pub(crate) fn sandbox_id_from_hook_mount(
-        &self,
-        candidate: &str,
-        session_id: &str,
-    ) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            self.local_mounts && self.kind != crate::session::ContainerRuntimeName::AppleContainer,
-            "Sandbox container ownership requires an immutable ID and local session mount"
-        );
-        let host = crate::hooks::hook_status_dir(session_id)?;
-        let base = host.parent().expect("hook directory has a base");
-        let host = crate::session::capture::canonicalize_allowing_missing_leaf(base)
-            .context("Sandbox hook directory is unresolved")?
-            .join(session_id);
-        let guest = format!(
-            "{}/{session_id}",
-            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER
-        );
-        let inspected = self.inspect_container_mounts(candidate).context(
-            "Sandbox container ownership is unresolved; the original sandbox may still be running",
-        )?;
-        anyhow::ensure!(
-            inspected
-                .get("mounts")
-                .and_then(Value::as_array)
-                .is_some_and(|mounts| {
-                    mounts.iter().any(|mount| {
-                        mount.get("Type").and_then(Value::as_str) == Some("bind")
-                            && mount.get("RW").and_then(Value::as_bool) == Some(true)
-                            && mount
-                                .get("Source")
-                                .and_then(Value::as_str)
-                                .map(std::path::Path::new)
-                                == Some(host.as_path())
-                            && mount.get("Destination").and_then(Value::as_str)
-                                == Some(guest.as_str())
-                    })
-                }),
-            "Sandbox container ownership is unresolved"
-        );
-        inspected
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .context("Sandbox container inspection has no immutable ID")
-    }
-
-    fn inspect_container_mounts(&self, name: &str) -> anyhow::Result<Value> {
-        use crate::session::ContainerRuntimeName as Name;
-        match self.kind {
-            Name::Docker | Name::Podman => self.probe_json(&[
-                "container",
-                "inspect",
-                "--format",
-                if self.kind == Name::Podman {
-                    "{\"id\":{{json .ID}},\"mounts\":{{json .Mounts}}}"
-                } else {
-                    "{\"id\":{{json .Id}},\"mounts\":{{json .Mounts}}}"
-                },
-                name,
-            ]),
-            Name::AppleContainer => self.probe_json(&["inspect", name]),
-        }
-    }
-
-    pub(crate) fn is_unavailable(error: &anyhow::Error) -> bool {
-        matches!(
-            error.downcast_ref::<super::error::DockerError>(),
-            Some(
-                super::error::DockerError::DaemonNotRunning
-                    | super::error::DockerError::NotInstalled
-            )
-        )
     }
 
     pub(crate) fn container_exists(&self, id: &str) -> anyhow::Result<bool> {
@@ -339,14 +222,7 @@ impl RuntimeExecutionSnapshot {
             .find(|(key, _)| key == "PATH")
             .and_then(|(_, value)| value.as_deref());
         let cwd = std::env::current_dir()?;
-        let program =
-            which::which_in(runtime.base.binary, path, &cwd).map_err(|error| match error {
-                which::Error::CannotFindBinaryPath
-                | which::Error::CannotGetCurrentDirAndPathListEmpty => {
-                    anyhow::Error::new(super::error::DockerError::NotInstalled)
-                }
-                other => other.into(),
-            })?;
+        let program = which::which_in(runtime.base.binary, path, &cwd)?;
         anyhow::ensure!(
             program.to_str().is_some(),
             "runtime executable path is not UTF-8"
@@ -668,7 +544,20 @@ pub(crate) struct ContainerExecutionSnapshot {
 impl ContainerExecutionSnapshot {
     pub(crate) fn capture(runtime: RuntimeExecutionSnapshot, name: &str) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
-        let inspected = runtime.inspect_container_mounts(name)?;
+        let inspected = match runtime.kind {
+            Name::Docker | Name::Podman => runtime.probe_json(&[
+                "container",
+                "inspect",
+                "--format",
+                if runtime.kind == Name::Podman {
+                    "{\"id\":{{json .ID}},\"mounts\":{{json .Mounts}}}"
+                } else {
+                    "{\"id\":{{json .Id}},\"mounts\":{{json .Mounts}}}"
+                },
+                name,
+            ])?,
+            Name::AppleContainer => runtime.probe_json(&["inspect", name])?,
+        };
         let (id, mounts) = match runtime.kind {
             Name::Docker | Name::Podman => (inspected.get("id"), inspected.get("mounts")),
             Name::AppleContainer => (
@@ -726,7 +615,12 @@ impl ContainerExecutionSnapshot {
                         .ok_or_else(|| anyhow::anyhow!("inspected bind has no access mode"))?
                 };
                 binds.push(super::VolumeMount {
-                    host_path: source.into(),
+                    host_path: if apple {
+                        source
+                    } else {
+                        super::runtime::docker_bind_host_path(source)
+                    }
+                    .into(),
                     container_path: destination.into(),
                     read_only,
                 });
@@ -811,66 +705,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn missing_runtime_binary_is_a_runtime_outage() -> anyhow::Result<()> {
-        let empty_path = tempfile::tempdir()?;
-        let error = RuntimeExecutionSnapshot::capture_with(
-            &ContainerRuntime::from(ContainerRuntimeName::Docker),
-            &[("PATH".into(), empty_path.path().to_str().unwrap().into())],
-        )
-        .unwrap_err();
-        assert!(
-            RuntimeExecutionSnapshot::is_unavailable(&error),
-            "{error:#}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn legacy_sandbox_name_requires_the_full_local_owner_mount() -> anyhow::Result<()> {
-        let (_guard, base, _tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let root = tempfile::tempdir()?;
-        let program = root.path().join("runtime");
-        std::fs::write(&program, "#!/bin/sh\ncat inspection\n")?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
-        let runtime = RuntimeExecutionSnapshot {
-            kind: ContainerRuntimeName::Docker,
-            program,
-            cwd: root.path().into(),
-            endpoint: "fixture".into(),
-            local_mounts: true,
-            routing: Vec::new(),
-            global_arguments: Vec::new(),
-        };
-        let id = "shared00original";
-        let destination = format!("{}/{id}", crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER);
-        for (owner, wanted) in [(id, Some("immutable-id")), ("shared00other", None)] {
-            let inspection = serde_json::json!({
-                "id": "immutable-id",
-                "mounts": [{
-                    "Type": "bind",
-                    "RW": true,
-                    "Source": base.canonicalize()?.join(owner),
-                    "Destination": destination,
-                }],
-            });
-            std::fs::write(
-                root.path().join("inspection"),
-                serde_json::to_vec(&inspection)?,
-            )?;
-            let result = runtime.sandbox_id_from_hook_mount("legacy-sandbox", id);
-            match wanted {
-                Some(id) => assert_eq!(result?, id),
-                None => assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("ownership is unresolved")),
-            }
-        }
-        Ok(())
-    }
-
     fn snapshot(local_mounts: bool) -> ContainerExecutionSnapshot {
         ContainerExecutionSnapshot {
             runtime: RuntimeExecutionSnapshot {
@@ -901,6 +735,24 @@ mod tests {
             Some(std::path::PathBuf::from("/host/project/src/main.rs"))
         );
         assert_eq!(snapshot(false).host_path(target, false), None);
+    }
+
+    #[test]
+    fn capture_resolves_docker_desktop_bind_sources_to_host_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let docker = temp.path().join("docker");
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+echo '{"id":"container-id","mounts":[{"Type":"bind","Source":"/host_mnt/Users/me/repo/","Destination":"/workspace/project","RW":true}]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut runtime = snapshot(true).runtime;
+        runtime.program = docker;
+        let container = ContainerExecutionSnapshot::capture(runtime, "aoe-test").unwrap();
+        assert_eq!(container.mounts[0].host_path, "/Users/me/repo");
     }
 
     #[test]

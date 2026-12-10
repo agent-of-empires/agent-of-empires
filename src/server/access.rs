@@ -483,9 +483,9 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
-    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
@@ -1262,6 +1262,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn cityhall_blocks_terminal_stop_before_body_extraction() {
@@ -2495,10 +2496,6 @@ mod tests {
                 && response.headers().get(crate::daemon::ERROR_CODE_HEADER)
                     == Some(&axum::http::HeaderValue::from_static("elevation_required"));
             let status = response.status();
-            // This audit runs outside CityHall. A valid Terminal stop body reaches lookup.
-            if *path == "/api/sessions/{id}/stop-terminal" {
-                assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
-            }
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();

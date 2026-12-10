@@ -1608,43 +1608,20 @@ A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /ap
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
-## Terminal session stop
+## CLI Terminal session stop
 
-`aoe session stop` uses `POST /api/sessions/{id}/stop-terminal`. It selects the
-session in the profile named by `--profile` or `AGENT_OF_EMPIRES_PROFILE`, or
-in the Daemon's default profile if neither is set. It sends its runtime epoch with
-`expected_profile`. The Daemon refuses a changed epoch, profile or view. It
-reserves the current lifecycle generation under lock before stopping resources.
-An older Daemon cannot receive an unguarded stop from the CLI.
-The local CLI also refuses to stop when it and the Daemon use different tmux
-sockets.
-CityHall refuses `POST /api/sessions/{id}/stop-terminal`.
+`aoe session stop` selects a Terminal session in the requested profile, or
+the Daemon's default profile if no profile was specified. It sends `POST
+/api/sessions/{id}/stop-terminal` with the runtime epoch and
+`{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
+profile or view. The CLI does not fall back to a local stop or an unguarded
+request. On a local connection it also refuses a different tmux socket.
 
-The Daemon stops owned resources even if the row already says `Stopped`, and
-preserves the final conversation for resume. Incomplete teardown is an error,
-not a successful stop. A successful response includes the runtime cursor and
-one of `already_stopped`, `stopped` or `stopped_with_container`.
-
-The dashboard and TUI use `POST /api/sessions/{id}/stop`. For Terminal rows,
-both routes use the same verified teardown and can stop live resources even
-when the row says `Stopped`. The Structured stop and turn condition are unchanged.
-If the Daemon cannot verify a sandbox container's identity, it does not stop
-that container by name. It can stop the agent pane without confirming that the
-container stopped.
-
-If the sandbox runtime is unavailable, restore the original endpoint and retry
-stop. AoE can reuse a verified teardown across consecutive stops when no live
-resource contradicts it. A legacy row without the original endpoint cannot
-establish absence from a missing container on the current endpoint.
-
-An unconfirmed Terminal retirement blocks both stop and removal. This can
-happen when a process started during shutdown outlives the original pane and
-the Daemon cannot establish its ownership. Finish shutting down the original
-agent on the Daemon host, then retry. Do not remove the retirement record or
-signal a process based only on its session ID.
-
-If stop may have taken effect but the final state cannot be confirmed, the
-Daemon returns `503 outcome_unconfirmed`. Check canonical state before retrying.
+The route delegates to the same Terminal stop operation as `POST
+/api/sessions/{id}/stop`. The response adds `outcome: "stopped"` when the
+operation ran, or `"already_stopped"` for the existing no-op on a row marked
+`Stopped`. This does not change teardown or certify that a no-op inspected
+resources. Use `aoe acp stop` for Structured sessions.
 
 ## Turn-conditioned cancel and stop
 

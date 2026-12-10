@@ -87,6 +87,8 @@ pub(crate) use instance::resume_profile_config;
 pub(crate) use instance::test_helpers::{
     install_running_codex_sandbox, publish_host_pi_transcript,
 };
+#[cfg(test)]
+pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
 pub use instance::{
@@ -113,8 +115,6 @@ pub(crate) use instance::{
     host_hook_disclosure_config_with_repo, host_hook_post_install_notes, HostHookDisclosure,
 };
 pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
-#[cfg(test)]
-pub(crate) use instance::{ActiveExecution, CaptureContext, SessionSidecarSource};
 pub(crate) use instance::{
     ConversationState, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
     ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,

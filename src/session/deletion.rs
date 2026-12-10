@@ -1205,16 +1205,18 @@ fn is_protected_default_branch(main_repo: &Path, branch: &str) -> bool {
 }
 
 /// Finish runtime cleanup after the session row is durably absent.
-pub(crate) fn cleanup_abandoned_session(instance: Instance) -> Result<()> {
-    let tmux = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+pub(crate) fn cleanup_abandoned_session(instance: Instance) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         instance.kill_all_tmux_sessions_without_lifecycle_row()
     })) {
-        Ok(result) => result.context("Abandoned purge tmux teardown failed"),
-        Err(panic) => {
-            tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked");
-            Err(anyhow::anyhow!("Abandoned purge tmux teardown panicked"))
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(target: "session.delete", session_id = %instance.id, %error, "abandoned purge tmux teardown failed")
         }
-    };
+        Err(panic) => {
+            tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked")
+        }
+    }
     if instance
         .sandbox_info
         .as_ref()
@@ -1226,7 +1228,6 @@ pub(crate) fn cleanup_abandoned_session(instance: Instance) -> Result<()> {
                 "abandoned purge container teardown failed");
         }
     }
-    tmux
 }
 
 /// Every path a session outside `except_ids` works in or will restore to.

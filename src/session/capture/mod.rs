@@ -260,45 +260,28 @@ pub(crate) fn owner_excludes(
 
 /// Runs `cmd` to completion with a deadline and a stdout byte cap, killing it on timeout.
 pub(crate) fn run_with_timeout_limit(
-    cmd: std::process::Command,
-    timeout: Duration,
-    label: &str,
-    max_stdout_bytes: usize,
-) -> Result<Vec<u8>> {
-    run_bounded_stdout(cmd, timeout, label, max_stdout_bytes, false).map(|(_, bytes)| bytes)
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn run_with_complete_stdout(
-    cmd: std::process::Command,
-    timeout: Duration,
-    label: &str,
-    max_stdout_bytes: usize,
-) -> Result<(u32, Vec<u8>)> {
-    run_bounded_stdout(cmd, timeout, label, max_stdout_bytes, true)
-}
-
-fn run_bounded_stdout(
     mut cmd: std::process::Command,
     timeout: Duration,
     label: &str,
     max_stdout_bytes: usize,
-    require_complete: bool,
-) -> Result<(u32, Vec<u8>)> {
+) -> Result<Vec<u8>> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn '{}'", label))?;
-    let pid = child.id();
 
-    let stdout_pipe = child.stdout.take().context("missing capture stdout")?;
+    let stdout_pipe = child.stdout.take();
     let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let result = stdout_pipe
-            .take(max_stdout_bytes.saturating_add(1) as u64)
-            .read_to_end(&mut buf);
-        let _ = stdout_tx.send((buf, result));
+        let buf = stdout_pipe.map(|reader| {
+            let mut buf = Vec::new();
+            reader
+                .take(max_stdout_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut buf)
+                .ok();
+            buf
+        });
+        let _ = stdout_tx.send(buf);
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -322,23 +305,18 @@ fn run_bounded_stdout(
     // A grandchild holding the stdout pipe would block the drain forever, so it
     // is bounded by the remaining deadline and the reader thread is left detached.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let stdout_bytes = match stdout_rx.recv_timeout(remaining) {
-        Ok((bytes, result)) => {
-            if require_complete {
-                result.with_context(|| format!("reading {} stdout", label))?;
-            }
-            bytes
-        }
-        Err(_) if !require_complete => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("collecting {} stdout", label)),
-    };
+    let stdout_bytes = stdout_rx
+        .recv_timeout(remaining)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if stdout_bytes.len() > max_stdout_bytes {
         anyhow::bail!("{} exceeded its stdout limit", label);
     }
     if !status.success() {
         anyhow::bail!("{} command failed", label);
     }
-    Ok((pid, stdout_bytes))
+    Ok(stdout_bytes)
 }
 
 #[cfg(test)]
@@ -510,25 +488,5 @@ mod tests {
         .expect("the sh child exits quickly, so a buffer is produced");
         assert!(start.elapsed() < Duration::from_secs(4));
         assert!(out.is_empty() || out == b"done");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn complete_stdout_distinguishes_empty_output_from_an_undrained_pipe() {
-        let timeout = Duration::from_millis(500);
-        let mut empty = std::process::Command::new("sh");
-        empty.args(["-c", ":"]);
-        assert!(run_with_complete_stdout(empty, timeout, "empty stdout", 32)
-            .unwrap()
-            .1
-            .is_empty());
-
-        let mut inherited = std::process::Command::new("sh");
-        inherited.args(["-c", "sleep 10 & printf done"]);
-        let error = run_with_complete_stdout(inherited, timeout, "held stdout", 32).unwrap_err();
-        assert!(
-            error.to_string().contains("collecting held stdout"),
-            "{error:#}"
-        );
     }
 }

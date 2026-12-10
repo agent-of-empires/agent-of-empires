@@ -2254,66 +2254,20 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow::Result<()> {
+async fn terminal_stop_fences_the_target_and_keeps_the_existing_noop() -> anyhow::Result<()> {
     use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
     use tower::ServiceExt;
 
-    if !crate::tmux::is_tmux_available() {
-        crate::test_require::skip_or_fail("tmux not available");
-        return Ok(());
-    }
     let _home = crate::session::test_support::isolate_app_dir();
-    let (_hook_guard, _hook_base, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
     let project = tempfile::tempdir()?;
-    let mut row = Instance::new("stale stop status", project.path().to_str().unwrap());
+    let mut row = Instance::new("stopped Terminal", project.path().to_str().unwrap());
     row.source_profile = "default".into();
+    row.view = crate::session::View::Terminal;
     row.status = Status::Stopped;
-    row.terminal_scopes = Some(Vec::new());
-    row.tool = "pi".into();
-    row.detect_as = "pi".into();
-    row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
     let id = row.id.clone();
-    let sid = uuid::Uuid::new_v4().to_string();
-    let launch = uuid::Uuid::new_v4().to_string();
-    let root = project.path().canonicalize()?;
-    let transcript = root.join(format!("latest_{sid}.jsonl"));
-    std::fs::write(
-        &transcript,
-        format!("{{\"type\":\"session\",\"id\":\"{sid}\"}}\n"),
-    )?;
-    crate::hooks::write_session_id_via_guard(&id, &sid, Some(&launch))?;
-    let hooks = crate::hooks::ensure_instance_dir_path(&id)?;
-    std::fs::write(
-        hooks.join(format!("session_path.{launch}")),
-        transcript.as_os_str().as_encoded_bytes(),
-    )?;
-    row.active_execution = Some(crate::session::ActiveExecution {
-        launch_id: launch,
-        binding: crate::session::ExecutionBinding {
-            agent: "pi".into(),
-            stores: vec![root.clone()],
-            configuration: Vec::new(),
-            cwd: root.clone(),
-            cwd_filesystem: "host".into(),
-            filesystem: "host".into(),
-            exported_default_store: None,
-        },
-        capture: Some(crate::session::CaptureContext::Pi {
-            source: crate::session::SessionSidecarSource::HostHooks(hooks),
-            root,
-        }),
-        container: None,
-        container_cwd: None,
-    });
-    let pane = row.tmux_session()?;
-    let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
-    pane.create(&row.project_path, Some("sleep 60"), "default")?;
-    assert_eq!(
-        crate::tmux::utils::probe_pane(pane.name()),
-        crate::tmux::utils::PaneProbe::Alive
-    );
     let state = crate::server::test_support::build_test_app_state_with_policy(
         vec![row.clone()],
         vec!["localhost".into()],
@@ -2327,10 +2281,17 @@ async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow
     })?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
-
-    let app = crate::server::test_support::build_router_for_test(state.clone());
-    let request = |route: &str, epoch: Option<&str>, body: axum::body::Body| {
-        let mut request = axum::http::Request::builder()
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = crate::server::test_support::build_router_for_test(state);
+    let request = |route: &str, epoch: Option<&str>, profile: &str| {
+        let mut builder = axum::http::Request::builder()
             .method("POST")
             .uri(format!("/api/sessions/{id}/{route}"))
             .header("host", "localhost")
@@ -2341,25 +2302,15 @@ async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow
                 },
             ));
         if let Some(epoch) = epoch {
-            request = request.header(RUNTIME_EPOCH_HEADER, epoch);
+            builder = builder.header(RUNTIME_EPOCH_HEADER, epoch);
         }
-        request.body(body).unwrap()
-    };
-    let fenced_request = |epoch, profile: &str| {
-        request(
-            "stop-terminal",
-            epoch,
-            axum::body::Body::from(serde_json::json!({"expected_profile": profile}).to_string()),
-        )
-    };
-    let snapshot = state.runtime.publish(&state).await?;
-    let epoch = snapshot.value.cursor.epoch.as_str();
-    let assert_untouched = |before: Vec<u8>| {
-        assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
-        assert_eq!(
-            crate::tmux::utils::probe_pane(pane.name()),
-            crate::tmux::utils::PaneProbe::Alive
-        );
+        builder
+            .body(if route == "stop" {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(serde_json::json!({"expected_profile": profile}).to_string())
+            })
+            .unwrap()
     };
     for (request_epoch, profile, code) in [
         (None, "default", "runtime_epoch_mismatch"),
@@ -2368,184 +2319,53 @@ async fn terminal_stop_routes_share_teardown_but_keep_their_receipts() -> anyhow
             "default",
             "runtime_epoch_mismatch",
         ),
-        (Some(epoch), "other-profile", "stale_target"),
+        (Some(epoch.as_str()), "different-profile", "stale_target"),
     ] {
         let before = std::fs::read(storage.sessions_path())?;
         let response = app
             .clone()
-            .oneshot(fenced_request(request_epoch, profile))
+            .oneshot(request("stop-terminal", request_epoch, profile))
             .await?;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
-        assert_untouched(before);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
     }
+
     storage.update(|rows, _| {
         rows[0].view = crate::session::View::Structured;
         Ok(())
     })?;
     let before = std::fs::read(storage.sessions_path())?;
-    let response = app
+    let refusal = app
         .clone()
-        .oneshot(fenced_request(Some(epoch), "default"))
+        .oneshot(request("stop-terminal", Some(&epoch), "default"))
         .await?;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stale_target");
-    assert_untouched(before);
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(refusal.headers()[ERROR_CODE_HEADER], "stale_target");
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
     storage.update(|rows, _| {
         rows[0].view = crate::session::View::Terminal;
         Ok(())
     })?;
 
-    for fenced in [false, true] {
-        if fenced {
-            storage.update(|rows, _| {
-                rows[0].status = Status::Error;
-                Ok(())
-            })?;
-        }
-        let request = if fenced {
-            fenced_request(Some(epoch), "default")
-        } else {
-            request("stop", None, axum::body::Body::empty())
-        };
-        let response = app.clone().oneshot(request).await?;
+    for (route, outcome) in [("stop", None), ("stop-terminal", Some("already_stopped"))] {
+        let response = app
+            .clone()
+            .oneshot(request(route, Some(&epoch), "default"))
+            .await?;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["id"], id);
         assert_eq!(
-            crate::tmux::utils::probe_pane(pane.name()),
-            crate::tmux::utils::PaneProbe::Missing
+            body.get("outcome").and_then(serde_json::Value::as_str),
+            outcome
         );
-        let row = &storage.load()?[0];
-        assert_eq!(row.status, Status::Stopped);
-        assert!(row.lifecycle_reservation.is_none());
-        assert_eq!(row.agent_session_id.as_deref(), Some(sid.as_str()));
-        assert_eq!(row.pi_session_path.as_deref(), transcript.to_str());
-        assert_eq!(
-            row.agent_session_binding
-                .as_ref()
-                .and_then(|binding| binding.transcript_path.as_deref()),
-            Some(transcript.as_path())
-        );
-        let (parts, body) = response.into_parts();
-        assert_eq!(parts.headers[RUNTIME_EPOCH_HEADER], epoch);
-        let body = axum::body::to_bytes(body, 64 * 1024).await?;
-        if fenced {
-            assert_eq!(
-                serde_json::from_slice::<crate::daemon::StopTerminalOutcome>(&body)?,
-                crate::daemon::StopTerminalOutcome::AlreadyStopped
-            );
-        } else {
-            let session: serde_json::Value = serde_json::from_slice(&body)?;
-            assert_eq!(session["id"], id.as_str());
-            assert!(session.get("outcome").is_none());
-        }
+        let saved = storage.load()?;
+        assert_eq!(saved[0].status, Status::Stopped);
+        assert!(saved[0].lifecycle_reservation.is_none());
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn terminal_stop_only_reuses_verified_sandbox_quiescence() -> anyhow::Result<()> {
-    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
-    use crate::session::{LifecycleOperation, SandboxPin};
-    use std::os::unix::fs::PermissionsExt;
-
-    if !crate::tmux::is_tmux_available() {
-        crate::test_require::skip_or_fail("tmux not available");
-        return Ok(());
-    }
-    let home = crate::session::test_support::isolate_app_dir();
-    let cwd = home.path().to_str().unwrap();
-    let program = home.path().join("sandbox-runtime");
-    let mut row = Instance::new("sandbox stop retry", cwd);
-    row.status = Status::Stopped;
-    row.terminal_scopes = Some(Vec::new());
-    row.source_profile = "default".into();
-    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-        "enabled": true,
-        "container_id": "owned-id",
-        "image": "fixture",
-        "container_name": "sandbox",
-    }))?);
-    row.sandbox_pin = Some(SandboxPin {
-        runtime: crate::containers::RuntimeExecutionSnapshot {
-            kind: crate::session::ContainerRuntimeName::Docker,
-            program: program.clone(),
-            cwd: home.path().into(),
-            endpoint: "fixture".into(),
-            local_mounts: true,
-            routing: Vec::new(),
-            global_arguments: Vec::new(),
-        },
-        container_id: "owned-id".into(),
-    });
-    let id = row.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-    let storage = Storage::new("default", state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.push(row);
-        Ok(())
-    })?;
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    let snapshot = state.runtime.publish(&state).await?;
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(RUNTIME_EPOCH_HEADER, snapshot.value.cursor.epoch.parse()?);
-    let stop = || {
-        stop_terminal_session(
-            State(state.clone()),
-            Path(id.clone()),
-            headers.clone(),
-            Json(crate::daemon::StopTerminalBody {
-                expected_profile: "default".into(),
-            }),
-        )
-    };
-
-    let response = stop().await;
-    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stop_failed");
-    assert_eq!(storage.load()?[0].status, Status::Stopped);
-
-    std::fs::write(
-        &program,
-        "#!/bin/sh\ncase \"$*\" in\n\
-        'container inspect -f {{.Id}} owned-id') printf 'owned-id\\n' ;;\n\
-        'container inspect -f {{.State.Running}} owned-id') printf 'false\\n' ;;\n\
-        *) exit 2 ;;\nesac\n",
-    )?;
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
-    assert_eq!(stop().await.status(), StatusCode::OK);
-    let first = &storage.load()?[0];
-    assert_eq!(
-        first.sandbox_stop_generation,
-        Some(first.lifecycle_generation)
-    );
-
-    std::fs::remove_file(program)?;
-    let response = stop().await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
-    assert_eq!(
-        serde_json::from_slice::<crate::daemon::StopTerminalOutcome>(&body)?,
-        crate::daemon::StopTerminalOutcome::AlreadyStopped
-    );
-
-    storage.update(|rows, _| {
-        let row = &mut rows[0];
-        let generation = row.try_acquire_lifecycle_reservation(
-            LifecycleOperation::Launch,
-            Instance::LIFECYCLE_RESERVATION_TTL,
-            crate::time::Timestamp::now(),
-        )?;
-        assert!(row.finish_lifecycle_status(
-            LifecycleOperation::Launch,
-            generation,
-            Status::Stopped
-        ));
-        Ok(())
-    })?;
-    let response = stop().await;
-    assert_eq!(response.headers()[ERROR_CODE_HEADER], "stop_failed");
-    assert!(storage.load()?[0].sandbox_stop_generation.is_none());
     Ok(())
 }
 
@@ -8998,7 +8818,9 @@ async fn stop_session_clears_a_pending_plugin_revival() {
     let id = inst.id.clone();
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
 
-    // The structured stop adopts the committed row from disk.
+    // The stop commits through the store first, so the row it is about has to
+    // be there: `stop_with_commit` reserves and settles it on disk before the
+    // live row is adopted back.
     let storage = Storage::new("revival", state.file_watch.clone()).expect("storage");
     storage
         .update(|rows, _| {
@@ -13173,8 +12995,9 @@ async fn create_persists_initial_prompt_as_pending_turn() {
 }
 
 /// App state with a plugin host holding suggestion "42" of `acme.gh`, and the
-/// guards that keep its isolated app dir and provider registered.
-async fn suggestion_state() -> (
+/// guards that keep its isolated app dir and provider registered. Its creates
+/// succeed, so a start that reaches one ends in 201.
+pub(crate) async fn suggestion_state() -> (
     (
         crate::session::test_support::AppDirGuard,
         tempfile::TempDir,
@@ -13269,6 +13092,7 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: StartedVia::Start(Some("the preset prompt".to_string())),
+            auto_start: None,
             level_elevated: true,
             level_check: None,
         },
@@ -13433,6 +13257,7 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
                 Some(&origin),
                 "new",
                 crate::plugin::suggestions::StartedVia::Wizard,
+                None,
             )
             .await
             .err()
@@ -20727,4 +20552,356 @@ async fn a_structured_row_shelved_after_the_early_check_gets_the_shelved_refusal
 #[serial_test::serial]
 async fn a_terminal_row_shelved_after_the_early_check_gets_the_shelved_refusal() {
     shelved_after_the_early_check_gets_the_shelved_refusal(false).await;
+}
+
+/// A restart that replaces the arguments supplies a startup prompt only its launch can
+/// deliver. When the pre-launch hook fails the launch never starts, so the replacement is
+/// not recorded as delivered: the row keeps the arguments its conversation last ran with and
+/// retrying the same body still owes the prompt.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_that_fails_before_its_launch_keeps_a_replaced_command_owed() -> anyhow::Result<()>
+{
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed command", project.path().to_str().unwrap());
+    row.id = "owed-command".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.command = "omp --model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for attempt in 1..=2 {
+        let body = crate::daemon::RestartSessionBody {
+            command_override: Some("omp --model haiku fix-the-parser".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failing pre-launch hook fails the launch: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-command").unwrap();
+        assert_eq!(
+            stored.command, "omp --model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_that_fails_before_its_launch_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed prompt", project.path().to_str().unwrap());
+    row.id = "owed-prompt".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    for attempt in 1..=2 {
+        let body = crate::daemon::RestartSessionBody {
+            extra_args: Some("--model haiku fix-the-parser".into()),
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failing pre-launch hook fails the launch: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-prompt").unwrap();
+        assert_eq!(
+            stored.extra_args, "--model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+/// Only an OMP launch reads a positional word as a turn, so a restart of another agent keeps
+/// the arguments it admitted: its option values are not startup prompts, and a launch that
+/// never starts must not put the previous setting back.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_restart_of_another_agent_keeps_its_admitted_arguments() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_session = vec!["exit 7".into()];
+    })?;
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "codex",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("codex sandbox", project.path().to_str().unwrap());
+    row.id = "codex-sandbox".into();
+    row.source_profile = profile.clone();
+    row.tool = "codex".into();
+    row.extra_args = "-s read-only".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let body = crate::daemon::RestartSessionBody {
+        extra_args: Some("-s workspace-write".into()),
+        ..Default::default()
+    };
+    let response = restart_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Ok(Some(Json(body))),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the failing pre-launch hook fails the launch: {body}"
+    );
+    assert_eq!(body["error"], "start_failed", "{body}");
+    let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+    let stored = stored.iter().find(|row| row.id == "codex-sandbox").unwrap();
+    assert_eq!(
+        stored.extra_args, "-s workspace-write",
+        "a failed launch put back an option value as if it were an undelivered turn"
+    );
+    Ok(())
+}
+
+/// A restart that replaces the arguments records them before discarding the old sandbox
+/// container, so a failed discard also never ran the OMP prompt: the replacement must be put
+/// back and a retry of the same body must still owe it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_container_discard_fails_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let bin = tempfile::tempdir()?;
+    let calls = bin.path().join("runtime-calls");
+    // Removal fails for a reason other than the container being absent, so the restart stops
+    // before it launches anything.
+    for binary in ["docker", "podman", "container"] {
+        let script = bin.path().join(binary);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = rm ]; then echo 'permission denied' >&2; exit 1; fi\n\
+                 case \"$*\" in \"image inspect\"*) exit 0;; *inspect*) echo 'Error: No such container (container not found)' >&2; exit 1;; esac\n\
+                 exit 0\n",
+                calls.display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _path = crate::session::test_support::path_prepended(bin.path());
+    let _omp = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let project = tempfile::tempdir()?;
+    let profile = crate::session::config::effective_profile("");
+    let mut row = Instance::new("owed discard", project.path().to_str().unwrap());
+    row.id = "owed-discard".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "owed-discard".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let container = crate::containers::DockerContainer::from_session_id(&row.id).name;
+    for attempt in 1..=2 {
+        let _ = std::fs::remove_file(&calls);
+        let body = crate::daemon::RestartSessionBody {
+            extra_args: Some("--model haiku fix-the-parser".into()),
+            discard_sandbox_container: true,
+            ..Default::default()
+        };
+        let response = restart_session(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "attempt {attempt}: the failed discard fails the restart: {body}"
+        );
+        assert_eq!(body["error"], "start_failed", "attempt {attempt}: {body}");
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with("rm ") && line.ends_with(&container)),
+            "attempt {attempt}: the restart reached the failing container discard: {log}"
+        );
+        let stored = crate::session::Storage::open_unwatched(&profile)?.load()?;
+        let stored = stored.iter().find(|row| row.id == "owed-discard").unwrap();
+        assert_eq!(
+            stored.extra_args, "--model haiku",
+            "attempt {attempt} recorded a prompt no launch delivered"
+        );
+    }
+    Ok(())
+}
+
+/// A cross-profile restart records the replacement as it moves the row, before it takes the
+/// destination's lifecycle lock. A launch that stops there delivered no turn, so the
+/// destination row must keep the arguments its conversation last ran with.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restart_whose_destination_lock_fails_keeps_the_prompt_owed() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _shell = crate::session::test_support::EnvGuard::set(&[("SHELL", which::which("sh")?)]);
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    // Before the second profile exists: creating one makes it the default profile.
+    let profile = crate::session::config::effective_profile("");
+    crate::session::create_profile("destination")?;
+    crate::server::test_support::seed_instances_on_disk_for_test("destination", Vec::new());
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let _path = crate::session::test_support::install_login_shell_path_command(
+        bin.path(),
+        "omp",
+        "#!/bin/sh\nexit 0\n",
+    );
+    let mut row = Instance::new("owed move", project.path().to_str().unwrap());
+    row.id = "owed-move".into();
+    row.source_profile = profile.clone();
+    row.tool = "omp".into();
+    row.extra_args = "--model haiku".into();
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    // A directory where the destination's lifecycle lock belongs makes opening it fail, so
+    // the restart stops after the move and before anything could deliver the turn.
+    let blocked = crate::session::get_profile_dir_path("destination")?
+        .join(".instance-lifecycle-owed-move.lock");
+    std::fs::create_dir(&blocked)?;
+
+    let body = crate::daemon::RestartSessionBody {
+        profile: Some("destination".into()),
+        extra_args: Some("--model haiku fix-the-parser".into()),
+        ..Default::default()
+    };
+    let response = restart_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        Ok(Some(Json(body))),
+    )
+    .await
+    .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the blocked destination lock fails the restart: {body}"
+    );
+    let stored = crate::session::Storage::open_unwatched("destination")?.load()?;
+    let stored = stored
+        .iter()
+        .find(|row| row.id == "owed-move")
+        .expect("the restart moved the row");
+    assert_eq!(
+        stored.extra_args, "--model haiku",
+        "the restart recorded a prompt no launch delivered"
+    );
+    Ok(())
 }

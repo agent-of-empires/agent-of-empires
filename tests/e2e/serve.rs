@@ -2658,28 +2658,17 @@ fn daemon_stop_reports_docker_failure_without_blocking_publication() {
     let bin = h.home_path().join("docker-fixture");
     std::fs::create_dir(&bin).unwrap();
     let docker = bin.join("docker");
-    let container_id = "c".repeat(64);
     std::fs::write(
         &docker,
         format!(
             r#"#!/bin/sh
-id='{container_id}'
-missing='{}'
-case "$*" in
-  "container inspect -f {{{{.Id}}}} $id")
-    if [ -e "$missing" ]; then
-      echo "Error: No such container: $id" >&2
+case " $* " in
+  *" inspect "*) echo 'simulated inspect failure' >&2; exit 17 ;;
+  *" stop "*)
+    if [ -e '{}' ]; then
+      echo 'Error response from daemon: No such container: fixture' >&2
       exit 1
     fi
-    printf '%s\n' "$id" ;;
-  "container inspect -f {{{{.State.Running}}}} $id")
-    if [ -e "$missing" ]; then
-      echo "Error: No such container: $id" >&2
-      exit 1
-    fi
-    echo true ;;
-  inspect\ *) echo 'simulated inspect failure' >&2; exit 17 ;;
-  "stop $id")
     touch '{}'
     tries=0
     while [ ! -e '{}' ]; do
@@ -2701,13 +2690,7 @@ exit 0
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     h.add_path_dir(&bin);
     let project = h.project_path();
-    let added = h.run_cli(&[
-        "add",
-        project.to_str().unwrap(),
-        "--title",
-        "stop-failure",
-        "--terminal-view",
-    ]);
+    let added = h.run_cli(&["add", project.to_str().unwrap(), "--title", "stop-failure"]);
     assert!(
         added.status.success(),
         "{}",
@@ -2724,23 +2707,7 @@ exit 0
         .unwrap();
     let id = row["id"].as_str().unwrap().to_owned();
     row["status"] = serde_json::json!("idle");
-    row["sandbox_info"] = serde_json::json!({
-        "enabled": true,
-        "image": "fixture",
-        "container_name": format!("aoe-{id}"),
-        "container_id": container_id,
-    });
-    row["sandbox_pin"] = serde_json::json!({
-        "container_id": container_id,
-        "runtime": {
-            "kind": "docker",
-            "program": docker,
-            "cwd": h.home_path(),
-            "endpoint": "unix:///fixture.sock",
-            "local_mounts": true,
-            "routing": [],
-        },
-    });
+    row["sandbox_info"] = serde_json::json!({"enabled": true, "image": "fixture", "container_name": format!("aoe-{id}")});
     std::fs::write(&rows_path, serde_json::to_vec(&rows).unwrap()).unwrap();
     let started = h.run_cli(&["serve", "--core-only"]);
     assert!(

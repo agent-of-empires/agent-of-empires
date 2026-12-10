@@ -45,7 +45,6 @@ pub mod deadlines {
 
 use deadlines::{PURGE_DEADLINE, RENAME_DEADLINE, SANDBOX_PREPARATION_WINDOW};
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
-const TERMINAL_STOP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// A destroy hook may run for minutes per row, so the bulk purge outlives `DEFAULT_TIMEOUT`.
 const EMPTY_TRASH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -188,8 +187,6 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Resume failed; the conversation is preserved for explicit retry".into()
         }
         Some(ApiErrorCode::StartFailed) => "Session start failed".into(),
-        Some(ApiErrorCode::StopFailed) =>
-            "Session stop did not complete; check the session and Daemon log before retrying".into(),
         // The body names the path or branch when this client may read it.
         Some(ApiErrorCode::WorkingDirMissing) if body.is_empty() => {
             "A project or repository path does not exist where the Daemon runs".into()
@@ -776,14 +773,17 @@ impl DaemonClient {
             self.sessions_url,
             transport::path_segment(session_id)?
         );
-        self.request_mutation_with_outcome(
-            self.http
-                .post(url)
-                .json(body)
-                .timeout(TERMINAL_STOP_TIMEOUT),
-            epoch,
-        )
-        .await
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: StopTerminalOutcome,
+        }
+        let receipt: MutationReceipt<Body> = self
+            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
+        })
     }
 
     pub async fn restore_session(

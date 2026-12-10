@@ -25,7 +25,7 @@ export function DiffWorkerPoolProvider({ children }: { children: ReactNode }) {
   if (workerFailed) {
     return (
       <>
-        <div role="status" className="shrink-0 px-3 py-1 text-[11px] font-mono text-text-dim">
+        <div role="status" className="shrink-0 px-3 py-1 text-[11px] md:text-meta font-mono text-text-dim">
           Highlighting on the main thread; the worker failed to load. Reload to retry.
         </div>
         {children}

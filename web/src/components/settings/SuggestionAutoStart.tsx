@@ -3,8 +3,9 @@ import { putSuggestionAutoStart } from "../../lib/api";
 import type { SuggestionProvider, SuggestionSource } from "../../lib/types";
 import { SuggestionSwitch } from "./suggestionsShared";
 
-const CAPS = [1, 2, 3, 5, 10];
+const CAPS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 const DEFAULT_CAP = 3;
+const DEFAULT_IN_FLIGHT = 3;
 
 const BUTTON =
   "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
@@ -26,15 +27,15 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
   const current = source.auto_start;
   const [confirming, setConfirming] = useState(false);
   const [cap, setCap] = useState(current?.cap ?? DEFAULT_CAP);
+  const [inFlight, setInFlight] = useState(current?.in_flight ?? DEFAULT_IN_FLIGHT);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const off = disabled || busy;
-  const capOptions = CAPS.includes(cap) ? CAPS : [...CAPS, cap].sort((a, b) => a - b);
 
-  const save = async (enabled: boolean, nextCap: number) => {
+  const save = async (enabled: boolean, nextCap: number, nextInFlight: number) => {
     setBusy(true);
     setError(null);
-    const result = await putSuggestionAutoStart(provider.id, source.criterion, enabled, nextCap);
+    const result = await putSuggestionAutoStart(provider.id, source.criterion, enabled, nextCap, nextInFlight);
     if (!result.ok) setError(result.error);
     else {
       setConfirming(false);
@@ -57,7 +58,9 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
           checked={!!current || confirming}
           disabled={off}
           label="Auto start"
-          onChange={(on) => (on ? setConfirming(true) : current ? void save(false, current.cap) : setConfirming(false))}
+          onChange={(on) =>
+            on ? setConfirming(true) : current ? void save(false, current.cap, current.in_flight) : setConfirming(false)
+          }
         />
       </div>
       {error && (
@@ -66,23 +69,43 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
         </p>
       )}
       {current && !confirming && (
-        <label className="mt-2 flex items-center gap-2 text-xs text-text-secondary">
-          At most
-          <select
-            aria-label="Auto start limit per refresh"
-            value={current.cap}
-            disabled={off}
-            onChange={(e) => void save(true, Number(e.target.value))}
-            className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
-          >
-            {capOptions.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-          per refresh. Each suggestion starts once, even if you dismiss or stop its Session.
-        </label>
+        <div className="mt-2 text-xs text-text-secondary">
+          <label className="flex flex-wrap items-center gap-2">
+            At most
+            <select
+              aria-label="Auto start limit per refresh"
+              value={current.cap}
+              disabled={off}
+              onChange={(e) => void save(true, Number(e.target.value), current.in_flight)}
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+            >
+              {CAPS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            per refresh, and
+            <select
+              aria-label="Auto start in-flight limit per Project"
+              value={current.in_flight}
+              disabled={off}
+              onChange={(e) => void save(true, current.cap, Number(e.target.value))}
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+            >
+              {CAPS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            in flight in any one Project.
+          </label>
+          <p className="mt-1 text-text-dim">
+            Only the Sessions auto start started count; ones you start by hand never take a slot. Each suggestion starts
+            once, even if you dismiss or stop its Session.
+          </p>
+        </div>
       )}
       {confirming && (
         <div
@@ -97,6 +120,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
           <p className="mt-1 text-text-secondary">
             It starts right away and from each refresh, with this kind&apos;s preset. A suggestion that resolves to no
             single Start project, or whose project&apos;s hooks need a review, stays a normal suggestion with a note.
+            Both limits are for this kind alone, and only its auto-started Sessions hold a slot.
           </p>
           <label className="mt-2 flex items-center gap-2">
             At most
@@ -107,7 +131,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               onChange={(e) => setCap(Number(e.target.value))}
               className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
             >
-              {capOptions.map((n) => (
+              {CAPS.map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
@@ -115,8 +139,25 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             per refresh
           </label>
+          <label className="mt-2 flex items-center gap-2">
+            At most
+            <select
+              aria-label="Auto start in-flight limit per Project"
+              value={inFlight}
+              disabled={off}
+              onChange={(e) => setInFlight(Number(e.target.value))}
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+            >
+              {CAPS.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            in flight in any one Project
+          </label>
           <div className="mt-3 flex gap-2">
-            <button type="button" className={BUTTON} disabled={off} onClick={() => void save(true, cap)}>
+            <button type="button" className={BUTTON} disabled={off} onClick={() => void save(true, cap, inFlight)}>
               Turn on auto start
             </button>
             <button type="button" className={GHOST} disabled={busy} onClick={() => setConfirming(false)}>

@@ -393,7 +393,6 @@ pub struct StopTerminalBody {
 pub enum StopTerminalOutcome {
     AlreadyStopped,
     Stopped,
-    StoppedWithContainer,
 }
 
 #[derive(Serialize, Deserialize)]

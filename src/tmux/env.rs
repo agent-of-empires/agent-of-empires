@@ -32,37 +32,6 @@ pub fn get_hidden_env(session_name: &str, key: &str) -> Option<String> {
     fetch_env(session_name, key, true)
 }
 
-pub(super) fn session_owner(
-    command: &mut std::process::Command,
-    session_id: &str,
-) -> anyhow::Result<Option<String>> {
-    command.args([
-        "show-environment",
-        "-h",
-        "-t",
-        session_id,
-        AOE_INSTANCE_ID_KEY,
-    ]);
-    let output = crate::tmux::run_tmux_command_with_timeout(command)?;
-    if output.status.success() {
-        return match std::str::from_utf8(&output.stdout)?.trim_end() {
-            "-AOE_INSTANCE_ID" => Ok(None),
-            value => value
-                .strip_prefix("AOE_INSTANCE_ID=")
-                .filter(|value| !value.is_empty())
-                .map(|value| Some(value.to_owned()))
-                .ok_or_else(|| anyhow::anyhow!("Invalid agent tmux owner marker")),
-        };
-    }
-    if output.stderr == b"unknown variable: AOE_INSTANCE_ID\n" {
-        return Ok(None);
-    }
-    bail!(
-        "Cannot verify agent tmux owner: {}",
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
 pub(crate) fn get_env(session_name: &str, key: &str) -> Option<String> {
     fetch_env(session_name, key, false)
 }

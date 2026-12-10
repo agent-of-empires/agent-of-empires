@@ -519,7 +519,7 @@ function Empty({ title, detail, children }: { title: string; detail: string; chi
   return (
     <div className="px-4 py-10 text-center" data-testid="plugin-page-empty">
       <p className="text-sm font-medium text-text-secondary">{title}</p>
-      <p className="mt-1 text-[13px] text-text-muted">{detail}</p>
+      <p className="mt-1 text-[13px] md:text-body text-text-muted">{detail}</p>
       {children}
     </div>
   );

@@ -59,13 +59,13 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
               {agent.kind === "custom" && (
-                <span className="rounded px-1.5 py-px text-[10px] font-mono uppercase tracking-wide bg-surface-700 text-text-dim">
+                <span className="rounded px-1.5 py-px text-[10px] md:text-meta font-mono uppercase tracking-wide bg-surface-700 text-text-dim">
                   Custom
                 </span>
               )}
               {agent.lifecycle?.state === "deprecated" && (
                 <span
-                  className="rounded-full px-1.5 py-px text-[10px] uppercase tracking-wide bg-status-warning/15 text-status-warning"
+                  className="rounded-full px-1.5 py-px text-[10px] md:text-meta uppercase tracking-wide bg-status-warning/15 text-status-warning"
                   data-testid={`wizard-agent-deprecated-badge-${agent.name}`}
                 >
                   Deprecated

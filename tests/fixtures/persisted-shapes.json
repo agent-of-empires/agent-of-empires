@@ -1,5 +1,5 @@
 {
-  "current_version": 76,
+  "current_version": 78,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -770,7 +770,6 @@
           ]
         }
       },
-      "sandbox_stop_generation": "number",
       "sandbox_store_generation": "number",
       "sandbox_store_transition_paths": [
         {

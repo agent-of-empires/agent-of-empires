@@ -2461,32 +2461,6 @@ pub(super) fn runner_group_identities(
     }
     Ok(identities)
 }
-
-pub(super) fn terminal_session_identities(
-    session: u32,
-) -> anyhow::Result<Option<Vec<super::PrimeProcessIdentity>>> {
-    let daemon_sid = super::process_session_id(std::process::id())?;
-    let mut command = Command::new("/bin/ps");
-    command.args(["-A", "-o", "pid=,stat=,pgid="]);
-    let (collector, output) = crate::session::capture::run_with_complete_stdout(
-        command,
-        std::time::Duration::from_secs(2),
-        "terminal session identities",
-        1024 * 1024,
-    )?;
-    // ps inherits our session and lists itself before the capture reaps it.
-    let foreign_collector = daemon_sid
-        .is_some_and(|sid| sid != session)
-        .then_some(collector);
-    super::terminal_session_census_from_ps(
-        &output,
-        session,
-        foreign_collector,
-        super::process_session_id,
-        process_start_id,
-    )
-}
-
 pub(super) fn process_group_id(pid: u32) -> anyhow::Result<Option<u32>> {
     let group = unsafe { libc::getpgid(i32::try_from(pid)?) };
     if group >= 0 {

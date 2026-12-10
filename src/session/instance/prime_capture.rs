@@ -488,30 +488,6 @@ impl Instance {
         validated_prime_root_publication(plan, runtime.observe(fresh)?.as_ref())
     }
 
-    pub(super) fn prime_root_publication_for_stop(
-        &self,
-    ) -> anyhow::Result<Option<PrimeRootPublication>> {
-        let active = self
-            .active_execution
-            .as_ref()
-            .and_then(|execution| execution.capture.as_ref());
-        let (plan, runtime) = match active {
-            Some(CaptureContext::Prime {
-                plan,
-                runtime: Some(runtime),
-            }) => (plan, runtime),
-            Some(CaptureContext::PrimeStatus(_)) => return Ok(None),
-            _ => anyhow::bail!("missing Prime observation route"),
-        };
-        runtime
-            .observe_for_stop()?
-            .map(|observation| {
-                validated_prime_root_publication(plan, &observation)
-                    .context("Prime conversation evidence could not be validated")
-            })
-            .transpose()
-    }
-
     pub(super) fn prime_root_observation(
         &self,
         sid: String,

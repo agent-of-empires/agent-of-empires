@@ -455,16 +455,6 @@ impl Instance {
             return ModeEvidence::Unread;
         }
 
-        // The Stop owner decides whether teardown succeeded, not a disappearing pane.
-        if self
-            .lifecycle_reservation
-            .as_ref()
-            .is_some_and(|reservation| reservation.op == LifecycleOperation::Stop)
-            && self.has_fresh_lifecycle_reservation(Timestamp::now())
-        {
-            return ModeEvidence::Unread;
-        }
-
         // A peer process is launching this row and has not created its pane yet; the owner's
         // commit or failure write decides the outcome.
         if self.has_fresh_launch_reservation(Timestamp::now()) {
@@ -1320,36 +1310,6 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
     use std::time::{Duration, Instant};
-
-    #[test]
-    #[serial_test::serial]
-    fn missing_pane_does_not_report_error_during_an_owned_stop() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let cache = crate::tmux::SessionCacheGuard::capture();
-        cache.force_present(&[]);
-        let now = Timestamp::now();
-        for status in [Status::Starting, Status::Running] {
-            let mut row = Instance::new("stopping", "/tmp");
-            row.status = status;
-            let name = tmux::Session::generate_name(&row.id, &row.title);
-            row.try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                now,
-            )
-            .unwrap();
-
-            row.update_status_once(None, Some(&name));
-            assert_eq!(row.status, status);
-            assert!(row.last_error.is_none());
-
-            row.lifecycle_reservation.as_mut().unwrap().at =
-                now - Instance::LIFECYCLE_RESERVATION_TTL;
-            row.update_status_once(None, Some(&name));
-            assert_eq!(row.status, Status::Error);
-            assert!(crate::session::reports_tmux_session_gone(&row.last_error));
-        }
-    }
 
     #[test]
     fn a_failed_capture_falls_back_to_the_callers_or_to_nothing() {
@@ -2493,19 +2453,24 @@ provider_versions = ["^18"]
     fn reserved_launch_without_a_pane_reads_starting() {
         let _cache = force_session_absent();
         let now = Timestamp::now();
-        for (at, want) in [
-            (now, Status::Starting),
-            (now - Instance::LIFECYCLE_RESERVATION_TTL, Status::Error),
+        for (op, at, want) in [
+            (LifecycleOperation::Launch, now, Status::Starting),
+            (
+                LifecycleOperation::Launch,
+                now - Instance::LIFECYCLE_RESERVATION_TTL,
+                Status::Error,
+            ),
+            (LifecycleOperation::Stop, now, Status::Error),
         ] {
             let mut inst = Instance::new("reserved", "/tmp/reserved");
             inst.status = Status::Starting;
             inst.lifecycle_reservation = Some(LifecycleReservation {
-                op: LifecycleOperation::Launch,
+                op,
                 generation: inst.lifecycle_generation,
                 at,
             });
             inst.update_status_with_metadata(None, None);
-            assert_eq!(inst.status, want, "{at}");
+            assert_eq!(inst.status, want, "{op:?} at {at}");
         }
     }
 

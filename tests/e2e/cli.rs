@@ -1309,53 +1309,56 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
     let mut h = TuiTestHarness::new_in_tmp("cli_terminal_stop");
     h.use_claude_agent();
     h.stop_daemon_on_drop();
+    let agent = h.home_path().join("stop-agent");
+    write_executable(&agent, "#!/bin/sh\nexec sleep 60\n");
     let profile = app_dir_in(h.home_path()).join("profiles/work");
     std::fs::create_dir(&profile).unwrap();
     std::fs::write(profile.join("config.toml"), "").unwrap();
     let project = h.project_path();
     let title = "Shared title";
-    let default_id = h.add_session(&[project.to_str().unwrap(), "-t", title, "--terminal-view"]);
-    h.run_cli_ok(&[
-        "--profile",
-        "work",
+    let add = [
         "add",
         project.to_str().unwrap(),
         "-t",
         title,
+        "--tool",
+        "claude",
+        "--cmd-override",
+        agent.to_str().unwrap(),
         "--terminal-view",
-    ]);
+    ];
+    let default_id = h.add_session(&add[1..]);
+    h.run_cli_ok(&[&["--profile", "work"][..], &add].concat());
+    h.run_cli_ok(&["session", "start", &default_id]);
+    h.run_cli_ok(&["--profile", "work", "session", "start", title]);
     h.run_cli_ok(&["serve", "--stop"]);
+
     let path = profile.join("sessions.json");
     let before = std::fs::read(&path).unwrap();
     let rows: Value = serde_json::from_slice(&before).unwrap();
-    let id = rows[0]["id"].as_str().unwrap();
-    let name = tmux_name(id, title);
+    let name = tmux_name(rows[0]["id"].as_str().unwrap(), title);
     let other = tmux_name(&default_id, title);
-    for pane in [&name, &other] {
-        h.tmux_new_detached(pane, "exec sleep 60");
-        assert!(h.tmux_has_session(pane));
-    }
+    assert!(h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
 
     let command = ["--profile", "work", "session", "stop", title];
     let refused = h.run_cli(&[&["--no-autostart"][..], &command].concat());
-    assert!(!refused.status.success(), "stop ran without its daemon");
+    assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("autostart is disabled"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(h.tmux_has_session(&name));
     assert!(h.tmux_has_session(&other));
 
-    let stopped = h.run_cli_ok(&command);
-    assert_eq!(stopped.trim(), "✓ Stopped session: Shared title");
+    assert_eq!(
+        h.run_cli_ok(&command).trim(),
+        "✓ Stopped session: Shared title"
+    );
     assert!(!h.tmux_has_session(&name));
     assert!(h.tmux_has_session(&other));
-    let already_stopped = h.run_cli_ok(&command);
     assert_eq!(
-        already_stopped.trim(),
-        "Session is not running: Shared title"
+        h.run_cli_ok(&command).trim(),
+        "Session already marked stopped: Shared title"
     );
-    let rows: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(rows[0]["status"], "stopped");
-    assert!(h.tmux_has_session(&other));
 
     let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     let before = std::fs::read(&default_path).unwrap();

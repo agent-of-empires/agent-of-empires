@@ -1065,8 +1065,17 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             .tmux_socket
             .as_deref()
             .context("The Daemon's tmux socket is unknown")?;
+        let expected = std::path::Path::new(socket);
+        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+            local == expected
+                || local.canonicalize().is_ok_and(|local| {
+                    expected
+                        .canonicalize()
+                        .is_ok_and(|expected| local == expected)
+                })
+        });
         anyhow::ensure!(
-            crate::tmux::native_socket_matches(std::path::Path::new(socket)),
+            matches,
             "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
         );
     }
@@ -1093,13 +1102,11 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         result => result?,
     };
     match receipt.outcome {
-        StopTerminalOutcome::AlreadyStopped => println!("Session is not running: {}", row.title),
-        StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
-        StopTerminalOutcome::StoppedWithContainer => {
-            println!("✓ Stopped session and container: {}", row.title)
+        StopTerminalOutcome::AlreadyStopped => {
+            println!("Session already marked stopped: {}", row.title)
         }
+        StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
-
     Ok(())
 }
 

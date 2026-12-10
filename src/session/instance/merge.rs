@@ -44,6 +44,13 @@ impl Instance {
         self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_replaced = prior.extra_args_replaced;
+        self.replaced_extra_args = prior.replaced_extra_args;
+        self.command_replaced = prior.command_replaced;
+        self.replaced_command = prior.replaced_command;
+        self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
@@ -91,7 +98,6 @@ impl Instance {
             self.settle_archived_status();
         }
         self.sandbox_info = src.sandbox_info.clone();
-        self.sandbox_pin.clone_from(&src.sandbox_pin);
         self.capture_started_at = src.capture_started_at;
         self.launch_executable = src.launch_executable.clone();
         self.sandbox_launch.clone_from(&src.sandbox_launch);
@@ -240,7 +246,6 @@ impl Instance {
         self.set_agent_conversation(None, None, None);
         self.resume_intent = ResumeIntent::Default;
         self.resume_binding = None;
-        self.preserve_sandbox_stop_pin();
         self.active_execution = None;
         self.sandbox_launch = None;
         self.terminal_rebind_pending = false;
@@ -310,7 +315,6 @@ impl Instance {
 
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
-        self.preserve_sandbox_stop_pin();
         self.active_execution = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
@@ -627,7 +631,6 @@ mod tests {
         };
         let mut live = inst();
         live.tool = "claude".into();
-        live.sandbox_info = Some(test_sandbox("sandbox", None));
         live.lifecycle_generation = 2;
         live.sandbox_launch = Some(record("launch-1"));
         for (generation, want) in [(1, "launch-1"), (2, "launch-2"), (3, "launch-2")] {
@@ -640,12 +643,6 @@ mod tests {
         }
         live.swap_tool("codex");
         assert_eq!(live.sandbox_launch, None);
-        let old = record("launch-1");
-        let pin = live
-            .sandbox_pin
-            .expect("switch must retain sandbox ownership");
-        assert_eq!(pin.runtime, old.container.runtime);
-        assert_eq!(pin.container_id, old.container.id);
     }
 
     /// An error that never reached disk survives a reload of the same turn of

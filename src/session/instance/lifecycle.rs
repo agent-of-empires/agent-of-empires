@@ -279,8 +279,6 @@ impl Instance {
             stored.idle_entered_at = self.idle_entered_at;
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
-            stored.sandbox_pin.clone_from(&self.sandbox_pin);
-            stored.sandbox_launch.clone_from(&self.sandbox_launch);
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
             stored.active_execution = self.active_execution.clone();
@@ -319,8 +317,6 @@ impl Instance {
             stored.idle_entered_at = if idle { self.idle_entered_at } else { None };
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
-            stored.sandbox_pin.clone_from(&self.sandbox_pin);
-            stored.sandbox_launch.clone_from(&self.sandbox_launch);
             stored.capture_started_at = self.capture_started_at;
             stored.active_execution = self.active_execution.clone();
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);

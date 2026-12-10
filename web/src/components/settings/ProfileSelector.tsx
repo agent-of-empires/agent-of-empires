@@ -145,7 +145,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
               {mode === "create" ? "Create" : "Rename"}
             </button>
           </div>
-          {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+          {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
         </div>
       )}
     </div>

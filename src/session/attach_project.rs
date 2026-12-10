@@ -1163,8 +1163,17 @@ pub(crate) fn resume_after_conversion(
 /// and the TUI bounce their worker through the registry and would otherwise
 /// restart it into the stale container.
 ///
-/// No-op for an unsandboxed session. The caller must stop any worker first.
-/// Preserve verified absence when clearing the sandbox route.
+/// A no-op when `is_sandboxed` is false, so an unsandboxed session pays no
+/// `docker` subprocess. Errors from the pin clear are logged rather than
+/// returned: the removal is what makes the next start correct, and a stale pin
+/// on disk is re-derived on the next create anyway.
+///
+/// BLOCKING: shells out to `docker rm`. Callers on the TUI thread already block
+/// on `git worktree add` in [`execute`], so this adds no new class of stall, but
+/// an async caller must still run it on a blocking thread.
+///
+/// The caller must have stopped any worker running inside the container first.
+/// Removing a container out from under a live agent kills it mid-turn.
 pub(crate) fn reset_sandbox_container(
     storage: &dyn super::SessionStore,
     session_id: &str,
@@ -1173,48 +1182,8 @@ pub(crate) fn reset_sandbox_container(
     if !is_sandboxed {
         return Ok(());
     }
-    let _lifecycle = storage
-        .storage()
-        .acquire_instance_lifecycle_lock(session_id)?;
 
-    let selected = storage
-        .load()?
-        .into_iter()
-        .find(|row| row.id == session_id)
-        .context("session disappeared before sandbox reset")?;
-    anyhow::ensure!(
-        selected.lifecycle_reservation.is_none(),
-        "session lifecycle changed before sandbox reset"
-    );
-    let pin = selected.sandbox_pin.as_ref();
-    let removed = if let Some(pin) = pin {
-        let info = selected
-            .sandbox_info
-            .as_ref()
-            .context("sandbox pin without sandbox info")?;
-        anyhow::ensure!(
-            info.container_id.as_deref() == Some(pin.container_id.as_str()),
-            "sandbox pin does not match the recorded container"
-        );
-        if pin.runtime.container_running(&pin.container_id)? {
-            pin.runtime.stop_container(&pin.container_id)?;
-        }
-        let removed =
-            pin.runtime
-                .release_stopped_slot(&info.container_name, &pin.container_id, true)?;
-        anyhow::ensure!(
-            !pin.runtime.container_exists(&pin.container_id)?,
-            "pinned sandbox container still exists"
-        );
-        if removed {
-            crate::containers::Teardown::Removed
-        } else {
-            crate::containers::Teardown::AlreadyGone
-        }
-    } else {
-        crate::containers::DockerContainer::from_session_id(session_id).discard()
-    };
-    match removed {
+    match crate::containers::DockerContainer::from_session_id(session_id).discard() {
         crate::containers::Teardown::Removed => tracing::info!(
             target: "containers.runtime",
             session = %session_id,
@@ -1226,23 +1195,13 @@ pub(crate) fn reset_sandbox_container(
         }
     }
 
+    let id = session_id.to_string();
     let cleared = storage.update(|instances, _groups| {
-        let row = instances
-            .iter_mut()
-            .find(|row| row.id == session_id)
-            .context("session disappeared during sandbox reset")?;
-        anyhow::ensure!(
-            row.lifecycle_generation == selected.lifecycle_generation
-                && row.sandbox_pin.as_ref() == pin,
-            "sandbox identity changed during reset"
-        );
-        if let Some(sandbox) = row.sandbox_info.as_mut() {
-            sandbox.container_id = None;
-            sandbox.container_workdir = None;
-        }
-        row.sandbox_pin = None;
-        if pin.is_some() {
-            row.sandbox_stop_generation = Some(row.lifecycle_generation);
+        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+            if let Some(sandbox) = inst.sandbox_info.as_mut() {
+                sandbox.container_id = None;
+                sandbox.container_workdir = None;
+            }
         }
         Ok(())
     });
@@ -1356,141 +1315,6 @@ mod tests {
             reset_sandbox_container(&storage, "no-such-session", false).is_ok(),
             "an unsandboxed session must not touch the container runtime"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial_test::serial]
-    fn sandbox_reset_stops_the_running_pin_and_preserves_verified_absence() {
-        use crate::session::LifecycleOperation;
-        use std::os::unix::fs::PermissionsExt;
-
-        crate::tmux::test_helpers::require_tmux!();
-
-        let home = tempfile::tempdir().unwrap();
-        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
-        let _socket = crate::session::test_support::EnvGuard::set(&[(
-            "AOE_TMUX_SOCKET",
-            home.path().join("tmux.sock"),
-        )]);
-        let storage = Storage::new_unwatched("attach-pin").unwrap();
-        let runtime = home.path().join("runtime");
-        std::fs::write(
-            &runtime,
-            r#"#!/bin/sh
-case "$*" in
-    'container inspect -f {{.State.Running}} pinned-id') cat state ;;
-    'stop pinned-id') echo false > state; echo stop >> effects ;;
-    'container inspect -f {{.Id}} slot') echo pinned-id ;;
-    'rm -v pinned-id')
-        [ "$(cat state)" = false ] || exit 3
-        [ ! -f refuse-removal ] || exit 4
-        touch removed; echo remove >> effects ;;
-    'container inspect pinned-id')
-        [ ! -f removed ] || { echo 'Error: No such container: pinned-id' >&2; exit 1; } ;;
-    *) exit 2 ;;
-esac
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut row = Instance::new("running sandbox", home.path().to_str().unwrap());
-        row.status = Status::Stopped;
-        row.terminal_scopes = Some(Vec::new());
-        row.sandbox_info = Some(crate::session::SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: Some("pinned-id".into()),
-            image: "fixture".into(),
-            container_name: "slot".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        });
-        row.sandbox_pin = Some(crate::session::SandboxPin {
-            runtime: crate::containers::RuntimeExecutionSnapshot {
-                kind: crate::session::ContainerRuntimeName::Docker,
-                program: runtime,
-                cwd: home.path().into(),
-                endpoint: "fixture".into(),
-                local_mounts: true,
-                routing: Vec::new(),
-                global_arguments: Vec::new(),
-            },
-            container_id: "pinned-id".into(),
-        });
-        storage
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-
-        let refusal = home.path().join("refuse-removal");
-        std::fs::write(home.path().join("state"), "true\n").unwrap();
-        std::fs::write(&refusal, "").unwrap();
-        assert!(reset_sandbox_container(&storage, &row.id, true).is_err());
-        let saved = storage.load().unwrap().remove(0);
-        assert_eq!(saved.sandbox_pin, row.sandbox_pin);
-        assert_eq!(
-            saved.sandbox_info.unwrap().container_id.as_deref(),
-            Some("pinned-id")
-        );
-
-        std::fs::remove_file(refusal).unwrap();
-        reset_sandbox_container(&storage, &row.id, true).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(home.path().join("effects")).unwrap(),
-            "stop\nremove\n"
-        );
-        let mut saved = storage.load().unwrap().remove(0);
-        assert!(saved.sandbox_pin.is_none());
-        assert_eq!(saved.sandbox_info.as_ref().unwrap().container_id, None);
-        saved
-            .try_acquire_lifecycle_reservation(
-                LifecycleOperation::Stop,
-                Instance::LIFECYCLE_RESERVATION_TTL,
-                crate::time::Timestamp::now(),
-            )
-            .unwrap();
-        assert_eq!(
-            saved.stop_resources_locked(&storage, false).unwrap(),
-            crate::daemon::StopTerminalOutcome::AlreadyStopped
-        );
-
-        let docker = home.path().join("docker");
-        std::fs::write(
-            &docker,
-            "#!/bin/sh\nprintf '%s\\n' 'Error: No such container' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _path = crate::session::test_support::path_prepended(home.path());
-        let (_hook_guard, _hook_base, _hook_tmp) = crate::hooks::test_support::BaseGuard::ready();
-        let _docker = crate::session::test_support::EnvGuard::unset(&[
-            "DOCKER_CONTEXT",
-            "DOCKER_CONFIG",
-            "DOCKER_TLS",
-            "DOCKER_TLS_VERIFY",
-            "DOCKER_CERT_PATH",
-        ])
-        .and_set("DOCKER_HOST", "unix:///var/run/docker.sock");
-        crate::session::config::update_config(|config| {
-            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
-        })
-        .unwrap();
-        saved.sandbox_stop_generation = None;
-        for id in [None, Some("pinned-id".to_owned())] {
-            saved.sandbox_info.as_mut().unwrap().container_id = id;
-            let error = saved.stop_resources_locked(&storage, false).unwrap_err();
-            assert!(
-                format!("{error:#}").contains("the original sandbox may still be running"),
-                "{error:#}"
-            );
-        }
     }
 
     fn git_in(dir: &Path, args: &[&str]) {

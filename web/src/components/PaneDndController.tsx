@@ -145,7 +145,7 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
           {overlayDesc && (
             <div className="flex items-center gap-1 h-7 px-2 bg-surface-800 text-text-secondary border border-brand-600/60 rounded shadow-lg">
               <overlayDesc.icon className="size-3.5 shrink-0" aria-hidden />
-              <span className="text-[11px] font-medium truncate max-w-[10rem]">{overlayDesc.title}</span>
+              <span className="text-[11px] md:text-meta font-medium truncate max-w-[10rem]">{overlayDesc.title}</span>
             </div>
           )}
         </DragOverlay>

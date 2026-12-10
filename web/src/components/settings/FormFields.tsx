@@ -90,10 +90,12 @@ export function CollapsibleSection({
           </svg>
           <div>
             <span className="text-sm font-medium text-text-primary">{title}</span>
-            {subtitle && <div className="text-[11px] text-text-dim mt-0.5">{subtitle}</div>}
+            {subtitle && <div className="text-[11px] md:text-meta text-text-dim mt-0.5">{subtitle}</div>}
           </div>
           {badge && (
-            <span className="text-[10px] font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">{badge}</span>
+            <span className="text-[10px] md:text-meta font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">
+              {badge}
+            </span>
           )}
         </div>
       </button>
@@ -122,7 +124,7 @@ export function CheckboxRow({
       <label className="flex items-center justify-between gap-3 cursor-pointer">
         <div>
           <div className="text-[15px] md:text-sm text-text-primary">{title}</div>
-          <p className="text-[13px] leading-normal text-text-secondary mt-0.5">{description}</p>
+          <p className="text-[13px] md:text-body leading-normal text-text-secondary mt-0.5">{description}</p>
         </div>
         <input
           type="checkbox"
