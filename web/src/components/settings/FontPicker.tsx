@@ -9,32 +9,33 @@ import {
   terminalFontChoices,
   terminalFontStack,
 } from "../../lib/terminalFonts";
-import { INPUT } from "../../lib/surfaces";
-import { FIELD_DESCRIPTION, FIELD_LABEL } from "../../lib/surfaces";
+import { FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
+import { FONT_ROW } from "./settingsSearchRows";
 
-interface TerminalFontPickerProps {
+interface FontPickerProps {
   value: string;
   onChange: (value: string) => void;
 }
 
-export function TerminalFontPicker({ value, onChange }: TerminalFontPickerProps) {
+export function FontPicker({ value, onChange }: FontPickerProps) {
   // Installed fonts don't change while the panel is open.
   const detected = useMemo(() => detectInstalledFonts(SYSTEM_TERMINAL_FONTS), []);
   const { installed, missing } = terminalFontChoices(value, detected);
   // Desktop Chromium and Firefox draw each option in its font; macOS and mobile native menus ignore it.
-  const fontStyle = (family: string) => ({ fontFamily: terminalFontStack(family) ?? "var(--font-mono)" });
+  const fontStyle = (family: string) => ({ fontFamily: terminalFontStack(family) ?? '"Geist Mono", monospace' });
 
   return (
     <div>
-      <label htmlFor="terminal-font-family" className={FIELD_LABEL}>
-        Font family
+      <label htmlFor="font-family" className={FIELD_LABEL} data-settings-anchor={FONT_ROW.id}>
+        {FONT_ROW.label}
       </label>
       <p className={FIELD_DESCRIPTION}>
-        Font for web terminal sessions. Bundled fonts work everywhere; installed fonts are listed when this device has
-        them, and the choice follows you to other devices. Pick a Nerd Font to render powerline and icon glyphs.
+        Font for the whole dashboard, terminals included. The default pairs Geist Sans with Geist Mono. Bundled fonts
+        work everywhere; installed fonts are listed when this device has them, and the choice follows you to other
+        devices. Pick a Nerd Font to render powerline and icon glyphs.
       </p>
       <select
-        id="terminal-font-family"
+        id="font-family"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         style={fontStyle(missing ? DEFAULT_TERMINAL_FONT : value)}
@@ -42,7 +43,7 @@ export function TerminalFontPicker({ value, onChange }: TerminalFontPickerProps)
       >
         <optgroup label="Bundled">
           <option value={DEFAULT_TERMINAL_FONT} style={fontStyle(DEFAULT_TERMINAL_FONT)}>
-            {DEFAULT_TERMINAL_FONT_NAME} (default)
+            Default (Geist Sans, {DEFAULT_TERMINAL_FONT_NAME})
           </option>
           {BUNDLED_TERMINAL_FONTS.map((name) => (
             <option key={name} value={name} style={fontStyle(name)}>
@@ -66,8 +67,8 @@ export function TerminalFontPicker({ value, onChange }: TerminalFontPickerProps)
         )}
       </select>
       {missing && (
-        <p className="text-[13px] md:text-body text-status-warning mt-1" data-testid="terminal-font-missing">
-          {missing} isn't installed on this device, so terminals here use {DEFAULT_TERMINAL_FONT_NAME}.
+        <p className="text-[13px] md:text-body text-status-warning mt-1" data-testid="font-missing">
+          {missing} isn't installed on this device, so this device uses {DEFAULT_TERMINAL_FONT_NAME}.
         </p>
       )}
     </div>

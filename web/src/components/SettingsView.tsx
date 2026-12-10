@@ -11,6 +11,7 @@ import { SkillsManager } from "./SkillsManager";
 import { NotificationSettings } from "./NotificationSettings";
 import { SecuritySettings } from "./SecuritySettings";
 import { TerminalSettings } from "./TerminalSettings";
+import { FontSettings } from "./settings/FontSettings";
 import {
   fetchProfiles,
   getSettingsSchema,
@@ -700,14 +701,17 @@ export function SettingsView({
 
       case "theme":
         return (
-          <SchemaSection
-            section="theme"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.theme ?? {}}
-            onSaveField={saveThemeField}
-            hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
-          />
+          <div className="space-y-4">
+            <SchemaSection
+              section="theme"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={settings?.theme ?? {}}
+              onSaveField={saveThemeField}
+              hideFields={cityhall ? CITYHALL_THEME_HIDDEN : undefined}
+            />
+            <FontSettings />
+          </div>
         );
       case "diff":
         return <DiffSettings />;
