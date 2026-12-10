@@ -10,19 +10,19 @@ pub(super) const SESSION_RESET_IN_TASK_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(28);
 
 #[derive(Debug)]
-pub(super) enum ResetRequestError {
-    Acp(agent_client_protocol::Error),
+pub(super) enum ResetRequestError<E> {
+    Request(E),
     ExpiredBeforeRequest,
     TimedOut,
 }
 
-pub(super) async fn await_reset_request<T, F, Fut>(
+pub(super) async fn await_reset_request<T, E, F, Fut>(
     deadline: tokio::time::Instant,
     request: F,
-) -> Result<T, ResetRequestError>
+) -> Result<T, ResetRequestError<E>>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, agent_client_protocol::Error>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     // `send_request` enqueues synchronously, so the request is built lazily:
     // a command that expired in the queue must send nothing.
@@ -31,12 +31,13 @@ where
     }
     match tokio::time::timeout_at(deadline, request()).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(ResetRequestError::Acp(error)),
+        Ok(Err(error)) => Err(ResetRequestError::Request(error)),
         Err(_) => Err(ResetRequestError::TimedOut),
     }
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub enum ResetSessionOutcome {
     /// The connection swapped onto a fresh ACP session.
     Reset { new_acp_session_id: String },
@@ -219,6 +220,61 @@ done
             .await
             .expect("connection task must answer the reset")
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reset_distinguishes_an_explicit_refusal_from_an_unconfirmed_reply() {
+        let cases = [
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id""#,
+                "refused",
+            ),
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":false}}\n' "$id""#,
+                "unconfirmed",
+            ),
+            ("exit 0", "unconfirmed"),
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-2","configOptions":false}}\n' "$id""#,
+                "confirmed",
+            ),
+        ];
+        for (reply, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let (path, capture) = FakeAgent::default().write(temp.path());
+            let script = std::fs::read_to_string(&path).unwrap();
+            let branch = "      count=$((count+1))";
+            let script = script.replacen(
+                branch,
+                &format!("{branch}\n      if [ \"$count\" -eq 2 ]; then {reply}; continue; fi"),
+                1,
+            );
+            std::fs::write(&path, script).unwrap();
+            let client = AcpClient::spawn(
+                reset_fake_spawn_config(&path, temp.path()),
+                AcpSessionId("reset-reply".into()),
+            )
+            .await
+            .unwrap();
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(5), client.reset_session("/new"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let actual = match outcome {
+                ResetSessionOutcome::Failed { message } if message.contains("refused") => "refused",
+                ResetSessionOutcome::Unknown { .. } => "unconfirmed",
+                ResetSessionOutcome::Reset { new_acp_session_id }
+                    if new_acp_session_id == "sid-2" =>
+                {
+                    "confirmed"
+                }
+                outcome => panic!("unexpected reset outcome: {outcome:?}"),
+            };
+            assert_eq!(actual, expected, "{reply}");
+            assert_eq!(requests(&capture, "session/new"), 2);
+            let _ = client.shutdown().await;
+        }
     }
 
     #[tokio::test]

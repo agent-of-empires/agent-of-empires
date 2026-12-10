@@ -53,6 +53,17 @@ pub struct EditRequest {
 }
 
 const QUEUE_SAVE_FAILED: &str = "the queue change could not be saved; try again";
+const MAX_PROMPT_ID_BYTES: usize = 256;
+
+pub(super) fn validate_new_prompt_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_PROMPT_ID_BYTES {
+        return Err(format!(
+            "prompt id must be 1 to {MAX_PROMPT_ID_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/sessions/{id}/queue`: append a prompt to the server queue.
 pub async fn queue_enqueue(
     State(state): State<Arc<AppState>>,
@@ -89,6 +100,9 @@ pub async fn queue_enqueue(
                 Json(serde_json::json!({ "id": req.id, (status): true })).into_response()
             }
         };
+    }
+    if let Err(message) = validate_new_prompt_id(&req.id) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
     }
     // A prompt may be empty only if it carries attachments (an image-only
     // follow-up). A truly empty enqueue is rejected.
@@ -329,6 +343,9 @@ pub async fn queue_edit(
         // be delivered, and silently discarding what the user typed is worse
         // than a 400.
         EditQueuedOutcome::WouldEmpty => (StatusCode::BAD_REQUEST, "empty prompt").into_response(),
+        EditQueuedOutcome::PersistFailed => {
+            (StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED).into_response()
+        }
     }
 }
 
@@ -430,6 +447,110 @@ mod tests {
             .await
             .expect("the enqueue lands once the delivery releases the session");
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_failed_queue_edit_leaves_the_stored_and_visible_text_intact() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("queue-edit-write", "/tmp/aoe-queue-edit-write");
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let service = &state.session_service;
+        service
+            .enqueue_prompt(
+                &id,
+                "q1".into(),
+                "original".into(),
+                vec![],
+                None,
+                QueueSender::default(),
+            )
+            .await
+            .unwrap();
+        let edit = || async {
+            queue_edit(
+                State(state.clone()),
+                Path((id.clone(), "q1".into())),
+                Ok(Json(EditRequest {
+                    text: "edited".into(),
+                })),
+            )
+            .await
+            .into_response()
+            .status()
+        };
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        {
+            let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+            assert_eq!(edit().await, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                service.queued_prompts_snapshot(&id).await[0].text,
+                "original"
+            );
+            assert_eq!(
+                storage.load().unwrap()[0].queued_prompts[0].text,
+                "original"
+            );
+        }
+        assert_eq!(edit().await, StatusCode::NO_CONTENT);
+        assert_eq!(storage.load().unwrap()[0].queued_prompts[0].text, "edited");
+    }
+
+    #[tokio::test]
+    async fn fresh_queue_ids_are_bounded_and_long_legacy_rows_keep_their_identity() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("queue-id-bound", "/tmp/aoe-queue-id-bound");
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let long_id = "é".repeat(129);
+        let post = || async {
+            queue_enqueue(
+                State(state.clone()),
+                Path(id.clone()),
+                axum::http::HeaderMap::new(),
+                Ok(Json(EnqueueRequest {
+                    id: long_id.clone(),
+                    text: "queued".into(),
+                    origin_device: None,
+                    attachments: vec![],
+                })),
+            )
+            .await
+            .into_response()
+        };
+        assert_eq!(post().await.status(), StatusCode::BAD_REQUEST);
+        let service = &state.session_service;
+        service
+            .enqueue_prompt(
+                &id,
+                long_id.clone(),
+                "queued".into(),
+                vec![],
+                None,
+                QueueSender::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post().await.status(), StatusCode::OK);
+        assert!(service
+            .remove_queued_prompt(&id, long_id.clone())
+            .await
+            .unwrap());
+        let replay = post().await;
+        let body = axum::body::to_bytes(replay.into_body(), 1024)
+            .await
+            .unwrap();
+        let outcome: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(outcome, serde_json::json!({"id": long_id, "cleared": true}));
+        let row = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap()
+            .remove(0);
+        assert!(row.queued_prompts.is_empty());
+        assert!(!serde_json::to_string(&row).unwrap().contains(&long_id));
     }
 
     /// The row's origin comes from the header alone, and only the client values count.

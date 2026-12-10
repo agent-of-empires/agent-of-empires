@@ -13,9 +13,11 @@ use crate::acp::protocol::{
 };
 use crate::server::session_service::{
     PromptAdmission, PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
+    SubmissionHold,
 };
 
 use super::*;
+use crate::server::api::queue::validate_new_prompt_id;
 use crate::server::api::sessions::cityhall_block_non_structured;
 
 /// A cancel that waited this long on the submission guard is logged.
@@ -151,9 +153,16 @@ pub async fn acp_prompt(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    // An identified submission must finish committing even if the client disconnects.
+    let Some(guard) = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+    else {
+        return session_not_found();
+    };
+    // Only the request holding the guard may outlive its HTTP connection.
     if req.prompt_id.is_some() || req.queued_prompt_id.is_some() {
-        tokio::spawn(answer_prompt(state, id, headers, req))
+        tokio::spawn(answer_prompt(state, id, headers, req, Arc::new(guard)))
             .await
             .unwrap_or_else(|_| {
                 (
@@ -163,7 +172,7 @@ pub async fn acp_prompt(
                     .into_response()
             })
     } else {
-        answer_prompt(state, id, headers, req).await
+        answer_prompt(state, id, headers, req, Arc::new(guard)).await
     }
 }
 
@@ -172,6 +181,7 @@ async fn answer_prompt(
     id: String,
     headers: axum::http::HeaderMap,
     req: PromptRequest,
+    guard: SubmissionHold,
 ) -> Response {
     let submission = PromptSubmission {
         text: &req.text,
@@ -182,7 +192,7 @@ async fn answer_prompt(
         refuse_if_ignored: false,
         origin: super::super::prompt_origin(&headers),
     };
-    match submit_prompt(&state, &SessionCaller::User, &id, submission).await {
+    match submit_prompt_locked(&state, &SessionCaller::User, &id, submission, guard).await {
         Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id,
@@ -214,6 +224,9 @@ async fn answer_prompt(
             crate::server::api::start_blocked_response(blocked)
         }
         Err(PromptSubmitError::Ignored) => ignored_refused(),
+        Err(PromptSubmitError::InvalidPromptId(message)) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
         Err(PromptSubmitError::Attachments(code, msg))
         | Err(PromptSubmitError::Enqueue(code, msg)) => (code, msg).into_response(),
         Err(PromptSubmitError::StopFenced) => stop_fenced_refused(),
@@ -243,7 +256,7 @@ async fn answer_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
-            SendTurnError::PromptReceipt => {
+            SendTurnError::PromptReceipt { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
             }
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
@@ -290,6 +303,7 @@ pub(crate) enum PromptSubmitError {
     Blocked(crate::session::StartBlocked),
     Ignored,
     Attachments(StatusCode, String),
+    InvalidPromptId(String),
     QueuedPromptGone,
     QueuedPromptChanged,
     QueuedAttachmentsMissing,
@@ -331,7 +345,16 @@ pub(crate) async fn submit_prompt(
     else {
         return Err(PromptSubmitError::SessionNotFound);
     };
-    let submission = Arc::new(submission);
+    submit_prompt_locked(state, caller, id, req, Arc::new(submission)).await
+}
+
+async fn submit_prompt_locked(
+    state: &Arc<AppState>,
+    caller: &SessionCaller,
+    id: &str,
+    req: PromptSubmission<'_>,
+    submission: SubmissionHold,
+) -> Result<PromptSubmitted, PromptSubmitError> {
     if let Some(prompt_id) = &req.prompt_id {
         if let Some(admission) = state.session_service.prompt_admission(id, prompt_id).await {
             let promoting = req.queued_prompt_id.as_ref() == Some(prompt_id)
@@ -351,6 +374,11 @@ pub(crate) async fn submit_prompt(
         },
         None => None,
     };
+    if let Some(prompt_id) = &req.prompt_id {
+        if !queued_row.as_ref().is_some_and(|row| &row.id == prompt_id) {
+            validate_new_prompt_id(prompt_id).map_err(PromptSubmitError::InvalidPromptId)?;
+        }
+    }
     let touch = if req.refuse_if_ignored {
         state
             .session_service

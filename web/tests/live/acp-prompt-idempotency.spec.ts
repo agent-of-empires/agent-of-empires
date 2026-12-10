@@ -223,3 +223,39 @@ test("a steered ID runs once and Send now can still consume an edited row", asyn
   expect(log.match(/handleRequest method=_session\/steering id=/g)).toHaveLength(3);
   expect(agentPrompts(serve)).toEqual(["start steerable turn"]);
 });
+
+for (const fault of ["malformed", "runner-error"]) {
+  test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
+    const { serve, sessionId } = await startAcpSession(spawnServe, {
+      title: "unconfirmed-reset-with-follow-up",
+      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD), endTurn(chunk("follow-up delivered"))),
+      extraEnv: { FAKE_ACP_RESET_REPLY: fault },
+    });
+    const api = driver(serve, sessionId);
+    expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
+    await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
+    const reset = { prompt_id: "reset", text: "/clear" };
+    expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
+    expect((await api.enqueue("after", "after the reset")).status).toBe(200);
+    releaseTurn(serve);
+    await expect
+      .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
+      .toBe("delivery_unknown");
+    expect(await api.queue()).toMatchObject([{ id: "reset" }, { id: "after" }]);
+
+    await serve.restart();
+    expect(await (await api.prompt(reset)).json()).toMatchObject({
+      disposition: "replayed",
+      outcome: "delivery_unknown",
+    });
+    expect(await api.queue()).toMatchObject([{ id: "reset" }, { id: "after" }]);
+    expect(agentPrompts(serve)).toEqual(["start"]);
+
+    expect((await api.remove("reset")).status).toBe(204);
+    await waitForReplayContains(serve.baseUrl, sessionId, "follow-up delivered");
+    expect(agentPrompts(serve)).toEqual(["start", "after the reset"]);
+    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+    expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
+  });
+}
