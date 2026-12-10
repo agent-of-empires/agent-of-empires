@@ -230,11 +230,19 @@ async fn add(profile: &str, profile_explicit: bool, args: ProjectAddArgs) -> Res
 }
 
 fn project_path(name_or_path: &str, scope: ProjectScope, profile: Option<&str>) -> Result<String> {
-    // The raw argument stays a candidate name; the Daemon also gets it anchored
-    // here, because it would otherwise resolve a path in its own cwd.
+    // A bare argument stays a candidate name, and a `./` or `../` one is sent
+    // as a path. Both are anchored here, not in the Daemon's cwd.
     let anchored = std::path::absolute(name_or_path)?;
     let anchored = anchored.to_string_lossy();
-    let segment = path_segment(name_or_path).or_else(|_| path_segment(&anchored))?;
+    let explicit_path = matches!(
+        std::path::Path::new(name_or_path).components().next(),
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+    );
+    let segment = if explicit_path {
+        path_segment(&anchored)
+    } else {
+        path_segment(name_or_path).or_else(|_| path_segment(&anchored))
+    }?;
     let mut path = format!(
         "/api/projects/{segment}?scope={}&path={}",
         scope.as_str(),
@@ -299,6 +307,38 @@ async fn remove(profile: &str, profile_explicit: bool, args: ProjectRemoveArgs) 
 mod tests {
     use clap::error::ErrorKind;
     use clap::Parser;
+
+    #[test]
+    fn a_dot_relative_argument_selects_by_path_and_a_bare_one_stays_a_name() {
+        let encode = |value: &str| {
+            crate::daemon::transport::path_segment(value)
+                .unwrap()
+                .to_string()
+        };
+        for (argument, segment) in [
+            ("foo", encode("foo")),
+            ("foo/bar", encode("foo/bar")),
+            (
+                "./foo",
+                encode(&std::path::absolute("./foo").unwrap().to_string_lossy()),
+            ),
+            (
+                "../foo",
+                encode(&std::path::absolute("../foo").unwrap().to_string_lossy()),
+            ),
+            (
+                ".",
+                encode(&std::path::absolute(".").unwrap().to_string_lossy()),
+            ),
+        ] {
+            let path =
+                super::project_path(argument, crate::session::ProjectScope::Global, None).unwrap();
+            assert!(
+                path.starts_with(&format!("/api/projects/{segment}?")),
+                "{argument}: {path}"
+            );
+        }
+    }
 
     #[test]
     fn default_tool_arguments_are_validated_at_parse_time() {
