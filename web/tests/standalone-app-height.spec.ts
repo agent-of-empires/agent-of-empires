@@ -37,14 +37,9 @@ async function skewViewportUnit(page: Page, unit: "lvh" | "dvh", px: number) {
   );
 }
 
-/** What lib/editingFocus.ts marks on iOS standalone, which Chromium never matches. */
+/** Reports an installed iOS app, as Safari does from the Home Screen, so the app marks itself as it would there. */
 async function markStandalone(page: Page) {
-  // Init scripts run before <html> exists.
-  await page.addInitScript(() => {
-    const mark = () => document.documentElement.setAttribute("data-ios-standalone", "");
-    if (document.documentElement) mark();
-    else document.addEventListener("DOMContentLoaded", mark, { once: true });
-  });
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, "standalone", { get: () => true }));
 }
 
 async function openTerminal(page: Page) {
