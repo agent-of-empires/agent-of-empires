@@ -557,7 +557,8 @@ pub struct ArmedMonitor {
     worked: bool,
 }
 
-/// Finished background tasks kept for the Background panel's Recent group.
+/// Finished background tasks, and finished background agents, kept for the
+/// Background panel's Recent group.
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
 /// How a background task stands. Everything but `Running` is terminal.
@@ -829,7 +830,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 1;
+pub const FOLD_VERSION: u32 = 2;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1705,8 +1706,12 @@ impl AcpState {
                         a.tools = tools;
                     }
                 }
+                self.cap_finished_background_agents();
             }
-            Event::SubagentUpdated { subagent, at } => self.apply_subagent(subagent, at),
+            Event::SubagentUpdated { subagent, at } => {
+                self.apply_subagent(subagent, at);
+                self.cap_finished_background_agents();
+            }
             Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -1970,6 +1975,23 @@ impl AcpState {
                 self.subagents.push(subagent);
             }
         }
+    }
+
+    /// Drop the oldest finished agents past the cap. A dropped agent's
+    /// record does not come back if its child runs again.
+    fn cap_finished_background_agents(&mut self) {
+        let mut drop = self
+            .background_agents
+            .iter()
+            .filter(|a| a.ended_at.is_some())
+            .count()
+            .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+        self.background_agents.retain(|a| {
+            !(a.ended_at.is_some() && drop > 0 && {
+                drop -= 1;
+                true
+            })
+        });
     }
 
     fn background_agent(&mut self, agent_id: &str) -> Option<&mut BackgroundAgentRecord> {
@@ -3253,6 +3275,64 @@ mod tests {
             s.background_agents[0].status,
             BackgroundAgentStatus::Running
         );
+    }
+
+    /// Finished agents past the cap drop oldest first; running ones stay,
+    /// and a dropped agent's child running again does not bring it back.
+    #[test]
+    fn finished_background_agents_are_capped_oldest_first() {
+        let launch = |id: &str| Event::BackgroundAgentLaunched {
+            agent_id: id.into(),
+            tool_call_id: format!("tc-{id}"),
+            description: String::new(),
+            prompt: String::new(),
+            model: String::new(),
+            output_file: String::new(),
+            started_at: Timestamp::now(),
+            workflow: None,
+        };
+        let complete = |id: &str| Event::BackgroundAgentCompleted {
+            agent_id: id.into(),
+            status: BackgroundAgentStatus::Completed,
+            tools: vec![],
+            result: None,
+            warning: None,
+            ended_at: Timestamp::now(),
+        };
+        let mut s = applied([launch("run")]);
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
+            let id = format!("a{i}");
+            s.apply_event(s.last_seq + 1, launch(&id)).unwrap();
+            s.apply_event(s.last_seq + 1, complete(&id)).unwrap();
+        }
+        let ids: Vec<_> = s
+            .background_agents
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
+        assert_eq!(ids[0], "run", "running is never dropped");
+        assert_eq!(ids[1], "a3", "oldest finished dropped first");
+
+        let reopened = Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: "child-a0".into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: Some("tc-a0".into()),
+                title: None,
+                description: None,
+                state: SubagentState::Running,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+                runs: 0,
+            },
+            at: Timestamp::now(),
+        };
+        s.apply_event(s.last_seq + 1, reopened).unwrap();
+        assert!(s.background_agents.iter().all(|a| a.agent_id != "a0"));
     }
 
     fn launched() -> Event {
