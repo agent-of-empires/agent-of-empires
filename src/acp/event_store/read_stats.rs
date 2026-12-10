@@ -1,0 +1,137 @@
+//! Counts event-store connection acquisitions by call site and logs the totals once a minute.
+//!
+//! Every query takes a connection from `EventStore::conn`, `reader` or `read_conn`, which are
+//! `#[track_caller]`: the recorded site is the file and line that called the store, or for the
+//! replay methods (also `#[track_caller]`) the line that called them. A site's count says how
+//! often it reads; it does not say how much, so compare it with the daemon's read syscall rate.
+
+use std::collections::HashMap;
+use std::panic::Location;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+/// Sites logged per window; the rest are summed into the window total.
+const LOGGED_SITES: usize = 20;
+
+type Site = (&'static str, &'static str, u32);
+
+#[derive(Default)]
+struct ReadStats {
+    counts: Mutex<HashMap<Site, u64>>,
+}
+
+impl ReadStats {
+    fn record(&self, kind: &'static str, at: &'static Location<'static>) {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        *counts.entry((kind, at.file(), at.line())).or_insert(0) += 1;
+    }
+
+    /// Counts so far, most frequent first, leaving them in place.
+    #[cfg(test)]
+    fn snapshot(&self) -> Vec<(Site, u64)> {
+        let counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        Self::sorted(counts.iter().map(|(site, n)| (*site, *n)).collect())
+    }
+
+    /// Counts since the last call, most frequent first.
+    fn take(&self) -> Vec<(Site, u64)> {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        Self::sorted(std::mem::take(&mut *counts).into_iter().collect())
+    }
+
+    fn sorted(mut rows: Vec<(Site, u64)>) -> Vec<(Site, u64)> {
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows
+    }
+}
+
+static GLOBAL: LazyLock<ReadStats> = LazyLock::new(ReadStats::default);
+
+/// Count one acquisition of kind `kind` at the caller's call site.
+#[track_caller]
+pub(super) fn record(kind: &'static str) {
+    GLOBAL.record(kind, Location::caller());
+}
+
+fn log_window(stats: &ReadStats, period: Duration) {
+    let rows = stats.take();
+    if rows.is_empty() {
+        return;
+    }
+    let total: u64 = rows.iter().map(|(_, n)| n).sum();
+    tracing::info!(
+        target: "acp.event_store",
+        window_s = period.as_secs(),
+        total,
+        sites = rows.len(),
+        "read_stats window"
+    );
+    for ((kind, file, line), calls) in rows.into_iter().take(LOGGED_SITES) {
+        tracing::info!(
+            target: "acp.event_store",
+            kind,
+            site = %format_args!("{file}:{line}"),
+            calls,
+            "read_stats site"
+        );
+    }
+}
+
+/// Log the window's counts every `period` until `shutdown`.
+pub(crate) async fn report_every(period: Duration, shutdown: CancellationToken) {
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(period) => {}
+        }
+        log_window(&GLOBAL, period);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn hit(stats: &ReadStats, kind: &'static str) {
+        stats.record(kind, Location::caller());
+    }
+
+    #[test]
+    fn counts_per_call_site_most_frequent_first_and_resets_on_take() {
+        let stats = ReadStats::default();
+        let busy = line!() + 1;
+        let call_busy = |s: &ReadStats| hit(s, "read");
+        let quiet = line!() + 1;
+        let call_quiet = |s: &ReadStats| hit(s, "writer_conn");
+        for _ in 0..3 {
+            call_busy(&stats);
+        }
+        call_quiet(&stats);
+
+        let rows = stats.snapshot();
+        assert_eq!(
+            rows.iter().map(|((k, _, l), n)| (*k, *l, *n)).collect::<Vec<_>>(),
+            [("read", busy, 3), ("writer_conn", quiet, 1)]
+        );
+        assert_eq!(stats.take().len(), 2);
+        assert!(stats.take().is_empty(), "a window starts empty");
+    }
+
+    #[test]
+    fn a_replay_is_counted_at_the_line_that_called_it() {
+        let (_tmp, store) = super::super::test_support::open_store(1000);
+        let called_at = line!() + 1;
+        let _ = store.replay_from("s-1", 0);
+
+        let hit = GLOBAL
+            .snapshot()
+            .into_iter()
+            .find(|((kind, file, line), _)| {
+                *kind == "pooled_read" && file.ends_with("read_stats.rs") && *line == called_at
+            });
+        assert!(hit.is_some(), "the replay is attributed to its caller, not to replay.rs");
+    }
+}
