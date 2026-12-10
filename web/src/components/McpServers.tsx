@@ -66,7 +66,7 @@ function ServerRow({
   children?: React.ReactNode;
 }) {
   return (
-    <div data-testid="mcp-server-row" data-mcp-key={s.name} className="py-3">
+    <div data-testid="mcp-server-row" data-mcp-key={toggle && onToggle ? toggle.key : undefined} className="py-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[15px] md:text-sm font-medium text-text-primary">{s.name}</span>
         <span className="font-mono text-[11px] text-text-muted">({s.transport})</span>
@@ -186,7 +186,11 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const own = useMcpToggles(GLOBAL_SCOPE, GLOBAL_SCOPE, !data?.profile);
   const ownList = data?.profile ? own.list : toggles.list;
   const globalLocked = !!data?.profile && own.list === null;
-  const refocus = useRef<string | null>(null);
+  const refocus = useRef<{
+    key: string;
+    prevData: McpServersResponse | null;
+    prevOwnList: McpToggleList | null;
+  } | null>(null);
 
   const { reload: reloadToggles } = toggles;
   const { reload: reloadOwn } = own;
@@ -238,29 +242,24 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   const agent = data?.agent ?? "";
 
   const onToggle = async (key: string, enabled: boolean | null) => {
-    refocus.current = key;
+    refocus.current = { key, prevData: data, prevOwnList: ownList };
     await toggles.pick(key, enabled);
     reloadOwn();
     await loadServers();
   };
 
   useEffect(() => {
-    const key = refocus.current;
-    if (key === null || toggles.busy) return;
+    const pending = refocus.current;
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (pending === null || toggles.busy || data === pending.prevData || ownList === pending.prevOwnList) return;
+    refocus.current = null;
     const active = document.activeElement;
-    if (active && active !== document.body) {
-      refocus.current = null;
-      return;
-    }
+    if (active && active !== document.body) return;
     const row = Array.from(document.querySelectorAll<HTMLElement>("[data-mcp-key]")).find(
-      (el) => el.dataset.mcpKey === key,
+      (el) => el.dataset.mcpKey === pending.key,
     );
-    const target = row?.querySelector<HTMLElement>("[aria-pressed=true]");
-    if (target) {
-      target.focus();
-      refocus.current = null;
-    }
-  }, [data, toggles.list, toggles.busy]);
+    row?.querySelector<HTMLElement>("[aria-pressed=true]")?.focus();
+  }, [data, ownList, toggles.busy]);
 
   const rowFor = (list: McpToggleList | null, s: McpServerView) =>
     ownsToggle(s.provenance)

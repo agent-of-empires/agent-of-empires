@@ -478,4 +478,144 @@ describe("McpServers inline default toggle", () => {
     await waitFor(() => expect(choices(fs, "fs")).not.toBeNull());
     expect(screen.queryByTestId("mcp-toggles-failed")).toBeNull();
   });
+
+  it.each<{
+    label: string;
+    initialEffective: McpServerView[];
+    initialDisabled: McpServerView[];
+    initialRow: McpToggleRow;
+    button: "Off" | "On";
+    nextEffective: McpServerView[];
+    nextDisabled: McpServerView[];
+    nextRow: McpToggleRow;
+  }>([
+    {
+      label: "On to Off when a same-named native server becomes effective",
+      initialEffective: [stdio("docs", "global")],
+      initialDisabled: [],
+      initialRow: toggle({ key: "docs" }),
+      button: "Off",
+      nextEffective: [stdio("docs", "agent-native:claude")],
+      nextDisabled: [stdio("docs", "global")],
+      nextRow: toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" }),
+    },
+    {
+      label: "Off to On when a same-named native server is shadowed again",
+      initialEffective: [stdio("docs", "agent-native:claude")],
+      initialDisabled: [stdio("docs", "global")],
+      initialRow: toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" }),
+      button: "On",
+      nextEffective: [stdio("docs", "global")],
+      nextDisabled: [],
+      nextRow: toggle({ key: "docs", enabled: true, decided_by: "global" }),
+    },
+  ])(
+    "restores focus to the managed row choice from $label",
+    async ({ initialEffective, initialDisabled, initialRow, button, nextEffective, nextDisabled, nextRow }) => {
+      let toggled = false;
+      serve({ servers: {}, rows: [] });
+      server.use(
+        http.get("/api/mcp/servers", () =>
+          HttpResponse.json({
+            agent: "claude",
+            effective: toggled ? nextEffective : initialEffective,
+            keptOnRemoval: [],
+            disabled: toggled ? nextDisabled : initialDisabled,
+            conflicts: [],
+            driftPaused: false,
+          }),
+        ),
+        http.get("/api/mcp/toggles", () =>
+          HttpResponse.json({
+            rows: [toggled ? nextRow : initialRow],
+            plugins: [],
+            layers_unreadable: false,
+          }),
+        ),
+        http.put("/api/mcp/toggles/:layer", () => {
+          toggled = true;
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      render(<McpServers />);
+
+      const managedRow = () => screen.getAllByTestId("mcp-server-row").find((row) => choices(row, "docs") !== null);
+      await waitFor(() => expect(managedRow()).toBeTruthy());
+
+      const target = within(choices(managedRow()!, "docs")!).getByRole("button", { name: button });
+      target.focus();
+      expect(document.activeElement).toBe(target);
+      fireEvent.click(target);
+
+      await waitFor(() => {
+        const row = managedRow();
+        expect(row).toBeTruthy();
+        const pressed = within(choices(row!, "docs")!).getByRole("button", { name: button });
+        expect(pressed.getAttribute("aria-pressed")).toBe("true");
+        expect(document.activeElement).toBe(pressed);
+      });
+    },
+  );
+
+  it("does not steal focus when the user moves focus before the toggled rows refresh", async () => {
+    let toggled = false;
+    let serverReads = 0;
+    let releaseServers: () => void = () => {};
+    const serversGate = new Promise<void>((resolve) => (releaseServers = resolve));
+    serve({ servers: {}, rows: [] });
+    server.use(
+      http.get("/api/mcp/servers", async () => {
+        serverReads += 1;
+        if (serverReads === 2) await serversGate;
+        return HttpResponse.json({
+          agent: "claude",
+          effective: toggled ? [stdio("docs", "agent-native:claude")] : [stdio("docs", "global")],
+          keptOnRemoval: [],
+          disabled: toggled ? [stdio("docs", "global")] : [],
+          conflicts: [],
+          driftPaused: false,
+        });
+      }),
+      http.get("/api/mcp/toggles", () =>
+        HttpResponse.json({
+          rows: [
+            toggled
+              ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
+              : toggle({ key: "docs" }),
+          ],
+          plugins: [],
+          layers_unreadable: false,
+        }),
+      ),
+      http.put("/api/mcp/toggles/:layer", () => {
+        toggled = true;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    render(<McpServers />);
+
+    const docs = await serverRow("docs");
+    await waitFor(() => expect(choices(docs, "docs")).not.toBeNull());
+
+    const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
+    off.focus();
+    fireEvent.click(off);
+    await waitFor(() => expect(serverReads).toBe(2));
+
+    const addButton = screen.getByRole("button", { name: "Add server" });
+    addButton.focus();
+    expect(document.activeElement).toBe(addButton);
+
+    releaseServers();
+    await waitFor(() => {
+      const rows = screen.getAllByTestId("mcp-server-row");
+      expect(rows).toHaveLength(2);
+      const managed = rows.find((row) => choices(row, "docs") !== null);
+      expect(managed).toBeTruthy();
+      expect(within(choices(managed!, "docs")!).getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      );
+    });
+    expect(document.activeElement).toBe(addButton);
+  });
 });
