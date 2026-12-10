@@ -540,7 +540,7 @@ Loopback HTTP does not verify the listener's OS user. If another local user bind
 
 Runtime snapshots include stored launch commands on both transports to preserve CLI output. Commands may contain inline secrets; treat clients allowed to read snapshots as trusted, and do not expose `--auth none` to untrusted peers. Human output from served reads strips C0/C1 control characters from daemon-provided fields; JSON retains the original values.
 
-Wire protocol **version 7** sends a `Hello` followed by a `Snapshot`. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
+Wire protocol **version 6** sends a `Hello` followed by a `Snapshot`. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
 
 Eligible verified-local CLI JSON listings include the display-only scope glob
 `aoe-session-<escaped-id>-*.scope` when local systemd scopes are enabled and
