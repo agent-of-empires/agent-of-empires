@@ -243,7 +243,7 @@ test("an adapter refusal using the runner's error code leaves the same reset ID 
   expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(3);
 });
 
-for (const fault of ["malformed", "exit"]) {
+for (const fault of ["malformed", "conflicting", "exit"]) {
   test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
     const { serve, sessionId } = await startAcpSession(spawnServe, {
       title: "unconfirmed-reset-with-follow-up",
@@ -294,7 +294,7 @@ for (const fault of ["malformed", "exit"]) {
     expect(agentPrompts(serve)).toEqual([...expectedPrompts, sendNow.text]);
     const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
     // If the runner exited, resuming it may mint a session. The held reset itself is never retried.
-    if (fault === "malformed") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    if (fault !== "exit") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
     expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
   });
 }
