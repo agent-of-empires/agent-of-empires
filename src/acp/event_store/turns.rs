@@ -795,11 +795,13 @@ impl EventStore {
                                 created_at
                            FROM acp_events WHERE session_id = ?1
                              AND discriminant = 'BackgroundAgentLaunched'
+                             AND created_at >= ?2
                          UNION ALL
                          SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
                                 created_at
                            FROM acp_events WHERE session_id = ?1
                              AND discriminant = 'BackgroundAgentProgress'
+                             AND created_at >= ?2
                      )
                      WHERE aid IS NOT NULL
                      GROUP BY aid
