@@ -11,12 +11,12 @@ impl HomeView {
         let Some(mut view) = self.structured_preview.take() else {
             return false;
         };
-        let held = view.take_held_text();
-        if !held.trim().is_empty() {
+        let held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
             self.pending_paste_for_structured_view
                 .entry(view.session_id().to_owned())
                 .or_default()
-                .push_str(&held);
+                .push_draft(held);
         }
         true
     }

@@ -584,6 +584,9 @@
         }
       },
       "project_path": "string",
+      "prompt_receipts": {
+        "prompt-id": "string"
+      },
       "queued_prompt_next_seq": "number",
       "queued_prompts": [
         {

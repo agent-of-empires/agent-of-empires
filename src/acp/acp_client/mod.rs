@@ -1357,6 +1357,7 @@ impl AcpClient {
         let failed = |message: &str| ResetSessionOutcome::Failed {
             message: message.into(),
         };
+        let mut handed_off = false;
         let request = async {
             let cmd = ClientCmd::ResetSession {
                 text: text.to_string(),
@@ -1366,17 +1367,27 @@ impl AcpClient {
             if cmd_tx.send(cmd).await.is_err() {
                 return failed("connect task gone");
             }
-            rx.await
-                .unwrap_or_else(|_| failed("respond channel closed"))
+            handed_off = true;
+            rx.await.unwrap_or_else(|_| ResetSessionOutcome::Unknown {
+                message: "respond channel closed".into(),
+            })
         };
-        Ok(tokio::time::timeout(SESSION_RESET_TIMEOUT, request)
-            .await
-            .unwrap_or_else(|_| ResetSessionOutcome::Failed {
-                message: format!(
-                    "agent did not answer session/new within {}s",
-                    SESSION_RESET_TIMEOUT.as_secs()
-                ),
-            }))
+        Ok(
+            match tokio::time::timeout(SESSION_RESET_TIMEOUT, request).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let message = format!(
+                        "agent did not answer session/new within {}s",
+                        SESSION_RESET_TIMEOUT.as_secs()
+                    );
+                    if handed_off {
+                        ResetSessionOutcome::Unknown { message }
+                    } else {
+                        ResetSessionOutcome::Failed { message }
+                    }
+                }
+            },
+        )
     }
 
     pub async fn close_session(&self) -> CloseSessionOutcome {
@@ -1483,6 +1494,22 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reset_handoff_without_a_reply_has_unknown_outcome() {
+        let (client, _) = AcpClient::fake_with_consumer(AcpSessionId("reset".into()), |cmd| {
+            assert!(matches!(cmd, ClientCmd::ResetSession { .. }));
+        });
+        assert!(matches!(
+            client.reset_session("/clear").await.unwrap(),
+            ResetSessionOutcome::Unknown { .. }
+        ));
+        let disconnected = AcpClient::fake_for_test_dead_connection(AcpSessionId("gone".into()));
+        assert!(matches!(
+            disconnected.reset_session("/clear").await.unwrap(),
+            ResetSessionOutcome::Failed { .. }
+        ));
+    }
 
     struct OnDrop(Option<oneshot::Sender<()>>);
     impl Drop for OnDrop {

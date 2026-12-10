@@ -936,6 +936,8 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** An explicit edit to a pending row whose PATCH has not been confirmed. */
+  pendingEdit?: true;
 }
 
 export interface ActivityRow {

@@ -5,7 +5,7 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -786,6 +786,10 @@ pub struct Instance {
     /// even after rows drain or are removed. Never reused within a session.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
+
+    /// Submission IDs that left the queue or began a worker handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
 
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking

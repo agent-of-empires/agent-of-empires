@@ -153,6 +153,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             ResetSessionOutcome::Failed { message } => {
                 return Err(SupervisorError::Acp(AcpError::ResetFailed(message)));
             }
+            ResetSessionOutcome::Unknown { message } => {
+                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown(message)));
+            }
         }
         // An explicit persisted mode wins over the yolo bool, as on spawn.
         let mode_id = match (acp_mode_id, yolo_mode) {

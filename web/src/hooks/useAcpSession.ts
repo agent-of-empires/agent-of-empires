@@ -57,7 +57,8 @@ type PromptSendResult =
 
 /** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
 interface PromptDispatchBody {
-  disposition?: "sent" | "steered" | "queued";
+  disposition?: "sent" | "steered" | "queued" | "replayed";
+  outcome?: "queued" | "delivered" | "cleared" | "delivery_unknown";
   queued_id?: string;
 }
 
@@ -163,7 +164,7 @@ interface QueuePosts {
   tail: Promise<void>;
   posted: Set<string>;
   removed: Set<string>;
-  edited: Map<string, string>;
+  edited: Map<string, string | null>;
 }
 const queuePosts = new Map<string, QueuePosts>();
 // The mounted hooks showing each Session; with none, an acknowledgment goes to its stored state.
@@ -213,20 +214,32 @@ async function postQueuedRow(
   sessionId: string,
   entry: QueuePosts,
   row: Parameters<typeof enqueueServerPrompt>[1],
+  pendingEdit?: string,
 ): Promise<boolean> {
   if (entry.posted.has(row.id) || entry.removed.has(row.id)) return true;
-  let sent = entry.edited.get(row.id) ?? row.text;
+  const sent = entry.edited.get(row.id) ?? row.text;
   const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent });
   if (!saved) return false;
+  if ("delivered" in saved || "cleared" in saved || "delivery_unknown" in saved) {
+    entry.posted.add(row.id);
+    acknowledgeQueued(sessionId, { kind: "dequeue_prompt", id: row.id });
+    if ("delivery_unknown" in saved) {
+      acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not confirm delivery of this prompt." });
+    }
+    return true;
+  }
   // A DELETE or PATCH sent while this POST was in flight may have reached the server first.
   if (entry.removed.has(row.id)) {
     await removeServerQueuedPrompt(sessionId, row.id);
     return true;
   }
-  let latest = entry.edited.get(row.id);
-  while (latest !== undefined && latest !== sent) {
-    sent = latest;
-    await editServerQueuedPrompt(sessionId, row.id, sent);
+  // A replay can return a row committed before the local edit.
+  let storedText = "text" in saved ? saved.text : sent;
+  const trackedEdit = entry.edited.get(row.id);
+  let latest = trackedEdit === undefined ? pendingEdit : trackedEdit;
+  while (latest != null && latest !== storedText) {
+    if (!(await editServerQueuedPrompt(sessionId, row.id, latest))) return false;
+    storedText = latest;
     latest = entry.edited.get(row.id);
   }
   entry.posted.add(row.id);
@@ -238,7 +251,12 @@ async function postQueuedRow(
 function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
-      await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
+      await postQueuedRow(
+        sessionId,
+        entry,
+        { id: q.id, text: q.text, attachments: q.attachments },
+        q.pendingEdit ? q.text : undefined,
+      );
     }
   });
 }
@@ -290,6 +308,7 @@ export function useAcpSession(
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  const [queueRefresh, refreshQueue] = useReducer((revision: number) => revision + 1, 0);
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
   const sessionIdRef = useLatestRef(sessionId);
@@ -364,7 +383,12 @@ export function useAcpSession(
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
   const dispatchPromptNow = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[], queuedPromptId?: string): Promise<PromptSendResult> => {
+    async (
+      promptId: string,
+      text: string,
+      attachments?: PromptAttachmentInput[],
+      queuedPromptId?: string,
+    ): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure" };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
         id: `local-${Date.now()}-${i}`,
@@ -374,27 +398,26 @@ export function useAcpSession(
         size: Math.floor((a.dataB64.length * 3) / 4),
         url: `data:${a.mimeType};base64,${a.dataB64}`,
       }));
-      const promptId = newRandomId();
       dispatch({ kind: "user_prompt", id: promptId, text, attachments: previews.length > 0 ? previews : undefined });
       lastActivityRef.current = Date.now();
       try {
-        const res = await fetch(
-          acpUrl(sessionId, "prompt"),
-          jsonPost(
-            {
-              text,
-              prompt_id: promptId,
-              ...(queuedPromptId ? { queued_prompt_id: queuedPromptId } : {}),
-              attachments: (attachments ?? []).map((a) => ({
-                kind: a.kind,
-                mime_type: a.mimeType,
-                data: a.dataB64,
-                name: a.name,
-              })),
-            },
-            PROMPT_ORIGIN_HEADERS,
-          ),
+        const request = jsonPost(
+          {
+            text,
+            prompt_id: promptId,
+            ...(queuedPromptId ? { queued_prompt_id: queuedPromptId } : {}),
+            attachments: (attachments ?? []).map((a) => ({
+              kind: a.kind,
+              mime_type: a.mimeType,
+              data: a.dataB64,
+              name: a.name,
+            })),
+          },
+          PROMPT_ORIGIN_HEADERS,
         );
+        const url = acpUrl(sessionId, "prompt");
+        // A transport failure can come after admission. Retry the same submission once.
+        const res = await fetch(url, request).catch(() => fetch(url, request));
         if (!res.ok) {
           const body = await safeText(res, Infinity);
           const detail = body.slice(0, 200);
@@ -442,6 +465,17 @@ export function useAcpSession(
           dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
           return { kind: "queued", queuedId: body.queued_id ?? promptId };
         }
+        if (body.disposition === "replayed") {
+          dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
+          if (body.outcome === "queued") {
+            refreshQueue();
+          } else {
+            dispatch({ kind: "dequeue_prompt", id: promptId });
+            if (body.outcome === "delivery_unknown") {
+              dispatch({ kind: "error", message: "The Daemon could not confirm delivery of this prompt." });
+            }
+          }
+        }
         return { kind: "dispatched" };
       } catch (e) {
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
@@ -456,9 +490,8 @@ export function useAcpSession(
   );
 
   const enqueueServer = useCallback(
-    (text: string, attachments?: PromptAttachmentInput[]) => {
+    (id: string, text: string, attachments?: PromptAttachmentInput[]) => {
       if (!sessionId) return;
-      const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       dispatch({ kind: "enqueue_prompt", id, text, attachments });
       reportAcpInteraction("prompt_queued");
       void postQueuedInOrder(sessionId, async (entry) => {
@@ -493,7 +526,8 @@ export function useAcpSession(
         });
         return;
       }
-      const result = await dispatchPromptNow(text, attachments);
+      const promptId = newRandomId();
+      const result = await dispatchPromptNow(promptId, text, attachments);
       if (result.kind === "queued") {
         showServerQueued(result.queuedId, text, attachments);
         reportAcpInteraction("prompt_queued");
@@ -502,7 +536,7 @@ export function useAcpSession(
       // The daemon sent, resumed, and no worker arrived, so nothing was published. Keyed on its
       // answer, not on this client's view of which states are wakeable, which can lag the daemon.
       if (result.kind === "worker_not_ready") {
-        enqueueServer(text, attachments);
+        enqueueServer(promptId, text, attachments);
       }
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow, enqueueServer, showServerQueued],
@@ -600,7 +634,7 @@ export function useAcpSession(
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount]);
+  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueRefresh]);
 
   // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
   const removeQueuedPrompt = useCallback(
@@ -620,7 +654,13 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
       bumpQueueMutations();
-      trackQueueWrite(sessionId, editServerQueuedPrompt(sessionId, id, text));
+      const write = editServerQueuedPrompt(sessionId, id, text).then((saved) => {
+        if (!saved) return;
+        const edits = queuePosts.get(sessionId)?.edited;
+        if (edits?.get(id) === text) edits.set(id, null);
+        acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+      });
+      trackQueueWrite(sessionId, write);
     },
     [sessionId],
   );
@@ -667,7 +707,7 @@ export function useAcpSession(
       // The daemon consumes the row once it accepts the send, so the drain can't also deliver it
       // and a plugin-sent row keeps the sender it stored.
       dispatch({ kind: "dequeue_prompt", id: prompt.id });
-      const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
+      const result = await dispatchPromptNow(prompt.id, prompt.text, prompt.attachments, prompt.id);
       // The daemon keeps the row until it accepts the send, so a refusal or a re-park leaves it queued.
       if (result.kind === "queued") {
         showServerQueued(result.queuedId, prompt.text, prompt.attachments);

@@ -1651,6 +1651,30 @@ A successful HTTP response reports `status` (`deleted`, `kept` or `partial`), `d
 Only IDs explicitly reported in `deleted` authorize removing local drafts, cached settings, selection or navigation state. Preserve `kept`, failed and omitted IDs. A 2xx response alone does not confirm the entire selection; a missing `deleted` array or transport failure requires reconciliation, not a replay of the old confirmation.
 
 
+## Retrying a Structured view prompt
+
+Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
+Keep that ID when retrying a lost reply, including when falling back to
+`POST /api/sessions/{id}/queue`, whose field is named `id`. The Daemon remembers
+accepted IDs for the life of their Session, including after restart or transcript
+pruning. A request refused before admission can retry with the same ID.
+Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
+the upgrade onward.
+
+An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
+
+- `queued` includes `queued_id`. Read the current queue for the row.
+- `delivered` means the Daemon handed the prompt to the worker, including a steer
+  or a drained queue row.
+- `cleared` means the row was removed without delivery.
+- `delivery_unknown` means the Daemon could not confirm a worker handoff.
+  This can happen if it exits during dispatch. The Daemon keeps the ID reserved.
+
+A queue replay returns `200` with the current row or with its ID and one of
+`delivered: true`, `cleared: true`, or `delivery_unknown: true`. Use
+`PATCH /api/sessions/{id}/queue/{promptId}` to edit a row. Use `queued_prompt_id`
+on the ACP prompt endpoint to send an existing row now.
+
 ## Driving a session as a subagent
 
 Together, `send` and `output` are the minimum primitive needed to run

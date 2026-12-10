@@ -46,6 +46,27 @@ use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
 use crate::util::open_url::open_url;
 
+#[derive(Clone, Default)]
+pub(in crate::tui) struct PromptDraft {
+    pub text: String,
+    pub id: Option<String>,
+}
+
+impl PromptDraft {
+    pub(in crate::tui) fn append(&mut self, other: Self, separator: &str) {
+        if other.text.is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            *self = other;
+        } else {
+            self.text.push_str(separator);
+            self.text.push_str(&other.text);
+            self.id = None;
+        }
+    }
+}
+
 /// Toasts auto-clear after this long.
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Plugin UI-state poll cadence (#2402). The fetch runs on its own task so a
@@ -691,6 +712,7 @@ async fn handle_terminal_event(
         // Bracketed paste goes into the composer whichever pane is focused,
         // pulling focus there so the result is visible.
         CrosstermEvent::Paste(text) => {
+            state.restored_prompt = None;
             paste_into_composer(state, &text);
             ensure_files_loaded(state, toast_deadline).await;
             return Ok(false);
@@ -732,7 +754,9 @@ async fn handle_terminal_event(
             // slash query first to detect a text change (vs. cursor motion) and
             // reset the picker highlight only then.
             let before = state.slash_query();
-            state.composer.input(k);
+            if state.composer.input(k) {
+                state.restored_prompt = None;
+            }
             if state.slash_query() != before {
                 state.slash_selected = 0;
             }
@@ -2108,24 +2132,13 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
-/// POST one prompt to the daemon, taking the optimistic in-flight lock
-/// for the round-trip. The lock stays set on success (the WS turn-start
-/// echo clears it) so a rapid second Enter queues instead of double-
-/// firing; it is released on failure since no turn began. Returns whether
-/// the POST succeeded.
-/// POST a prompt and reflect whatever the daemon says it did with it.
-///
-/// The daemon owns the send / steer / queue decision (Tier 3), so this no
-/// longer predicts it. A `queued` disposition means the row already exists
-/// server-side, so pull the authoritative snapshot rather than synthesizing a
-/// local mirror entry. On a transport failure the composer text is restored so
-/// the prompt is never lost.
+/// Submit a draft and keep its ID if the composer restores it for a retry.
 async fn send_prompt_now(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     text: &str,
 ) {
-    use crate::acp::client::http::PromptDispositionWire;
+    use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
     // A test submit stands in for a `Sent` response: accepted, with the submit
     // lock still held until the turn-start echo arrives.
     #[cfg(test)]
@@ -2140,12 +2153,19 @@ async fn send_prompt_now(
     }
     #[cfg(test)]
     state.submitted_prompts.push(text.to_owned());
+    let prompt_id = state
+        .restored_prompt
+        .take()
+        .filter(|prompt| prompt.text == text)
+        .and_then(|prompt| prompt.id)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     state.in_flight = true;
     match state
         .http
         .prompt(
             &state.session_id,
             text,
+            Some(&prompt_id),
             false,
             crate::daemon::PromptOrigin::Tui,
         )
@@ -2176,12 +2196,29 @@ async fn send_prompt_now(
                         ToastKind::Info,
                     );
                 }
+                PromptDispositionWire::Replayed => {
+                    state.in_flight = false;
+                    refresh_queue(state).await;
+                    let (message, kind) = match dispatch.outcome {
+                        Some(PromptReplayOutcome::Cleared) => {
+                            ("prompt was cleared", ToastKind::Info)
+                        }
+                        Some(PromptReplayOutcome::DeliveryUnknown) => {
+                            ("prompt delivery could not be confirmed", ToastKind::Error)
+                        }
+                        _ => ("prompt already accepted", ToastKind::Info),
+                    };
+                    set_toast(state, toast_deadline, message.into(), kind);
+                }
             }
         }
         Err(e) => {
             state.in_flight = false;
             state.submit_rejected = true;
-            state.restored_prompt = Some(text.to_owned());
+            state.restored_prompt = Some(PromptDraft {
+                text: text.to_owned(),
+                id: Some(prompt_id),
+            });
             state.set_composer_text(text);
             set_toast(
                 state,
@@ -2368,6 +2405,86 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_restored_prompt_reuses_its_id_when_submitted_again() {
+        use axum::response::IntoResponse;
+        use axum::{body::Body, http::StatusCode, routing, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            submissions.send(req).unwrap();
+            async move {
+                if attempt == 0 {
+                    (
+                        StatusCode::ACCEPTED,
+                        Body::from_stream(futures_util::stream::once(async {
+                            Err::<String, _>(std::io::Error::other("reply disconnected"))
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(serde_json::json!({
+                            "disposition": "replayed", "outcome": "delivered",
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/api/sessions/s-1/acp/prompt", routing::post(post))
+            .route(
+                "/api/sessions/s-1/queue",
+                routing::get(|| async { Json(Vec::<QueuedPromptEntry>::new()) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut deadline = None;
+        let enter = CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(composer_text(&state), "retry this");
+        let first = observed
+            .try_recv()
+            .unwrap()
+            .prompt_id
+            .expect("a submission carries an id");
+
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed.try_recv().unwrap().prompt_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(!state.in_flight);
+        assert!(composer_text(&state).is_empty());
+
+        state.set_composer_text("retry this");
+        handle_terminal_event(&mut state, enter, &mut deadline)
+            .await
+            .unwrap();
+        let fresh = observed.try_recv().unwrap().prompt_id.unwrap();
+        assert_ne!(fresh, first);
+        server.abort();
     }
 
     #[test]

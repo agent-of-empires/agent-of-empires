@@ -12,7 +12,7 @@ use ratatui_textarea::TextArea;
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
-use super::slash;
+use super::{slash, PromptDraft};
 use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
@@ -156,7 +156,7 @@ pub struct StructuredViewState {
     /// The text that refusal restored. A replay claims the composer only while
     /// it still holds exactly that, so a later edit is never submitted as a
     /// refused segment.
-    pub restored_prompt: Option<String>,
+    pub(super) restored_prompt: Option<PromptDraft>,
     /// Test-only: submits to accept without a daemon, leaving the submit lock
     /// held as a real `Sent` response would until the turn-start echo clears it.
     #[cfg(test)]

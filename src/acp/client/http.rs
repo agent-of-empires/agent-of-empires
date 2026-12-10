@@ -78,6 +78,7 @@ pub struct PromptDispatchWire {
     /// The queue row's id, present only on `queued`.
     #[serde(default)]
     pub queued_id: Option<String>,
+    pub(crate) outcome: Option<PromptReplayOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -87,6 +88,16 @@ pub enum PromptDispositionWire {
     Sent,
     Steered,
     Queued,
+    Replayed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptReplayOutcome {
+    Queued,
+    Delivered,
+    Cleared,
+    DeliveryUnknown,
 }
 
 /// Page size requested by [`HttpClient::replay_paged`]. Stays at or
@@ -489,6 +500,7 @@ impl HttpClient {
         &self,
         session_id: &str,
         text: &str,
+        prompt_id: Option<&str>,
         no_revive: bool,
         origin: crate::daemon::PromptOrigin,
     ) -> Result<PromptDispatchWire, HttpError> {
@@ -500,7 +512,7 @@ impl HttpClient {
         let body = PromptRequest {
             text: text.to_string(),
             attachments: Vec::new(),
-            prompt_id: None,
+            prompt_id: prompt_id.map(str::to_owned),
             no_revive,
             queued_prompt_id: None,
         };
@@ -2990,7 +3002,7 @@ mod tests {
             });
             let client =
                 HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
-            let _ = client.prompt("session", "hello", false, origin).await;
+            let _ = client.prompt("session", "hello", None, false, origin).await;
             let request = server.await.unwrap();
             let sent = request
                 .lines()
@@ -3016,7 +3028,13 @@ mod tests {
             HttpClient::new(endpoint(&format!("http://{address}"), Some("secret"))).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            client.prompt("session", "hello", true, crate::daemon::PromptOrigin::Cli),
+            client.prompt(
+                "session",
+                "hello",
+                None,
+                true,
+                crate::daemon::PromptOrigin::Cli,
+            ),
         )
         .await;
         server.abort();

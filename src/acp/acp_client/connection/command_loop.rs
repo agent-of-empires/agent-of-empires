@@ -580,6 +580,7 @@ impl Session {
         if retained_id == self.acp_session_id {
             self.shared.apply_replay(std::mem::take(&mut replay)).await;
         }
+        let uncertain = matches!(&result, Err(ResetRequestError::TimedOut));
         let message = match result {
             Ok(new_session) if new_session.session_id.0 != self.acp_session_id.0 => {
                 let new_id = new_session.session_id.clone();
@@ -637,6 +638,9 @@ impl Session {
                  structured view worker to clear context"
                 .to_string(),
             Err(ResetRequestError::Acp(e)) => format!("session/new failed: {e}"),
+            Err(ResetRequestError::ExpiredBeforeRequest) => {
+                "reset deadline expired before sending session/new".to_string()
+            }
             Err(ResetRequestError::TimedOut) => {
                 "agent did not answer session/new before the reset deadline".to_string()
             }
@@ -652,7 +656,12 @@ impl Session {
                 reason: "session_reset_failed".into(),
             })
             .await;
-        let _ = respond_to.send(ResetSessionOutcome::Failed { message });
+        let outcome = if uncertain {
+            ResetSessionOutcome::Unknown { message }
+        } else {
+            ResetSessionOutcome::Failed { message }
+        };
+        let _ = respond_to.send(outcome);
         Ok(())
     }
 
@@ -768,7 +777,7 @@ impl Session {
                 );
                 Some(Err(e.to_string()))
             }
-            Err(ResetRequestError::TimedOut) => {
+            Err(ResetRequestError::ExpiredBeforeRequest | ResetRequestError::TimedOut) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,

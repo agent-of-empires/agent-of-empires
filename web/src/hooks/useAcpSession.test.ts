@@ -1250,21 +1250,55 @@ describe("sendPrompt outcomes", () => {
   });
 
   it.each([
-    ["a 500", () => new Response("boom", { status: 500 })],
+    ["a 500", 1, () => new Response("boom", { status: 500 })],
     [
       "a network exception",
+      2,
       () => {
         throw new TypeError("Failed to fetch");
       },
     ],
-  ])("%s does not leave the spinner latched (#3417)", async (_label, respond) => {
+  ])("%s does not leave the spinner latched (#3417)", async (_label, attempts, respond) => {
     calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
     const { result, unmount } = await openSession("s-1");
     await act(() => result.current.sendPrompt("hello"));
-    expect(posts("/acp/prompt")).toHaveLength(1);
+    expect(posts("/acp/prompt")).toHaveLength(attempts);
     expect(result.current.state.turnActive).toBe(false);
     unmount();
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
+  });
+
+  it.each(["cleared", "delivery_unknown"])("reuses the ID through retry and a %s queue receipt", async (outcome) => {
+    let attempts = 0;
+    calls = installAcpFakes(({ url, method, body }) => {
+      if (url.includes("/acp/prompt")) {
+        if (attempts++ === 0) throw new TypeError("response lost");
+        return new Response("worker_not_ready", { status: 503 });
+      }
+      if (url.endsWith("/queue") && method === "POST") return json({ id: JSON.parse(body!).id, [outcome]: true });
+      return undefined;
+    });
+    const { result } = await openSession("s-1");
+    await act(() => result.current.sendPrompt("same content"));
+    await flushAsync();
+    const [first, retry] = posts("/acp/prompt");
+    const id = JSON.parse(first!.body!).prompt_id;
+    expect(id).toBeTruthy();
+    expect(retry?.body).toEqual(first!.body);
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([{ id, text: "same content" }]);
+    expect(result.current.state.queuedPrompts).toEqual([]);
+    if (outcome === "delivery_unknown") {
+      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+    } else {
+      expect(result.current.state.lastError).toBeNull();
+    }
+
+    await act(() => result.current.sendPrompt("same content"));
+    await flushAsync();
+    const nextId = JSON.parse(posts("/acp/prompt")[2]!.body!).prompt_id;
+    expect(nextId).toBeTruthy();
+    expect(nextId).not.toBe(id);
+    expect(JSON.parse(posts("/queue")[1]!.body!)).toMatchObject({ id: nextId, text: "same content" });
   });
 
   describe("auto-wake (#1581)", () => {
@@ -1507,6 +1541,7 @@ describe("server queue", () => {
   let deliveredOnPost: Set<string>;
   // Holds a POST before it commits, so a DELETE meanwhile finds nothing.
   let queuePostUncommitted: Promise<void> | null;
+  let dropQueuePostReply: boolean;
   // Holds a DELETE before it is applied.
   let queueDeleteHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1530,6 +1565,7 @@ describe("server queue", () => {
     queuePostStarted = null;
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
+    dropQueuePostReply = false;
     queueDeleteHeld = null;
     queuePatchHeld = null;
     vi.mocked(reportAcpInteraction).mockClear();
@@ -1548,15 +1584,20 @@ describe("server queue", () => {
           const held = queuePostUncommitted;
           queuePostStarted?.();
           return held.then(() => {
-            serverQueue.set(parsed.id, row(parsed.id, parsed.text));
-            return json(serverQueue.get(parsed.id));
+            const saved = serverQueue.get(parsed.id) ?? row(parsed.id, parsed.text);
+            serverQueue.set(parsed.id, saved);
+            if (dropQueuePostReply) {
+              dropQueuePostReply = false;
+              throw new TypeError("enqueue reply lost");
+            }
+            return json(saved);
           });
         }
         if (method === "POST") {
           const parsed = JSON.parse(body!) as { id: string; text: string };
-          serverQueue.set(parsed.id, row(parsed.id, parsed.text));
+          const saved = serverQueue.get(parsed.id) ?? row(parsed.id, parsed.text);
+          serverQueue.set(parsed.id, saved);
           queuePostStarted?.();
-          const saved = serverQueue.get(parsed.id);
           if (deliveredOnPost.delete(parsed.id)) serverQueue.delete(parsed.id);
           return queuePostHeld ? queuePostHeld.then(() => json(saved)) : json(saved);
         }
@@ -2133,6 +2174,42 @@ describe("server queue", () => {
     expect(postedB.map((c) => JSON.parse(c.body!).text)).toEqual([when === "before" ? "B edited" : "B"]);
     expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["A", "B edited"]);
     hook.unmount();
+  });
+
+  it("retries an explicit edit made before a lost enqueue reply", async () => {
+    const sessionId = "sess-edit-before-lost-reply";
+    const hook = await openSession(sessionId);
+    const commit = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostUncommitted = commit.promise;
+    queuePostStarted = started.resolve;
+    dropQueuePostReply = true;
+    workerDown = true;
+    await act(() => hook.result.current.sendPrompt("original"));
+    await started.promise;
+    queuePostUncommitted = null;
+    queuePostStarted = null;
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    act(() => hook.result.current.editQueuedPrompt(id, "edited"));
+    await flushAsync();
+    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
+    expect(serverQueue.has(id)).toBe(false);
+    expect(hook.result.current.state.queuedPrompts[0]).toMatchObject({ pendingEdit: true, text: "edited" });
+
+    hook.unmount();
+    commit.resolve();
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("original"));
+    const reopened = await openSession(sessionId);
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("edited"));
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+      { id, text: "original" },
+      { id, text: "edited" },
+    ]);
+    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(2);
+    await waitFor(() => {
+      expect(reopened.result.current.state.queuedPrompts).toMatchObject([{ id, text: "edited" }]);
+      expect(reopened.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+    });
   });
 
   it("deletes a prompt queued while open again when the user removes it before its POST commits", async () => {

@@ -48,6 +48,100 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
     }))
 }
 
+#[tokio::test]
+async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-pruned-prompt-id";
+    let state = structured_state(id, true).await;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let submit = |state: Arc<AppState>, attachments| async move {
+        acp_prompt(
+            State(state),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(PromptRequest {
+                text: "one handoff".into(),
+                attachments,
+                prompt_id: Some("stable-id".into()),
+                no_revive: false,
+                queued_prompt_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    };
+    let invalid_attachment = crate::acp::protocol::PromptAttachmentUpload {
+        kind: crate::daemon::PromptAttachmentKind::Image,
+        mime_type: "image/png".into(),
+        data: "invalid base64".into(),
+        name: None,
+    };
+    assert!(!submit(state.clone(), vec![invalid_attachment])
+        .await
+        .status()
+        .is_success());
+    let accepted = submit(state.clone(), vec![]).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let accepted: serde_json::Value = serde_json::from_str(&body_text(accepted).await).unwrap();
+    assert_eq!(accepted["disposition"], "sent");
+    let seq = accepted["seq"].as_u64().unwrap();
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["one handoff"]);
+
+    let events = state.acp_event_store.clone();
+    for offset in 1..=150 {
+        events
+            .record(
+                id,
+                seq + offset,
+                &Event::AgentMessageChunk {
+                    text: "later activity".into(),
+                    message_id: None,
+                },
+            )
+            .unwrap();
+    }
+    assert!(!published(&state, id, |e| matches!(
+        e,
+        Event::UserPromptSent { .. }
+    )));
+    drop(state);
+    let disk_rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    let reopened = crate::server::test_support::build_test_app_state_impl_with_event_store(
+        disk_rows,
+        vec![],
+        vec![],
+        None,
+        Some(events),
+        |_| {},
+        std::convert::identity,
+    );
+    let worker = reopened
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let replay = submit(reopened.clone(), vec![]).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let replay: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+    assert_eq!(
+        replay,
+        serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+    );
+    reopened.acp_supervisor.test_flush_worker_commands(id).await;
+    assert!(worker.lock().unwrap().is_empty());
+    assert!(reopened
+        .session_service
+        .queued_prompts_snapshot(id)
+        .await
+        .is_empty());
+}
+
 fn send_now_req(
     text: &str,
     queued_prompt_id: &str,
@@ -2741,57 +2835,39 @@ fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     }
 }
 
-/// #5253: a repost of a queued row that cannot be persisted leaves the row and the bytes it
-/// pointed at as they were, whether the repost carried new attachments or none.
-#[cfg(unix)]
+/// A queue retry reads the original row and its attachments even when writes fail.
 #[tokio::test]
-async fn a_failed_repost_keeps_the_rows_attachment_bytes() {
-    use crate::acp::event_store::AttachmentBlob;
-    use std::os::unix::fs::PermissionsExt;
+async fn a_repost_keeps_the_rows_attachment_bytes() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-5253-bytes";
     let state = state_with_attachment_row(id, true).await;
-    let profile = state.instances.read().await[0].source_profile.clone();
-    crate::server::test_support::seed_instances_on_disk_for_test(
-        &profile,
-        vec![state.instances.read().await[0].clone()],
-    );
-    let dir = crate::session::Storage::new_unwatched(&profile)
-        .expect("storage")
-        .sessions_path()
-        .parent()
-        .expect("sessions dir")
-        .to_path_buf();
-    let original = std::fs::metadata(&dir).unwrap().permissions();
-    let replacement = AttachmentBlob {
-        id: "att-2".into(),
+    let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+    let replacement = crate::acp::protocol::PromptAttachmentUpload {
         kind: crate::daemon::PromptAttachmentKind::Image,
         mime_type: "image/png".into(),
         name: None,
-        data: b"newer".to_vec(),
+        data: "iVBORw0KGgo=".into(),
     };
-    for blobs in [vec![replacement], Vec::new()] {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = super::super::super::queue::buffer_and_enqueue(
-            &state,
-            id,
-            super::super::super::queue::QueuedPrompt {
-                prompt_id: "q1",
-                text: "caption".to_string(),
-                blobs: &blobs,
+    for attachments in [vec![replacement], Vec::new()] {
+        let response = queue_enqueue(
+            State(state.clone()),
+            Path(id.to_string()),
+            dashboard_headers(),
+            Ok(Json(EnqueueRequest {
+                id: "q1".into(),
+                text: "different text".into(),
                 origin_device: None,
-                origin_plugin: None,
-                origin_session: None,
-                supersede_pending_turn: true,
-                origin: crate::daemon::PromptOrigin::Unknown,
-            },
+                attachments,
+            })),
         )
-        .await;
-        std::fs::set_permissions(&dir, original.clone()).unwrap();
-        assert!(result.is_err(), "the failed write must be reported");
-        let rows = state.session_service.queued_prompts_snapshot(id).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].attachments, vec![shot_ref()]);
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: crate::daemon::QueuedPromptEntry =
+            serde_json::from_str(&body_text(response).await).unwrap();
+        assert_eq!(row.text, "caption");
+        assert_eq!(row.attachments, vec![shot_ref()]);
         let stored = state
             .acp_event_store
             .load_pending_attachments_for_ref(id, "q1");
@@ -3309,8 +3385,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
 /// A session held for the login keeps no more prompts than the queue caps allow, on both
 /// ways a prompt reaches the queue: the login refusal of a dormant session and the dispatch
 /// to the queue once it is awake. A full queue and an oversize text are refused with the
-/// queue's own statuses, never with the login-required answer that says the prompt is
-/// queued; an id already in a full queue is replaced in place.
+/// queue's own statuses. An ID already in a full queue is acknowledged without replacing it.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
@@ -3370,7 +3445,7 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     for (n, (text, prompt_id, status)) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::CONFLICT),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ]
     .into_iter()
     .enumerate()
@@ -3382,16 +3457,16 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
         assert_eq!(got, status, "{prompt_id} {body}");
         let queue = state.session_service.queued_prompts_snapshot(&id).await;
         assert_eq!(queue.len(), MAX_QUEUED_PROMPTS_PER_SESSION);
-        if status == StatusCode::CONFLICT {
+        if status == StatusCode::ACCEPTED {
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(body["error"], "sandbox_login_required");
+            assert_eq!(body["outcome"], "queued");
             assert_eq!(body["queued_id"], "fill-0");
             assert_eq!(
                 queue
                     .iter()
                     .find(|q| q.id == "fill-0")
                     .map(|q| q.text.as_str()),
-                Some("replaced text")
+                Some("row 0")
             );
         } else {
             assert!(!body.contains("sandbox_login_required"), "{body}");
@@ -3414,12 +3489,13 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     state
         .session_service
         .remove_queued_prompt(&id, "p-first".to_string())
-        .await;
+        .await
+        .unwrap();
     fill(Arc::clone(&state), id.clone()).await;
     for (text, prompt_id, status) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
         (oversize.as_str(), "p-new", StatusCode::PAYLOAD_TOO_LARGE),
-        ("replaced text", "fill-0", StatusCode::ACCEPTED),
+        ("replayed text", "fill-0", StatusCode::ACCEPTED),
     ] {
         let (got, body) = post(Arc::clone(&state), id.clone(), text.to_string(), prompt_id).await;
         assert_eq!(got, status, "dispatch {prompt_id} {body}");
@@ -3503,9 +3579,6 @@ async fn buffer_and_enqueue_applies_every_cap_before_buffering() {
         .acp_event_store
         .load_pending_attachments_for_ref(id, "p-new")
         .is_empty());
-    assert!(enqueue("fill-3", "same id, new text".into(), Vec::new())
-        .await
-        .is_ok());
     assert_eq!(
         service.queued_prompts_snapshot(id).await.len(),
         MAX_QUEUED_PROMPTS_PER_SESSION
