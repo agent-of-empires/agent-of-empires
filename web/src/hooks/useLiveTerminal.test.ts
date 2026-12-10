@@ -32,7 +32,10 @@ class FakeWS {
     this.sent.push(typeof data === "string" ? data : new Uint8Array(data as ArrayBuffer));
   }
   close() {
+    const connecting = this.readyState === FakeWS.CONNECTING;
     this.readyState = FakeWS.CLOSED;
+    // A browser fails a close during CONNECTING, so the handler still hears about it.
+    if (connecting) act(() => this.onclose?.(new CloseEvent("close", { code: 1006 })));
   }
   open() {
     this.readyState = FakeWS.OPEN;
@@ -803,6 +806,63 @@ describe("size owner", () => {
       retried.open();
       expect(claims(retried)).toEqual(["claim_if_vacant"]);
     } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the claim of a Take control tap that closes a CONNECTING socket", () => {
+    vi.useFakeTimers();
+    try {
+      const claims = (ws: FakeWS) =>
+        ws
+          .json()
+          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+          .map(({ type }) => type);
+      const { result } = mount(false);
+      // The unopened close settles no claim on its own; this redial asked for one.
+      act(() => result.current.reconnectAndClaim());
+      expect(FakeWS.sockets).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(retryDelayMs(1)));
+
+      const next = FakeWS.sockets[1]!;
+      next.open();
+      expect(claims(next)).toEqual(["claim"]);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the claim Take control arms inside a resume probe's window", () => {
+    vi.useFakeTimers();
+    try {
+      const claims = (ws: FakeWS) =>
+        ws
+          .json()
+          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+          .map(({ type }) => type);
+      const { result } = mount();
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => vi.advanceTimersByTime(5_000));
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      // The probe is a resync, and the resumed socket never answers it.
+      act(() => vi.advanceTimersByTime(1_500));
+      act(() => result.current.reconnectAndClaim());
+
+      // The probe gives up before the close handshake does, and must leave that redial's claim alone.
+      act(() => vi.advanceTimersByTime(1_501));
+      expect(FakeWS.sockets).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(500));
+      expect(FakeWS.sockets).toHaveLength(2);
+
+      const next = FakeWS.sockets[1]!;
+      next.open();
+      expect(claims(next)).toEqual(["claim"]);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }

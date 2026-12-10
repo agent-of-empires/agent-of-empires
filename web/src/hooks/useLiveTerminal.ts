@@ -101,6 +101,8 @@ export function useLiveTerminal(
   const redialRef = useRef<WebSocket | null>(null);
   // The next socket takes control outright instead of waiting for a vacant lock.
   const claimOnOpenRef = useRef(false);
+  // The redial that closed an unopened socket asked for this claim, so its close keeps it.
+  const claimThroughCloseRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
     resize: { cols: number; rows: number } | null;
@@ -212,6 +214,8 @@ export function useLiveTerminal(
         probeTimer = null;
         probedSocket = null;
         if (disposed || wsRef.current !== ws) return;
+        // A redial already waited for this socket's close and settled its claim; the verdict is moot.
+        if (redialRef.current === ws) return;
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
         retryCountRef.current = 0;
         resumeRedial = resumeEpoch;
@@ -403,8 +407,12 @@ export function useLiveTerminal(
         disposeInflater();
         if (probedSocket === ws) stopProbe();
         ownerKnownRef.current = false;
-        // A dial that never opened settles no claim, so a later one must not steal the pane.
-        if (!opened) claimOnOpenRef.current = false;
+        // A dial that never opened settles no claim, so a later one must not steal the pane, unless the
+        // redial that closed it asked for the claim its replacement is about to make.
+        if (!opened) {
+          claimOnOpenRef.current = claimThroughCloseRef.current;
+          claimThroughCloseRef.current = false;
+        }
         const paneDead = event.code === CLOSE_CODE_PTY_DEAD;
         const redial = redialRef.current === ws;
         redialRef.current = null;
@@ -650,6 +658,7 @@ export function useLiveTerminal(
       if (!ws || ws.readyState === WebSocket.CLOSED) {
         connectRef.current?.();
       } else {
+        claimThroughCloseRef.current = claim;
         ws.close();
       }
     },
