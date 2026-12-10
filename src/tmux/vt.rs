@@ -1633,8 +1633,8 @@ fn split_seed_capture(raw: &[u8]) -> (&[u8], &str) {
 ///
 /// Order matters: the DEC private-mode SETs come first (the body carries none),
 /// then the CRLF-normalised body (capture-pane joins rows with bare LF; the
-/// parser needs CR to reset the column or each row staircases), then an
-/// absolute CUP and the DECTCEM show/hide.
+/// parser needs CR to reset the column or each row staircases), then an SGR
+/// reset, an absolute CUP and the DECTCEM show/hide.
 ///
 /// The body is fed faithfully, including the blank rows capture-pane pads out to
 /// the full pane height, so the parser's visible screen replicates the pane
