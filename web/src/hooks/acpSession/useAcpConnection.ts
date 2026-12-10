@@ -14,6 +14,7 @@ import { getOrCreateDeviceBindingSecret } from "../../lib/deviceBinding";
 import { getToken } from "../../lib/token";
 import { listen } from "../domEvents";
 import { useLatestRef } from "../useLatestRef";
+import { useOnline } from "../useOnline";
 import { toActivityRows, transcriptDeltaAction, type Action } from "./reducer";
 import { fetchOlderPage, fetchReplay, recoverFromLostCursor } from "./replay";
 import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
@@ -62,7 +63,6 @@ function closeQuietly(ws: WebSocket): void {
 }
 
 const subscribeVisibility = (cb: () => void) => listen(cb, [document, "visibilitychange"], [window, "pageshow"]);
-const subscribeOnline = (cb: () => void) => listen(cb, [window, "online"], [window, "offline"]);
 
 export function acpSocketProtocols(): string[] {
   const token = getToken();
@@ -166,11 +166,7 @@ export function useAcpConnection(
     () => visCounterRef.current,
     () => 0,
   );
-  const isOnline = useSyncExternalStore(
-    subscribeOnline,
-    () => navigator.onLine,
-    () => true,
-  );
+  const isOnline = useOnline();
 
   const isFirstVis = useRef(true);
   useEffect(() => {

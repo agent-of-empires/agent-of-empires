@@ -145,24 +145,6 @@ impl HomeView {
         paths.into_iter().collect()
     }
 
-    /// Repo paths the sidebar knows, the newest session's first and each once,
-    /// so the new session dialog's Path picker offers where you have been.
-    pub(in crate::tui) fn known_repo_paths(&self) -> Vec<String> {
-        use crate::time::Timestamp;
-        let mut rows: Vec<(Timestamp, String)> = self
-            .instances
-            .values()
-            .map(|inst| (inst.created_at, inst.repo_path().to_string()))
-            .filter(|(_, path)| !path.is_empty())
-            .collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.0));
-        let mut seen = std::collections::HashSet::new();
-        rows.into_iter()
-            .map(|(_, path)| path)
-            .filter(|path| seen.insert(path.clone()))
-            .collect()
-    }
-
     /// Check if any profile has groups, without collecting them all.
     pub(in crate::tui) fn has_any_groups(&self) -> bool {
         self.group_trees

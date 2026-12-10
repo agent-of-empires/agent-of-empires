@@ -567,7 +567,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
         }
         Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
             println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-            match node::download(app_dir).await {
+            match node::download(app_dir, None).await {
                 Ok(node) => {
                     println!("Installed Node {} at {}", node.version, node.path.display());
                     Some(node)
@@ -589,7 +589,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
     let mut all_installed = true;
     for binary in wanted {
         println!("Installing bundled ACP adapter {binary}...");
-        match crate::acp::adapters::install(app_dir, &node, binary) {
+        match crate::acp::adapters::install(app_dir, &node, binary, None) {
             Ok(()) => println!("{binary} ready."),
             Err(e) => {
                 println!("{binary} install failed: {e}");

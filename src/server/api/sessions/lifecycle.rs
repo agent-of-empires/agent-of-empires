@@ -944,6 +944,7 @@ pub async fn trash_session(
             if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
                 return Err(crate::session::LifecycleReservationError::Superseded.into());
             }
+            super::delete::release_orphaned_launch(&worker_state, row);
             let retrying = row.is_trashed();
             if retrying {
                 if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
@@ -1705,7 +1706,7 @@ fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::r
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
+pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
     if !row.is_structured() {
         return Err(LifecycleTargetError::NotStructured.into());
     }
@@ -4197,7 +4198,8 @@ async fn prepare_agent_session_inner(
             } else if error.is::<crate::session::HostHookApprovalRequired>() {
                 crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::AgentHooksNotApproved,
-                    "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host",
+                    // Start, restart and send reach this too, where no Allow and launch is offered.
+                    "Agent hooks are not approved; run `aoe hooks approve` on the Daemon host",
                 )
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()

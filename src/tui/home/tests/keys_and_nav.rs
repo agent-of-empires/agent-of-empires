@@ -1208,9 +1208,7 @@ fn test_new_session_dialog_offers_the_sidebar_repo_paths() {
     let dialog = env.view.new_dialog.as_mut().expect("new session dialog");
     dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
 
-    let mut items = dialog.path_picker_items();
-    let browse = items.pop().expect("the browser row is always last");
-    assert!(browse.contains("Browse"), "got {browse}");
+    let mut items = dialog.recent_picker_items();
     items.sort();
     assert_eq!(items, vec!["/tmp/0".to_string(), "/tmp/1".to_string()]);
 }

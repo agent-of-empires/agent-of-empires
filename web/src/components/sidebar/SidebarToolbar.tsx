@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { House } from "lucide-react";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import type { SidebarGroupBy, SidebarSort } from "../../lib/sidebarView";
 import { SidebarViewMenu } from "./SidebarViewMenu";
 import type { PluginSortSpec } from "../../lib/pluginUi";
@@ -22,7 +21,6 @@ export function SidebarToolbar({
   newGroupLocked,
   filterOpen,
   onToggleFilter,
-  headingAnchored = false,
   phoneMenu,
   onHome,
 }: {
@@ -41,8 +39,6 @@ export function SidebarToolbar({
   newGroupLocked: boolean;
   filterOpen: boolean;
   onToggleFilter: () => void;
-  /** The title carries the tour's sidebar step, for a list that fills the screen. */
-  headingAnchored?: boolean;
   /** The app's ⋯, which a phone's title row carries. */
   phoneMenu?: ReactNode;
   /** A phone's drawer titles itself with a Home button, back to the landing page. */
@@ -58,7 +54,6 @@ export function SidebarToolbar({
         <>
           {/* A phone titles the drawer large, as Claude's app does; wide screens keep a quiet label. */}
           <span
-            {...(headingAnchored ? tourAnchor(TOUR_ANCHORS.sidebar) : {})}
             data-testid="sidebar-axis-heading"
             className={`text-[12px] font-medium text-text-dim max-md:text-[22px] max-md:font-semibold max-md:text-text-primary flex-1 ${
               onHome ? "max-md:hidden" : ""

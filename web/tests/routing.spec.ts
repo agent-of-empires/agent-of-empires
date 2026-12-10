@@ -49,7 +49,7 @@ test.describe("URL routing", () => {
     // the resolver finds no session and the dashboard renders. Importantly
     // the URL stays put so a real backend can later resolve it.
     await page.goto("/session/does-not-exist");
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
     await expect(page).toHaveURL("/session/does-not-exist");
 
     // A legacy '?session=X' URL is rewritten to '/session/X'.
@@ -78,11 +78,11 @@ test.describe("URL routing", () => {
       await expect.poll(() => requested).toBe(true);
       // The shell must have passed the separate /about gate before this negative assertion.
       await expect(page.locator("header")).toBeVisible();
-      await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
+      await expect(page.getByTestId("dashboard-new-session")).not.toBeVisible();
     } finally {
       releaseSessions();
     }
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
     await expect(page).toHaveURL("/session/loading-window");
   });
 

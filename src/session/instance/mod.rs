@@ -172,10 +172,11 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, DirectoryIdentity,
-    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
-    PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
-    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
+    DirectoryIdentity, LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation,
+    PaneObservation, PanePresence, PluginCreateIdempotency, SandboxInfo, SuggestionOrigin,
+    TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo,
+    MAX_INITIAL_PROMPT_BYTES,
 };
 pub(crate) use types::{
     PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
@@ -573,6 +574,13 @@ pub struct Instance {
     pub group_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// This session's own `mcp.access` level; `inherit` asks its project, profile and
+    /// the global setting.
+    #[serde(
+        default,
+        skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
+    )]
+    pub mcp_access: aoe_daemon_client::McpAccess,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

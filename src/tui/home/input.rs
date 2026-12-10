@@ -2205,7 +2205,9 @@ impl HomeView {
                 if self.is_creation_pending() {
                     self.cancel_creation();
                 } else {
-                    self.new_dialog = None;
+                    if let Some(dialog) = self.new_dialog.take() {
+                        dialog.remember_choices();
+                    }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
                     // earned). Submit skips the pop so creation isn't interrupted and
@@ -3916,7 +3918,6 @@ impl HomeView {
                     .map(|g| crate::session::project_group_display_name(g).to_string())
             });
 
-        let recent_paths = self.known_repo_paths();
         if prefill_path.is_some() || prefill_group.is_some() || self.selected_group.is_some() {
             let existing_groups: Vec<String> = self.all_group_paths();
             let current_profile = self
@@ -3926,8 +3927,7 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            dialog.set_recent_paths(recent_paths);
-            let has_prefilled_path = prefill_path.is_some();
+            dialog.set_recent_sessions(self.instances());
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
             }
@@ -3941,12 +3941,6 @@ impl HomeView {
                 .and_then(|id| self.get_instance(id))
             {
                 dialog.inherit_session(inst);
-            }
-            // Skip to the title whenever the path is genuinely prefilled, inherited or
-            // borrowed, so the user lands on naming. Only an empty group leaves focus on
-            // the default cwd to be confirmed.
-            if has_prefilled_path {
-                dialog.focus_title();
             }
             self.new_dialog = Some(dialog);
             // The user just used N, so they've discovered it; suppress the tip
@@ -4220,7 +4214,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
-        dialog.set_recent_paths(self.known_repo_paths());
+        dialog.set_recent_sessions(self.instances());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -4230,7 +4224,6 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
-        dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
 
@@ -6008,14 +6001,21 @@ impl HomeView {
                     super::Item::Session { id, .. } => self.session_switch_view_target(id),
                     _ => None,
                 };
-                ContextMenuDialog::for_session(
+                let menu = ContextMenuDialog::for_session(
                     anchor,
                     is_archived,
                     snooze,
                     unread,
                     can_fork,
                     switch_view,
-                )
+                );
+                match &self.flat_items[idx] {
+                    super::Item::Session { id, .. } => match self.get_instance(id) {
+                        Some(inst) => menu.with_mcp_access(id, inst.mcp_access),
+                        None => menu,
+                    },
+                    _ => menu,
+                }
             });
             return true;
         }
@@ -6074,6 +6074,10 @@ impl HomeView {
     /// site.
     pub(super) fn dispatch_context_menu_action(&mut self, action: ContextMenuAction) {
         let menu = self.context_menu.take();
+        let reach_target = menu
+            .as_ref()
+            .and_then(ContextMenuDialog::reach_target)
+            .map(str::to_owned);
         if let Some(target) = menu.as_ref().and_then(ContextMenuDialog::session_target) {
             let valid = target
                 .epoch
@@ -6149,6 +6153,15 @@ impl HomeView {
             // from selection" path: a session row prefills its own repo path and group, a
             // group row borrows a member's, as `'N'` does.
             ContextMenuAction::NewFromSelection => self.open_new_from_selection(),
+            ContextMenuAction::SetMcpAccess(level) => {
+                let result = match reach_target {
+                    Some(id) => self.set_mcp_access_for(id, level),
+                    None => Ok(()),
+                };
+                if let Err(e) = result {
+                    self.info_dialog = Some(InfoDialog::new("Reach not changed", &e.to_string()));
+                }
+            }
             ContextMenuAction::Fork => self.open_fork_from_selection(),
             ContextMenuAction::SwitchView => self.prompt_switch_view_for_selected(),
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
@@ -6226,7 +6239,7 @@ impl HomeView {
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
         let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-        dialog.set_recent_paths(self.known_repo_paths());
+        dialog.set_recent_sessions(self.instances());
         self.new_dialog = Some(dialog);
     }
 
@@ -8845,6 +8858,7 @@ mod tests {
             sandbox: true,
             sandbox_image: "ubuntu:latest".to_string(),
             yolo_mode: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             extra_env: Vec::new(),
             hook_env: Vec::new(),
             extra_args: String::new(),

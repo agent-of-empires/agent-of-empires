@@ -282,9 +282,8 @@ impl HomeView {
             &profile,
             profiles,
         );
-        dialog.set_recent_paths(self.known_repo_paths());
+        dialog.set_recent_sessions(self.instances());
         // Path first: setting it re-resolves the defaults the rest builds on.
-        let path_known = start.path.is_some();
         match start.path {
             Some(path) => dialog.set_path(path),
             None => dialog.require_path(),
@@ -311,9 +310,6 @@ impl HomeView {
                 suggestion: start.suggestion,
             },
         );
-        if path_known {
-            dialog.focus_title();
-        }
         Ok(dialog)
     }
 }
