@@ -117,11 +117,16 @@ impl<'a> Observation<'a> {
     }
 }
 
-/// Adapter-defined semantic identity of non-screen evidence.
+/// The detector and adapter-defined identity of non-screen evidence, which a cached
+/// verdict is only reusable under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationKey {
     detector: &'static str,
-    token: u64,
+    /// The compiled detector itself, so replacing a plugin's declared rules invalidates a
+    /// cached verdict even though the agent name and evidence are unchanged.
+    identity: usize,
+    /// The adapter's semantic identity of the non-screen evidence, when it has one.
+    token: Option<u64>,
 }
 
 pub(super) struct Detector {
@@ -142,14 +147,12 @@ impl Detector {
         self.manifest.hook_age_bounds()
     }
 
-    pub(super) fn observation_key(
-        &'static self,
-        observation: &Observation<'_>,
-    ) -> Option<ObservationKey> {
-        (self.adapter.observation_token)(observation).map(|token| ObservationKey {
+    pub(super) fn observation_key(&'static self, observation: &Observation<'_>) -> ObservationKey {
+        ObservationKey {
             detector: &self.manifest.id,
-            token,
-        })
+            identity: std::ptr::from_ref(self) as usize,
+            token: (self.adapter.observation_token)(observation),
+        }
     }
 
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {

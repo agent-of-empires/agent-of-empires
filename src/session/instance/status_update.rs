@@ -637,7 +637,7 @@ impl Instance {
             return ModeEvidence::Unread;
         }
 
-        if tmux::detect::has_detector(hook_tool) {
+        if tmux::detector_applies(&self.source_profile, hook_tool) {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
             let agent = hook_tool.to_string();
@@ -1079,8 +1079,13 @@ impl Instance {
             }
         }
         let activity = metadata.and_then(|m| m.window_activity);
-        let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
-            .expect("manifest was resolved before polling");
+        let Some(plan) = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
+        else {
+            // A plugin reload withdrew the declaration between selection and this read, so
+            // nothing describes the screen now: keep the last verdict and let the next poll
+            // select again.
+            return ModeEvidence::Kept { pane: None };
+        };
         let policy = plan.capture_policy();
         let fetched_title;
         let osc_title = match metadata.and_then(|m| m.pane_title.as_deref()) {
