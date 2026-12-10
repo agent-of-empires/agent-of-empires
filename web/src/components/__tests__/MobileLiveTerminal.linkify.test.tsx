@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Output URLs render as new-tab anchors (#2685); the cursor row is not linkified.
+// Output URLs render as new-tab anchors (#2685), on the cursor row too.
 
 import { describe, expect, it } from "vitest";
 import { render } from "@testing-library/react";
@@ -18,10 +18,13 @@ describe("Row URL linkification", () => {
     expect(a.textContent).toBe("https://github.com/o/r/pull/1");
   });
 
-  it.each([["the cursor row", "https://example.com", 0]])("leaves %s without anchors", (_n, text, cursorCol) => {
-    const container = renderRow(text, cursorCol);
-    expect(container.querySelector("a")).toBeNull();
-    expect(container.textContent).toContain(text);
+  it("links a URL on the cursor row and keeps the cursor cell in it", () => {
+    const container = renderRow("$ open https://example.com", 10);
+    const a = container.querySelector("a")!;
+    expect(a.getAttribute("href")).toBe("https://example.com");
+    expect(a.textContent).toBe("https://example.com");
+    expect(a.querySelector("[data-live-cursor]")!.textContent).toBe("p");
+    expect(container.textContent).toBe("$ open https://example.com");
   });
 
   it("anchors glued non-ASCII glyphs while keeping their cell boxes (#3342)", () => {

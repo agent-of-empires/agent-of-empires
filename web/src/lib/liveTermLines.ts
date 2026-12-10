@@ -156,53 +156,121 @@ export function linkifyLine(line: AnsiSegment[]): AnsiSegment[] {
   return changed ? out : line;
 }
 
+// Cells an app's own line break may leave free at the right edge: Claude Code breaks its prompt one or two short.
+const HARD_BREAK_MARGIN = 2;
+const ENDS_IN_URL = /https?:\/\/\S+$/;
+const OPEN_TAIL = /^\S+$/;
+const INDENT = /^ */;
+
 /**
- * Linkify soft-wrapped rows the way xterm.js uses `isWrapped`: `wrapped` lists each row the server says continues
- * onto the next, a run of such rows joins into one logical line for URL detection, and each row gets back its own
- * pieces carrying the whole href. Only rows inside a run are returned; the rest need linkifyLine alone. With `cache`,
- * a run whose rows are the same arrays as last time returns its earlier rows, so memoized rows skip it.
+ * Rows whose plain URL an app broke onto the next row itself, as Claude Code does, mapped to the indent the next row
+ * opens with. A row qualifies when its URL runs to within HARD_BREAK_MARGIN cells of `cols` (or of the widest row, for
+ * a pane wider than the render) and the next row resumes text no further right than the URL began.
+ */
+function hardBreaks(lines: AnsiSegment[][], soft: ReadonlySet<number>, cols: number): Map<number, number> {
+  const out = new Map<number, number>();
+  if (!Number.isFinite(cols)) return out;
+  let edge = -1;
+  // Column the open URL began at, or -1 when the row before left none open.
+  let urlCol = -1;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const row = lines[i]!;
+    const text = lineText(row).trimEnd();
+    const body = out.has(i - 1) ? text.slice(out.get(i - 1)) : null;
+    let start = -1;
+    if (body !== null && urlCol >= 0 && OPEN_TAIL.test(body)) start = urlCol;
+    else {
+      const m = ENDS_IN_URL.exec(text);
+      // An OSC 8 link carries its own target, and a soft wrap is already joined.
+      if (m && !row.some((s) => s.url)) start = textWidth(text.slice(0, m.index));
+    }
+    urlCol = -1;
+    if (start < 0 || soft.has(i)) continue;
+    if (edge < 0) edge = lines.reduce((w, l) => Math.max(w, textWidth(lineText(l).trimEnd())), cols);
+    if (textWidth(text) < edge - HARD_BREAK_MARGIN) continue;
+    const next = lineText(lines[i + 1]!);
+    const indent = INDENT.exec(next)![0].length;
+    if (indent >= next.length || indent > start || lines[i + 1]!.some((s) => s.url)) continue;
+    out.set(i, indent);
+    urlCol = start;
+  }
+  return out;
+}
+
+/** `row` split at `at` characters, both halves keeping their styles. */
+function splitRow(row: AnsiSegment[], at: number): [AnsiSegment[], AnsiSegment[]] {
+  const head: AnsiSegment[] = [];
+  const tail: AnsiSegment[] = [];
+  let pos = 0;
+  for (const seg of row) {
+    const cut = Math.max(0, Math.min(seg.text.length, at - pos));
+    if (cut > 0) head.push(cut === seg.text.length ? seg : { ...seg, text: seg.text.slice(0, cut) });
+    if (cut < seg.text.length) tail.push(cut === 0 ? seg : { ...seg, text: seg.text.slice(cut) });
+    pos += seg.text.length;
+  }
+  return [head, tail];
+}
+
+/**
+ * Linkify wrapped rows the way xterm.js uses `isWrapped`: `wrapped` lists each row the server says continues onto the
+ * next, a run of such rows joins into one logical line for URL detection, and each row gets back its own pieces
+ * carrying the whole href. A plain URL the app broke at the edge of `cols` joins too, without the next row's indent.
+ * Only rows inside a run are returned; the rest need linkifyLine alone. With `cache`, a run whose rows are the same
+ * arrays as last time returns its earlier rows, so memoized rows skip it.
  */
 export function linkifyWrappedRuns(
   lines: AnsiSegment[][],
   wrapped: readonly number[] | undefined,
   cache?: WrappedRunCache,
+  cols = Number.POSITIVE_INFINITY,
 ): Map<number, AnsiSegment[]> {
   const out = new Map<number, AnsiSegment[]>();
-  if (!wrapped || wrapped.length === 0) return out;
-  const continues = new Set(wrapped);
+  const soft = new Set(wrapped);
+  const hard = hardBreaks(lines, soft, cols);
+  if (soft.size === 0 && hard.size === 0) return out;
+  const continues = (i: number) => soft.has(i) || hard.has(i);
   for (let first = 0; first < lines.length; first++) {
-    if (!continues.has(first)) continue;
+    if (!continues(first)) continue;
     let last = first;
-    while (last + 1 < lines.length && continues.has(last)) last++;
+    while (last + 1 < lines.length && continues(last)) last++;
     if (last === first) continue;
     const group = lines.slice(first, last + 1);
+    const indents = group.map((_, i) => (i > 0 ? (hard.get(first + i - 1) ?? 0) : 0));
+    const key = indents.join(",");
     const hit = cache?.get(group[0]!);
-    if (hit && hit.group.length === group.length && hit.group.every((line, i) => line === group[i])) {
+    if (
+      hit &&
+      hit.key === key &&
+      hit.group.length === group.length &&
+      hit.group.every((line, i) => line === group[i])
+    ) {
       hit.rows.forEach((r, i) => out.set(first + i, r));
       first = last;
       continue;
     }
+    // An indent stays out of the joined text, so it neither ends the URL nor joins it.
+    const parts = group.map((row, i) => splitRow(row, indents[i]!));
     const ends: number[] = [];
     let at = 0;
-    for (const row of group) ends.push((at += lineText(row).length));
+    for (const [, body] of parts) ends.push((at += lineText(body).length));
     // linkifyLine only splits segments, so every piece falls inside one row.
     let row = 0;
     let pos = 0;
-    const rows: AnsiSegment[][] = group.map(() => []);
-    for (const seg of linkifyLine(group.flat())) {
+    const rows: AnsiSegment[][] = parts.map(([indent]) => [...indent]);
+    for (const seg of linkifyLine(parts.flatMap(([, body]) => body))) {
       while (row < ends.length - 1 && pos >= ends[row]!) row++;
       rows[row]!.push(seg);
       pos += seg.text.length;
     }
     rows.forEach((r, i) => out.set(first + i, r));
-    cache?.set(group[0]!, { group, rows });
+    cache?.set(group[0]!, { group, rows, key });
     first = last;
   }
   return out;
 }
 
 /** Each run's processed rows, keyed by its first row's parsed array. */
-export type WrappedRunCache = WeakMap<AnsiSegment[], { group: AnsiSegment[][]; rows: AnsiSegment[][] }>;
+export type WrappedRunCache = WeakMap<AnsiSegment[], { group: AnsiSegment[][]; rows: AnsiSegment[][]; key: string }>;
 
 // Cell widths per grapheme cluster, aligned with tmux 3.6a: marks, ZWJ and variation selectors take no column; VS16 emoji, flags and ZWJ chains take two.
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF]|\p{M}/u;

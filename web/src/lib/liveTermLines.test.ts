@@ -255,9 +255,57 @@ describe("linkifyWrappedRuns", () => {
   });
 
   it("keeps a row break the server did not flag", () => {
-    // Hyphens are URL characters, so only the flag says the row continues.
+    // Hyphens are URL characters, so with no width to break at only the flag says the row continues.
     expect(linkifyWrappedRuns(rows("https://ex.com/control", "-plane next"), []).size).toBe(0);
     expect(linkifyWrappedRuns(rows("https://ex.com/control", "-plane next"), undefined).size).toBe(0);
+  });
+
+  // Claude Code breaks a plain URL itself, two cells short of a 44-column pane, so no row carries a wrap flag.
+  const MEDIUM =
+    "https://medium.com/@timferriss/scientific-speed-reading-how-to-read-300-faster-in-20-minutes-55f36e4c2cbd";
+  const INPUT_ROWS = [
+    "\u276f\u00a0https://medium.com/@timferriss/scientifi",
+    "  c-speed-reading-how-to-read-300-faster-i",
+    "  n-20-minutes-55f36e4c2cbd",
+  ];
+
+  it.each([
+    [
+      "the prompt being typed",
+      ["\u2500".repeat(44), ...INPUT_ROWS, "\u2500".repeat(44)],
+      MEDIUM,
+      [
+        [1, "https://medium.com/@timferriss/scientifi"],
+        [2, "c-speed-reading-how-to-read-300-faster-i"],
+        [3, "n-20-minutes-55f36e4c2cbd"],
+      ],
+    ],
+    [
+      "a reply that runs on after the URL",
+      ["\u25cf https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc", "  dddd/end, then more", "$"],
+      "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/ccccdddd/end",
+      [
+        [0, "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc"],
+        [1, "dddd/end"],
+      ],
+    ],
+  ] as const)("links every row of a URL the app broke at the edge: %s", (_name, lines, href, pieces) => {
+    const out = linkifyWrappedRuns(rows(...lines), [], undefined, 44);
+    expect(links(out).filter(([, l]) => l.length > 0)).toEqual(pieces.map(([i, text]) => [i, [[text, href]]]));
+    // Each row keeps its own text, indent included.
+    for (const [i] of pieces) expect(lineText(out.get(i)!)).toBe(lines[i]);
+  });
+
+  it.each([
+    ["a row short of the edge", ["see https://ex.com/aaaa", "  more"]],
+    ["a URL that ends at the edge before a blank row", ["https://ex.com/" + "a".repeat(27), ""]],
+    ["a next row indented past the URL", ["https://ex.com/" + "a".repeat(27), "    x"]],
+    ["an OSC 8 link, which carries its own target", null],
+  ])("keeps an unflagged break: %s", (_name, lines) => {
+    const input = lines
+      ? rows(...lines)
+      : [[{ text: "https://ex.com/" + "a".repeat(27), style: {}, url: "https://ex.com/osc" }], [seg("bbb")]];
+    expect(linkifyWrappedRuns(input, [], undefined, 44).size).toBe(0);
   });
 
   it("keeps styles and empty rows in place across a run", () => {
