@@ -581,9 +581,12 @@ impl ReplayDrain {
             let passed = self.after > 0
                 && floor > started_at
                 && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
-            // Retention pruned events the control seed has not folded.
+            // Retention pruned events the control seed has not folded, or a clear
+            // deleted the last one it folded; seqs continue after a clear.
+            let seed_seq = folds.last_applied_seq;
             let seed_passed = pass_start
-                && crate::acp::event_store::cursor_evicted(folds.last_applied_seq, floor);
+                && (crate::acp::event_store::cursor_evicted(seed_seq, floor)
+                    || (seed_seq > 0 && floor.is_none_or(|lo| lo > seed_seq)));
             if passed || seed_passed {
                 if self.restarts >= MAX_DRAIN_RESTARTS {
                     warn!(
@@ -2476,6 +2479,62 @@ mod tests {
         assert_eq!((drain.restarts, drain.incomplete), (1, false));
         assert_eq!(folds.last_applied_seq, 10);
         assert_eq!(forwarded, vec![7, 8, 9, 10]);
+    }
+
+    /// A log cleared between the control seed and the first page seeds the pass
+    /// again, whether the new log is empty or continues the seqs.
+    #[tokio::test]
+    async fn paged_drain_restarts_when_a_clear_passes_the_control_seed() {
+        for (refill, head) in [(0, 0), (2, 6)] {
+            let store =
+                Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
+            let commands = Event::AvailableCommandsUpdated {
+                commands: vec![crate::acp::state::AvailableCommand {
+                    name: "review".into(),
+                    description: "Review".into(),
+                    accepts_input: false,
+                    input_hint: None,
+                }],
+            };
+            store.record("s-1", 1, &commands).unwrap();
+            for seq in 2..=4 {
+                store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+            }
+            let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+            let seed = (AgentName(String::new()), None);
+            let mut drain = ReplayDrain::new(
+                Arc::clone(&store),
+                Arc::clone(&cache),
+                "s-1",
+                0,
+                true,
+                seed.clone(),
+            );
+            let writer = Arc::clone(&store);
+            let once = std::sync::atomic::AtomicBool::new(true);
+            drain.before_baseline = Some(Arc::new(move || {
+                if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    writer.delete_session("s-1");
+                    cache.forget("s-1");
+                    for seq in 5..5 + refill {
+                        writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                    }
+                }
+            }));
+            let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+            let mut transcript = TranscriptModel::new();
+            let mut cold = ColdFieldCache::default();
+            let mut folds = ConnectionFolds {
+                reduced: &mut reduced,
+                transcript: &mut transcript,
+                cold: &mut cold,
+                last_applied_seq: 0,
+            };
+            while drain.next_page(&mut folds).await.is_some() {}
+            assert_eq!((drain.restarts, drain.incomplete), (1, false), "{refill}");
+            assert_eq!(folds.last_applied_seq, head, "{refill}");
+            assert!(folds.reduced.available_commands.is_empty(), "{refill}");
+        }
     }
 
     #[tokio::test]
