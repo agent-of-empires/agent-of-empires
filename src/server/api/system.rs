@@ -188,8 +188,7 @@ fn bundled_agent_info(
     })
 }
 
-/// The install command for an ACP adapter, keyed on its binary name since the
-/// registry command may be a data-dir path (`aoe-agent`).
+/// The install command for an ACP adapter, keyed on its binary name.
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
     crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
 }
@@ -198,22 +197,25 @@ fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
     std::path::Path::new(acp_command?).file_name()?.to_str()
 }
 
-/// Install puts the `advertised` adapter in the app data directory, so offer it only when it
-/// is one aoe bundles and the create launches that copy: by bare name, which resolves there, or
-/// by its data-dir path. A profile `agent_acp_cmd` on a plugin takeover can point the create
-/// at another binary, or at a path of the same name that Install never writes.
+/// Install writes the bundled adapter to its path under the app data dir, so offer it only
+/// when the create launches that copy, by bare name or by that exact path.
 fn install_offered(
     advertised: Option<&str>,
     launched: Option<&str>,
-    _data_dir: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
 ) -> bool {
-    let installs = adapter_binary(advertised);
-    let reaches_install = launched.is_some_and(|command| {
-        crate::acp::acp_client::is_bare_command(command) || command.contains("${aoe_data_dir}")
-    });
-    installs.is_some_and(crate::acp::adapters::is_bundled)
-        && reaches_install
-        && adapter_binary(launched) == installs
+    let Some(binary) = adapter_binary(advertised).filter(|b| crate::acp::adapters::is_bundled(b))
+    else {
+        return false;
+    };
+    let Some(launched) = launched else {
+        return false;
+    };
+    launched == binary
+        || data_dir.is_some_and(|dir| {
+            std::path::Path::new(&launched.replace("${aoe_data_dir}", &dir.to_string_lossy()))
+                == crate::acp::adapters::installed_bin_path(dir, binary)
+        })
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
