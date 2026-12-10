@@ -681,7 +681,7 @@ function ClearedTurnsBanner({
       <span className="flex-1 text-left">
         {expanded ? "Hide" : "Show"} {hiddenCount} earlier turn
         {hiddenCount === 1 ? "" : "s"}
-        <span className="text-text-dim"> (cleared, not in the model's memory)</span>
+        <span className="text-note text-text-secondary"> (cleared, not in the model's memory)</span>
       </span>
     </button>
   );

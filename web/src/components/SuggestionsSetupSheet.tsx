@@ -170,7 +170,7 @@ export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMark
 function Footer({ note, children }: { note?: string; children: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-surface-700/40 px-4 py-3">
-      <span className="min-w-0 flex-1 text-xs text-text-dim">{note}</span>
+      <span className="min-w-0 flex-1 text-note text-text-secondary">{note}</span>
       <div className="flex w-full items-center justify-end gap-2 md:w-auto">{children}</div>
     </div>
   );
@@ -199,7 +199,7 @@ function PickStep(p: {
         from what you pick.
       </p>
       {p.sources.length === 0 && (
-        <p className="px-4 pb-3 text-xs text-text-dim" data-testid="suggestions-setup-empty">
+        <p className="px-4 pb-3 text-note text-text-secondary" data-testid="suggestions-setup-empty">
           No featured sources yet. Other sources are in the Marketplace.
         </p>
       )}
@@ -344,9 +344,9 @@ function ChecksStep({ ids, onDone, onFinishLater }: { ids: string[]; onDone: () 
               </span>
               <span className="min-w-0 text-sm">
                 {c.label}
-                {!notRun && c.detail && <span className="block text-xs text-text-dim">{c.detail}</span>}
+                {!notRun && c.detail && <span className="block text-note text-text-secondary">{c.detail}</span>}
                 {!notRun && c.status === "fail" && c.fix && (
-                  <span className="block text-xs text-text-secondary">{c.fix}</span>
+                  <span className="block text-note text-text-secondary">{c.fix}</span>
                 )}
               </span>
             </li>
@@ -386,7 +386,7 @@ function ChecksStep({ ids, onDone, onFinishLater }: { ids: string[]; onDone: () 
             </span>
             <span className="text-sm text-text-primary">
               {checks.length === 0 ? "Waiting for the plugin to report its checks" : "Getting your first suggestions"}
-              <span className="block text-xs text-text-dim">Usually under a minute.</span>
+              <span className="block text-note text-text-secondary">Usually under a minute.</span>
             </span>
           </li>
         )}

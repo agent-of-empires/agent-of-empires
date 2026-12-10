@@ -49,7 +49,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
           <div className="text-sm text-text-primary">Auto start</div>
-          <div className="mt-0.5 text-xs text-text-dim">
+          <div className="mt-0.5 text-note text-text-secondary">
             Start new {source.label.toLowerCase()} suggestions without asking, in every Start project this kind resolves
             to. Off by default.
           </div>
@@ -101,7 +101,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             in flight in any one Project.
           </label>
-          <p className="mt-1 text-text-dim">
+          <p className="mt-1 text-note">
             Only the Sessions auto start started count; ones you start by hand never take a slot. Each suggestion starts
             once, even if you dismiss or stop its Session.
           </p>

@@ -583,7 +583,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-xs">Starting session...</span>
+        <span className="text-note text-text-secondary">Starting session...</span>
       </div>
     );
   }

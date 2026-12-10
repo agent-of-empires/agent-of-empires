@@ -11,7 +11,8 @@ import { BUTTON_INLINE } from "../lib/surfaces";
 export const TAP =
   "relative after:absolute after:left-1/2 after:top-1/2 after:h-11 after:w-11 after:-translate-x-1/2 after:-translate-y-1/2 after:content-[''] md:after:hidden";
 
-export const SUGGESTION_NOTE_CLASS = "border-t border-surface-700/40 px-3 py-2 text-xs text-text-dim first:border-t-0";
+export const SUGGESTION_NOTE_CLASS =
+  "border-t border-surface-700/40 px-3 py-2 text-note text-text-secondary first:border-t-0";
 
 /** The reason line of a started item: Session state first, then how long ago it began. */
 function StartedReason({ session }: { session: StartedSession }) {
@@ -76,7 +77,7 @@ function SourceRef({ value }: { value: string }) {
   const name = slash > 0 ? head.slice(slash + 1) : head;
   return (
     <p
-      className="flex font-mono text-[11px] md:text-meta text-text-dim"
+      className="flex font-mono text-[11px] md:text-meta text-text-secondary"
       title={value}
       data-testid="suggestion-source-ref"
     >
@@ -124,7 +125,7 @@ export function SuggestionRow({
             {title}
           </p>
           <p
-            className={`mt-0.5 truncate text-xs md:mt-0 md:flex-none md:max-w-[45%] ${stale ? "text-text-dim" : "text-text-muted"}`}
+            className={`mt-0.5 truncate text-note md:mt-0 md:flex-none md:max-w-[45%] ${stale ? "text-text-dim" : "text-text-muted"}`}
           >
             {inlineRef && (
               <>

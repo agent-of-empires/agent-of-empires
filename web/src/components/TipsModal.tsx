@@ -99,7 +99,7 @@ export function TipsModal({ tips, startIndex, enabled, onMarkSeen, onSetEnabled,
           <p className="text-[15px] md:text-sm text-text-secondary">{current.body}</p>
         </>
       ) : (
-        <p className="text-[15px] md:text-sm text-text-dim">No tips right now. Check back after a new release.</p>
+        <p className="text-[15px] md:text-sm text-text-secondary">No tips right now. Check back after a new release.</p>
       )}
     </Dialog>
   );

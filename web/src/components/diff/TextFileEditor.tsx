@@ -186,12 +186,12 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         </div>
       )}
       {editDisabledReason && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-note text-text-secondary">
           {editDisabledReason}
         </div>
       )}
       {checkFailed && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-note text-text-secondary">
           Cannot check disk changes. Your edits are kept.
         </div>
       )}

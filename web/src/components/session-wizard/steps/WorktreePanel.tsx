@@ -110,7 +110,7 @@ function ExistingWorktrees({
             }`}
           >
             <span className="block text-[15px] md:text-sm font-mono text-text-primary truncate">{wt.branch}</span>
-            <span className="block text-xs font-mono text-text-dim truncate">{wt.path}</span>
+            <span className="block text-xs font-mono text-text-secondary truncate">{wt.path}</span>
           </button>
         </li>
       ))}
@@ -186,7 +186,7 @@ function BaseBranchPicker({ data, onChange }: { data: WizardData; onChange: (fie
                 className={i === highlightIdx ? LISTBOX_OPTION_ACTIVE : LISTBOX_OPTION}
               >
                 <span className="truncate">{b.name}</span>
-                <span className="text-[10px] md:text-meta uppercase tracking-wider text-text-dim shrink-0">
+                <span className="text-[10px] md:text-meta uppercase tracking-wider text-text-secondary shrink-0">
                   {b.is_current ? "current" : b.remote_only ? "remote" : "local"}
                 </span>
               </li>

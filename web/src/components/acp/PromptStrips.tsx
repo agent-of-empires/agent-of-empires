@@ -393,7 +393,7 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] md:text-meta leading-4 text-text-subtle">
+      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-note text-text-secondary">
         {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
       </p>
       {layout.toggleLabel && (

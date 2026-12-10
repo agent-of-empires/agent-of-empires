@@ -123,7 +123,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
 
   if (agents.length === 0 && shells.length === 0 && lifecycleRuns.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-dim">
+      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-secondary">
         No background work yet. Async <span className="font-mono">Task</span> sub-agents,{" "}
         <span className="font-mono">Workflow</span> runs and background shell commands show up here.
       </div>
@@ -450,7 +450,7 @@ function AgentRow({
       </div>
       {stopError && <div className="px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-status-error">{stopError}</div>}
       {agent.lastText && (
-        <div className="truncate px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-text-dim">{agent.lastText}</div>
+        <div className="truncate px-3 pb-1.5 pl-9 text-note text-text-secondary">{agent.lastText}</div>
       )}
     </div>
   );

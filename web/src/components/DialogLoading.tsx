@@ -37,17 +37,14 @@ export function DialogLoading({
       headerEnd={<CloseButton buttonRef={closeRef} onClick={onClose} />}
     >
       {failed ? (
-        <div className="flex items-center justify-between gap-3 text-xs font-mono uppercase tracking-wide text-text-dim">
+        <div className="flex items-center justify-between gap-3 text-note uppercase tracking-wide text-text-secondary">
           Couldn't load the {noun}.
           <button type="button" onClick={() => window.location.reload()} className={BUTTON_INLINE}>
             Reload
           </button>
         </div>
       ) : (
-        <div
-          className="flex items-center gap-2 text-xs font-mono uppercase tracking-wide text-text-dim"
-          aria-busy="true"
-        >
+        <div className="flex items-center gap-2 text-note uppercase tracking-wide text-text-secondary" aria-busy="true">
           <Spinner />
           Loading {noun}…
         </div>

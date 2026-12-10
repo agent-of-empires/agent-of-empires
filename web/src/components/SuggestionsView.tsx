@@ -58,7 +58,7 @@ function providerStatus(provider: SuggestionProvider, itemCount: number) {
       text: `${provider.name} · couldn't refresh, ${provider.error ?? "provider error"}`,
       tone: "text-status-error",
     };
-  if (itemCount === 0) return { text: `${provider.name} · nothing new`, tone: "text-text-dim" };
+  if (itemCount === 0) return { text: `${provider.name} · nothing new`, tone: "text-text-secondary" };
   const updated = provider.updated_at ? `updated ${agoLabel(provider.updated_at * 1000)}` : "updated";
   return { text: `${provider.name} · ${updated}`, tone: "text-text-secondary" };
 }
@@ -210,7 +210,7 @@ export function SuggestionsView({
               Suggested sessions
             </h1>
             {snapshot && snapshot.providers.length > 0 && (
-              <ul aria-label="Provider status" className="mt-1 flex flex-wrap gap-x-3 font-mono text-xs text-text-dim">
+              <ul aria-label="Provider status" className="mt-1 flex flex-wrap gap-x-3 text-note text-text-secondary">
                 <li>
                   {active.length} suggestion{active.length === 1 ? "" : "s"}
                 </li>
@@ -424,7 +424,7 @@ export function SuggestionsView({
         )}
 
         {loading && !snapshot && (
-          <p role="status" className="py-10 text-center text-sm text-text-dim">
+          <p role="status" className="py-10 text-center text-sm text-text-secondary">
             Loading suggestions…
           </p>
         )}
@@ -445,7 +445,7 @@ export function SuggestionsView({
                     >
                       {closed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       {group.name} <span className="text-text-dim">{group.items.length}</span>
-                      {unlinked && <span className="text-text-dim"> · no Project yet</span>}
+                      {unlinked && <span className="font-sans text-text-secondary"> · no Project yet</span>}
                     </button>
                   </h2>
                   {!closed && (
@@ -479,7 +479,7 @@ export function SuggestionsView({
                                   disabled={disabled}
                                 />
                                 {item.auto_note && !item.started_session && (
-                                  <p className="mt-0.5 break-words text-xs text-text-dim">{item.auto_note}</p>
+                                  <p className="mt-0.5 break-words text-note text-text-secondary">{item.auto_note}</p>
                                 )}
                               </>
                             }

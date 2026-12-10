@@ -45,7 +45,7 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
   const list = [...rows.values()].sort((a, b) => a.key.localeCompare(b.key));
   const multi = providers.length > 1;
 
-  if (list.length === 0) return <p className="px-3 py-2 text-xs text-text-dim">No sources to map yet.</p>;
+  if (list.length === 0) return <p className="px-3 py-2 text-note text-text-secondary">No sources to map yet.</p>;
   return (
     <ul className="overflow-hidden rounded-lg border border-surface-700/40 bg-surface-900">
       {list.map((row) => {
@@ -65,12 +65,12 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
             <span className="font-mono text-xs text-text-secondary">
               {row.key}
               {multi && (
-                <span className="text-text-dim"> ({providers.find((p) => p.id === row.providerId)?.name})</span>
+                <span className="text-text-secondary"> ({providers.find((p) => p.id === row.providerId)?.name})</span>
               )}
             </span>
             <span className="text-text-dim">→</span>
             {unmapped ? (
-              <span className="text-xs text-text-dim">no Project yet</span>
+              <span className="text-note text-text-secondary">no Project yet</span>
             ) : (
               row.projects.map((path) => (
                 <span key={path} className="inline-flex items-center gap-1 font-mono text-xs text-text-primary">
@@ -168,7 +168,7 @@ export function SuggestionLinkedRepos({ snapshot, disabled, onBack }: Props) {
       </button>
       <div>
         <h2 className="text-base font-semibold text-text-primary">Linked repos</h2>
-        <p className="mt-1 text-xs text-text-dim">
+        <p className="mt-1 text-note text-text-secondary">
           {linked} {linked === 1 ? "repo" : "repos"} linked to Projects.
         </p>
       </div>

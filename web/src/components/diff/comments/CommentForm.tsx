@@ -28,7 +28,7 @@ export function CommentForm({ startLine, endLine, side, initialBody = "", onSave
 
   return (
     <div className="border-y border-brand-600/30 bg-surface-850 px-3 py-2">
-      <div className="text-[12px] md:text-meta text-text-dim mb-1.5 font-mono">
+      <div className="text-note text-text-secondary mb-1.5">
         Commenting on {range} ({side})
       </div>
       <textarea

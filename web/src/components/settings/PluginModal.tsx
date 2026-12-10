@@ -83,11 +83,11 @@ export function ModalSection({
   testId?: string;
   children: ReactNode;
 }) {
-  const color = warn ? "text-status-warning" : "text-text-dim";
+  const color = warn ? "text-status-warning" : "text-text-secondary";
   return (
     <div className="mb-3" data-testid={testId}>
       <p className={`${CAPTION} !px-0 !mb-1 ${warn ? "!text-status-warning" : ""}`}>{label}</p>
-      {typeof children === "string" ? <p className={`text-[13px] md:text-xs ${color}`}>{children}</p> : children}
+      {typeof children === "string" ? <p className={`text-[13px] md:text-note ${color}`}>{children}</p> : children}
     </div>
   );
 }
@@ -98,7 +98,7 @@ export function BuildSteps({ steps, testId }: { steps: string[]; testId: string 
     <ModalSection label="Build commands (run as you, unsandboxed)" warn testId={testId}>
       <ul className="space-y-0.5">
         {steps.map((step, i) => (
-          <li key={i} className="font-mono text-[11px] md:text-meta text-text-dim">
+          <li key={i} className="font-mono text-[11px] md:text-meta text-text-secondary">
             $ {step}
           </li>
         ))}

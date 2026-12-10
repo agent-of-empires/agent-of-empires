@@ -217,7 +217,7 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
               {structuredDiffs.map((d, i) => (
                 <div key={`${d.path}-${i}`}>
                   {multiFile && (
-                    <div className="px-2 py-1 text-[11px] md:text-meta text-text-dim" title={d.path}>
+                    <div className="px-2 py-1 text-[11px] md:text-meta text-text-secondary" title={d.path}>
                       {relativeDisplayPath(d.path, fileRefSession)}
                     </div>
                   )}
@@ -312,7 +312,7 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
                 </div>
               ))}
               {lines.length > 50 && (
-                <div className="border-t border-surface-800 px-3 py-1 text-center text-[11px] md:text-meta text-text-dim">
+                <div className="border-t border-surface-800 px-3 py-1 text-center text-note text-text-secondary">
                   {lines.length - 50} more match
                   {lines.length - 50 === 1 ? "" : "es"}
                 </div>

@@ -62,7 +62,7 @@ export function SessionErrorPanel({ session, readOnly }: Props) {
       <h2 className="text-lg font-semibold text-text-primary">
         <span className="font-mono">{name}</span> reported an error
       </h2>
-      <p className="mt-1 text-sm text-text-subtle">
+      <p className="mt-1 text-sm text-text-secondary">
         {deleting
           ? "This Session is being deleted."
           : lastError

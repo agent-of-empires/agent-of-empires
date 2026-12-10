@@ -183,17 +183,19 @@ function AttachResult({ result }: { result: AttachProjectResult }) {
           <>
             {" on "}
             <span className="font-mono">{result.branch}</span>
-            {result.branchCreated === false && <span className="text-text-dim"> (existing branch, left in place)</span>}
+            {result.branchCreated === false && (
+              <span className="text-text-secondary"> (existing branch, left in place)</span>
+            )}
           </>
         )}
       </div>
       {result.movedTo && (
-        <div data-testid="add-project-modal-moved-to" className="text-[11px] md:text-meta text-text-dim">
+        <div data-testid="add-project-modal-moved-to" className="text-note text-text-secondary">
           This session is now a multi-repo workspace; its working directory moved to{" "}
           <span className="font-mono break-all">{result.movedTo}</span>
         </div>
       )}
-      <div className="text-[11px] md:text-meta text-text-dim">{workerSummary(result)}</div>
+      <div className="text-note text-text-secondary">{workerSummary(result)}</div>
       {result.warnings?.map((w) => (
         <div key={w} className="text-[11px] md:text-meta text-status-warning">
           {w}

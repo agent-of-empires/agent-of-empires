@@ -103,7 +103,7 @@ export function SuggestionsSetupHint({
     const failure = discoveryFailureText(featured.message);
     return (
       <p
-        className="mt-3.5 flex items-center justify-center gap-2 text-xs text-text-dim"
+        className="mt-3.5 flex items-center justify-center gap-2 text-note text-text-secondary"
         role="status"
         data-testid="suggestions-hint-error"
       >
@@ -121,7 +121,7 @@ export function SuggestionsSetupHint({
   return (
     <>
       <p
-        className="mt-3.5 flex flex-wrap items-center justify-center gap-x-2 text-center text-xs text-text-dim"
+        className="mt-3.5 flex flex-wrap items-center justify-center gap-x-2 text-center text-note text-text-secondary"
         data-testid="suggestions-hint"
       >
         <span>Want AoE to suggest what to work on next, based on your {names} issues and PRs?</span>

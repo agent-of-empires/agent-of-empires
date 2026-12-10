@@ -375,7 +375,7 @@ function ArgsView({ raw }: { raw: string }) {
   // a dedicated empty-state instead of an empty <pre>. See #1713.
   if (raw.trim() === "") {
     return (
-      <p className="border-b border-surface-800/60 bg-surface-950 px-3 py-2 font-mono text-[11px] md:text-meta italic text-text-dim">
+      <p className="border-b border-surface-800/60 bg-surface-950 px-3 py-2 text-note italic text-text-secondary">
         No raw args provided by agent.
       </p>
     );
@@ -396,7 +396,7 @@ function ArgsView({ raw }: { raw: string }) {
     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 border-b border-surface-800/60 bg-surface-950 px-3 py-2.5 max-h-48 overflow-y-auto text-xs">
       {entries.map(([k, v]) => (
         <Fragment key={k}>
-          <dt className="font-mono text-[11px] md:text-meta text-text-dim self-start pt-0.5">{k}</dt>
+          <dt className="font-mono text-[11px] md:text-meta text-text-secondary self-start pt-0.5">{k}</dt>
           <dd className="font-mono text-text-secondary break-all whitespace-pre-wrap min-w-0">
             <ArgValue value={v} />
           </dd>

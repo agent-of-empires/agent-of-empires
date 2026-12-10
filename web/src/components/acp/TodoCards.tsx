@@ -99,7 +99,7 @@ const todosMarkdown = (todos: TodoItem[]) =>
 function TodoList({ todos }: { todos: TodoItem[] }) {
   if (todos.length === 0) {
     return (
-      <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 font-mono text-xs text-text-dim">
+      <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-note text-text-secondary">
         todos cleared
       </div>
     );

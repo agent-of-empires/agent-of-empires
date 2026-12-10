@@ -297,7 +297,7 @@ export function StartupErrorBanner({
             {changed}
           </div>
         )}
-        <div className="mt-1 text-xs text-text-subtle">
+        <div className="mt-1 text-note text-text-secondary">
           {loginCase ? (
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
@@ -320,7 +320,7 @@ export function StartupErrorBanner({
         install={install}
       />
       {restartFailed && (
-        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-xs text-text-subtle">
+        <div data-testid="startup-error-banner-sent-stopped" className="mt-2 text-note text-text-secondary">
           Any message you sent was stopped. Send it again once {name} is ready.
         </div>
       )}
@@ -344,7 +344,7 @@ export function StartupErrorBanner({
         </button>
         {detailsOpen && (
           <div className="mt-2" data-testid="startup-error-banner-details-body">
-            <pre className="whitespace-pre-wrap break-all font-mono text-xs text-text-subtle">{message}</pre>
+            <pre className="whitespace-pre-wrap break-all font-mono text-xs text-text-secondary">{message}</pre>
             <button
               type="button"
               data-testid="startup-error-banner-copy"
@@ -365,7 +365,7 @@ export function StartupErrorBanner({
 function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
   if (!info?.install_command) {
     return (
-      <p className="mt-2 text-xs text-text-subtle">
+      <p className="mt-2 text-note text-text-secondary">
         Run <Code>aoe acp doctor --fix</Code> where the Daemon runs, then Retry.
       </p>
     );
@@ -373,11 +373,11 @@ function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
   const hint = splitInstallHint(info.install_command);
   if (info.sandboxed) {
     return (
-      <div className="mt-2 text-xs text-text-subtle" data-testid="startup-error-banner-sandbox-note">
+      <div className="mt-2 text-note text-text-secondary" data-testid="startup-error-banner-sandbox-note">
         <p>The ACP adapter lives inside the sandbox container, so installing it on the host won't reach it.</p>
         <p className="mt-2">Run this inside the container, then Retry:</p>
         <CommandBlock {...hint} testId="startup-error-banner-command" />
-        <p className="mt-2 text-text-subtle">
+        <p className="mt-2">
           This updates the running container only. To keep new Sessions from hitting this, refresh the Sandbox image.
           When a newer image is published and update checks are on, the dashboard's "Sandbox image update available"
           banner offers Update now to pull it, or shows the command to run.
@@ -386,7 +386,7 @@ function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
     );
   }
   return (
-    <div className="mt-2 text-xs text-text-subtle">
+    <div className="mt-2 text-note text-text-secondary">
       <CommandBlock {...hint} testId="startup-error-banner-command" />
       <p className="mt-2">Run this where the Daemon runs, then Retry.</p>
     </div>
@@ -456,26 +456,26 @@ function AgentLogDisclosure({ sessionId }: { sessionId: string }) {
       </div>
       {open && (
         <div className="mt-2" data-testid="acp-agent-log-body">
-          {log.kind === "loading" && <div className="text-xs text-text-subtle">Loading log…</div>}
+          {log.kind === "loading" && <div className="text-note text-text-secondary">Loading log…</div>}
           {log.kind === "failed" && log.error && (
-            <div className="text-xs text-text-subtle">Could not load log: {log.error}</div>
+            <div className="text-note text-text-secondary">Could not load log: {log.error}</div>
           )}
           {log.kind === "ok" && !log.exists && (
-            <div className="text-xs text-text-subtle">
+            <div className="text-note text-text-secondary">
               No log output yet. The worker may not have written anything before exiting.
             </div>
           )}
           {log.kind === "ok" && log.exists && log.tail.length === 0 && (
-            <div className="text-xs text-text-subtle">Log file exists but is empty.</div>
+            <div className="text-note text-text-secondary">Log file exists but is empty.</div>
           )}
           {log.kind === "ok" && log.exists && log.tail.length > 0 && (
             <>
               {log.truncated && (
-                <div className="mb-1 text-[11px] md:text-meta text-text-subtle">Log is large; showing the tail.</div>
+                <div className="mb-1 text-note text-text-secondary">Log is large; showing the tail.</div>
               )}
               <pre
                 data-testid="acp-agent-log-pre"
-                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-subtle"
+                className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary"
               >
                 {log.tail}
               </pre>

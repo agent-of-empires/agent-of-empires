@@ -106,7 +106,7 @@ export function SecuritySettings() {
         />
       </div>
 
-      <p className="mt-3 text-[11px] md:text-meta text-text-dim">
+      <p className="mt-3 text-note text-text-secondary">
         Security settings are configured at launch via <code className="font-mono text-text-muted">aoe serve</code>{" "}
         flags. See the{" "}
         <a

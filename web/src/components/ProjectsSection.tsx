@@ -166,7 +166,7 @@ const ProjectRow = memo(function ProjectRow({
           <span className="block truncate text-[13px] md:text-body font-mono text-text-primary">
             {project.displayName}
           </span>
-          <span className="block truncate text-[11px] md:text-meta text-text-dim" title={project.repoPath}>
+          <span className="block truncate text-[11px] md:text-meta text-text-secondary" title={project.repoPath}>
             {project.repoPath}
             {baseBranch ? ` · ${baseBranch}` : ""}
           </span>

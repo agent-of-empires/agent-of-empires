@@ -21,7 +21,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
     <ComposerPrimitive.Unstable_TriggerPopoverItems className="max-h-64 overflow-y-auto">
       {(items) =>
         items.length === 0 ? (
-          <div className="px-3 py-2 text-[13px] md:text-body text-text-dim">No matches</div>
+          <div className="px-3 py-2 text-[13px] md:text-body text-text-secondary">No matches</div>
         ) : (
           items.map((item, i) => {
             const source = skillIndex ? resolveSkillSource(skillIndex, item.id) : null;
@@ -39,7 +39,7 @@ export function PopoverItems({ trigger, skillIndex }: { trigger: string; skillIn
                     {source && <ProvenanceBadge label={badgeLabel(source)} tone={badgeTone(source)} />}
                   </span>
                   {item.description && (
-                    <span className="block truncate text-[12px] md:text-meta text-text-dim">{item.description}</span>
+                    <span className="block truncate text-note text-text-secondary">{item.description}</span>
                   )}
                 </span>
               </ComposerPrimitive.Unstable_TriggerPopoverItem>
@@ -242,9 +242,7 @@ export function ModePicker({
                 />
                 <span className="min-w-0 flex-1">
                   <span className="block font-medium text-text-primary">{opt.name}</span>
-                  {opt.description && (
-                    <span className="block text-[12px] md:text-meta text-text-dim">{opt.description}</span>
-                  )}
+                  {opt.description && <span className="block text-note text-text-secondary">{opt.description}</span>}
                 </span>
                 {isPending && <span className="text-[11px] md:text-meta text-text-dim">…</span>}
               </button>

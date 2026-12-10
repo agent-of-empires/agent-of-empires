@@ -39,7 +39,7 @@ export function CommentCard({ anchored, onSave, onDelete }: Props) {
   return (
     <div className="border-y border-surface-700/40 bg-surface-850 px-3 py-2">
       <div className="flex items-center gap-2 mb-1.5 text-[12px] md:text-meta font-mono">
-        <span className="text-text-dim">
+        <span className="text-text-secondary">
           {range} ({comment.side})
         </span>
         {status === "stale" && (

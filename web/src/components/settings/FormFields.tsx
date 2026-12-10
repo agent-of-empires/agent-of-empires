@@ -90,7 +90,7 @@ export function CollapsibleSection({
           </svg>
           <div>
             <span className="text-sm font-medium text-text-primary">{title}</span>
-            {subtitle && <div className="text-[11px] md:text-meta text-text-dim mt-0.5">{subtitle}</div>}
+            {subtitle && <div className="text-note text-text-secondary mt-0.5">{subtitle}</div>}
           </div>
           {badge && (
             <span className="text-[10px] md:text-meta font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">
@@ -170,7 +170,7 @@ export function ToggleField({
     <div className="flex items-center justify-between gap-3">
       <div>
         <div className="text-sm text-text-primary">{label}</div>
-        {description && <div className="text-xs text-text-dim mt-0.5">{description}</div>}
+        {description && <div className="text-note text-text-secondary mt-0.5">{description}</div>}
       </div>
       {toggle}
     </div>
@@ -448,7 +448,10 @@ export function ListField({
         >
           {editing === null ? "Add" : "Save"}
         </button>
-        <button onClick={cancel} className="px-2 py-1.5 text-sm text-text-dim hover:text-text-primary cursor-pointer">
+        <button
+          onClick={cancel}
+          className="px-2 py-1.5 text-sm text-text-secondary hover:text-text-primary cursor-pointer"
+        >
           Cancel
         </button>
       </div>
@@ -473,10 +476,12 @@ export function ListField({
             </label>
             {addButton}
           </div>
-          {description && <div className="text-xs text-text-dim mb-2">{description}</div>}
+          {description && <div className="text-note text-text-secondary mb-2">{description}</div>}
         </>
       )}
-      {items.length === 0 && !adding && <div className="text-xs text-text-dim italic py-2">No items configured</div>}
+      {items.length === 0 && !adding && (
+        <div className="text-note text-text-secondary italic py-2">No items configured</div>
+      )}
       <div className="space-y-1 max-h-[320px] overflow-y-auto">
         {items.map((item, i) =>
           editing === i ? (

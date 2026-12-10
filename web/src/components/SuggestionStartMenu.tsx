@@ -198,7 +198,7 @@ export function StartMenu({
       {(close) => (
         <>
           {uses && (
-            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-[11px] md:text-meta text-text-dim">
+            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-note text-text-secondary">
               <div>Start uses</div>
               <div className="mt-0.5 text-text-secondary">{uses}</div>
             </div>
@@ -214,9 +214,7 @@ export function StartMenu({
             }}
           >
             Start with changes
-            <span className="block text-[11px] md:text-meta text-text-dim">
-              Opens the New session dialog, prefilled
-            </span>
+            <span className="block text-note text-text-secondary">Opens the New session dialog, prefilled</span>
           </button>
           <button
             type="button"
@@ -252,7 +250,7 @@ export function StartMenu({
               }}
             >
               Edit the {kindLabel} preset
-              <span className="block text-[11px] md:text-meta text-text-dim">Settings › Suggestions</span>
+              <span className="block text-note text-text-secondary">Settings › Suggestions</span>
             </button>
           )}
           {onDismiss && (
@@ -325,11 +323,11 @@ export function StartInMenu({
     >
       {(close) =>
         projects === null ? (
-          <p className="px-3 py-2 text-xs text-text-dim" role="status">
+          <p className="px-3 py-2 text-note text-text-secondary" role="status">
             {failed ? "Could not load Projects." : "Loading Projects…"}
           </p>
         ) : projects.length === 0 ? (
-          <p className="px-3 py-2 text-xs text-text-dim">No Projects yet. Add one from the dashboard.</p>
+          <p className="px-3 py-2 text-note text-text-secondary">No Projects yet. Add one from the dashboard.</p>
         ) : (
           projects.map((p) => (
             <button

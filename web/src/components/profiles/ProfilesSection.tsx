@@ -32,7 +32,7 @@ const EDIT_SECTIONS: ReadonlyArray<{ tab: string; label: string }> = [
 
 const SECONDARY_BUTTON =
   "px-3 py-1.5 rounded-md border border-surface-700 text-xs text-text-secondary hover:bg-surface-800 cursor-pointer";
-const LINK_BUTTON = "text-xs text-text-dim hover:text-text-primary cursor-pointer";
+const LINK_BUTTON = "text-note text-text-secondary hover:text-text-primary cursor-pointer";
 
 export function ProfilesSection({ readOnly, onRenamed }: Props) {
   const navigate = useNavigate();
@@ -145,7 +145,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
 
   return (
     <div className="space-y-3" data-testid="profiles-section">
-      <p className="text-xs text-text-dim">Manage configuration profiles and inspect their lifecycle hooks.</p>
+      <p className="text-note text-text-secondary">Manage configuration profiles and inspect their lifecycle hooks.</p>
 
       {!readOnly && !nameInput && (
         <button
@@ -237,7 +237,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
                       <button
                         type="button"
                         onClick={() => handleDelete(selectedInfo.name)}
-                        className="text-xs text-text-dim hover:text-red-400 cursor-pointer"
+                        className="text-note text-text-secondary hover:text-red-400 cursor-pointer"
                       >
                         Delete
                       </button>
@@ -247,7 +247,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs text-text-dim mb-1">Description</label>
+                <label className="block text-note text-text-secondary mb-1">Description</label>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -293,7 +293,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
               />
             </div>
           ) : (
-            <p className="text-sm text-text-dim">
+            <p className="text-sm text-text-secondary">
               {profiles.length === 0 ? "No profiles yet." : "Select a profile to view its details."}
             </p>
           )}

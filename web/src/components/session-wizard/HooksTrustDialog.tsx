@@ -60,7 +60,7 @@ export function HooksTrustDialog({
       <div className="space-y-2 max-h-40 overflow-y-auto" data-testid="hooks-trust-list">
         {groups.map((group) => (
           <div key={group.name}>
-            <div className="text-[11px] md:text-meta font-mono text-text-dim">{group.name}:</div>
+            <div className="text-[11px] md:text-meta font-mono text-text-secondary">{group.name}:</div>
             <ul className="space-y-1">
               {group.commands.map((cmd, i) => (
                 <li key={i} className="text-[13px] md:text-body font-mono text-text-primary break-all pl-3">
@@ -73,12 +73,12 @@ export function HooksTrustDialog({
       </div>
 
       {needsMcpTrust && mcpSummaries.length === 0 && (
-        <p className="text-[12px] md:text-meta text-text-dim">
+        <p className="text-note text-text-secondary">
           The repository's <span className="font-mono text-text-secondary">.mcp.json</span> will also be trusted.
         </p>
       )}
 
-      <p className="text-[12px] md:text-meta text-text-dim">
+      <p className="text-note text-text-secondary">
         {starting
           ? `Approving trusts them${needsMcpTrust ? " and the MCP servers" : ""} for future Sessions too.`
           : `Approving trusts this repository's hooks${needsMcpTrust ? " and project MCP servers" : ""} so future sessions (including worktrees) run them without prompting.`}

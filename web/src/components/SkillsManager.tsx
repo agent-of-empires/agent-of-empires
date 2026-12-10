@@ -107,7 +107,7 @@ function SkillGroup({
                 tone={skill.provenance.kind === "aoe-managed" ? "primary" : "neutral"}
               />
             </div>
-            <p className="mt-1 line-clamp-2 text-[11px] md:text-meta leading-4 text-text-dim">{skill.description}</p>
+            <p className="mt-1 line-clamp-2 text-note text-text-secondary">{skill.description}</p>
           </button>
         ))}
     </div>
@@ -354,7 +354,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h3 className="font-mono text-sm uppercase tracking-widest text-text-primary">Skills Library</h3>
-            <p className="mt-1 text-[12px] md:text-meta text-text-dim">
+            <p className="mt-1 text-note text-text-secondary">
               Browse skills installed for other agents. Adopt a skill before editing it so the original stays untouched.
             </p>
           </div>
@@ -378,7 +378,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
           </div>
         </div>
         {readOnly && (
-          <p className="mt-3 border-t border-surface-700/60 pt-3 text-[12px] md:text-meta text-text-dim">
+          <p className="mt-3 border-t border-surface-700/60 pt-3 text-note text-text-secondary">
             This server is read-only, so skills cannot be created, edited, or shared here.
           </p>
         )}
@@ -426,7 +426,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
         >
           <p>{summarizeSyncOutcomes(syncOutcomes)}</p>
           {syncOutcomes.some((outcome) => outcome.status === "conflict" || outcome.status === "error") && (
-            <ul className="mt-2 space-y-1 font-mono text-[11px] md:text-meta text-text-dim">
+            <ul className="mt-2 space-y-1 font-mono text-[11px] md:text-meta text-text-secondary">
               {syncOutcomes
                 .filter((outcome) => outcome.status === "conflict" || outcome.status === "error")
                 .map((outcome, index) => (
@@ -495,14 +495,14 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
             onSelect={select}
           />
           {data && managedSkills.length === 0 && adoptableSkills.length === 0 && (
-            <p className="p-4 text-[12px] md:text-meta text-text-dim">No matching skills.</p>
+            <p className="p-4 text-note text-text-secondary">No matching skills.</p>
           )}
         </aside>
 
         <section className="flex min-h-0 flex-col overflow-y-auto rounded-lg border border-surface-700/60 bg-surface-850/70">
           {!selected && (
             <div className="flex h-full items-center justify-center p-6">
-              <p className="text-[12px] md:text-meta text-text-dim">Select a skill to inspect its instructions.</p>
+              <p className="text-note text-text-secondary">Select a skill to inspect its instructions.</p>
             </div>
           )}
           {selected && (
@@ -516,7 +516,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                   />
                 </div>
                 <p className="font-mono text-[11px] md:text-meta">
-                  <span className="text-text-dim">{sourceId(selected)}</span>
+                  <span className="text-text-secondary">{sourceId(selected)}</span>
                   <span className="text-text-muted"> / </span>
                   <span className="text-brand-500">{selected.directory}</span>
                 </p>
@@ -577,7 +577,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     </div>
                   )
                 ) : (
-                  <p className="text-[13px] md:text-body text-text-dim">Loading skill...</p>
+                  <p className="text-[13px] md:text-body text-text-secondary">Loading skill...</p>
                 )}
               </div>
 
@@ -592,7 +592,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                     Delete
                   </button>
                 ) : (
-                  <p className="text-[11px] md:text-meta text-text-dim">
+                  <p className="text-note text-text-secondary">
                     External skills are read-only. Adopt this package to make an editable AoE-managed copy.
                   </p>
                 )}

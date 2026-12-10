@@ -158,10 +158,7 @@ export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
                 </span>
               </span>
               {(hit.location || hit.plain) && (
-                <span
-                  data-testid="settings-search-hit-detail"
-                  className="truncate text-[12px] md:text-meta text-text-dim"
-                >
+                <span data-testid="settings-search-hit-detail" className="truncate text-note text-text-secondary">
                   {[hit.location, hit.plain].filter(Boolean).join(" · ")}
                 </span>
               )}

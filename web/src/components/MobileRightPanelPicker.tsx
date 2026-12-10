@@ -33,7 +33,7 @@ interface Props {
 function Section({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="pt-2">
-      <div className="px-3 pb-1 text-[12px] md:text-meta font-medium text-text-dim">{label}</div>
+      <div className="px-3 pb-1 text-note font-medium text-text-secondary">{label}</div>
       <ul>{children}</ul>
     </div>
   );
@@ -121,7 +121,7 @@ export function MobileRightPanelPicker({
         <div className={SHEET_HANDLE} aria-hidden />
         <div className="px-4 pt-2 pb-2 flex items-baseline gap-2">
           <div className="text-[15px] font-medium text-text-primary">More</div>
-          <div className="min-w-0 truncate text-[12px] md:text-meta text-text-dim">{sessionTitle}</div>
+          <div className="min-w-0 truncate text-note text-text-secondary">{sessionTitle}</div>
         </div>
         <div className="flex-1 min-h-0 overflow-y-auto flex flex-col pb-2">
           {panes.length > 0 && (
@@ -158,7 +158,7 @@ export function MobileRightPanelPicker({
                           {session.title} · {shell.index + 1}
                         </span>
                         {session.is_sandboxed && (
-                          <span className="ml-auto shrink-0 font-mono text-[11px] md:text-meta text-text-dim">
+                          <span className="ml-auto shrink-0 text-note text-text-secondary">
                             {shell.mode === "container" ? "Container" : "Host"}
                           </span>
                         )}

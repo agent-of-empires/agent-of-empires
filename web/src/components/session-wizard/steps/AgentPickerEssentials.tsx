@@ -39,7 +39,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
               .map((agent) => (
                 <div key={agent.name} className="flex items-baseline gap-2">
                   <span className="text-sm font-medium text-text-primary w-20">{agent.name}</span>
-                  <code className="text-xs text-text-dim font-mono">{agent.install_hint}</code>
+                  <code className="text-xs text-text-secondary font-mono">{agent.install_hint}</code>
                 </div>
               ))}
           </div>
@@ -59,7 +59,7 @@ export function AgentPickerEssentials({ data, onChange, agents }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] md:text-sm font-semibold text-text-primary">{agent.name}</span>
               {agent.kind === "custom" && (
-                <span className="rounded px-1.5 py-px text-[10px] md:text-meta font-mono uppercase tracking-wide bg-surface-700 text-text-dim">
+                <span className="rounded px-1.5 py-px text-[10px] md:text-meta font-mono uppercase tracking-wide bg-surface-700 text-text-secondary">
                   Custom
                 </span>
               )}

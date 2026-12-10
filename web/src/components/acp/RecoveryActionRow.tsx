@@ -76,7 +76,7 @@ export function RecoveryActionRow({
         </div>
       )}
       {install.output && (
-        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-subtle">
+        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary">
           {install.output}
         </pre>
       )}
@@ -112,7 +112,7 @@ export function CommandBlock({
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      {note && <p className="mt-1 text-text-subtle">{note}</p>}
+      {note && <p className="mt-1 text-text-secondary">{note}</p>}
     </>
   );
 }

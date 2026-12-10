@@ -118,7 +118,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
           )}
           <ul role="listbox" aria-label="Branch suggestions" className="max-h-56 overflow-y-auto">
             {suggestions.length === 0 && (
-              <li className="px-3 py-1.5 text-[12px] md:text-meta text-text-dim">
+              <li className="px-3 py-1.5 text-note text-text-secondary">
                 {branches === null ? "Loading branches..." : "No matches."}
               </li>
             )}
@@ -135,7 +135,7 @@ export function BasePicker({ sessionId, repoPath, currentBase, hasOverride, repo
                 className={i === highlightIdx ? OPTION_HIGHLIGHTED : OPTION}
               >
                 <span className="min-w-0 truncate">{b.name}</span>
-                <span className="ml-auto shrink-0 text-[11px] md:text-meta text-text-dim">
+                <span className="ml-auto shrink-0 text-note text-text-secondary">
                   {b.is_current ? "current" : b.remote_only ? "remote" : "local"}
                 </span>
               </li>

@@ -105,11 +105,13 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
         />
         <span className="flex min-w-0 flex-1 font-mono text-xs text-text-secondary" title={row.mapping_key}>
           <span className="min-w-0 truncate">{row.mapping_key}</span>
-          {multi && <span className="shrink-0 whitespace-pre text-text-dim"> ({providerName(row.provider_id)})</span>}
+          {multi && (
+            <span className="shrink-0 whitespace-pre text-text-secondary"> ({providerName(row.provider_id)})</span>
+          )}
           <span className="shrink-0 whitespace-pre text-text-dim"> · {row.count}</span>
         </span>
         {row.match && (
-          <span className="rounded border border-surface-700 px-1.5 text-[11px] md:text-meta text-text-dim">
+          <span className="rounded border border-surface-700 px-1.5 font-sans text-note text-text-secondary">
             {row.match === "origin" ? "git origin" : "same name"}
           </span>
         )}
@@ -171,11 +173,13 @@ export function SuggestionMappingWizard({ items, providers, disabled = false, on
         </div>
       )}
       {rows === null ? (
-        <p role="status" className="py-6 text-center text-sm text-text-dim">
+        <p role="status" className="py-6 text-center text-sm text-text-secondary">
           Loading…
         </p>
       ) : rows.length === 0 ? (
-        !error && <p className="py-6 text-center text-sm text-text-dim">Every source in the suggestions is mapped.</p>
+        !error && (
+          <p className="py-6 text-center text-sm text-text-secondary">Every source in the suggestions is mapped.</p>
+        )
       ) : (
         <>
           {proposed.length > 0 && (

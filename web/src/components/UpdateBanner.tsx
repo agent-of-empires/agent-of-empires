@@ -65,7 +65,7 @@ function restartLine(): ReactNode {
     <>
       <span>then run</span>
       <CopyCommand command={RESTART_COMMAND} />
-      <span className="text-text-subtle">or restart it through your service manager</span>
+      <span className="text-text-secondary">or restart it through your service manager</span>
     </>
   );
 }

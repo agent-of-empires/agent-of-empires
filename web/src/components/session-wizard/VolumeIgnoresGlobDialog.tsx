@@ -42,7 +42,7 @@ export function VolumeIgnoresGlobDialog({ globs, onConfirm, onCancel }: Props) {
         ))}
       </ul>
 
-      <p className="text-[12px] md:text-meta text-text-dim">
+      <p className="text-note text-text-secondary">
         This is a point-in-time snapshot. Directories a build creates later inside the container are not hidden;
         re-create the session to pick up new matches.
       </p>

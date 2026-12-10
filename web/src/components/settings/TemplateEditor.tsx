@@ -89,7 +89,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
           <button
             type="button"
             onClick={() => setShowAll(true)}
-            className="inline-flex h-7 items-center px-1 font-mono text-[11px] md:text-meta text-text-dim sm:hidden"
+            className="inline-flex h-7 items-center px-1 text-note text-text-secondary sm:hidden"
           >
             +{variables.length - 3}
           </button>

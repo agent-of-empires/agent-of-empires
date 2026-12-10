@@ -107,9 +107,7 @@ export function AboutModal({ onClose, sessionId, opener }: Props) {
         </>
       }
       footer={
-        <p className="mr-auto font-mono text-[11px] md:text-meta text-text-dim">
-          Built for developers running many agents at once.
-        </p>
+        <p className="mr-auto text-note text-text-secondary">Built for developers running many agents at once.</p>
       }
     >
       <p className="text-[15px] md:text-sm text-text-secondary">

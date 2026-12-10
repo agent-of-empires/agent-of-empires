@@ -75,7 +75,7 @@ export function CreateFailureBox({
         {view.secondary && button(view.secondary, false)}
       </div>
       {reference && (
-        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-text-subtle">
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-note text-text-secondary">
           <span data-testid="create-failure-reference">
             Reference <span className="font-mono">{reference.slice(0, 8)}…</span> · in debug.log
           </span>

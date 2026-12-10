@@ -291,7 +291,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         ) : (
-          parsed?.type && <span className="hidden md:inline text-[11px] md:text-meta text-text-dim">{parsed.type}</span>
+          parsed?.type && <span className="hidden md:inline md:text-note text-text-secondary">{parsed.type}</span>
         )
       }
       expanded={open}
@@ -323,7 +323,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
 function FrontmatterRow({ field, value }: { field: string; value: string }) {
   return (
     <>
-      <dt className="text-text-dim">{field}</dt>
+      <dt className="text-text-secondary">{field}</dt>
       <dd className="text-text-secondary">{value}</dd>
     </>
   );

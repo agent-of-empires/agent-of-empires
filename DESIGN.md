@@ -82,10 +82,16 @@ The dashboard is a keyboard-driven utility around terminal and conversation
 content. It is denser and quieter than the marketing site.
 
 - Use self-hosted Geist Sans for headings and body copy, and Geist Mono for
-  session names, paths, status glyphs, shortcuts, and data.
+  session names, ids, paths, shas, code, status glyphs, shortcuts, and data.
+  Sentences are never mono, even inside a mono row.
 - Desktop UI text matches github.com's sizes: 14px for body text, rows and
-  menus (`md:text-body`) and 12px for secondary text and labels
-  (`md:text-meta`). Phones keep their own sizes.
+  menus (`md:text-body`) and 12px for short labels (`md:text-meta`). Phones
+  keep their own sizes.
+- Secondary prose (descriptions, summaries, a row's second line, "N more"
+  links, kind labels, empty states) is at least 13px (`text-note`) in
+  `text-secondary`; `NOTE_TEXT` in `surfaces.ts` bundles the three.
+  `text-dim` and `text-subtle` are for decoration only: icons, separators,
+  placeholders, shortcut hints, counts and timestamps.
 - Conversation prose uses `--font-prose`, which is Geist Sans.
 - Settings > Theme > Font can replace both faces with one monospace font for
   the whole dashboard.

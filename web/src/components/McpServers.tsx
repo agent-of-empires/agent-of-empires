@@ -104,7 +104,7 @@ function ServerRow({
       </div>
       <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
       {s.shadowed && s.shadowed.length > 0 && (
-        <p className="mt-0.5 text-[12px] md:text-meta text-text-dim">shadows: {s.shadowed.join(", ")}</p>
+        <p className="mt-0.5 text-note text-text-secondary">shadows: {s.shadowed.join(", ")}</p>
       )}
       {toggle && (
         <div className="mt-0.5">
@@ -144,11 +144,11 @@ function ConflictModal({
         </p>
         <div className="space-y-2 mb-4">
           <div>
-            <span className="text-[12px] md:text-meta text-text-dim">AoE (last seen):</span>
+            <span className="text-note text-text-secondary">AoE (last seen):</span>
             <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.previous}</p>
           </div>
           <div>
-            <span className="text-[12px] md:text-meta text-text-dim">native (now):</span>
+            <span className="text-note text-text-secondary">native (now):</span>
             <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.current}</p>
           </div>
         </div>

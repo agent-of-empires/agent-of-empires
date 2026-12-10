@@ -9,7 +9,7 @@ import { accentStyle, lucideIcon, toneTextClass, validTone } from "../../lib/plu
 import { isInternalHref } from "../../lib/pluginHref";
 import { lazyView } from "../../lib/lazyView";
 const BlockMarkdown = lazyView(() => import("./BlockMarkdown").then((m) => m.BlockMarkdown), null);
-import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, CAPTION_INLINE } from "../../lib/surfaces";
+import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM, CAPTION_INLINE, NOTE_TEXT } from "../../lib/surfaces";
 import { BadgeChip, Spinner } from "./SlotChrome";
 import { isObject, objectList, pluginLinkProps, renderIcon, safeHref, str, type Obj } from "./slotPayload";
 
@@ -164,9 +164,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       </span>
       {(sublabel || badges.length > 0) && (
         <span className={`flex min-w-0 ${align} gap-2`}>
-          {sublabel && (
-            <span className={`min-w-0 ${textClamp} font-mono text-[10px] md:text-meta text-text-dim`}>{sublabel}</span>
-          )}
+          {sublabel && <span className={`min-w-0 ${textClamp} ${NOTE_TEXT}`}>{sublabel}</span>}
           {badges.length > 0 && (
             <span className={`ml-auto flex items-center gap-1.5 ${wrap ? "min-w-0 shrink flex-wrap" : "shrink-0"}`}>
               {badges.map((b, i) => (
@@ -184,7 +182,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       ? "rounded border border-brand-500/40 bg-brand-500/10"
       : "rounded border border-surface-700/60";
     return (
-      <div className={`flex items-stretch text-xs ${shell}`} data-testid="plugin-row-selectable">
+      <div className={`flex items-stretch text-note md:text-body ${shell}`} data-testid="plugin-row-selectable">
         <button
           type="button"
           onClick={() => run(method, actionParams(block))}
@@ -214,7 +212,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
 
   return safe ? (
     <a
-      className="block rounded px-1 py-0.5 text-xs hover:bg-surface-700/40"
+      className="block rounded px-1 py-0.5 text-note md:text-body hover:bg-surface-700/40"
       {...pluginLinkProps(safe)}
       title={tooltip}
       aria-label={ariaLabel}
@@ -222,7 +220,7 @@ function BlockRow({ block, pluginId, sessionId, wrap }: BlockProps) {
       {inner}
     </a>
   ) : (
-    <div className="px-1 py-0.5 text-xs" title={tooltip}>
+    <div className="px-1 py-0.5 text-note md:text-body" title={tooltip}>
       {inner}
     </div>
   );
@@ -305,7 +303,7 @@ function BlockCallout({ block, pluginId, sessionId }: BlockProps) {
               {title}
             </div>
           )}
-          {detail && <div className="text-[11px] md:text-meta leading-snug text-text-secondary">{detail}</div>}
+          {detail && <div className={`leading-snug ${NOTE_TEXT}`}>{detail}</div>}
         </div>
       </div>
       {actions.map((a, i) => (
@@ -359,7 +357,7 @@ function BlockSparkline({ block }: { block: Obj }) {
             ))
         )}
       </svg>
-      {caption && <span className="text-[10px] md:text-meta text-text-dim">{caption}</span>}
+      {caption && <span className={NOTE_TEXT}>{caption}</span>}
     </div>
   );
 }
@@ -389,7 +387,7 @@ function BlockBar({ block }: { block: Obj }) {
           />
         ))}
       </div>
-      {caption && <span className="text-[10px] md:text-meta text-text-dim">{caption}</span>}
+      {caption && <span className={NOTE_TEXT}>{caption}</span>}
     </div>
   );
 }
@@ -414,7 +412,9 @@ function BlockComment({ block }: { block: Obj }) {
       <div className="flex items-center justify-between gap-2 text-text-secondary">
         <span className="min-w-0 truncate font-medium">{author}</span>
         <span className="flex shrink-0 items-center gap-1.5">
-          {where && <span className="font-mono text-[10px] md:text-meta text-text-dim truncate max-w-40">{where}</span>}
+          {where && (
+            <span className="font-mono text-[11px] md:text-meta text-text-secondary truncate max-w-40">{where}</span>
+          )}
           <span className={`text-[10px] md:text-meta ${resolved ? "text-status-running" : "text-status-waiting"}`}>
             {resolved ? "resolved" : "unresolved"}
           </span>
@@ -431,7 +431,7 @@ function BlockComment({ block }: { block: Obj }) {
     </>
   );
   return (
-    <div className="rounded-md bg-surface-700/30 p-2 text-xs">
+    <div className="rounded-md bg-surface-700/30 p-2 text-note">
       {safe ? (
         <a className="block rounded-md hover:bg-surface-700/50" {...pluginLinkProps(safe)}>
           {linkContent}
@@ -446,7 +446,7 @@ function BlockComment({ block }: { block: Obj }) {
           aria-expanded={expanded}
           aria-controls={bodyId}
           onClick={() => setExpanded((v) => !v)}
-          className="mt-0.5 text-[10px] md:text-meta text-text-dim hover:text-text-primary cursor-pointer"
+          className="mt-0.5 text-text-secondary hover:text-text-primary cursor-pointer"
         >
           {expanded ? "less" : "more"}
         </button>
@@ -535,7 +535,7 @@ const KINDS: Record<string, (p: BlockProps) => ReactNode> = {
   },
   note: ({ block }) => {
     const text = str(block, "text");
-    return text ? <p className={`text-xs ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
+    return text ? <p className={`text-note ${toneTextClass(validTone(block.tone))}`}>{text}</p> : null;
   },
   markdown: ({ block }) => <BlockMarkdown block={block} />,
   divider: () => <hr className="border-surface-700/60" />,

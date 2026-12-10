@@ -139,14 +139,19 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
                       </span>
                     )}
                     <span className="text-text-dim">★ {r.stars}</span>
-                    <a href={r.html_url} target="_blank" rel="noreferrer" className="text-text-dim hover:underline">
+                    <a
+                      href={r.html_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-text-secondary hover:underline"
+                    >
                       GitHub ↗
                     </a>
                   </div>
                   {r.description && <p className="mt-1 leading-normal text-text-secondary">{r.description}</p>}
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     {r.badge === "installed" || installedSources.has(source) ? (
-                      <span className="text-text-dim">Installed.</span>
+                      <span className="text-text-secondary">Installed.</span>
                     ) : (
                       <button
                         type="button"
@@ -158,7 +163,7 @@ export function PluginMarketplace({ market, installedSources, onOpenDetail }: Pr
                         {previewingSource === source ? "Checking…" : "Install"}
                       </button>
                     )}
-                    <span className="text-[12px] md:text-meta text-text-dim">
+                    <span className="text-note text-text-secondary">
                       or in a terminal: <code>{r.install_command}</code>
                     </span>
                   </div>

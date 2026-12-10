@@ -383,7 +383,9 @@ function MoreOptions({
           />
         </svg>
         <span className="shrink-0">More options</span>
-        {!open && summary && <span className="min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>}
+        {!open && summary && (
+          <span className="min-w-0 truncate text-[13px] md:text-note text-text-secondary">{summary}</span>
+        )}
       </button>
       {open && (
         <div id={id} className="mt-2 space-y-3">
@@ -402,7 +404,7 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
     >
       <span className="font-mono font-medium">{source.label}</span>
       <span className="min-w-[200px] flex-1 text-text-primary">{source.title}</span>
-      <span className="text-[11px] md:text-meta text-text-dim">issue text not included</span>
+      <span className="text-note text-text-secondary">issue text not included</span>
       {/^https?:\/\//i.test(source.url) && (
         <a href={source.url} target="_blank" rel="noreferrer" className="text-brand-500 hover:underline">
           Open &#8599;
@@ -1692,7 +1694,7 @@ export function SessionWizard({
           </p>
         )}
         {prefill?.template && onEditPreset && (
-          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-text-dim">
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-note text-text-secondary">
             From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
             {" \u00b7 "}
             <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
@@ -1708,7 +1710,7 @@ export function SessionWizard({
               checked={d.includeIssueText}
               onChange={(v) => handleChange("includeIssueText", v)}
             />
-            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">Not checked by AoE.</p>
+            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-note text-text-secondary">Not checked by AoE.</p>
           </div>
         )}
       </RowGroup>

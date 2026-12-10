@@ -161,9 +161,7 @@ export function TrashMenu({
                     {count}
                   </span>
                 </div>
-                <p className="mt-1 text-[12px] md:text-meta text-text-dim">
-                  Restore sessions, or delete them permanently.
-                </p>
+                <p className="mt-1 text-note text-text-secondary">Restore sessions, or delete them permanently.</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 {!readOnly && loaded && (
@@ -243,9 +241,7 @@ export function TrashMenu({
                   </Fragment>
                 ))}
                 {menuTargets.length === 0 && (
-                  <p className="px-3 py-2 text-[12px] md:text-meta text-text-dim">
-                    Recovery needs a current session identity.
-                  </p>
+                  <p className="px-3 py-2 text-note text-text-secondary">Recovery needs a current session identity.</p>
                 )}
               </>
             ) : (
@@ -328,7 +324,7 @@ function TrashRow({
         <div className="truncate font-medium text-text-primary" title={ws.displayName}>
           {ws.displayName}
         </div>
-        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] md:text-meta text-text-dim">
+        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-note text-text-secondary">
           <span className="max-w-full truncate font-mono" title={ws.projectPath}>
             {ws.projectPath}
           </span>

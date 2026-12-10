@@ -114,7 +114,9 @@ export function SwitchRow({
   /** Sits after the label, such as an info popover's icon. */
   info?: ReactNode;
 }) {
-  const summaryText = <span className="flex-1 min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>;
+  const summaryText = (
+    <span className="flex-1 min-w-0 truncate text-[13px] md:text-note text-text-secondary">{summary}</span>
+  );
   return (
     <div className={`${ROW} ${highlightClass(highlight)}`} data-testid={testId}>
       <Label info={info}>{label}</Label>
@@ -196,7 +198,7 @@ export function SegmentedRow<T extends string>({
       <span
         id={summaryId}
         title={typeof summary === "string" ? summary : undefined}
-        className="order-last basis-full text-[13px] md:text-xs text-text-dim md:order-none md:basis-auto md:flex-1 md:min-w-0 md:truncate"
+        className="order-last basis-full text-[13px] md:text-note text-text-secondary md:order-none md:basis-auto md:flex-1 md:min-w-0 md:truncate"
       >
         {summary}
       </span>

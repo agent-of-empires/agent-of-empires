@@ -115,7 +115,7 @@ export function PluginCards() {
         return (
           <div key={entryKey(e)} className={`${TONED_CARD} ${toneClasses(entryTone(e))}`} data-plugin-id={e.plugin_id}>
             <div className="font-semibold text-sm">{payloadStr(e, "title")}</div>
-            {body && <div className="mt-1 text-xs text-text-secondary whitespace-pre-wrap">{body}</div>}
+            {body && <div className="mt-1 text-note text-text-secondary whitespace-pre-wrap">{body}</div>}
           </div>
         );
       })}

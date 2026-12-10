@@ -283,7 +283,7 @@ export function RawBlock({ label, text }: { label: "input" | "output"; text: str
 
 export function PlaceholderLine({ children }: { children: React.ReactNode }) {
   return (
-    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-[11px] md:text-meta text-text-dim italic">
+    <div className="border-t border-surface-800 bg-surface-950 px-3 py-2 text-note text-text-secondary italic">
       {children}
     </div>
   );
@@ -400,7 +400,7 @@ export function HighlightedBlock({
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-[11px] md:text-meta text-text-dim hover:bg-surface-800"
+          className="block w-full border-t border-surface-800 px-3 py-1 text-center text-note text-text-secondary hover:bg-surface-800"
         >
           Show {truncated} more line{truncated === 1 ? "" : "s"}
         </button>

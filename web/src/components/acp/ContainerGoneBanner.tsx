@@ -103,7 +103,7 @@ export function ContainerGoneBanner({
     >
       <div role="alert">
         <h2 className="text-sm font-semibold">{name} couldn&apos;t start in Structured view</h2>
-        <p data-testid="container-gone-line" className="mt-1 text-xs text-text-subtle">
+        <p data-testid="container-gone-line" className="mt-1 text-note text-text-secondary">
           This Session&apos;s sandbox container is gone.{remedy !== "none" && ` ${REMEDY_LINE[remedy]}`}
         </p>
       </div>
@@ -120,7 +120,7 @@ export function ContainerGoneBanner({
         </button>
         {detailsOpen && (
           <div className="mt-2">
-            <pre className="whitespace-pre-wrap break-all font-mono text-xs text-text-subtle">{message}</pre>
+            <pre className="whitespace-pre-wrap break-all font-mono text-xs text-text-secondary">{message}</pre>
             <button
               type="button"
               onClick={() => void writeClipboard(message).then(setCopied)}

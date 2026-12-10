@@ -301,7 +301,7 @@ export function TopBar({
                   other than the agent names itself instead. */}
               <span
                 data-testid="session-title-status"
-                className="max-w-full flex items-center gap-1.5 text-[11px] md:text-meta text-text-dim"
+                className="max-w-full flex items-center gap-1.5 text-note text-text-secondary"
               >
                 {!phoneViews?.label && (
                   <span

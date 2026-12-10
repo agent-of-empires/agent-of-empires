@@ -41,7 +41,7 @@ export function ToolErrorBody({ status, errorText, children }: Props) {
       </div>
       {children && (
         <details className="border-t border-surface-800 bg-surface-900/40">
-          <summary className="cursor-pointer select-none px-3 py-1 text-[11px] md:text-meta text-text-dim hover:text-text-secondary">
+          <summary className="cursor-pointer select-none px-3 py-1 text-note text-text-secondary hover:text-text-primary">
             Show attempted action
           </summary>
           {children}

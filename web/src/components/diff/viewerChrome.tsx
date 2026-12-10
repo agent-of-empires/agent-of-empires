@@ -88,7 +88,7 @@ export function MarkdownToggle({ className }: { className?: string }) {
 }
 
 /** A pane's loading, empty or failed state, centered in the space it has. */
-export function Centered({ className = "text-text-dim", children }: { className?: string; children: ReactNode }) {
+export function Centered({ className = "text-text-secondary", children }: { className?: string; children: ReactNode }) {
   return (
     <div
       className={`flex-1 flex items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal ${className}`}
@@ -104,7 +104,7 @@ export function TooLarge({ what, hint }: { what: string; hint: string }) {
     <Centered>
       <div>
         <p className="mb-1 text-text-secondary">{what}</p>
-        <p className="text-[12px] md:text-meta">{hint}</p>
+        <p className="text-note">{hint}</p>
       </div>
     </Centered>
   );

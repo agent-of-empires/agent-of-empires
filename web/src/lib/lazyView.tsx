@@ -3,8 +3,8 @@ import { ErrorBoundary } from "../components/ErrorBoundary";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const loadFailed = (
-  <div className="flex h-full flex-col items-center justify-center gap-3 bg-surface-900 text-text-dim">
-    <div className="text-xs font-mono uppercase tracking-wide">Couldn't load this view.</div>
+  <div className="flex h-full flex-col items-center justify-center gap-3 bg-surface-900 text-text-secondary">
+    <div className="text-note uppercase tracking-wide">Couldn't load this view.</div>
     <button type="button" onClick={() => window.location.reload()} className={BUTTON_INLINE}>
       Reload
     </button>

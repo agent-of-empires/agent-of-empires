@@ -59,7 +59,7 @@ export function SandboxImageBanner({ view }: { view: SandboxImageBannerView }) {
           fraction={progress.known ? (progress.done ?? 0) / progress.known : undefined}
         >
           {layerCount(progress) && <span aria-hidden="true">{layerCount(progress)}</span>}
-          <span className="text-text-subtle">· Sessions keep running</span>
+          <span className="text-text-secondary">· Sessions keep running</span>
           {view.onCancel && (
             <button
               type="button"
@@ -178,7 +178,7 @@ export function Spinner({ size = "h-3.5 w-3.5" }: { size?: string }) {
 }
 
 function Image({ name }: { name: string }) {
-  return <span className="text-text-subtle break-all">· {name}</span>;
+  return <span className="text-text-secondary break-all">· {name}</span>;
 }
 
 /**

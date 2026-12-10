@@ -136,12 +136,16 @@ export function ShellDetailModal({
               </button>
             </div>
             {out === undefined ? (
-              <span className="text-text-dim">{failed ? "Could not load output. Retrying…" : "Loading output…"}</span>
+              <span className="text-note text-text-secondary">
+                {failed ? "Could not load output. Retrying…" : "Loading output…"}
+              </span>
             ) : !out.exists ? (
-              <span className="text-text-dim">Output not available.</span>
+              <span className="text-note text-text-secondary">Output not available.</span>
             ) : (
               <>
-                {out.truncated && <span className="text-text-dim">Showing the end of a long output.</span>}
+                {out.truncated && (
+                  <span className="text-note text-text-secondary">Showing the end of a long output.</span>
+                )}
                 <pre
                   ref={preRef}
                   tabIndex={0}

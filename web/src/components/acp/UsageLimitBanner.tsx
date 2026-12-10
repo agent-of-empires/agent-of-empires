@@ -132,7 +132,7 @@ export function UsageLimitBanner({
             </p>
           )}
           {!resumeNow && !busy && !failoverTo && (
-            <p className="mt-1 text-xs text-text-dim">
+            <p className="mt-1 text-note text-text-secondary">
               Added more usage? Try again now.{reset && !lifted ? ` Otherwise the limit lifts at ${time}.` : ""}
             </p>
           )}
@@ -182,7 +182,9 @@ export function UsageLimitBanner({
           Couldn't list the other accounts, so Switch account isn't offered. Reload to try again.
         </p>
       )}
-      {resumeState === "ok" && <p className="mt-2 text-xs text-text-dim">New events should start streaming shortly.</p>}
+      {resumeState === "ok" && (
+        <p className="mt-2 text-note text-text-secondary">New events should start streaming shortly.</p>
+      )}
       {resumeState === "failed" && resumeError && (
         <p className="mt-2 text-xs text-status-error-text">Resume failed: {resumeError}</p>
       )}

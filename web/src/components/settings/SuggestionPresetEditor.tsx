@@ -36,7 +36,7 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
         <div className="text-sm text-text-primary">{label}</div>
-        {hint && <div className="mt-0.5 text-xs text-text-dim">{hint}</div>}
+        {hint && <div className="mt-0.5 text-note text-text-secondary">{hint}</div>}
       </div>
       {children}
     </div>
@@ -86,7 +86,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
   if (draft === null && stored) setDraft(stored);
   if (!draft) {
     return (
-      <p role="status" className="py-10 text-center text-sm text-text-dim">
+      <p role="status" className="py-10 text-center text-sm text-text-secondary">
         Loading…
       </p>
     );
@@ -133,7 +133,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
       </button>
       <div>
         <h2 className="text-base font-semibold text-text-primary">Edit &middot; {source.label}</h2>
-        <p className="mt-1 text-xs text-text-dim">
+        <p className="mt-1 text-note text-text-secondary">
           {provider.name}. What Start uses for every {source.label.toLowerCase()} suggestion.
         </p>
       </div>
@@ -208,7 +208,7 @@ export function SuggestionPresetEditor({ provider, source, entry, item, disabled
           disabled={off}
           onChange={(v) => set("prompt", v)}
         />
-        <p className="mt-2 text-xs text-text-dim">
+        <p className="mt-2 text-note text-text-secondary">
           {draft.prompt === null
             ? `Uses ${provider.name}'s own prompt until you type one. `
             : "Words in {braces} are filled in from each suggestion. "}
