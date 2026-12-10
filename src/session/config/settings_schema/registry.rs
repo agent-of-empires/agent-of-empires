@@ -353,14 +353,16 @@ mod tests {
 
     #[test]
     fn web_tab_fields_land_on_a_page_that_renders_their_section() {
-        // `web` fields render on Panels and Terminal, `session` on Worktrees, `session` and `acp` on Idle & sleep.
+        // Panels (now Layout) renders fields of any section, Terminal only `web` ones, Worktrees two `session` ones, and
+        // Idle & sleep `session` and `acp` ones.
         let tabbed = paths_where(|d| d.web_tab.is_some());
         assert!(!tabbed.is_empty(), "no field carries web_tab");
         for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
             assert!(
                 matches!(
                     (d.section.as_str(), d.web_tab.as_deref()),
-                    ("web", Some("panels" | "terminal"))
+                    (_, Some("panels" | "layout"))
+                        | ("web", Some("terminal"))
                         | ("session", Some("worktrees"))
                         | ("session" | "acp", Some("idle-and-sleep"))
                 ),
@@ -390,6 +392,11 @@ mod tests {
                 "{path} renders on Idle & sleep"
             );
         }
+        assert_eq!(
+            served_row("theme.idle_decay_minutes")["web_tab"],
+            "layout",
+            "the terminal app's list highlight renders on Layout, not Theme"
+        );
         assert!(served_row("web.notify_on_wake_fire")
             .as_object()
             .unwrap()
