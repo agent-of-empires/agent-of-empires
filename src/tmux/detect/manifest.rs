@@ -710,6 +710,50 @@ impl Manifest {
         })
     }
 
+    /// A manifest carrying a plugin's declared pane rules: each matches the
+    /// whole recent capture, and declaration order decides, so an earlier rule
+    /// outranks a later one whatever status the later one names.
+    pub(super) fn declared(
+        id: &str,
+        rules: &[super::declared::DeclaredRule],
+    ) -> anyhow::Result<Self> {
+        let compiled = rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                let raw = RawMatcher {
+                    contains: rule.contains.iter().cloned().collect(),
+                    regex: rule.regex.iter().cloned().collect(),
+                    ..RawMatcher::default()
+                };
+                let rule_id = format!("declared_{i}");
+                Ok(Rule {
+                    matcher: Matcher::compile(&raw, &rule_id, &[])?,
+                    id: rule_id,
+                    positional: false,
+                    wrap: 1,
+                    max_position: None,
+                    state: Some(rule.status),
+                    priority: (rules.len() - i) as i32,
+                    region: Region::WholeRecent,
+                    visible: true,
+                    skip_state_update: false,
+                    max_age: None,
+                    is_hook: false,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            id: id.to_string(),
+            prompt_marker: Vec::new(),
+            markers: std::collections::HashMap::new(),
+            rules: compiled,
+            input_line: None,
+            input_box: None,
+            mode: None,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn rule(&self, id: &str) -> Option<&Rule> {
         self.rules.iter().find(|r| r.id == id)

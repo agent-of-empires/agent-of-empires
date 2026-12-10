@@ -637,7 +637,7 @@ impl Instance {
             return ModeEvidence::Unread;
         }
 
-        if tmux::detect::has_manifest(hook_tool) {
+        if tmux::detect::has_detector(hook_tool) {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
             let agent = hook_tool.to_string();
