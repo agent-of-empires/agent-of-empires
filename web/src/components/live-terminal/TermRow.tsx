@@ -46,14 +46,15 @@ function linked(seg: AnsiSegment, key: string | number, nodes: ReactNode[]) {
   );
 }
 
-function LinkedRow({ segs }: { segs: AnsiSegment[] }) {
+/** A row with no cursor. Plain JSX, not a component, so the cursor arriving keeps the row's <div> and its links mounted. */
+function linkedRow(segs: AnsiSegment[]) {
   if (segs.length === 0) return <div> </div>; // keep empty rows at full height
   return (
     <div>
       {segs.map((seg, i) =>
         linked(
           seg,
-          i,
+          `s${i}`,
           splitCellRuns(seg.text).map((run, k) =>
             runSpan(`${i}-${k}`, run.text, run.fixed, run.cells, segStyle(seg.style)),
           ),
@@ -73,7 +74,7 @@ export const Row = memo(function Row({
   cursorCol: number | null;
   focused?: boolean;
 }) {
-  if (cursorCol == null) return <LinkedRow segs={segs} />;
+  if (cursorCol == null) return linkedRow(segs);
   const row: ReactNode[] = [];
   let col = 0;
   let placed = false;

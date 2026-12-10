@@ -27,6 +27,18 @@ describe("Row URL linkification", () => {
     expect(container.textContent).toBe("$ open https://example.com");
   });
 
+  it("keeps a focused link mounted as the cursor arrives on its row and leaves", () => {
+    const segs = linkifyLine([{ text: "$ open https://example.com", style: {} }]);
+    const view = render(<Row segs={segs} cursorCol={null} />);
+    const a = view.container.querySelector("a")!;
+    a.focus();
+    for (const cursorCol of [26, null]) {
+      view.rerender(<Row segs={segs} cursorCol={cursorCol} />);
+      expect(view.container.querySelector("a")).toBe(a);
+      expect(document.activeElement).toBe(a);
+    }
+  });
+
   it("anchors glued non-ASCII glyphs while keeping their cell boxes (#3342)", () => {
     const container = renderRow("voir https://github.com/o/r를 suite");
     const a = container.querySelector("a")!;
