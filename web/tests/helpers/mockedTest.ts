@@ -108,6 +108,13 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/mcp/toggles", { rows: [], plugins: [], layers_unreadable: false });
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
+  // Both surfaces, so the dashboard draws the session's own view whatever it is. A spec that wants a
+  // document with no feed, or a worker runtime, routes this itself (later routes win).
+  await inert(/^\/api\/sessions\/[^/]+\/surfaces$/, {
+    runtime: "pane",
+    terminal: { keys: true, live_send: "single", attachment: "many" },
+    structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+  });
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });
   await page.route(
     (url) => url.pathname === "/api/app-state/web-ui-state",
