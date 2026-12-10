@@ -164,7 +164,7 @@ interface QueuePosts {
   tail: Promise<void>;
   posted: Set<string>;
   removed: Set<string>;
-  edited: Map<string, string | null>;
+  edited: Map<string, string>;
 }
 const queuePosts = new Map<string, QueuePosts>();
 // The mounted hooks showing each Session; with none, an acknowledgment goes to its stored state.
@@ -235,10 +235,20 @@ async function postQueuedRow(
   }
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;
-  const trackedEdit = entry.edited.get(row.id);
-  let latest = trackedEdit === undefined ? pendingEdit : trackedEdit;
-  while (latest != null && latest !== storedText) {
-    if (!(await editServerQueuedPrompt(sessionId, row.id, latest))) return false;
+  let latest = entry.edited.get(row.id) ?? pendingEdit;
+  while (latest !== undefined && latest !== storedText) {
+    const write = editServerQueuedPrompt(sessionId, row.id, latest);
+    trackQueueWrite(sessionId, write);
+    const result = await write;
+    if (result === "gone") {
+      entry.posted.add(row.id);
+      acknowledgeQueued(sessionId, { kind: "dequeue_prompt", id: row.id });
+      return true;
+    }
+    if (result === "failed") {
+      acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not save the queued prompt edit." });
+      return true;
+    }
     storedText = latest;
     latest = entry.edited.get(row.id);
   }
@@ -654,11 +664,11 @@ export function useAcpSession(
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
       bumpQueueMutations();
-      const write = editServerQueuedPrompt(sessionId, id, text).then((saved) => {
-        if (!saved) return;
-        const edits = queuePosts.get(sessionId)?.edited;
-        if (edits?.get(id) === text) edits.set(id, null);
-        acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+      const write = editServerQueuedPrompt(sessionId, id, text).then((result) => {
+        // An in-flight reconciliation can still write older text and must confirm the latest edit.
+        if (result === "saved" && !queuePosts.has(sessionId)) {
+          acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+        }
       });
       trackQueueWrite(sessionId, write);
     },

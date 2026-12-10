@@ -625,18 +625,15 @@ impl AcpClient {
         (client, event_tx, cmds)
     }
 
-    /// Fails every driven reset with `message`.
+    /// Answers driven resets with the requested failure outcome.
     #[cfg(test)]
-    pub fn fake_for_test_reset_failure(
+    pub fn fake_for_test_reset_error(
         session_id: AcpSessionId,
-        message: impl Into<String>,
+        outcome: ResetSessionOutcome,
     ) -> (Self, mpsc::Sender<Event>) {
-        let message = message.into();
         Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::ResetSession { respond_to, .. } => {
-                let _ = respond_to.send(ResetSessionOutcome::Failed {
-                    message: message.clone(),
-                });
+                let _ = respond_to.send(outcome.clone());
             }
             ClientCmd::DeleteSession { respond_to, .. } => {
                 let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);

@@ -1356,7 +1356,8 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::ModeApplication(e)) => {
             tool_error("send_failed", e.to_string())
         }
-        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt) => {
+        PromptSubmitError::InvalidPromptId(message) => tool_error("invalid_request", message),
+        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt { .. }) => {
             tool_error("send_failed", e.to_string())
         }
         // Unreachable for a user caller that names no queue row and allows revival, and

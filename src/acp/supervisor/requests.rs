@@ -640,12 +640,13 @@ mod tests {
             "an explicit persisted mode is re-asserted after the reset"
         );
 
-        let (client, _tx) = AcpClient::fake_for_test_reset_failure(
-            AcpSessionId("s-reset-busy".into()),
-            "a turn is in flight; stop it before clearing the conversation",
-        );
-        sup.test_install_handle("s-reset-busy", client, WorkerKind::Stdio, None)
-            .await;
+        sup.test_insert_worker_reset_error(
+            "s-reset-busy",
+            ResetSessionOutcome::Failed {
+                message: "a turn is in flight; stop it before clearing the conversation".into(),
+            },
+        )
+        .await;
         let error = sup
             .reset_session_context("s-reset-busy", "/new", None, false)
             .await

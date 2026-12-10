@@ -437,9 +437,16 @@ impl Session {
         };
         match self.control.as_ref() {
             Some(control) => establish_session_v3(control, method, &req).await,
-            None => {
-                ordered_session_request(&self.connection, ingress, generation, req, native_id).await
-            }
+            None => ordered_session_request(
+                &self.connection,
+                ingress,
+                generation,
+                req,
+                native_id,
+                false,
+            )
+            .await
+            .map_err(|error| error.into_acp_error()),
         }
     }
 

@@ -2296,8 +2296,18 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed"> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */

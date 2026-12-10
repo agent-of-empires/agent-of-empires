@@ -4898,14 +4898,14 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback, reports uncertain delivery and retires cleared rows. Reopening preserves an explicit edit made before a lost enqueue reply. An intentional repeat gets a new ID."
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback, reports uncertain delivery and retires cleared rows. Reopening preserves a pending edit, reconciliation keeps the latest text, and an accepted row that has since drained clears from the composer. An intentional repeat gets a new ID."
     },
     {
       "id": "acp.prompt-idempotency",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-prompt-idempotency.spec.ts"],
-      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row."
+      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A reset with a malformed success or runner error keeps the follow-up parked across restart until the held reset row is removed."
     },
     {
       "id": "acp.queued-strip-tooltip",

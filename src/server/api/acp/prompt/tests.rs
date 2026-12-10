@@ -49,6 +49,163 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
 }
 
 #[tokio::test]
+async fn identified_prompt_disconnect_only_detaches_after_claiming_the_session() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "disconnect-before-and-after-admission";
+    let state = structured_state(id, true).await;
+    let service = &state.session_service;
+    let prompts = state
+        .acp_supervisor
+        .test_insert_worker_prompt_recording(id)
+        .await;
+    let start = |prompt_id: String| {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Ok(Json(mut req)) = prompt_req("once") else {
+                unreachable!()
+            };
+            req.prompt_id = Some(prompt_id);
+            acp_prompt(
+                State(state),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(req)),
+            )
+            .await
+            .into_response()
+        })
+    };
+
+    assert_eq!(
+        start("é".repeat(129)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let held = service.prompt_submission(id).await;
+    let mut claims = service.watch_submission_claims();
+    let waiting = start("stable".into());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), claims.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(id)
+    );
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    drop(held);
+    {
+        let _settled = service.prompt_submission(id).await;
+        assert!(service.prompt_admission(id, "stable").await.is_none());
+    }
+
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+    let publishing = start("stable".into());
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+    publishing.abort();
+    assert!(publishing.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), gate.wait())
+        .await
+        .unwrap();
+
+    let replay = start("stable".into()).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    let replay: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+    assert_eq!(replay["outcome"], "delivered");
+    state.acp_supervisor.test_flush_worker_commands(id).await;
+    assert_eq!(*prompts.lock().unwrap(), ["once"]);
+}
+
+#[tokio::test]
+async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
+    for after_publish in [false, true] {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let id = "receipt-write-failure";
+        let state = structured_state(id, true).await;
+        let seeded = crate::session::PendingInitialTurn {
+            text: "older continuation".into(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: "older".into(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        state.instances.write().await[0].pending_initial_turn = Some(seeded);
+        seed_native_row(&state).await;
+        state
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        if !after_publish {
+            let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+            let result = state
+                .session_service
+                .send_turn(
+                    &SessionCaller::User,
+                    id,
+                    SendTurnRequest {
+                        resume_authority:
+                            crate::process::worker_registry::ResumeAuthority::Explicit,
+                        text: "new prompt",
+                        attachments: &[],
+                        woke_idle_dormant: false,
+                        prompt_ids: vec!["new".into()],
+                        synthesized: false,
+                        origin: crate::daemon::PromptOrigin::Unknown,
+                        no_revive: false,
+                        origin_session: None,
+                    },
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(SendTurnError::PromptReceipt { published: false })
+            ));
+            assert!(state.instances.read().await[0]
+                .pending_initial_turn
+                .is_some());
+            continue;
+        }
+
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        state.acp_supervisor.test_gate_prompt_publish(gate.clone());
+        let handler = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let Ok(Json(mut req)) = prompt_req("new prompt") else {
+                    unreachable!()
+                };
+                req.prompt_id = Some("new".into());
+                acp_prompt(
+                    State(state),
+                    Path(id.into()),
+                    dashboard_headers(),
+                    Ok(Json(req)),
+                )
+                .await
+                .into_response()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        state.acp_supervisor.test_remove_worker(id).await;
+        let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
+            .await
+            .unwrap();
+        let response = handler.await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.instances.read().await[0]
+            .pending_initial_turn
+            .is_none());
+    }
+}
+
+#[tokio::test]
 async fn an_accepted_id_survives_pruning_and_reopening_the_session_store() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-pruned-prompt-id";

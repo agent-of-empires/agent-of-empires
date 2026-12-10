@@ -2598,7 +2598,10 @@ impl App {
             let accepted = view.accepted_submits();
             view.submit_replayed_segment(segment).await;
             if view.accepted_submits() == accepted {
-                unsent[0].id = view.take_unsubmitted_draft().id;
+                let restored = view.take_unsubmitted_draft();
+                if restored.id.is_some() {
+                    unsent[0] = restored;
+                }
                 break;
             }
             unsent.remove(0);
@@ -4399,7 +4402,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.structured_mount = Some((ids[0].clone(), rx));
         app.open_structured_view(&ids[0]).await.unwrap();
-        app.route_pasted_text("refused").await;
+        app.route_pasted_text("  refused  ").await;
         assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,

@@ -1655,7 +1655,8 @@ Only IDs explicitly reported in `deleted` authorize removing local drafts, cache
 
 Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
 Keep that ID when retrying a lost reply, including when falling back to
-`POST /api/sessions/{id}/queue`, whose field is named `id`. The Daemon remembers
+`POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
+1 to 256 bytes. The Daemon remembers
 accepted IDs for the life of their Session, including after restart or transcript
 pruning. A request refused before admission can retry with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
@@ -1664,16 +1665,18 @@ the upgrade onward.
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 
 - `queued` includes `queued_id`. Read the current queue for the row.
-- `delivered` means the Daemon handed the prompt to the worker, including a steer
-  or a drained queue row.
+- `delivered` means the Daemon submitted the prompt to its worker command queue,
+  or confirmed a driven session reset. The worker may still be processing the command.
 - `cleared` means the row was removed without delivery.
 - `delivery_unknown` means the Daemon could not confirm a worker handoff.
-  This can happen if it exits during dispatch. The Daemon keeps the ID reserved.
+  The Daemon keeps the ID reserved. If the unknown outcome belongs to a queued reset,
+  it also keeps that row to hold the queue. Removing the row allows the queue to drain.
 
 A queue replay returns `200` with the current row or with its ID and one of
-`delivered: true`, `cleared: true`, or `delivery_unknown: true`. Use
-`PATCH /api/sessions/{id}/queue/{promptId}` to edit a row. Use `queued_prompt_id`
-on the ACP prompt endpoint to send an existing row now.
+`delivered: true`, `cleared: true`, or `delivery_unknown: true`.
+`PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.
+To send a queued row now, pass its ID as `queued_prompt_id` and its current text as
+`text` on the ACP prompt endpoint. Refetch the row on `409 queued_prompt_changed`.
 
 ## Driving a session as a subagent
 

@@ -787,7 +787,7 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
 
-    /// Submission IDs that left the queue or began a worker handoff.
+    /// Digests of submission IDs that left the queue or began a worker handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
 

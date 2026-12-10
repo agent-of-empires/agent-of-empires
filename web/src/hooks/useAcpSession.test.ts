@@ -2212,6 +2212,54 @@ describe("server queue", () => {
     });
   });
 
+  it.each(["retired", "newer edit"])("reconciles an accepted queue POST with a %s", async (scenario) => {
+    const sessionId = `sess-reconcile-${scenario}`;
+    const saved = row("q", "original");
+    serverQueue.set(saved.id, saved);
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${sessionId}`,
+      JSON.stringify({
+        savedAt: Date.now(),
+        state: {
+          ...emptyAcpState(),
+          queuedPrompts: [
+            { id: saved.id, text: "first edit", queuedAt: saved.created_at, pending: true, pendingEdit: true },
+          ],
+        },
+      }),
+    );
+    if (scenario === "retired") {
+      deliveredOnPost.add(saved.id);
+      const hook = await openSession(sessionId);
+      await waitFor(() => expect(calls.some((call) => call.method === "PATCH")).toBe(true));
+      await waitFor(() => expect(hook.result.current.state.queuedPrompts).toEqual([]));
+      expect(hook.result.current.state.lastError).toBeNull();
+      return;
+    }
+
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    const hook = await openSession(sessionId);
+    const patchTexts = () => calls.filter((call) => call.method === "PATCH").map((call) => JSON.parse(call.body!).text);
+    try {
+      await waitFor(() => expect(patchTexts()).toEqual(["first edit"]));
+      queuePatchHeld = null;
+      act(() => hook.result.current.editQueuedPrompt(saved.id, "latest edit"));
+      await waitFor(() => expect(serverQueue.get(saved.id)?.text).toBe("latest edit"));
+      const listed = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
+      const before = listed();
+      release.resolve();
+      await waitFor(() => expect(listed()).toBeGreaterThan(before));
+      expect(serverQueue.get(saved.id)?.text).toBe("latest edit");
+      await waitFor(() => {
+        expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "latest edit" }]);
+        expect(hook.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+      });
+    } finally {
+      release.resolve();
+    }
+  });
+
   it("deletes a prompt queued while open again when the user removes it before its POST commits", async () => {
     const a = "sess-queued-removed";
     const lists = () => calls.filter((c) => c.method === "GET" && c.url.includes("/queue") && c.url.includes(a)).length;
