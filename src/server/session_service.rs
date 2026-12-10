@@ -3001,6 +3001,10 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
+        // A maintenance tick may schedule a drain after shutdown has closed admissions.
+        if self.work.shutdown.is_cancelled() {
+            return;
+        }
 
         let (caller, queue) = {
             let instances = self.instances.read().await;

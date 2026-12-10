@@ -1268,6 +1268,43 @@ describe("sendPrompt outcomes", () => {
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
   });
 
+  it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
+    const reply = Promise.withResolvers<Response>();
+    const rows: ServerQueuedPrompt[] = [];
+    calls = installAcpFakes(({ url, method, body }) => {
+      if (method === "GET" && url.endsWith("/queue")) return json(rows);
+      if (url.includes("/acp/prompt")) {
+        if (rows.length) return reply.promise;
+        const { prompt_id: id, text } = JSON.parse(body!) as { prompt_id: string; text: string };
+        rows.push({ id, text, seq: 1, created_at: "2026-01-01T00:00:00.000Z" });
+        throw new TypeError("queue response lost");
+      }
+      return undefined;
+    });
+    const { result } = await openSession("sess-held-reset-replay");
+    let sending = Promise.resolve();
+    act(() => {
+      sending = result.current.sendPrompt("/clear");
+    });
+    await waitFor(() => {
+      expect(posts("/acp/prompt")).toHaveLength(2);
+      expect(result.current.state.turnActive).toBe(false);
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
+    });
+    await flushAsync();
+    const lists = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
+    const listed = lists();
+    await act(async () => {
+      reply.resolve(json({ disposition: "replayed", outcome: "delivery_unknown" }, 202));
+      await sending;
+    });
+    await waitFor(() => {
+      expect(lists()).toBeGreaterThan(listed);
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
+      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+    });
+  });
+
   it.each(["cleared", "delivery_unknown"])("reuses the ID through retry and a %s queue receipt", async (outcome) => {
     let attempts = 0;
     calls = installAcpFakes(({ url, method, body }) => {
@@ -1546,7 +1583,7 @@ describe("server queue", () => {
   let queueDeleteHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
   let queuePatchHeld: Promise<void> | null;
-  let queuePatchConflict: string | null;
+  let queuePatchRefusal: { status: number; message: string } | null;
   const row = (id: string, text: string, extra: Partial<ServerQueuedPrompt> = {}): ServerQueuedPrompt => ({
     id,
     seq: serverQueue.size,
@@ -1569,7 +1606,7 @@ describe("server queue", () => {
     dropQueuePostReply = false;
     queueDeleteHeld = null;
     queuePatchHeld = null;
-    queuePatchConflict = null;
+    queuePatchRefusal = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
     calls = installAcpFakes(({ url, method, body }) => {
@@ -1607,7 +1644,7 @@ describe("server queue", () => {
           const apply = () => {
             const existing = serverQueue.get(decodeURIComponent(item));
             if (!existing) return new Response("queued prompt not found", { status: 404 });
-            if (queuePatchConflict) return new Response(queuePatchConflict, { status: 409 });
+            if (queuePatchRefusal) return new Response(queuePatchRefusal.message, { status: queuePatchRefusal.status });
             existing.text = (JSON.parse(body!) as { text: string }).text;
             return new Response(null, { status: 204 });
           };
@@ -2215,19 +2252,25 @@ describe("server queue", () => {
     });
   });
 
-  it("restores the server's text when an edit to a held row is refused", async () => {
+  it.each([
+    ["a held row", 409, "Remove the original row and submit the edit as a new prompt."],
+    ["a storage failure", 500, "The Daemon could not save the queued prompt edit."],
+  ])("restores the server's text after an edit is rejected due to %s", async (_, status, message) => {
     serverQueue.set("reset", row("reset", "/clear"));
     const hook = await openSession("sess-held-edit");
     await waitFor(() => expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "/clear" }]));
     const release = Promise.withResolvers<void>();
     queuePatchHeld = release.promise;
-    queuePatchConflict = "Remove the original row and submit the edit as a new prompt.";
+    queuePatchRefusal = {
+      status,
+      message: status === 409 ? message : "the queue change could not be saved; try again",
+    };
     act(() => hook.result.current.editQueuedPrompt("reset", "replacement"));
     expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "replacement" }]);
     release.resolve();
     await waitFor(() => {
       expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id: "reset", text: "/clear" }]);
-      expect(hook.result.current.state.lastError).toBe(queuePatchConflict);
+      expect(hook.result.current.state.lastError).toBe(message);
     });
   });
 

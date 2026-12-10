@@ -685,11 +685,9 @@ async fn drain_queued_prompts(state: &Arc<AppState>) {
             continue;
         }
         if state.acp_supervisor.is_running(&id).await {
-            crate::task_util::spawn_supervised(
-                "acp.queue_drain",
-                crate::task_util::PanicPolicy::Log,
-                async move { service.drain_queued_prompts_once(&id).await },
-            );
+            state.runtime.work.spawn("acp.queue_drain", async move {
+                service.drain_queued_prompts_once(&id).await
+            });
         } else if dormant {
             // Clear dormancy so the resume pass respawns it under its budget (#3172).
             crate::task_util::spawn_supervised(
@@ -2001,6 +1999,62 @@ mod tests {
         );
         assert!(crate::process::worker_registry::stop_requested(id));
         assert_eq!(service.queued_prompts_snapshot(id).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_finishes_a_reserved_queue_handoff() {
+        use crate::acp::dispatch::PromptReceipt;
+        use crate::server::session_service::PromptAdmission;
+        use crate::session::{Instance, Status, Storage, View};
+
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let id = "queue-handoff-shutdown";
+        let queued = test_fixtures::queued_prompt();
+        let prompt_id = queued.id.clone();
+        let mut row = Instance::new("queue", "/tmp/aoe-queue-handoff-shutdown");
+        row.id = id.into();
+        row.view = View::Structured;
+        row.status = Status::Idle;
+        row.queued_prompts.push(queued);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let commands = state
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = crate::acp::supervisor::test_support::save_agent_record(id, "claude", true);
+        state.acp_supervisor.test_publish_worker_attached(id);
+
+        let published = Arc::new(tokio::sync::Barrier::new(2));
+        state
+            .acp_supervisor
+            .test_gate_prompt_publish(published.clone());
+        drain_queued_prompts(&state).await;
+        tokio::time::timeout(Duration::from_secs(5), published.wait())
+            .await
+            .unwrap();
+        assert!(matches!(
+            state.session_service.prompt_admission(id, &prompt_id).await,
+            Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
+        ));
+
+        state.shutdown.cancel();
+        let mut shutdown = Box::pin(state.runtime.work.drain());
+        assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), published.wait())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .unwrap();
+
+        state.acp_supervisor.test_flush_worker_commands(id).await;
+        assert_eq!(*commands.lock().unwrap(), ["prompt"]);
+        assert!(matches!(
+            state.session_service.prompt_admission(id, &prompt_id).await,
+            Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+        ));
+        let stored = Storage::new_unwatched("default").unwrap().load().unwrap();
+        assert!(stored[0].queued_prompts.is_empty());
     }
 
     /// Wake-on-drain: a dormant session with a queue must be woken, or its

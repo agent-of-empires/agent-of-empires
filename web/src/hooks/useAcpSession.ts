@@ -167,6 +167,8 @@ interface QueuePosts {
   edited: Map<string, string>;
 }
 const queuePosts = new Map<string, QueuePosts>();
+const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
+
 // The mounted hooks showing each Session; with none, an acknowledgment goes to its stored state.
 const queueAckTargets = new Map<string, Set<Dispatch<Action>>>();
 
@@ -246,7 +248,7 @@ async function postQueuedRow(
       return true;
     }
     if (result === "failed") {
-      acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not save the queued prompt edit." });
+      acknowledgeQueued(sessionId, { kind: "error", message: QUEUE_EDIT_FAILED });
       return true;
     }
     if (typeof result === "object") {
@@ -483,14 +485,14 @@ export function useAcpSession(
         }
         if (body.disposition === "replayed") {
           dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
-          if (body.outcome === "queued") {
+          const unconfirmed = body.outcome === "delivery_unknown";
+          if (unconfirmed) {
+            dispatch({ kind: "error", message: "The Daemon could not confirm delivery of this prompt." });
+          }
+          if (body.outcome === "queued" || unconfirmed) {
             refreshQueue();
           } else {
             dispatch({ kind: "dequeue_prompt", id: promptId });
-            if (body.outcome === "delivery_unknown") {
-              dispatch({ kind: "error", message: "The Daemon could not confirm delivery of this prompt." });
-              if (queuedPromptId) refreshQueue();
-            }
           }
         }
         return { kind: "dispatched" };
@@ -675,9 +677,14 @@ export function useAcpSession(
         // An in-flight reconciliation can still write older text and must confirm the latest edit.
         if (result === "saved" && !queuePosts.has(sessionId)) {
           acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
-        } else if (typeof result === "object") {
-          acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
-          acknowledgeQueued(sessionId, { kind: "error", message: result.conflict });
+        } else if (result === "failed" || typeof result === "object") {
+          if (typeof result === "object") {
+            acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id, text });
+          }
+          acknowledgeQueued(sessionId, {
+            kind: "error",
+            message: result === "failed" ? QUEUE_EDIT_FAILED : result.conflict,
+          });
           refreshQueue();
         }
       });

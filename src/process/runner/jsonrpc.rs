@@ -57,6 +57,12 @@ pub(super) fn parse_agent_call_outcome(
     };
     if let Some(error) = value.get_mut("error").map(std::mem::take) {
         if !error.is_null() {
+            if value.get("result").is_some_and(|result| !result.is_null()) {
+                return Err((
+                    JsonRpcError::new(DAEMON_GONE, "agent reply contains both result and error"),
+                    AgentErrorOrigin::Runner,
+                ));
+            }
             return Err(match serde_json::from_value(error) {
                 Ok(error) => (error, AgentErrorOrigin::Adapter),
                 Err(e) => (
