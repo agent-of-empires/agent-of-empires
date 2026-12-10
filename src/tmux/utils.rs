@@ -898,7 +898,8 @@ pub(crate) fn remove_owned_pane(
     let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
     let refusal = format!("aoe-probe-refused-{ownership}");
     let refusal = crate::tmux::Session::tmux_command_format_string(&refusal);
-    let refusal = format!("display-message -p {refusal}");
+    let pane_target = crate::tmux::Session::tmux_command_string_literal(&identity.pane_id);
+    let refusal = format!("display-message -p -t {pane_target} {refusal}");
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "if-shell",
@@ -2769,7 +2770,6 @@ mod pane_probe_tests {
                 let output = crate::tmux::tmux_command()
                     .args([
                         "split-window",
-                        "-d",
                         "-t",
                         &target.identity.pane_id,
                         "exec sleep 60",
@@ -2783,7 +2783,8 @@ mod pane_probe_tests {
         let error = remove_owned_pane(&expected, false).unwrap_err();
         assert_eq!(
             error.downcast_ref::<crate::session::LaunchIndeterminateCause>(),
-            Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane)
+            Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane),
+            "{error:#}"
         );
         assert_eq!(
             pane_field(&expected.identity.pane_id, "#{window_panes}"),
