@@ -77,7 +77,7 @@ export function DashboardSuggestions({
   if (loadError) {
     return (
       <section className="mb-4 mt-3 w-full max-w-2xl" aria-label="Suggested sessions">
-        <p role="alert" className="px-1 text-xs text-status-error">
+        <p role="alert" className="px-1 text-xs md:text-meta text-status-error">
           Could not load suggestions.{" "}
           <button type="button" onClick={() => void ctrl.load()} className={BUTTON_INLINE}>
             Try again
@@ -204,7 +204,7 @@ export function DashboardSuggestions({
         <SuggestionStatusNotes readOnly={readOnly} offline={offline} cityhall={cityhall} homepage />
       </ul>
       {alert && (
-        <p role="alert" className="mt-2 px-1 text-xs text-status-error">
+        <p role="alert" className="mt-2 px-1 text-xs md:text-meta text-status-error">
           {alert}
           {(loadFailed || refreshFailed) && !readOnly && !offline && (
             <>

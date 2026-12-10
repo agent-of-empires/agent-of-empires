@@ -60,7 +60,7 @@ export function InstallBanner({ hidden = false }: { hidden?: boolean }) {
       <p>
         <span className="font-semibold">Get notifications on this device.</span>{" "}
         {hint === "push" ? (
-          <span className="text-text-subtle">
+          <span className="text-text-secondary">
             Turn them on in{" "}
             <Link to="/settings/notifications" className={BUTTON_INLINE}>
               Settings › Notifications
@@ -68,10 +68,12 @@ export function InstallBanner({ hidden = false }: { hidden?: boolean }) {
             .
           </span>
         ) : (
-          <span className="text-text-subtle">
+          <span className="text-text-secondary">
             {steps.path && (
               <>
-                Tap <span className="whitespace-nowrap font-mono text-xs text-brand-200">{steps.path}</span>.{" "}
+                Tap{" "}
+                <span className="whitespace-nowrap font-mono text-xs md:text-meta text-brand-200">{steps.path}</span>
+                .{" "}
               </>
             )}
             {steps.text}

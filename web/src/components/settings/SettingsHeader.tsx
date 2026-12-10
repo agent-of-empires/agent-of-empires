@@ -23,7 +23,7 @@ interface Props {
 function SaveState({ saving, saveError }: Pick<Props, "saving" | "saveError">) {
   return (
     <>
-      {saving && <span className="text-[12px] md:text-meta text-text-dim shrink-0">Saving…</span>}
+      {saving && <span className="text-meta text-text-secondary shrink-0">Saving…</span>}
       {saveError && (
         <span
           data-testid="settings-header-save-error"

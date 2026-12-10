@@ -386,7 +386,7 @@ export function PluginPageView({
         <button onClick={onBack} className={`${BUTTON_GHOST_SM} shrink-0`}>
           &larr; Back
         </button>
-        <span className="flex-1 text-xs font-mono text-text-bright truncate">{page?.title ?? pageId}</span>
+        <span className="flex-1 text-xs md:text-meta font-mono text-text-bright truncate">{page?.title ?? pageId}</span>
         {wide && (
           <button
             onClick={toggleSplit}
@@ -547,7 +547,7 @@ function SessionPane({
     <>
       <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
         <span
-          className="flex-1 min-w-0 truncate text-xs font-mono text-text-bright"
+          className="flex-1 min-w-0 truncate text-xs md:text-meta font-mono text-text-bright"
           data-testid="plugin-page-split-title"
         >
           {session?.title}

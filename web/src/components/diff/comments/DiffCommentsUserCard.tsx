@@ -104,14 +104,14 @@ function CommentHeader({ comment, isMultiRepo }: { comment: DiffComment; isMulti
       ? `line ${comment.startLine}`
       : `lines ${comment.startLine}-${comment.endLine}`;
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-700/40 px-3 py-1.5 text-[11px] md:text-meta font-mono text-text-dim">
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-700/40 px-3 py-1.5 text-[11px] md:text-meta font-mono text-text-secondary">
       {isMultiRepo && comment.repoName && (
         <span className="rounded bg-surface-800 px-1.5 py-0.5 text-text-secondary">{comment.repoName}</span>
       )}
       <span className="text-text-secondary">{comment.filePath}</span>
-      <span>·</span>
+      <span className="text-text-dim">·</span>
       <span>{range}</span>
-      <span>·</span>
+      <span className="text-text-dim">·</span>
       <span>{comment.side}</span>
     </div>
   );

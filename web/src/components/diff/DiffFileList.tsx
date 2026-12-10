@@ -140,7 +140,7 @@ export function DiffFileList({
 
   let body;
   if (loading && files.length === 0) {
-    body = <Centered className="h-full text-text-dim">Loading files...</Centered>;
+    body = <Centered className="h-full text-text-secondary">Loading files...</Centered>;
   } else if (isMultiRepo) {
     body = perRepoBases.map((repo) => (
       <RepoGroup
@@ -160,7 +160,7 @@ export function DiffFileList({
   } else if (files.length === 0) {
     // Naming the base makes a clean tree read as checked, not broken.
     body = (
-      <Centered className="h-full text-text-dim">
+      <Centered className="h-full text-text-secondary">
         No changes vs <span className="font-mono ml-1">{singleBaseBranch}</span>
       </Centered>
     );
@@ -180,7 +180,7 @@ export function DiffFileList({
 
   if (outsideRepository) {
     return (
-      <Centered className="h-full flex-col bg-surface-900 text-text-dim">
+      <Centered className="h-full flex-col bg-surface-900 text-text-secondary">
         <p className="font-medium text-text-secondary">No diff</p>
         <p className="mt-1">
           The working directory (<span className="font-mono break-all">{perRepoBases[0]?.repo_path}</span>) isn't a git
@@ -305,7 +305,7 @@ function RepoGroup({
           <span className="font-mono text-[12px] md:text-meta truncate">{repo.repo_name ?? "(default)"}</span>
         </button>
         {repo.base_branch === undefined ? (
-          <span className="font-mono text-[10px] md:text-meta text-text-dim">not a git repository</span>
+          <span className="text-meta text-text-secondary">not a git repository</span>
         ) : scope !== "branch" ? null : sessionId ? (
           <BasePicker
             sessionId={sessionId}
@@ -316,13 +316,13 @@ function RepoGroup({
             onChanged={onBaseBranchChanged}
           />
         ) : (
-          <span className="font-mono text-[10px] md:text-meta text-text-dim">vs {repo.base_branch}</span>
+          <span className="font-mono text-[10px] md:text-meta text-text-secondary">vs {repo.base_branch}</span>
         )}
         <span className="font-mono text-[11px] md:text-meta text-text-muted">{files.length}</span>
         <LineCounts additions={sum(files, "additions")} deletions={sum(files, "deletions")} />
       </div>
       {!collapsed && files.length === 0 && (
-        <div className="px-3 py-2 text-[12px] md:text-meta text-text-dim">No changes in this repo.</div>
+        <div className="px-3 py-2 text-meta text-text-secondary">No changes in this repo.</div>
       )}
       {!collapsed &&
         files.length > 0 &&

@@ -29,7 +29,7 @@ function Row({ title, description, children }: { title: ReactNode; description: 
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
         <div className="text-sm text-text-primary">{title}</div>
-        <div className="mt-0.5 text-xs text-text-dim">{description}</div>
+        <div className="mt-0.5 text-meta text-text-secondary">{description}</div>
       </div>
       {children}
     </div>
@@ -37,7 +37,7 @@ function Row({ title, description, children }: { title: ReactNode; description: 
 }
 
 const BUTTON =
-  "inline-flex h-8 shrink-0 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
+  "inline-flex h-8 shrink-0 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
 
 interface ProviderRowProps {
   provider: SuggestionProvider;
@@ -96,7 +96,7 @@ function ProviderRow({ provider, disabled, reorderLocked, first, onMove, onEnabl
         </button>
         <div className="min-w-0 flex-1">
           <div className="text-sm text-text-primary">{provider.name}</div>
-          <div className="text-xs text-text-dim">{status}</div>
+          <div className="text-meta text-text-secondary">{status}</div>
         </div>
         {provider.status === "error" && provider.fix && (
           <button
@@ -209,14 +209,14 @@ export function SuggestionsSettings({
     <button
       type="button"
       onClick={() => void reload()}
-      className="rounded-md border border-surface-700 px-2 py-0.5 text-xs text-text-secondary hover:bg-surface-800"
+      className="rounded-md border border-surface-700 px-2 py-0.5 text-xs md:text-meta text-text-secondary hover:bg-surface-800"
     >
       Retry
     </button>
   );
   if (!snapshot) {
     return (
-      <p role="status" className="flex items-center justify-center gap-3 py-10 text-sm text-text-dim">
+      <p role="status" className="flex items-center justify-center gap-3 py-10 text-sm text-text-secondary">
         {failed ? "Could not load suggestions." : "Loading suggestions…"}
         {failed && retry}
       </p>
@@ -310,7 +310,9 @@ export function SuggestionsSettings({
 
       <section>
         <SectionHeader>Sources</SectionHeader>
-        <p className="mb-2 text-xs text-text-dim">Drag to set which source comes first, or Alt+↑/↓ on a focused row.</p>
+        <p className="mb-2 text-meta text-text-secondary">
+          Drag to set which source comes first, or Alt+↑/↓ on a focused row.
+        </p>
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
           <SortableContext items={order} strategy={verticalListSortingStrategy}>
             <ul className="overflow-hidden rounded-lg border border-surface-700/40 bg-surface-900">
@@ -358,14 +360,14 @@ export function SuggestionsSettings({
                     <div className="text-sm text-text-primary" title={source.description || undefined}>
                       {source.label}
                     </div>
-                    <div className="truncate text-xs text-text-dim">{summary}</div>
+                    <div className="truncate text-meta text-text-secondary">{summary}</div>
                     {source.auto_start && (
-                      <div className="text-xs text-text-dim">
+                      <div className="text-meta text-text-secondary">
                         {`Auto start · up to ${source.auto_start.cap} per refresh, ${source.auto_start.in_flight} in flight per Project`}
                       </div>
                     )}
                     {fromOtherPeople(source.criterion) && (
-                      <div className="text-xs text-text-dim">{FROM_OTHER_PEOPLE_NOTE}</div>
+                      <div className="text-meta text-text-secondary">{FROM_OTHER_PEOPLE_NOTE}</div>
                     )}
                   </div>
                   <button
@@ -422,7 +424,7 @@ export function SuggestionsSettings({
               value={prefs.refresh_minutes}
               disabled={disabled}
               onChange={(e) => void patch({ refresh_minutes: Number(e.target.value) })}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {refreshOptions.map((m) => (
                 <option key={m} value={m}>

@@ -106,7 +106,9 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
           <span className="hidden text-[11px] md:text-meta uppercase tracking-wider text-text-dim @min-[480px]:inline">
             subagent
           </span>
-          <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">{record.description}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">
+            {record.description}
+          </span>
           {record.background && (
             <span className="hidden rounded bg-surface-700 px-1.5 text-[10px] md:text-meta text-text-dim @min-[480px]:inline">
               background
@@ -137,7 +139,7 @@ export function SubagentDetail({ record, alwaysOpen = false, actions, stopChildI
         {record.description} {st.word}
       </span>
       {summary && (!open || alwaysOpen) && (
-        <p className="truncate px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-text-dim">{summary}</p>
+        <p className="truncate px-3 pb-1.5 pl-9 text-meta text-text-secondary">{summary}</p>
       )}
       {open && (
         <div id={`${uid}-body`} ref={bodyRef} className="border-t border-surface-800">
@@ -162,11 +164,11 @@ function InputSection({ record }: { record: SubagentRecord }) {
         {record.model && <span className="font-mono normal-case">{record.model}</span>}
         {record.prompt && <CopyMarkdownButton compact source={record.prompt} label="Copy prompt" className="ml-auto" />}
       </div>
-      <div className="px-3 pb-2 text-xs text-text-secondary">
+      <div className="px-3 pb-2 text-xs md:text-meta text-text-secondary">
         {record.prompt ? (
           <PreviewMarkdown text={record.prompt} lines={lines} noun="prompt" />
         ) : (
-          <p className="text-text-dim">(no prompt recorded)</p>
+          <p className="text-meta text-text-secondary">(no prompt recorded)</p>
         )}
       </div>
     </div>
@@ -263,32 +265,30 @@ function OutputSection({ record }: { record: SubagentRecord }) {
           {error}
         </pre>
         {!record.background && (
-          <p className="mt-1 text-[11px] md:text-meta text-text-dim">
-            The main agent gets this error as the Task result.
-          </p>
+          <p className="mt-1 text-meta text-text-secondary">The main agent gets this error as the Task result.</p>
         )}
       </>
     );
   } else if (status === "stopped") {
-    body = <p className="text-text-dim">Stopped before it reported.</p>;
+    body = <p className="text-meta text-text-secondary">Stopped before it reported.</p>;
   } else if (status === "running") {
     body = latestNote ? (
       <>
-        <p className="mb-1 text-[11px] md:text-meta text-text-dim">Latest note, not the final report</p>
+        <p className="mb-1 text-meta text-text-secondary">Latest note, not the final report</p>
         <p className="whitespace-pre-wrap break-words">{latestNote}</p>
       </>
     ) : (
-      <p className="text-text-dim">Running…</p>
+      <p className="text-meta text-text-secondary">Running…</p>
     );
   } else if (report) {
     body = <SteppedMarkdown text={report} />;
   } else if (status === "stalled" || status === "detached") {
-    body = <p className="text-text-dim">No activity; nothing to stop.</p>;
+    body = <p className="text-meta text-text-secondary">No activity; nothing to stop.</p>;
   } else if (status === "done" && record.earlierReport !== undefined) {
-    body = <p className="text-text-dim">Final report not captured.</p>;
+    body = <p className="text-meta text-text-secondary">Final report not captured.</p>;
   } else {
     body = (
-      <p className="text-text-dim">
+      <p className="text-meta text-text-secondary">
         {record.tools.length > 0
           ? "Finished without writing a report; its tool results are in Activity."
           : "Finished without writing a report."}
@@ -303,11 +303,11 @@ function OutputSection({ record }: { record: SubagentRecord }) {
           <CopyMarkdownButton compact source={report} label="Copy report" className="ml-auto" />
         )}
       </div>
-      <div className="px-3 pb-2 text-xs text-text-primary">
+      <div className="px-3 pb-2 text-xs md:text-meta text-text-primary">
         {body}
         {record.earlierReport && (
-          <div className="mt-2 text-text-dim">
-            <p className="mb-1 text-[11px] md:text-meta">Output from an earlier run</p>
+          <div className="mt-2 text-text-secondary">
+            <p className="mb-1 text-meta">Output from an earlier run</p>
             <SteppedMarkdown text={record.earlierReport} />
           </div>
         )}

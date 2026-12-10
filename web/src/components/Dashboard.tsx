@@ -133,7 +133,7 @@ export function Dashboard({
 
       {/* Session summary for returning users */}
       {stats.total > 0 && (
-        <div className="flex items-center gap-2 text-xs font-mono text-text-muted mb-6">
+        <div className="flex items-center gap-2 text-meta text-text-secondary mb-6">
           {stats.active > 0 && <span className="text-status-running">{stats.active} running</span>}
           {stats.waiting > 0 && <span className="text-status-waiting">{stats.waiting} waiting</span>}
           {stats.errors > 0 && (
@@ -166,7 +166,7 @@ export function Dashboard({
       {/* Action panes; nothing until the session list answers, so neither state flashes for the other. */}
       {readOnly ? (
         <div className="max-w-sm w-full">
-          <p className="text-[13px] md:text-body text-text-dim text-center mb-3">
+          <p className="text-[13px] md:text-body text-text-secondary text-center mb-3">
             This dashboard is in read-only mode.
           </p>
           <ActionPane
@@ -182,7 +182,7 @@ export function Dashboard({
           <button type="button" onClick={onNewSession} data-testid="dashboard-new-session" className={BUTTON_PRIMARY}>
             New session
           </button>
-          <span className="hidden md:inline font-mono text-[11px] md:text-meta text-text-dim">
+          <span className="hidden md:inline text-meta text-text-dim">
             or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
           </span>
         </div>
@@ -221,7 +221,7 @@ export function Dashboard({
 
       {/* Keyboard hint (desktop only); the empty state carries its own. */}
       {!readOnly && sessionsLoaded && stats.total > 0 && (
-        <p className="mt-4 text-[11px] md:text-meta font-mono text-text-dim hidden md:block">
+        <p className="mt-4 text-meta text-text-dim hidden md:block">
           press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
           session
         </p>
