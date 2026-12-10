@@ -3,7 +3,7 @@
 //! after the newest rung below its cursor.
 
 use super::control_cache::{CheckpointGate, CHECKPOINT_INTERVAL};
-use super::event_store::EventStore;
+use super::event_store::{EventStore, TRANSCRIPT_RUNGS_KEPT};
 use super::transcript::{TranscriptModel, TranscriptPrefixState};
 
 /// The newest usable rung at or below `at_most`, as its seq and a model that
@@ -25,10 +25,11 @@ pub fn load(
     }
 }
 
-/// Write a rung at the highest aligned seq at or below the head, observing
-/// from the newest rung below it, or from the start without one. Returns the
-/// rung's seq, or `None` when there is none to write or `gate` closed. Builds
-/// nothing while retention prunes.
+/// Bring the rungs up to the highest aligned seq at or below the head,
+/// observing from the newest rung below it, or from the start without one,
+/// and writing each of the last [`TRANSCRIPT_RUNGS_KEPT`] aligned seqs on the
+/// way. Returns the newest rung's seq, or `None` when there is none to write
+/// or `gate` closed. Builds nothing while retention prunes.
 pub(crate) fn build(
     store: &EventStore,
     session_id: &str,
@@ -52,13 +53,19 @@ pub(crate) fn build(
             model.observe_prior(seq, &event);
         }
         after = through;
+        if target - through >= TRANSCRIPT_RUNGS_KEPT * CHECKPOINT_INTERVAL {
+            continue;
+        }
+        let json = serde_json::to_string(&model.prefix_state())?;
+        let written = gate
+            .write(|| store.write_transcript_checkpoint(session_id, through, &json))
+            .transpose()?;
+        tracing::debug!(target: "acp.event_store", session = %session_id, through, ?written, "built a transcript rung");
+        if written != Some(true) {
+            return Ok(None);
+        }
     }
-    let json = serde_json::to_string(&model.prefix_state())?;
-    let written = gate
-        .write(|| store.write_transcript_checkpoint(session_id, target, &json))
-        .transpose()?;
-    tracing::debug!(target: "acp.event_store", session = %session_id, target, ?written, "built a transcript rung");
-    Ok((written == Some(true)).then_some(target))
+    Ok(Some(target))
 }
 
 #[cfg(test)]
@@ -117,6 +124,24 @@ mod tests {
             assert_eq!(model.prefix_state(), observed_through(rung), "head {head}");
         }
         assert_eq!(load(&store, "s-1", 2_999).unwrap().unwrap().0, 2_000);
+    }
+
+    /// A build from the start leaves the newest rungs below the head too, so a
+    /// cursor just below the newest one still resumes from a rung.
+    #[test]
+    fn a_build_from_the_start_leaves_the_newest_rungs() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        record(&store, 1..=5_500);
+        assert_eq!(
+            build(&store, "s-1", &CheckpointGate::default()).unwrap(),
+            Some(5_000)
+        );
+        for (at_most, rung) in [(4_999, 4_000), (2_999, 2_000)] {
+            let (seq, model) = load(&store, "s-1", at_most).unwrap().unwrap();
+            assert_eq!(seq, rung);
+            assert_eq!(model.prefix_state(), observed_through(rung));
+        }
+        assert!(load(&store, "s-1", 1_999).unwrap().is_none());
     }
 
     #[test]

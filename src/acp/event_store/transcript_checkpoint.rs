@@ -10,7 +10,7 @@ use crate::acp::transcript::TRANSCRIPT_FOLD_VERSION;
 pub(super) const TABLE: &str = "acp_transcript_checkpoint";
 
 /// Rungs kept per session; older ones are deleted on each write.
-const RUNGS_KEPT: i64 = 4;
+pub const TRANSCRIPT_RUNGS_KEPT: u64 = 4;
 
 pub(super) fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
@@ -90,7 +90,7 @@ impl EventStore {
                      SELECT last_seq FROM {TABLE} WHERE session_id = ?1
                      ORDER BY last_seq DESC LIMIT ?2)"
             ),
-            params![session_id, RUNGS_KEPT],
+            params![session_id, TRANSCRIPT_RUNGS_KEPT as i64],
         )?;
         tx.commit()?;
         Ok(written > 0)
