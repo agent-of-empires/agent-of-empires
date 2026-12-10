@@ -517,9 +517,10 @@ async fn apply_ws_message(
             let t = &mut state.transcript;
             let covers = t.oldest_seq != 0
                 && t.oldest_seq <= base_seq + 1
+                && t.rows_seq >= base_seq
                 && rows
                     .last()
-                    .is_some_and(|last| t.rows().iter().any(|r| r.id == last.id));
+                    .is_none_or(|last| t.rows().iter().any(|r| r.id == last.id));
             if !has_more_history {
                 reconcile_snapshot_rows(t, rows, base_seq);
             } else if covers {
@@ -543,6 +544,8 @@ async fn apply_ws_message(
                     }
                 }
             }
+            // The snapshot runs through the seq of the `reduced_state` before it.
+            state.transcript.rows_seq = state.transcript.rows_seq.max(state.transcript.last_seq);
         }
         Ok(WsMessage::TranscriptDelta { seq, delta }) => {
             // One incremental row change folded from a live event.
@@ -2346,6 +2349,8 @@ async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
                 .transcript
                 .merge_server_rows(page.rows.unwrap_or_default());
             state.transcript.oldest_seq = page.next_cursor.unwrap_or(0);
+            // Read in one snapshot with the rows, so they run through it.
+            state.transcript.rows_seq = page.highest_seq;
             state.transcript.has_more_older = page.has_more;
             None
         }
@@ -3874,7 +3879,8 @@ mod tests {
     }
 
     /// A bounded reset whose base the tail held already reaches merges instead
-    /// of loading the tail again; one the held rows end below reloads.
+    /// of loading the tail again, even with no rows; one the held rows end
+    /// below reloads.
     #[tokio::test]
     async fn a_bounded_reset_the_tail_covers_loads_nothing() {
         let (mut state, queries, server) = history_server(2500).await;
@@ -3898,6 +3904,8 @@ mod tests {
             (1501, true)
         );
         assert_eq!(queries.lock().unwrap().len(), 1);
+        apply_ws_message(&mut state, &mut deadline, snapshot(Vec::new())).await;
+        assert_eq!(queries.lock().unwrap().len(), 1, "an empty reset merges");
 
         apply_ws_message(&mut state, &mut deadline, snapshot(vec![2600])).await;
         assert_eq!(
@@ -3984,6 +3992,67 @@ mod tests {
             (1101, true)
         );
         server.abort();
+    }
+
+    /// Held rows that end below a bounded reset's base reload even when the
+    /// snapshot's last row is one they hold: here a placeholder start for a tool
+    /// the held rows started, updated past the base while the view was away.
+    #[tokio::test]
+    async fn a_bounded_reset_above_the_held_rows_reloads_despite_a_held_last_row() {
+        use crate::acp::state::{Event, ToolCall};
+        use crate::time::Timestamp;
+
+        fn tool_event(seq: u64) -> Event {
+            match seq {
+                4990 => Event::ToolCallStarted {
+                    tool_call: ToolCall {
+                        prompt: None,
+                        id: "t".into(),
+                        name: "Bash".into(),
+                        kind: "execute".into(),
+                        args_preview: "{}".into(),
+                        started_at: Timestamp::from_unix_secs(100).unwrap(),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: Vec::new(),
+                    },
+                },
+                8001 => Event::ToolCallUpdated {
+                    tool_call_id: "t".into(),
+                    title: None,
+                    args_preview: None,
+                    prompt: None,
+                    started_at: None,
+                    diffs: None,
+                },
+                _ => chunk_event(seq),
+            }
+        }
+
+        let (mut state, _queries, before) = history_server_of(5000, tool_event).await;
+        assert_eq!(load_tail_rows(&mut state).await, None);
+        let (grown, queries, after) = history_server_of(8001, tool_event).await;
+        state.http = grown.http.clone();
+        // The reconnect's `reduced_state` precedes its snapshot.
+        state.transcript.last_seq = 8001;
+
+        let mut snapshot_model = crate::acp::transcript::TranscriptModel::new();
+        snapshot_model.apply_event(8001, &tool_event(8001));
+        let rows = snapshot_model.rows().to_vec();
+        assert_eq!(rows.last().map(|r| r.id.as_str()), Some("start-t"));
+        let snapshot = Ok(WsMessage::TranscriptSnapshot {
+            rows,
+            base_seq: 8000,
+            has_more_history: true,
+        });
+        apply_ws_message(&mut state, &mut None, snapshot).await;
+
+        assert_eq!(queries.lock().unwrap().len(), 1, "the tail reloads");
+        let ids = row_ids(&state);
+        assert!(ids.iter().any(|id| id == "msg-8000"), "no gap above 5000");
+        assert!(!ids.iter().any(|id| id == "msg-5000"), "held rows dropped");
+        before.abort();
+        after.abort();
     }
 
     #[tokio::test]

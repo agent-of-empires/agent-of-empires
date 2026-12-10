@@ -143,6 +143,9 @@ pub struct AcpTranscript {
     /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
     /// Used as the `since` cursor for reconnect and to drop stale frames.
     pub last_seq: u64,
+    /// Highest seq the held rows are known to include. Unlike `last_seq`, a
+    /// connect's `reduced_state` does not advance it ahead of the rows.
+    pub rows_seq: u64,
 }
 
 /// A tool card the renderer builds from a server `tool_start` row (plus its
@@ -272,6 +275,7 @@ impl AcpTranscript {
             oldest_seq: 0,
             has_more_older: false,
             last_seq: 0,
+            rows_seq: 0,
         }
     }
 
@@ -330,6 +334,7 @@ impl AcpTranscript {
     /// back.
     pub fn apply_transcript_delta(&mut self, seq: u64, delta: TranscriptDelta) {
         self.last_seq = self.last_seq.max(seq);
+        self.rows_seq = self.rows_seq.max(seq);
         match delta {
             TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
@@ -346,6 +351,7 @@ impl AcpTranscript {
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
         self.oldest_seq = 0;
+        self.rows_seq = 0;
         self.has_more_older = false;
         self.projection_revision += 1;
     }
