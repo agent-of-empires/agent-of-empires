@@ -138,16 +138,22 @@ jobs:
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
-          # The parent commit is the branch's base, so the pins it gained are the
-          # ones it started without; a pin revoked on `main` since then is also
-          # missing from the local snapshot, but it is not a newer pin.
+          # The branch's base commit holds the pins it was cut with, so the pins
+          # it gained are the ones it started without; a pin revoked on `main`
+          # since then is also missing from the local snapshot, but it is not a
+          # newer pin. A commit that merges `main` in keeps the older pinned tree
+          # in its first parent, so take the second, which is `main` itself.
           if ! git fetch -q --depth=2 origin "$BRANCH" 2>/dev/null; then
             exit 0
           fi
           if ! git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null; then
             exit 0
           fi
-          git show "FETCH_HEAD^:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || : > "$RUNNER_TEMP/base.toml"
+          BASE="FETCH_HEAD^"
+          if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
+            BASE="FETCH_HEAD^2"
+          fi
+          git show "$BASE:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || : > "$RUNNER_TEMP/base.toml"
           # Generation runs outside the per-plugin group, so a run that read an
           # older release list can reach the push last. Its pin set is a subset
           # of the newer one, so publishing it would drop pins and rewrite the
