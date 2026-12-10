@@ -212,8 +212,11 @@ fn install_offered(
     };
     launched == binary
         || data_dir.is_some_and(|dir| {
-            std::path::Path::new(&launched.replace("${aoe_data_dir}", &dir.to_string_lossy()))
-                == crate::acp::adapters::installed_bin_path(dir, binary)
+            let path = launched.replace("${aoe_data_dir}", &dir.to_string_lossy());
+            // Path equality drops a trailing `/` or `/.`, which makes the launch fail.
+            !path.ends_with(|c: char| c == '.' || std::path::is_separator(c))
+                && std::path::Path::new(&path)
+                    == crate::acp::adapters::installed_bin_path(dir, binary)
         })
 }
 
@@ -4660,6 +4663,20 @@ primitive_schema_version = 3
                 install_path("${aoe_data_dir}//."),
                 data,
                 true,
+            ),
+            (
+                "install path with a trailing separator",
+                bundled,
+                format!("{}/", install_path("/data")),
+                data,
+                false,
+            ),
+            (
+                "install path with a trailing dot",
+                bundled,
+                format!("{}/.", install_path("/data")),
+                data,
+                false,
             ),
             (
                 "install path without a data dir",
