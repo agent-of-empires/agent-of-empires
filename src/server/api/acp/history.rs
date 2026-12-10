@@ -1173,6 +1173,22 @@ done
                     .unwrap()
                     .rows
                     .expect("rows present");
+                let above_since: Vec<&str> = full
+                    .rows()
+                    .iter()
+                    .filter(|r| {
+                        r.id.rsplit('-')
+                            .next()
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .is_some_and(|seq| seq > since)
+                    })
+                    .map(|r| r.id.as_str())
+                    .collect();
+                assert_eq!(
+                    rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                    above_since,
+                    "since {since}: {log:?}"
+                );
                 for row in &rows {
                     let want = full.rows().iter().find(|r| r.id == row.id).unwrap();
                     assert_eq!(
