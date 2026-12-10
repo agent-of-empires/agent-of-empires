@@ -100,7 +100,7 @@ You can browse tips from **Ctrl+K > Show tips** even with the bar hidden.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `default_tool` | (auto-detect) | Default agent for new sessions. Falls back to the first available tool if unset or unavailable. Can be set to a custom agent name. |
+| `default_tool` | (auto-detect) | Default agent for new sessions. Falls back to the first available tool if unset or unavailable. Can be set to a custom agent name. The TUI New Session dialog starts on the project's own agent, then a `default_tool` the profile sets itself, then the agent last launched from it, then this value. |
 | `default_instructions` | unset | Text added once, followed by a blank line, before the first message of every structured session. Skipped when that message starts with a slash command such as `/compact`. A path with more than one component, such as `/home/me/x.rs`, is not a command; a single-component path such as `/etc` is treated as one. Any first message uses up the setting. Later messages and `/clear` are unaffected. Applies once per session, even if the setting changes later. Sessions created before this setting existed count as already past it (migration v072). |
 | `auto_stop_idle_secs` | `0` | Seconds a plain tmux session may stay `Idle` before its tmux session and sandbox container are stopped, leaving a restartable `Stopped` row. `0` disables it. Idle age starts at the later of the last `Idle` transition and last interaction; an attached tmux client spares the session. The Daemon checks about once a minute. Structured workers use `acp.auto_stop_idle_secs`. |
 | `prevent_sleep_when_active` | `false` | Have the Daemon inhibit user-idle system sleep while sessions are active; the display can sleep. Global only. Uses `caffeinate -i` or `systemd-inhibit --what=idle:sleep`; missing tools or logind warn once and skip inhibition. |
@@ -219,7 +219,7 @@ agent_detect_as = { "lenovo-claude" = "claude" }
 ```
 
 - **`custom_agents`** maps a display name to the command AoE runs in a tmux pane.
-- **`agent_detect_as`** reuses built-in status detection and ACP adapter inheritance. It never proves which native CLI owns a terminal conversation. Use [status rules](#status-rules-for-custom-agents) when output differs from the built-in.
+- **`agent_detect_as`** reuses built-in status detection and ACP adapter inheritance. It never proves which native CLI owns a terminal conversation. Use [status rules](#status-rules-for-custom-agents) when output differs from the built-in. With neither, AoE cannot tell whether the agent is working, and reports a live pane it cannot read as Running in every client.
 - **`agent_acp_cmd`** (optional): ACP launch command that lets the agent run in the structured view (see below).
 - **`agent_execution_as`** declares the native agent actually invoked by an opaque wrapper, together with its `agent_config_dir` store contract. This is required for managed resume and fork through such a wrapper.
   Bare, non-path wrappers can start fresh and capture their pane-scoped published ID without this contract. Resuming the recorded conversation requires the contract. See [Execution identity and wrappers](session-resume.md#execution-identity-and-wrappers) for wrapper contracts and [Pinning or resetting a conversation](session-resume.md#pinning-or-resetting-a-conversation) for failed-resume recovery.

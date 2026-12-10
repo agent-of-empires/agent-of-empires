@@ -904,6 +904,11 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
+    /// The TUI Projects add form's More options was left open. Missing means folded, so older
+    /// state files need no rewrite.
+    #[serde(default)]
+    pub projects_more_options_open: bool,
+
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -942,6 +947,19 @@ pub struct AppStateConfig {
     /// Restored on subsequent opens so users don't re-navigate every time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_browse_dir: Option<PathBuf>,
+
+    /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_more_options: Option<bool>,
+
+    /// The agent last launched from the TUI New Session dialog, which it preselects next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_tool: Option<String>,
+
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
 
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out

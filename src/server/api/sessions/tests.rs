@@ -2161,11 +2161,18 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "non_exclusive_pane",
         "late_split",
         "late_split_with_edit",
+        "atomic_split_with_edit",
         #[cfg(unix)]
         "sandbox_late_split",
+        #[cfg(unix)]
+        "sandbox_atomic_split",
     ] {
-        let sandbox_split = refusal == "sandbox_late_split";
-        let late_split = sandbox_split || matches!(refusal, "late_split" | "late_split_with_edit");
+        let sandbox_split = matches!(refusal, "sandbox_late_split" | "sandbox_atomic_split");
+        let atomic_split = matches!(refusal, "atomic_split_with_edit" | "sandbox_atomic_split");
+        let concurrent_edit = matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
+        let late_split = sandbox_split
+            || atomic_split
+            || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
         if late_split {
             crate::session::config::update_app_state(|state| {
@@ -2282,7 +2289,42 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 ..Default::default()
             }))),
         );
-        let response = if late_split {
+        let response = if atomic_split {
+            use crate::tmux::test_helpers::pane_field;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let tmux = before.tmux_session()?;
+            let entered = Arc::new(AtomicBool::new(false));
+            let observed = entered.clone();
+            let profile = before.source_profile.clone();
+            let _guard = crate::tmux::utils::owned_probe_test_support::SharedBeforeRemoval::install(
+                pane_field(tmux.name(), "#{socket_path}"),
+                pane_field(tmux.name(), "#{pane_id}"),
+                move |target| {
+                    let storage = Storage::new_unwatched(&profile).unwrap();
+                    let admitted = storage.load().unwrap().remove(0);
+                    assert_eq!(admitted.tool, "codex");
+                    assert!(admitted.lifecycle_reservation.is_some());
+                    assert_eq!(admitted.is_sandboxed(), sandbox_split);
+                    if concurrent_edit {
+                        storage
+                            .update(|rows, _| {
+                                rows[0].extra_args = "--concurrent".into();
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    split_pane(&target.identity.pane_id).unwrap();
+                    observed.store(true, Ordering::Release);
+                },
+            );
+            let response = Box::pin(request).await;
+            assert!(
+                entered.load(Ordering::Acquire),
+                "the atomic teardown command must be reached"
+            );
+            response
+        } else if late_split {
             let (entered, release) = lifecycle::launch_hook_gate::arm(
                 &id,
                 if sandbox_split {
@@ -2297,7 +2339,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 assert!(admitted.lifecycle_reservation.is_some());
                 assert_eq!(admitted.tool, "codex");
                 assert_eq!(admitted.is_sandboxed(), sandbox_split);
-                if refusal == "late_split_with_edit" {
+                if concurrent_edit {
                     storage.update(|rows, _| {
                         rows[0].extra_args = "--concurrent".into();
                         Ok(())
@@ -2326,11 +2368,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 crate::daemon::RuntimeHealth::Healthy
             ));
         }
+        let mut refusal_body = None;
         if let Some(pane) = target {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-            let body = std::str::from_utf8(&bytes)?;
-            assert!(body.contains("non_exclusive_pane"), "{refusal}: {body}");
+            refusal_body = Some(String::from_utf8(bytes.to_vec())?);
             let tmux = before.tmux_session()?;
             assert_eq!(
                 crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
@@ -2358,7 +2400,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
             assert_eq!(row.command, before.command, "{refusal}");
             assert_eq!(
                 row.extra_args,
-                if refusal == "late_split_with_edit" {
+                if concurrent_edit {
                     "--concurrent"
                 } else {
                     &before.extra_args
@@ -2366,7 +2408,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 "{refusal}"
             );
             assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
-            assert_eq!(row.agent_session_id, before.agent_session_id, "{refusal}");
+            assert_eq!(
+                row.conversation_state(),
+                before.conversation_state(),
+                "{refusal}"
+            );
             assert_eq!(
                 row.lifecycle_generation,
                 before.lifecycle_generation + u64::from(late_split),
@@ -2376,6 +2422,9 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 assert!(row.lifecycle_reservation.is_none(), "{refusal}");
             }
             assert_eq!(row.status, Status::Running, "{refusal}");
+        }
+        if let Some(body) = refusal_body {
+            assert!(body.contains("non_exclusive_pane"), "{refusal}: {body}");
         }
     }
     Ok(())

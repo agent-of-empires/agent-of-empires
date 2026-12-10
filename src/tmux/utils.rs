@@ -253,6 +253,10 @@ pub(crate) enum PaneProbe {
 pub(crate) mod owned_probe_test_support {
     type Callback = Box<dyn FnMut(&mut std::process::Output)>;
     type RemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation)>;
+    type SharedRemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation) + Send>;
+    static SHARED_BEFORE_REMOVAL: std::sync::Mutex<
+        Option<(String, String, SharedRemovalCallback)>,
+    > = std::sync::Mutex::new(None);
     thread_local! {
         static OBSERVER: std::cell::RefCell<Option<Callback>> = const { std::cell::RefCell::new(None) };
         static EXPIRE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -295,8 +299,39 @@ pub(crate) mod owned_probe_test_support {
             });
         }
     }
+    pub(crate) struct SharedBeforeRemoval;
+    impl SharedBeforeRemoval {
+        pub(crate) fn install(
+            socket: String,
+            pane: String,
+            callback: impl FnOnce(&crate::session::LegacyToolObservation) + Send + 'static,
+        ) -> Self {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some((socket, pane, Box::new(callback)));
+            Self
+        }
+    }
+    impl Drop for SharedBeforeRemoval {
+        fn drop(&mut self) {
+            SHARED_BEFORE_REMOVAL.lock().unwrap().take();
+        }
+    }
     pub(super) fn before_removal(expected: &crate::session::LegacyToolObservation) {
         let callback = BEFORE_REMOVAL.with(|slot| slot.borrow_mut().take());
+        if let Some(callback) = callback {
+            callback(expected);
+        }
+        let callback = {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            if slot.as_ref().is_some_and(|(socket, pane, _)| {
+                socket == &expected.server.socket && pane == &expected.identity.pane_id
+            }) {
+                slot.take().map(|(_, _, callback)| callback)
+            } else {
+                None
+            }
+        };
         if let Some(callback) = callback {
             callback(expected);
         }
@@ -825,10 +860,13 @@ pub(crate) fn remove_owned_pane(
     );
     let exclusive =
         "#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}}}";
-    let condition =
-        format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:#{{&&:{process},{server}}},{exclusive}}}}}");
+    let ownership = format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:{process},{server}}}}}");
+    let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
     let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
+    let refusal = format!("#{{?{ownership},aoe-probe-non-exclusive,aoe-probe-unproven}}");
+    let refusal = crate::tmux::Session::tmux_command_format_string(&refusal);
+    let refusal = format!("display-message -p {refusal}");
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "if-shell",
@@ -837,6 +875,7 @@ pub(crate) fn remove_owned_pane(
         "-F",
         &condition,
         &effect,
+        &refusal,
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     #[cfg(test)]
@@ -845,13 +884,23 @@ pub(crate) fn remove_owned_pane(
     owned_probe_test_support::before_removal(expected);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(
-        output.status.success()
-            && std::str::from_utf8(&output.stdout)?
-                .lines()
-                .any(|line| line == "aoe-probe-stopped"),
-        "owned dead pane changed before removal: {}",
+        output.status.success(),
+        "owned pane removal failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    match std::str::from_utf8(&output.stdout)?
+        .lines()
+        .find(|line| line.starts_with("aoe-probe-"))
+    {
+        Some("aoe-probe-stopped") => {}
+        Some("aoe-probe-non-exclusive") => {
+            return Err(crate::session::LaunchIndeterminateCause::NonExclusivePane.into());
+        }
+        _ => bail!(
+            "owned pane changed before removal: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
     crate::tmux::refresh_session_cache();
     Ok(())
 }

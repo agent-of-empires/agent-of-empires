@@ -2348,6 +2348,19 @@ impl Session {
         quoted
     }
 
+    pub(super) fn tmux_command_format_string(value: &str) -> String {
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('"');
+        for ch in value.chars() {
+            if matches!(ch, '\\' | '"' | '$') {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    }
+
     /// Returns the applied window row count (`rows` plus status-bar chrome)
     /// on success, so callers can later compare the observed window size
     /// against what was actually set; `None` when the guard declined or tmux
