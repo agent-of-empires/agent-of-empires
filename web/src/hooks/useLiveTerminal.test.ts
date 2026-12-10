@@ -929,6 +929,36 @@ describe("size owner", () => {
     }
   });
 
+  it("keeps the claim of a Take control tap taken while a resume redial waits for its close", () => {
+    vi.useFakeTimers();
+    try {
+      const claims = (ws: FakeWS) =>
+        ws
+          .json()
+          .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+          .map(({ type }) => type);
+      const { result, ws } = mount();
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => vi.advanceTimersByTime(5_000));
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      // The probe gave up and its redial is still waiting for the close, so the tap lands on that redial.
+      act(() => vi.advanceTimersByTime(3_001));
+      act(() => result.current.reconnectAndClaim());
+      expect(FakeWS.sockets).toHaveLength(1);
+
+      act(() => ws.onclose?.(new CloseEvent("close")));
+      const next = FakeWS.sockets[1]!;
+      next.open();
+      expect(claims(next)).toEqual(["claim"]);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("claims a vacant lock on open and waits for the owner verdict", () => {
     const { result, ws } = mount();
     expect(result.current.state).toMatchObject({ isOwner: false, ownerKnown: false });

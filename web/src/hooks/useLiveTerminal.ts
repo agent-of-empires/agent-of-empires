@@ -633,7 +633,11 @@ export function useLiveTerminal(
   const redialNow = useCallback(
     (claim: boolean) => {
       const ws = wsRef.current;
-      if (ws && redialRef.current === ws) return;
+      // A redial already waits on this socket's close; a tap on it still gets the pane it asks for.
+      if (ws && redialRef.current === ws) {
+        if (claim) claimOnOpenRef.current = true;
+        return;
+      }
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryCountRef.current = 0;
       // Wait for onclose so the server releases this socket's size claim before the redial asks for it.
