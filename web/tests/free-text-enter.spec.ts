@@ -69,6 +69,19 @@ test("Enter opens the keyboard on a free-text option the terminal wrapped mid-wo
   await expect(page.locator(INPUT)).toBeFocused();
 });
 
+test("Enter opens the keyboard on a free-text option drawn as an OSC 8 link", async ({ page }) => {
+  const handle = await open(page, "Waiting");
+  const ESC = "\x1b";
+  const frame = optionFrame(3);
+  const content = frame.content.replace(
+    "Type something.",
+    `${ESC}]8;;https://example.com${ESC}\\Type something.${ESC}]8;;${ESC}\\`,
+  );
+  await handle.pushLiveFrame({ ...frame, content });
+  await tapEnter(page, handle);
+  await expect(page.locator(INPUT)).toBeFocused();
+});
+
 test("Enter on the same option while the Agent isn't waiting leaves the keyboard closed", async ({ page }) => {
   const handle = await open(page, "Running");
   await handle.pushLiveFrame(optionFrame(3));

@@ -12,8 +12,8 @@ it.each([
   [`${ESC}[2K${ESC}[1Aredraw`, true, "redraw"],
   ["plain text", false, "plain text"],
   [`docs say: prefix is "${ESC}[" then params`, false, undefined],
-  [link("https://x.com", "click"), true, undefined],
-  [`${ESC}]0;title${ESC}\\`, true, undefined],
+  [link("https://x.com", "click"), true, "click"],
+  [`${ESC}]0;title${ESC}\\`, true, ""],
 ])("hasAnsi/stripAnsi(%j)", (text, has, stripped) => {
   expect(hasAnsi(text)).toBe(has);
   if (stripped !== undefined) expect(stripAnsi(text)).toBe(stripped);

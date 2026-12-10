@@ -1,8 +1,6 @@
 /* eslint-disable no-control-regex -- this file's whole job is to match ESC sequences */
 // ANSI SGR and OSC 8 hyperlink parser for tool output and the live terminal. One pass carries style and link target as a single state.
 
-const ANY_CSI = /\[[\d;?]*[a-zA-Z]/g;
-
 // CSI (`m` is SGR, other final bytes dropped) or OSC terminated by BEL/ST (code 8 is a hyperlink, other codes dropped with their payload).
 const TOKEN = /\[([\d;?]*)([a-zA-Z])|\]([0-9]+)(?:;([^\x07]*))?(?:\\|\x07)/g;
 
@@ -35,8 +33,9 @@ export function hasAnsi(text: string): boolean {
   return HAS_ANSI.test(text);
 }
 
+/** The text as drawn, without CSI or OSC sequences (OSC 8 links and titles included). */
 export function stripAnsi(text: string): string {
-  return text.replace(ANY_CSI, "");
+  return text.replace(TOKEN, "");
 }
 
 /** Keep only the text after the last `\r` in each line so progress bars show their final state; CRLF is preserved. */

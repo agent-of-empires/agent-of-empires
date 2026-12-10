@@ -7010,15 +7010,17 @@
       "specs": [
         "tests/free-text-enter.spec.ts",
         "src/lib/__tests__/freeTextOption.test.ts",
-        "src/components/__tests__/MobileTerminalToolbar.test.tsx"
+        "src/components/__tests__/MobileTerminalToolbar.test.tsx",
+        "src/lib/ansi.test.ts"
       ],
       "components": [
         "web/src/lib/freeTextOption.ts",
+        "web/src/lib/ansi.ts",
         "web/src/components/MobileTerminalToolbar.tsx",
         "web/src/components/LiveTerminalView.tsx",
         "web/src/lib/agentProfile.ts"
       ],
-      "notes": "On a phone, while an Agent waits and the keyboard is closed, the key row's Enter on the lowest highlighted option sends Enter and focuses the terminal input in the same tap, so the keyboard opens, when that option is one of the Agent profile's free_text_options by the rule in docs/plugin-api.md (wrapped rows joined, rows the terminal wrapped without a space, marker, number and trailing spaces dropped, starts with a label, case included). Focus moves only once the Enter was written, inside the tap's handler. A fixed option, a refused write, a Session that isn't waiting, or a profile without the field leaves Enter as before. #6437, #6561."
+      "notes": "On a phone, while an Agent waits and the keyboard is closed, the key row's Enter on the lowest highlighted option sends Enter and focuses the terminal input in the same tap, so the keyboard opens, when that option is one of the Agent profile's free_text_options by the rule in docs/plugin-api.md (matched as drawn, so styling and OSC 8 links are ignored; wrapped rows joined, rows the terminal wrapped without a space, marker, number and trailing spaces dropped, starts with a label, case included). Focus moves only once the Enter was written, inside the tap's handler. A fixed option, a refused write, a Session that isn't waiting, or a profile without the field leaves Enter as before. #6437, #6561, #6698."
     },
     {
       "id": "terminal.key-bar-visibility",
