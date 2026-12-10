@@ -1093,20 +1093,6 @@ fn read_only(m: &Manager) -> Option<impl FnOnce() + '_> {
     Some(move || set_mode(0o700).unwrap())
 }
 
-async fn revoked_by(fake: &FakeOAuth, wanted: usize) -> Vec<String> {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let revoked = fake.revoked();
-            if revoked.len() >= wanted {
-                return revoked;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the tokens are revoked")
-}
-
 #[tokio::test]
 async fn tokens_of_a_login_that_could_not_be_stored_are_revoked() {
     let fake = FakeOAuth::start(FakeOAuthOptions {
@@ -1136,7 +1122,7 @@ async fn tokens_of_a_login_that_could_not_be_stored_are_revoked() {
     let error = completed.unwrap_err();
     assert!(matches!(error, LoginError::Store(_)), "{error:?}");
     assert!(m.store().list().unwrap().is_empty());
-    assert!(!revoked_by(&fake, 1).await.is_empty());
+    issued_tokens_are_revoked(&fake).await;
 }
 
 #[tokio::test]
@@ -2650,17 +2636,7 @@ async fn verification_failure_removes_the_login() {
         );
         assert_eq!(fake.authorized_initializes(), 1);
         assert!(stored_login(&docs_id(&fake)).is_none(), "{status}");
-        let issued: Vec<String> = fake
-            .issued_secrets()
-            .into_iter()
-            .filter(|secret| secret.starts_with("access-") || secret.starts_with("refresh-"))
-            .collect();
-        assert_eq!(issued.len(), 2, "{issued:?}");
-        eventually("the rejected login's tokens are revoked", || {
-            let revoked = fake.revoked();
-            issued.iter().all(|secret| revoked.contains(secret))
-        })
-        .await;
+        issued_tokens_are_revoked(&fake).await;
     }
 }
 
@@ -3057,6 +3033,20 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
         assert!(tokio::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+async fn issued_tokens_are_revoked(fake: &FakeOAuth) {
+    let issued: Vec<String> = fake
+        .issued_secrets()
+        .into_iter()
+        .filter(|secret| secret.starts_with("access-") || secret.starts_with("refresh-"))
+        .collect();
+    assert_eq!(issued.len(), 2, "{issued:?}");
+    eventually("the login's issued tokens are revoked", || {
+        let revoked = fake.revoked();
+        issued.iter().all(|secret| revoked.contains(secret))
+    })
+    .await;
 }
 
 #[tokio::test]
