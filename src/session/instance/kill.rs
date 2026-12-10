@@ -478,10 +478,27 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
+    pub(crate) fn stop_resources_locked(
+        &self,
+        publication_store: Option<&dyn crate::session::SessionStore>,
+    ) -> Result<()> {
+        self.capture_poller.stop();
+        let flushed =
+            publication_store.and_then(|storage| self.flush_published_conversation(storage));
+        let publication_failed = matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped));
+        anyhow::ensure!(
+            !publication_failed || self.prime_runtime().is_none(),
+            "could not persist final conversation publication; native evidence retained"
+        );
+
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        anyhow::ensure!(
+            !publication_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(())
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
@@ -529,32 +546,7 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
-            current.kill_locked()?;
-            current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
-                &current.id,
-                current.is_sandboxed(),
-            );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            current.stop_resources_locked(Some(&storage))
         })();
         match teardown {
             Ok(()) => {

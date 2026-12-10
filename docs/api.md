@@ -1620,8 +1620,9 @@ request. On a local connection it also refuses a different tmux socket.
 The route delegates to the same Terminal stop operation as `POST
 /api/sessions/{id}/stop`. The response adds `outcome: "stopped"` when the
 operation ran, or `"already_stopped"` for the existing no-op on a row marked
-`Stopped`. This does not change teardown or certify that a no-op inspected
-resources. Use `aoe acp stop` for Structured sessions.
+`Stopped`. A no-op does not inspect resources. The Daemon preserves the
+owned final Hook or Prime conversation before teardown and reads Pi
+after a successful teardown. Use `aoe acp stop` for Structured sessions.
 
 ## Turn-conditioned cancel and stop
 
