@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@testing-library/react";
-import { useAppFont } from "../../../hooks/useAppFont";
+import { APP_FONT_STORAGE_KEY, useAppFont } from "../../../hooks/useAppFont";
 import { FontSettings } from "../FontSettings";
 
 vi.mock("../../../lib/fontDetect", () => ({
@@ -27,6 +27,7 @@ function AppWithFontSettings() {
 
 const select = (container: HTMLElement) => container.querySelector("#font-family") as HTMLSelectElement;
 const appFont = () => document.documentElement.style.getPropertyValue("--aoe-app-font");
+const cachedAppFont = () => window.localStorage.getItem(APP_FONT_STORAGE_KEY);
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -34,17 +35,27 @@ beforeEach(() => {
 });
 
 describe("FontSettings", () => {
-  it("a picked font applies to the whole app, and the default clears it", () => {
+  it("a picked font applies to the whole app and is cached for the bootstrap; the default clears both", () => {
     const { container } = render(<AppWithFontSettings />);
     expect(appFont()).toBe("");
 
     fireEvent.change(select(container), { target: { value: "JetBrains Mono" } });
     expect(readStored().terminalFontFamily).toBe("JetBrains Mono");
     expect(appFont()).toBe('"JetBrains Mono", "Geist Mono"');
+    expect(cachedAppFont()).toBe('"JetBrains Mono", "Geist Mono"');
 
     fireEvent.change(select(container), { target: { value: "" } });
     expect(readStored().terminalFontFamily).toBe("");
     expect(appFont()).toBe("");
+    expect(cachedAppFont()).toBeNull();
+  });
+
+  it("clears the cached font when the stored value normalizes to the default", () => {
+    seed({ terminalFontFamily: "Geist Mono" });
+    window.localStorage.setItem(APP_FONT_STORAGE_KEY, '"Geist Mono", "Geist Mono"');
+    render(<AppWithFontSettings />);
+    expect(appFont()).toBe("");
+    expect(cachedAppFont()).toBeNull();
   });
 
   it("offers bundled fonts, then only the system fonts detected here, each in its own font", () => {
