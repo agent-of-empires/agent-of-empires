@@ -188,6 +188,27 @@ describe("useSessionStatusStream", () => {
     Reflect.deleteProperty(document, "visibilityState");
   });
 
+  it("redials a suspend-length hide's stream on a pageshow or an online alone", () => {
+    for (const event of ["pageshow", "online"]) {
+      FakeSocket.all = [];
+      const { unmount } = mount();
+      const ws = FakeSocket.all[0]!;
+      act(() => ws.onopen?.());
+
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => void vi.advanceTimersByTime(5_000));
+      // The page is back, but only the network event announces it.
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      act(() => window.dispatchEvent(new Event(event)));
+
+      expect(ws.close).toHaveBeenCalled();
+      expect(FakeSocket.all, event).toHaveLength(2);
+      unmount();
+      Reflect.deleteProperty(document, "visibilityState");
+    }
+  });
+
   it("leaves a live stream alone when the network returns without a suspend", () => {
     const { handlers } = mount();
     const ws = FakeSocket.all[0]!;

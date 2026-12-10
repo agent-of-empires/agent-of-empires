@@ -128,13 +128,13 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     };
 
     let hiddenAt = 0;
-    // Set while a hide long enough to suspend the page has not been answered by a resume yet.
-    let suspended = false;
-    // A socket the browser still reports open can be dead after a suspend, so a resume redials it.
+    // A socket the browser still reports open can be dead after a suspend, so a suspend-length resume
+    // redials it. The events of one wake arrive together, so the redial they cause is the only one.
     const resume = () => {
       if (document.visibilityState !== "visible") return;
-      suspended = false;
+      if (hiddenAt === 0 || Date.now() - hiddenAt < RESUME_HIDDEN_MIN_MS) return;
       if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      hiddenAt = 0;
       redial();
     };
     const onVisibility = () => {
@@ -143,18 +143,14 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
         return;
       }
       if (document.visibilityState !== "visible") return;
-      // Only a hide long enough to suspend the page can have left the stream dead.
-      suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
-      hiddenAt = 0;
-      if (suspended) resume();
-    };
-    const onNetwork = () => {
-      // The events of one wake arrive together; a network flap on a page that never hid leaves a live
-      // stream alone, and its onclose redials a dead one.
-      if (suspended) resume();
+      // A shorter hide leaves the stream intact, so it leaves no resume for a network event to answer.
+      if (hiddenAt !== 0 && Date.now() - hiddenAt < RESUME_HIDDEN_MIN_MS) hiddenAt = 0;
+      resume();
     };
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopNetwork = listen(onNetwork, [window, "pageshow"], [window, "online"]);
+    // A page back from the bfcache can show a pageshow or an online without a visibilitychange, so both
+    // reach the same resume decision.
+    const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
 
     connect();
     return () => {

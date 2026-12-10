@@ -100,7 +100,7 @@ export function useLiveTerminal(
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
   // The next socket that opens takes control outright instead of waiting for a vacant lock. A tap armed
-  // it, so a dial that fails before opening keeps it for the retry.
+  // it, so a dial that fails before opening and a redial that asks for no claim both keep it.
   const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
@@ -137,13 +137,11 @@ export function useLiveTerminal(
     [sendIfOpen],
   );
 
-  /** Waits for `ws` to close so the server releases its size claim, then redials with `claim` for the next
-   *  socket; a stalled close still redials on the deadline. */
+  /** Waits for `ws` to close so the server releases its size claim, then redials; a stalled close still
+   *  redials on the deadline. The next socket's claim is whatever a tap armed. */
   const closeAndRedial = useCallback(
-    (ws: WebSocket, reconnecting: boolean, claim: boolean) => {
+    (ws: WebSocket, reconnecting: boolean) => {
       redialRef.current = ws;
-      // The close paths below decide the next socket's claim, so an earlier one cannot leak into it.
-      claimOnOpenRef.current = claim;
       setState((prev) => ({ ...prev, retryCount: 0 }));
       retryTimerRef.current = setTimeout(() => {
         if (redialRef.current !== ws) return;
@@ -220,7 +218,7 @@ export function useLiveTerminal(
         resumeRedial = resumeEpoch;
         // The socket never confirmed the ownership it last reported, so its replacement may not take
         // the pane from a viewer that holds it now.
-        closeAndRedial(ws, true, false);
+        closeAndRedial(ws, true);
       }, RESUME_PROBE_MS);
       // A resync republishes even when the frame is unchanged, so any frame proves the socket alive.
       ws.send(encodeControl({ type: "resync" }));
@@ -484,8 +482,8 @@ export function useLiveTerminal(
         return;
       }
       if (document.visibilityState !== "visible") return;
-      // Only a hide long enough to suspend the page can have left an OPEN socket dead; a dial that never
-      // opened is woken on any show, as it holds nothing to lose.
+      // Only a hide long enough to suspend the page can have left an OPEN socket dead, and only its resume or a
+      // network resume replaces a dial that never opened.
       const suspended = hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
       hiddenAt = 0;
       tryAutoReconnect(suspended);
@@ -633,19 +631,17 @@ export function useLiveTerminal(
   const redialNow = useCallback(
     (claim: boolean) => {
       const ws = wsRef.current;
-      // A redial already waits on this socket's close; a tap on it still gets the pane it asks for.
-      if (ws && redialRef.current === ws) {
-        if (claim) claimOnOpenRef.current = true;
-        return;
-      }
+      // Only a tap arms a claim, so a Reconnect or a resume redial leaves one it did not ask for alone.
+      if (claim) claimOnOpenRef.current = true;
+      // A redial already waits on this socket's close; the claim above is what its replacement sends.
+      if (ws && redialRef.current === ws) return;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryCountRef.current = 0;
       // Wait for onclose so the server releases this socket's size claim before the redial asks for it.
       if (ws?.readyState === WebSocket.OPEN) {
-        closeAndRedial(ws, false, claim);
+        closeAndRedial(ws, false);
         return;
       }
-      claimOnOpenRef.current = claim;
       setState((prev) => ({
         ...prev,
         connected: false,

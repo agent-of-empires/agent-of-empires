@@ -375,13 +375,14 @@ describe("reconnect", () => {
     vi.useFakeTimers();
     try {
       mount(false);
-      act(() => vi.advanceTimersByTime(2_001));
+      suspendAndReturn();
+      expect(FakeWS.sockets).toHaveLength(2);
+      expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
+
+      // The pageshow of the same resume arrives before that dial opens and must not replace it.
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
-
-      act(() => document.dispatchEvent(new Event("visibilitychange")));
-      expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.OPEN);
     } finally {
       vi.clearAllTimers();
@@ -957,6 +958,21 @@ describe("size owner", () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+
+  it("keeps a Take control claim when Reconnect is pressed before the retry dials", () => {
+    const claims = (ws: FakeWS) =>
+      ws
+        .json()
+        .filter(({ type }) => type === "claim" || type === "claim_if_vacant")
+        .map(({ type }) => type);
+    const { result } = mount(false);
+    act(() => result.current.reconnectAndClaim());
+    act(() => result.current.manualReconnect());
+
+    const next = FakeWS.sockets[1]!;
+    next.open();
+    expect(claims(next)).toEqual(["claim"]);
   });
 
   it("claims a vacant lock on open and waits for the owner verdict", () => {
