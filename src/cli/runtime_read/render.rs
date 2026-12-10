@@ -445,6 +445,7 @@ fn render_show(
         struct ShowJson {
             id: String,
             title: String,
+            default_name: bool,
             path: String,
             group: String,
             tool: String,
@@ -479,6 +480,7 @@ fn render_show(
         return json_lines(&ShowJson {
             id: session.id.clone(),
             title: session.title.clone(),
+            default_name: crate::session::civilizations::is_default_civ_name(&session.title),
             path: session.project_path.clone(),
             group: session.group_path.clone(),
             tool: session.tool.clone(),
@@ -1710,6 +1712,24 @@ mod tests {
         .unwrap()
         .stdout;
         assert!(human.contains("  Status:  Waiting\n"), "{human}");
+    }
+
+    #[test]
+    fn show_json_says_whether_the_title_is_still_the_generated_one() {
+        for (title, generated) in [("Gurjaras", true), ("deploy fix", false)] {
+            let json = render_show(
+                &ShowArgs {
+                    identifier: Some(title.into()),
+                    json: true,
+                },
+                &snapshot(vec![session(title, WireStatus::Idle)]),
+                &source(),
+            )
+            .unwrap()
+            .stdout;
+            let shown: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(shown["default_name"], generated, "{title}");
+        }
     }
 
     #[test]
