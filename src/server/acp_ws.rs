@@ -42,14 +42,6 @@ fn protocol_frame() -> String {
     serde_json::json!({ "kind": "protocol", "version": RUNTIME_PROTOCOL_VERSION }).to_string()
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SnapshotProjection {
-    #[default]
-    Full,
-    Web,
-}
-
 /// Query parameters for the structured view WS upgrade.
 #[derive(Debug, Default, Deserialize)]
 pub struct AcpWsQuery {
@@ -60,9 +52,6 @@ pub struct AcpWsQuery {
     /// are built from.
     #[serde(default)]
     pub frames: Option<u8>,
-    /// Web derives background-agent details from raw events, not control snapshots.
-    #[serde(default)]
-    pub projection: SnapshotProjection,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -96,7 +85,6 @@ pub async fn acp_ws(
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
     let since = q.since.unwrap_or(0);
     let forward_frames = q.frames.unwrap_or(1) != 0;
-    let projection = q.projection;
     debug!(
         target: "acp.ws",
         session = %id,
@@ -108,15 +96,7 @@ pub async fn acp_ws(
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             debug!(target: "acp.ws", session = %session_for_handler, "agent ws upgrade complete");
-            handle(
-                socket,
-                session_for_handler,
-                state,
-                since,
-                forward_frames,
-                projection,
-            )
-            .await
+            handle(socket, session_for_handler, state, since, forward_frames).await
         })
         .into_response()
 }
@@ -127,7 +107,6 @@ async fn handle(
     state: Arc<AppState>,
     since: u64,
     forward_frames: bool,
-    projection: SnapshotProjection,
 ) {
     // Clone the shutdown token so this handler exits promptly when the daemon receives
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
@@ -146,14 +125,14 @@ async fn handle(
     // snapshot and live-loop entry land in `rx`.
     let mut rx = state.acp_events_tx.subscribe();
 
-    // Each connection deterministically reduces the ordered event stream into
-    // control state. Agent and model seed identity until an event changes it.
-    let (agent, model) = seed_identity(&state, &session_id).await;
-    // Kept so a lag can rebuild the fold from the same identity seed.
-    let seed = (agent.clone(), model.clone());
-    let mut reduced = AcpState::new(AcpSessionId(session_id.clone()), agent, model);
-
-    // Fold the same stream into the transcript snapshot and deltas.
+    // Agent and model seed identity until an event changes it; the drain
+    // replaces both folds with their stored seeds.
+    let identity = seed_identity(&state, &session_id).await;
+    let mut reduced = AcpState::new(
+        AcpSessionId(session_id.clone()),
+        identity.0.clone(),
+        identity.1.clone(),
+    );
     let mut transcript = TranscriptModel::new();
     // Per-connection memory of the cold state fields already delivered.
     let mut cold = ColdFieldCache::default();
@@ -167,14 +146,15 @@ async fn handle(
     // Replay events newer than `since` immediately on connect.
     let mut drain = ReplayDrain::new(
         Arc::clone(&state.acp_event_store),
+        Arc::clone(&state.acp_control_cache),
         &session_id,
         since,
         forward_frames,
-        seed.clone(),
+        identity.clone(),
     );
     drain.report_cursor = since != 0;
-    let Some((replay_count, loss_reported)) =
-        drain_replay_into_socket(&mut socket, drain, projection, &mut folds).await
+    let Some((replay_count, mut base_seq)) =
+        drain_replay_into_socket(&mut socket, drain, &mut folds).await
     else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
@@ -277,7 +257,7 @@ async fn handle(
                             let _ = reduced.apply_event(frame.seq, (*frame.event).clone());
                         }
                         if projects_control_state(&frame.event)
-                            && !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, projection, &mut cold).await
+                            && !send_reduced_state(&mut socket, &session_id, frame.seq, &reduced, &mut cold).await
                         {
                             break;
                         }
@@ -310,8 +290,8 @@ async fn handle(
                         // Rebuild both folds before a later Stop reaches missed terminals.
                         let mut rebuilt = AcpState::new(
                             AcpSessionId(session_id.clone()),
-                            seed.0.clone(),
-                            seed.1.clone(),
+                            identity.0.clone(),
+                            identity.1.clone(),
                         );
                         let mut rebuilt_transcript = TranscriptModel::new();
                         let mut folds = ConnectionFolds {
@@ -320,12 +300,14 @@ async fn handle(
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
+                        // Resumes from the rows this socket holds, or restarts at a rung.
                         let mut drain = ReplayDrain::new(
                             Arc::clone(&state.acp_event_store),
+                            Arc::clone(&state.acp_control_cache),
                             &session_id,
-                            if loss_reported { 0 } else { since },
+                            base_seq,
                             false,
-                            seed.clone(),
+                            identity.clone(),
                         );
                         while drain.next_page(&mut folds).await.is_some() {}
                         if drain.incomplete {
@@ -333,6 +315,8 @@ async fn handle(
                             break;
                         }
                         let highest = folds.last_applied_seq;
+                        let has_more_history = drain.has_more_history();
+                        base_seq = drain.base_seq();
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
                         last_applied_seq = highest;
@@ -343,7 +327,6 @@ async fn handle(
                             &session_id,
                             highest,
                             &reduced,
-                            projection,
                             &mut cold,
                         )
                         .await
@@ -354,6 +337,8 @@ async fn handle(
                             &mut socket,
                             &session_id,
                             highest,
+                            base_seq,
+                            has_more_history,
                             &transcript,
                         )
                         .await
@@ -392,15 +377,23 @@ fn replay_incomplete_close() -> CloseFrame {
 /// Retention may pass the cursor mid-drain; each restart refolds from the new floor.
 const MAX_DRAIN_RESTARTS: u8 = 2;
 
-/// Pages the retained history through a head fixed at the start. Later events arrive over the
-/// broadcast subscription. If retention prunes past the cursor between pages, the folds are
-/// rebuilt from the new floor.
+/// A cursor further than this behind the head restarts at the newest transcript rung.
+const CATCHUP_BUDGET: u64 = 2_000;
+
+/// Pages the history through a head fixed at the start, from the stored seeds of
+/// both folds. Later events arrive over the broadcast subscription. If retention
+/// prunes past the cursor between pages, the folds are seeded again.
 struct ReplayDrain {
     store: Arc<crate::acp::event_store::EventStore>,
+    cache: Arc<crate::acp::control_cache::ControlStateCache>,
     session_id: String,
     since: u64,
     forward_frames: bool,
-    seed: (AgentName, Option<String>),
+    identity: (AgentName, Option<String>),
+    /// Whether this pass's folds hold their seeds.
+    seeded: bool,
+    /// Seq of the rung the transcript was seeded from, or 0.
+    rung_seq: u64,
     page_rows: usize,
     after: u64,
     through: Option<u64>,
@@ -416,7 +409,8 @@ struct ReplayDrain {
     cursor_lost: Option<(Option<u64>, u64)>,
     /// Highest seq forwarded to the client; a restart must not forward it again.
     forwarded_through: u64,
-    /// Cursor the transcript fold treats as prior history; 0 once the cursor is reported lost.
+    /// Cursor the transcript fold treats as prior history: 0 once the cursor is reported lost,
+    /// the rung when the pass restarts there.
     fold_since: u64,
     /// Runs before the first snapshot of each pass.
     #[cfg(test)]
@@ -429,17 +423,21 @@ struct ReplayDrain {
 impl ReplayDrain {
     fn new(
         store: Arc<crate::acp::event_store::EventStore>,
+        cache: Arc<crate::acp::control_cache::ControlStateCache>,
         session_id: &str,
         since: u64,
         forward_frames: bool,
-        seed: (AgentName, Option<String>),
+        identity: (AgentName, Option<String>),
     ) -> Self {
         Self {
             store,
+            cache,
             session_id: session_id.to_string(),
             since,
             forward_frames,
-            seed,
+            identity,
+            seeded: false,
+            rung_seq: 0,
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
             through: None,
@@ -458,11 +456,59 @@ impl ReplayDrain {
         }
     }
 
+    /// Exclusive lower bound of the transcript rows this drain renders.
+    fn base_seq(&self) -> u64 {
+        self.fold_since.max(self.rung_seq)
+    }
+
+    /// Whether the rendered rows start somewhere other than the requested cursor, above
+    /// events the client must page over REST.
+    fn has_more_history(&self) -> bool {
+        let base = self.base_seq();
+        base > 0 && base != self.since
+    }
+
+    /// Replace both folds with their seeds and start the pass where either needs events.
+    async fn seed(&mut self, folds: &mut ConnectionFolds<'_>) -> anyhow::Result<()> {
+        let store = Arc::clone(&self.store);
+        let cache = Arc::clone(&self.cache);
+        let session = self.session_id.clone();
+        let (since, identity) = (self.since, self.identity.clone());
+        let start = tokio::task::spawn_blocking(move || {
+            pass_start(&store, &cache, &session, since, identity)
+        })
+        .await??;
+        let (rung_seq, transcript) = start.rung.unwrap_or_default();
+        *folds.reduced = start.reduced;
+        folds.last_applied_seq = start.control_seq;
+        *folds.transcript = transcript;
+        self.rung_seq = rung_seq;
+        if rung_seq > self.since && start.reset {
+            self.fold_since = rung_seq;
+        }
+        self.after = start.control_seq.min(rung_seq);
+        self.seeded = true;
+        Ok(())
+    }
+
     /// Fold the next page into `folds`. Returns the events to forward, or `None` once drained.
     async fn next_page(&mut self, folds: &mut ConnectionFolds<'_>) -> Option<Vec<(u64, Event)>> {
         loop {
             if self.done {
                 return None;
+            }
+            if !self.seeded {
+                if let Err(error) = self.seed(folds).await {
+                    warn!(
+                        target: "acp.ws",
+                        session_id = %self.session_id,
+                        %error,
+                        "seeding the replay folds failed"
+                    );
+                    self.done = true;
+                    self.incomplete = true;
+                    return None;
+                }
             }
             let store = Arc::clone(&self.store);
             let session = self.session_id.clone();
@@ -511,7 +557,10 @@ impl ReplayDrain {
             let passed = self.after > 0
                 && floor > started_at
                 && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
-            if passed {
+            // Retention pruned events the control seed has not folded.
+            let seed_passed = pass_start
+                && crate::acp::event_store::cursor_evicted(folds.last_applied_seq, floor);
+            if passed || seed_passed {
                 if self.restarts >= MAX_DRAIN_RESTARTS {
                     warn!(
                         target: "acp.ws",
@@ -523,16 +572,9 @@ impl ReplayDrain {
                     return None;
                 }
                 self.restarts += 1;
-                self.after = 0;
                 self.through = None;
                 self.pass_floor = None;
-                *folds.reduced = AcpState::new(
-                    AcpSessionId(self.session_id.clone()),
-                    self.seed.0.clone(),
-                    self.seed.1.clone(),
-                );
-                *folds.transcript = TranscriptModel::new();
-                folds.last_applied_seq = 0;
+                self.seeded = false;
                 continue;
             }
             if self.report_cursor
@@ -552,7 +594,7 @@ impl ReplayDrain {
                 }
                 _ => self.done = true,
             }
-            let forward_after = self.since.max(self.forwarded_through);
+            let forward_after = self.since.max(self.forwarded_through).max(self.fold_since);
             let to_forward = fold_connect_history(
                 events,
                 self.fold_since,
@@ -568,6 +610,58 @@ impl ReplayDrain {
     }
 }
 
+/// Seeds for one drain pass.
+struct PassStart {
+    reduced: AcpState,
+    /// Last seq folded into `reduced`.
+    control_seq: u64,
+    /// The newest rung at or below the cursor, or at or below the head on a reset.
+    rung: Option<(u64, TranscriptModel)>,
+    /// The cursor is new or more than [`CATCHUP_BUDGET`] behind, so the pass starts at `rung`.
+    reset: bool,
+}
+
+/// Read both seeds. A missing or stale rung is built first, one build per session at a
+/// time, so the pass scans at most about two intervals. Blocking.
+fn pass_start(
+    store: &crate::acp::event_store::EventStore,
+    cache: &crate::acp::control_cache::ControlStateCache,
+    session_id: &str,
+    since: u64,
+    (agent, model): (AgentName, Option<String>),
+) -> anyhow::Result<PassStart> {
+    use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::transcript_rung;
+    let (reduced, control_seq) = cache.seed(store, session_id, agent, model)?;
+    if !store.keeps_full_history() {
+        return Ok(PassStart {
+            reduced,
+            control_seq,
+            rung: None,
+            reset: false,
+        });
+    }
+    let head = store.highest_seq_checked(session_id)?;
+    let reset = since == 0 || head.saturating_sub(since) > CATCHUP_BUDGET;
+    let at_most = if reset { head } else { since.min(head) };
+    let mut rung = transcript_rung::load(store, session_id, at_most)?;
+    let stale = rung
+        .as_ref()
+        .is_none_or(|(seq, _)| at_most - seq >= CHECKPOINT_INTERVAL);
+    if stale && at_most >= CHECKPOINT_INTERVAL {
+        if let Err(e) = cache.ensure_transcript_rung(store, session_id) {
+            warn!(target: "acp.ws", session = %session_id, "build a transcript rung: {e}");
+        }
+        rung = transcript_rung::load(store, session_id, at_most)?;
+    }
+    Ok(PassStart {
+        reduced,
+        control_seq,
+        rung,
+        reset,
+    })
+}
+
 async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64>, highest: u64) {
     let frame = serde_json::json!({
         "kind": "cursor_outside_retained_history",
@@ -580,13 +674,12 @@ async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
 /// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
-/// Returns the frames sent and whether the cursor was reported lost.
+/// Returns the frames sent and the snapshot's `base_seq`.
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     mut drain: ReplayDrain,
-    projection: SnapshotProjection,
     folds: &mut ConnectionFolds<'_>,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, u64)> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
@@ -594,7 +687,6 @@ async fn drain_replay_into_socket(
     // Set once a raw frame moves the client cursor past the last loss notice.
     let mut forwarded_since_report = false;
     let mut loss_reported = false;
-    // Folds from seq 0, not from `since`, so state is rebuilt; only `seq > since` is forwarded.
     while let Some(to_forward) = drain.next_page(folds).await {
         // The snapshot is rebuilt from retained rows; tell the client its cursor is stale.
         if let Some((lowest, highest)) = drain.cursor_lost.take() {
@@ -618,7 +710,7 @@ async fn drain_replay_into_socket(
                 }
             };
             if socket.send(Message::Text(payload.into())).await.is_err() {
-                return Some((sent, loss_reported));
+                return Some((sent, drain.base_seq()));
             }
             sent += 1;
             forwarded_since_report = true;
@@ -638,18 +730,18 @@ async fn drain_replay_into_socket(
         folds.last_applied_seq.max(since)
     };
     // Connect snapshot.
-    let _ = send_reduced_state(
+    let _ = send_reduced_state(socket, session_id, snapshot_seq, folds.reduced, folds.cold).await;
+    // Transcript connect snapshot.
+    let _ = send_transcript_snapshot(
         socket,
         session_id,
         snapshot_seq,
-        folds.reduced,
-        projection,
-        folds.cold,
+        drain.base_seq(),
+        drain.has_more_history(),
+        folds.transcript,
     )
     .await;
-    // Transcript connect snapshot.
-    let _ = send_transcript_snapshot(socket, session_id, snapshot_seq, folds.transcript).await;
-    Some((sent, loss_reported))
+    Some((sent, drain.base_seq()))
 }
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
@@ -663,8 +755,6 @@ const COLD_STATE_FIELDS: [&str; 5] = [
     "background_agents",
 ];
 
-/// Fold a session's stored history into the connection's projections and return the entries
-/// the client still needs as raw frames.
 async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option<String>) {
     let instances = state.instances.read().await;
     instances
@@ -679,6 +769,8 @@ async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option
         .unwrap_or_else(|| (AgentName(String::new()), None))
 }
 
+/// Fold a session's stored history into the connection's projections and return the entries
+/// the client still needs as raw frames.
 fn fold_connect_history(
     entries: Vec<(u64, Event)>,
     since: u64,
@@ -688,18 +780,18 @@ fn fold_connect_history(
 ) -> Vec<(u64, Event)> {
     let mut to_forward = Vec::new();
     for (seq, event) in entries {
-        folds.last_applied_seq = seq;
+        // Each fold skips what its seed already holds.
         if seq <= since {
             folds.transcript.observe_prior(seq, &event);
         } else {
             folds.transcript.apply_event(seq, &event);
         }
-        if seq > forward_after && forward_frames {
-            let _ = folds.reduced.apply_event(seq, event.clone());
-            to_forward.push((seq, event));
-        } else {
+        let forward = (forward_frames && seq > forward_after).then(|| (seq, event.clone()));
+        if seq > folds.last_applied_seq {
+            folds.last_applied_seq = seq;
             let _ = folds.reduced.apply_event(seq, event);
         }
+        to_forward.extend(forward);
     }
     to_forward
 }
@@ -748,30 +840,14 @@ impl ColdFieldCache {
     }
 }
 
-fn project_control_state(
-    reduced: &AcpState,
-    projection: SnapshotProjection,
-) -> Result<serde_json::Value, serde_json::Error> {
-    let mut state = serde_json::to_value(reduced)?;
-    if projection == SnapshotProjection::Web {
-        if let Some(object) = state.as_object_mut() {
-            // The web client rebuilds this from the raw events. `subagents` stays: a
-            // cold open replays a bounded tail that can miss a live child's last update.
-            object.remove("background_agents");
-        }
-    }
-    Ok(state)
-}
-
 /// Build the `kind`-tagged `reduced_state` frame body, or `None` when serialization fails.
 fn reduced_state_payload(
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
-    projection: SnapshotProjection,
     cold: &mut ColdFieldCache,
 ) -> Option<String> {
-    let mut state = match project_control_state(reduced, projection) {
+    let mut state = match serde_json::to_value(reduced) {
         Ok(v) => v,
         Err(e) => {
             warn!(target: "acp.ws", "serialise reduced_state: {e}");
@@ -801,29 +877,50 @@ async fn send_reduced_state(
     session_id: &str,
     seq: u64,
     reduced: &AcpState,
-    projection: SnapshotProjection,
     cold: &mut ColdFieldCache,
 ) -> bool {
-    match reduced_state_payload(session_id, seq, reduced, projection, cold) {
+    match reduced_state_payload(session_id, seq, reduced, cold) {
         Some(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
         None => true,
     }
 }
 
-/// Serialize and send the full transcript row list as a `kind`-tagged `transcript_snapshot`
-/// frame on connect.
+/// The `transcript_snapshot` frame, sent on connect and after a lag rebuild.
+#[derive(Serialize)]
+struct TranscriptSnapshotFrame<'a> {
+    kind: &'static str,
+    session_id: &'a str,
+    /// Highest seq folded; the cursor resumes after it.
+    seq: u64,
+    /// Exclusive lower bound: `rows` are what the events in `(base_seq, seq]` render. On a
+    /// resume it is the requested cursor (the lag rebuild's is the socket's last
+    /// `base_seq`), and the client keeps its rows at or below it.
+    base_seq: u64,
+    /// The snapshot starts somewhere other than the requested cursor and events at or below
+    /// `base_seq` exist: the client drops its rows and pages older ones over REST with
+    /// `before=base_seq+1`. Set when the cursor is 0 or more than [`CATCHUP_BUDGET`] events
+    /// behind on a store that keeps every event, or a lost cursor restarts at a rung.
+    has_more_history: bool,
+    rows: &'a [crate::acp::transcript::TranscriptRow],
+}
+
+/// Serialize and send the transcript rows as a `transcript_snapshot` frame.
 async fn send_transcript_snapshot(
     socket: &mut WebSocket,
     session_id: &str,
     seq: u64,
+    base_seq: u64,
+    has_more_history: bool,
     transcript: &TranscriptModel,
 ) -> bool {
-    let frame = serde_json::json!({
-        "kind": "transcript_snapshot",
-        "session_id": session_id,
-        "seq": seq,
-        "rows": transcript.rows(),
-    });
+    let frame = TranscriptSnapshotFrame {
+        kind: "transcript_snapshot",
+        session_id,
+        seq,
+        base_seq,
+        has_more_history,
+        rows: transcript.rows(),
+    };
     match serde_json::to_string(&frame) {
         Ok(payload) => socket.send(Message::Text(payload.into())).await.is_ok(),
         Err(e) => {
@@ -1054,88 +1151,10 @@ mod tests {
         }
     }
 
+    /// Rows and frames stay scoped to `since` while control folds every event past its
+    /// own watermark, which a seeded connect sets to its checkpoint.
     #[test]
-    fn web_projection_omits_background_agents_but_keeps_subagents() {
-        use crate::acp::state::{SubagentRecord, SubagentState};
-        let mut reduced =
-            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        reduced.apply_event(1, background_launch()).unwrap();
-        let subagent = Event::SubagentUpdated {
-            subagent: SubagentRecord {
-                session_id: "child".into(),
-                parent_session_id: "s-1".into(),
-                parent_tool_call_id: Some("launch-1".into()),
-                title: None,
-                description: None,
-                state: SubagentState::Running,
-                stop_reason: None,
-                error: None,
-                cancel_capable: true,
-                model: None,
-                background: false,
-                runs: 0,
-            },
-            at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
-        };
-        reduced.apply_event(2, subagent).unwrap();
-        let full = serde_json::to_value(&reduced).unwrap();
-        assert_eq!(
-            project_control_state(&reduced, SnapshotProjection::Full).unwrap(),
-            full
-        );
-        let mut expected = full.clone();
-        let object = expected.as_object_mut().unwrap();
-        assert!(object.remove("background_agents").is_some());
-        let mut web = project_control_state(&reduced, SnapshotProjection::Web).unwrap();
-        assert_eq!(web, expected);
-        let mut cold = ColdFieldCache::default();
-        assert!(!cold
-            .strip_unchanged(&mut web)
-            .contains(&"background_agents"));
-        let mut repeated = project_control_state(&reduced, SnapshotProjection::Web).unwrap();
-        assert!(!cold
-            .strip_unchanged(&mut repeated)
-            .contains(&"background_agents"));
-        assert!(repeated.get("background_agents").is_none());
-        assert_eq!(
-            serde_json::to_value(&reduced).unwrap(),
-            full,
-            "projection mutated authority"
-        );
-        let native: AcpState = serde_json::from_value(full).unwrap();
-        assert!(native.has_active_background_agent());
-    }
-
-    #[test]
-    fn snapshot_projection_is_explicit_and_preserves_legacy_query_defaults() {
-        for (query, projection, frames) in [
-            ("", SnapshotProjection::Full, None),
-            ("projection=full", SnapshotProjection::Full, None),
-            ("projection=web", SnapshotProjection::Web, None),
-            (
-                "since=42&frames=0&projection=web",
-                SnapshotProjection::Web,
-                Some(0),
-            ),
-        ] {
-            let uri = format!("http://localhost/s-1?{query}").parse().unwrap();
-            let Query(parsed) = Query::<AcpWsQuery>::try_from_uri(&uri).unwrap();
-            assert_eq!(parsed.projection, projection);
-            assert_eq!(parsed.frames, frames);
-            if query.contains("since=") {
-                assert_eq!(parsed.since, Some(42));
-            }
-        }
-        let invalid = "http://localhost/s-1?projection=unknown".parse().unwrap();
-        assert!(Query::<AcpWsQuery>::try_from_uri(&invalid).is_err());
-    }
-
-    /// The connect snapshot is a whole-state frame the clients adopt verbatim, and every
-    /// client dials with a non-zero `since` after its first connect (the web seeds
-    /// `lastSeq` from the tail before opening the socket; the TUI reconnects from
-    /// `last_seq`).
-    #[test]
-    fn connect_fold_covers_all_history_while_frames_stay_scoped_to_since() {
+    fn connect_fold_scopes_rows_and_frames_to_since_and_control_to_its_watermark() {
         let approval = crate::acp::approvals::Approval {
             nonce: crate::acp::approvals::Nonce("n-1".into()),
             tool_call: crate::acp::state::ToolCall {
@@ -1234,11 +1253,26 @@ mod tests {
             cold: &mut cold_cache,
             last_applied_seq: 0,
         };
-        let forwarded = fold_connect_history(history, 0, 0, &mut cold_folds, true);
+        let forwarded = fold_connect_history(history.clone(), 0, 0, &mut cold_folds, true);
         assert_eq!(forwarded.len(), 4);
         assert!(!cold_folds.transcript.rows().is_empty());
         assert_eq!(cold_folds.reduced.available_commands.len(), 1);
         assert_eq!(cold_folds.reduced.pending_approvals.len(), 1);
+
+        // A control seed through seq 4 already holds these events.
+        let mut seeded =
+            AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+        let mut seeded_transcript = TranscriptModel::new();
+        let mut seeded_cache = ColdFieldCache::default();
+        let mut seeded_folds = ConnectionFolds {
+            reduced: &mut seeded,
+            transcript: &mut seeded_transcript,
+            cold: &mut seeded_cache,
+            last_applied_seq: 4,
+        };
+        fold_connect_history(history, 0, 0, &mut seeded_folds, true);
+        assert!(!seeded_folds.transcript.rows().is_empty());
+        assert!(seeded_folds.reduced.available_commands.is_empty());
     }
 
     #[test]
@@ -1639,15 +1673,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_projection_survives_reconnect_without_losing_raw_details() {
+    async fn background_agents_ride_reduced_state_across_a_reconnect() {
         use crate::acp::state::{BackgroundAgentStatus, BackgroundAgentTool};
 
         let _home = crate::session::test_support::isolate_app_dir();
-        for (projection, omitted) in [
-            ("", false),
-            ("&projection=full", false),
-            ("&projection=web", true),
-        ] {
+        // A legacy web query still gets the field.
+        for projection in ["", "&projection=web"] {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             state
                 .acp_event_store
@@ -1661,7 +1692,10 @@ mod tests {
                 "complete instructions"
             );
             let initial = receive_kind(&mut socket, "reduced_state").await;
-            assert_eq!(initial["state"].get("background_agents").is_none(), omitted);
+            assert_eq!(
+                initial["state"]["background_agents"][0]["agent_id"],
+                "background-1"
+            );
             assert!(initial["unchanged"].as_array().unwrap().is_empty());
             receive_kind(&mut socket, "transcript_snapshot").await;
 
@@ -1715,7 +1749,7 @@ mod tests {
                 let raw = receive_kind(&mut socket, kind).await;
                 assert_eq!(raw["event"], expected);
                 let updated = receive_kind(&mut socket, "reduced_state").await;
-                assert_eq!(updated["state"].get("background_agents").is_none(), omitted);
+                assert!(updated["state"].get("background_agents").is_some());
                 assert!(!updated["unchanged"]
                     .as_array()
                     .unwrap()
@@ -1727,15 +1761,9 @@ mod tests {
                 connect_test_socket_query(state.clone(), &format!("since=3{projection}")).await;
             let reconnected = receive_kind(&mut socket, "reduced_state").await;
             assert_eq!(
-                reconnected["state"].get("background_agents").is_none(),
-                omitted
+                reconnected["state"]["background_agents"][0]["result"],
+                "complete result"
             );
-            if !omitted {
-                assert_eq!(
-                    reconnected["state"]["background_agents"][0]["result"],
-                    "complete result"
-                );
-            }
             assert!(reconnected["unchanged"].as_array().unwrap().is_empty());
             state.shutdown.cancel();
             drop(socket);
@@ -1854,7 +1882,7 @@ mod tests {
     #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         let _home = crate::session::test_support::isolate_app_dir();
-        for query in ["frames=0", "frames=0&projection=web"] {
+        for query in ["frames=0"] {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             state
                 .acp_event_store
@@ -1893,14 +1921,6 @@ mod tests {
                 rebuilt["state"]["turn_active"], false,
                 "missed Stop must be recovered from durable history"
             );
-            if query.contains("projection=web") {
-                assert!(initial["state"].get("background_agents").is_none());
-                assert!(rebuilt["state"].get("background_agents").is_none());
-                assert!(!rebuilt["unchanged"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&serde_json::json!("background_agents")));
-            }
             state.shutdown.cancel();
             drop(socket);
             server.abort();
@@ -2031,7 +2051,7 @@ mod tests {
         between: impl Fn(u64) + Send + Sync + 'static,
     ) -> (Vec<u64>, u64, u8, bool) {
         let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(store, "s-1", 0, true, seed.clone());
+        let mut drain = ReplayDrain::new(store, Default::default(), "s-1", 0, true, seed.clone());
         drain.page_rows = 2;
         drain.between_reads = Some(Arc::new(between));
         let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
@@ -2063,7 +2083,14 @@ mod tests {
         }
         // Valid at connect; retention passes it before the drain samples its floor.
         let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(Arc::clone(&store), "s-1", 1, true, seed.clone());
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Default::default(),
+            "s-1",
+            1,
+            true,
+            seed.clone(),
+        );
         drain.report_cursor = true;
         let pruner = Arc::clone(&store);
         drain.before_baseline = Some(Arc::new(move || {
@@ -2094,7 +2121,8 @@ mod tests {
         between: impl Fn(u64) + Send + Sync + 'static,
     ) -> (Vec<(Option<u64>, u64)>, u8) {
         let seed = (AgentName(String::new()), None);
-        let mut drain = ReplayDrain::new(store, "s-1", since, true, seed.clone());
+        let mut drain =
+            ReplayDrain::new(store, Default::default(), "s-1", since, true, seed.clone());
         drain.page_rows = 2;
         drain.report_cursor = true;
         drain.between_reads = Some(Arc::new(between));
@@ -2239,6 +2267,55 @@ mod tests {
             vec![1, 2, 5, 6, 7, 8],
             "no retained row is skipped"
         );
+    }
+
+    /// A restart seeds control from the checkpoint, so state from pruned events survives.
+    #[tokio::test]
+    async fn paged_drain_restart_keeps_the_control_seed() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        let commands = Event::AvailableCommandsUpdated {
+            commands: vec![crate::acp::state::AvailableCommand {
+                name: "review".into(),
+                description: "Review".into(),
+                accepts_input: false,
+                input_hint: None,
+            }],
+        };
+        store.record("s-1", 1, &commands).unwrap();
+        for seq in 2..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Default::default(),
+            "s-1",
+            0,
+            true,
+            seed.clone(),
+        );
+        drain.page_rows = 2;
+        let writer = Arc::clone(&store);
+        drain.between_reads = Some(Arc::new(move |after| {
+            if after == 0 {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        }));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        while drain.next_page(&mut folds).await.is_some() {}
+        assert_eq!((drain.restarts, drain.incomplete), (1, false));
+        assert_eq!(folds.last_applied_seq, 8);
+        assert_eq!(folds.reduced.available_commands.len(), 1);
     }
 
     #[tokio::test]
@@ -2480,6 +2557,7 @@ mod tests {
                         let seed = (AgentName(String::new()), None);
                         let mut drain = ReplayDrain::new(
                             Arc::clone(&store),
+                            Default::default(),
                             "s-1",
                             0,
                             forward_frames,
@@ -2501,13 +2579,7 @@ mod tests {
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
-                        let done = drain_replay_into_socket(
-                            &mut socket,
-                            drain,
-                            SnapshotProjection::default(),
-                            &mut folds,
-                        )
-                        .await;
+                        let done = drain_replay_into_socket(&mut socket, drain, &mut folds).await;
                         assert!(done.is_none());
                         let _ = socket
                             .send(Message::Close(Some(replay_incomplete_close())))
@@ -2579,13 +2651,7 @@ mod tests {
                         cold: &mut cold,
                         last_applied_seq: 0,
                     };
-                    let done = drain_replay_into_socket(
-                        &mut socket,
-                        drain,
-                        SnapshotProjection::default(),
-                        &mut folds,
-                    )
-                    .await;
+                    let done = drain_replay_into_socket(&mut socket, drain, &mut folds).await;
                     if done.is_none() {
                         let _ = socket
                             .send(Message::Close(Some(replay_incomplete_close())))
@@ -2630,7 +2696,8 @@ mod tests {
         // Retained 5..8; since 2 is outside, so a loss notice precedes frames 5 and 6.
         let frames = collect_replay_frames(move || {
             let seed = (AgentName(String::new()), None);
-            let mut drain = ReplayDrain::new(Arc::clone(&store), "s-1", 2, true, seed);
+            let mut drain =
+                ReplayDrain::new(Arc::clone(&store), Default::default(), "s-1", 2, true, seed);
             drain.page_rows = 2;
             drain.report_cursor = true;
             let breaker = Arc::clone(&store);
@@ -2730,6 +2797,413 @@ mod tests {
             "the last page reached the transcript: {transcript}"
         );
         drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A reconnect near the head of a long log reads about its tail, not the whole log.
+    #[tokio::test]
+    async fn a_reconnect_near_the_head_reads_only_the_tail_of_a_long_log() {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(store),
+            |_| {},
+            |supervisor| supervisor,
+        );
+        let mut seq = 0;
+        let mut record = |event: Event| {
+            seq += 1;
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+        };
+        for turn in 0..3_000 {
+            let id = format!("t-{turn}");
+            record(prompt("go"));
+            record(Event::ToolCallStarted {
+                tool_call: crate::acp::state::ToolCall {
+                    prompt: None,
+                    id: id.clone(),
+                    name: "Read".into(),
+                    kind: "read".into(),
+                    args_preview: "{}".into(),
+                    started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                    parent_tool_call_id: None,
+                    memory_recall: None,
+                    diffs: Vec::new(),
+                },
+            });
+            record(Event::ToolCallCompleted {
+                tool_call_id: id,
+                is_error: false,
+                content: "ok".into(),
+                output: Vec::new(),
+                completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
+                async_subagent: false,
+            });
+            record(chunk("a"));
+            record(chunk("b"));
+            record(chunk("c"));
+            record(stopped("end_turn"));
+        }
+        record(prompt("last"));
+        let head = seq;
+        assert!(head > 20_000 && head % 1_000 != 0);
+        let mut rows = Vec::new();
+        // The first connect may build what later connects resume from.
+        for _ in 0..2 {
+            let before = state.acp_event_store.rows_read();
+            let (mut socket, server) = connect_test_socket_since(state.clone(), head - 5).await;
+            let snapshot = receive_kind(&mut socket, "transcript_snapshot").await;
+            assert_eq!(snapshot["seq"], head);
+            rows.push(state.acp_event_store.rows_read() - before);
+            drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+        assert!(
+            rows[1] <= 2 * crate::acp::control_cache::CHECKPOINT_INTERVAL,
+            "rows read per connect: {rows:?}"
+        );
+    }
+
+    fn state_with_store(store: crate::acp::event_store::EventStore) -> Arc<AppState> {
+        crate::server::test_support::build_test_app_state_impl_with_event_store(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::new(store)),
+            |_| {},
+            |supervisor| supervisor,
+        )
+    }
+
+    /// A 13-event turn cycle with reused tool ids, tools that span turns,
+    /// form elicitations, agent switches and stops.
+    fn varied_event(seq: u64) -> Event {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let turn = seq / 13;
+        let tool = format!("t-{}", turn % 5);
+        let asked = format!("e-{turn}");
+        let started = |id: &str| Event::ToolCallStarted {
+            tool_call: crate::acp::state::ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        };
+        let content = |text: &str| Event::ToolCallContent {
+            tool_call_id: tool.clone(),
+            content: text.into(),
+        };
+        match seq % 13 {
+            1 => prompt("go"),
+            2 => started(&tool),
+            3 => content("out"),
+            4 => Event::AgentMessageChunk {
+                text: "said".into(),
+                message_id: Some(format!("m-{turn}")),
+            },
+            5 => started(&asked),
+            6 if turn.is_multiple_of(3) => Event::ElicitationRequested {
+                elicitation: crate::acp::elicitations::Elicitation {
+                    nonce: crate::acp::approvals::Nonce(asked),
+                    message: "Pick one".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: Some(format!("e-{turn}")),
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
+                    requested_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                    resolved: None,
+                },
+            },
+            7 if turn.is_multiple_of(2) => Event::ToolCallCompleted {
+                tool_call_id: tool.clone(),
+                is_error: false,
+                content: "ok".into(),
+                output: Vec::new(),
+                completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
+                async_subagent: false,
+            },
+            8 if turn.is_multiple_of(11) => Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "test".into(),
+            },
+            9 => content("late"),
+            0 => stopped("end_turn"),
+            _ => chunk("x"),
+        }
+    }
+
+    fn record_varied(
+        store: &crate::acp::event_store::EventStore,
+        seqs: std::ops::RangeInclusive<u64>,
+    ) {
+        for seq in seqs {
+            store.record("s-1", seq, &varied_event(seq)).unwrap();
+        }
+    }
+
+    /// Wall-clock fields dropped, so two folds of one log compare equal.
+    fn masked(mut value: serde_json::Value) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for key in ["at", "updated_at", "switched_at"] {
+                        map.remove(key);
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        strip(&mut value);
+        value
+    }
+
+    /// The control state and transcript rows of an unseeded fold of the whole log
+    /// with `since` as the transcript cursor.
+    fn unseeded_connect(
+        store: &crate::acp::event_store::EventStore,
+        since: u64,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), AgentName(String::new()), None);
+        let mut transcript = TranscriptModel::new();
+        for (seq, event) in store.replay_from("s-1", 0) {
+            if seq <= since {
+                transcript.observe_prior(seq, &event);
+            } else {
+                transcript.apply_event(seq, &event);
+            }
+            let _ = reduced.apply_event(seq, event);
+        }
+        (
+            masked(serde_json::to_value(&reduced).unwrap()),
+            masked(serde_json::to_value(transcript.rows()).unwrap()),
+        )
+    }
+
+    /// Connect from `query`; the reduced state, the transcript snapshot and the
+    /// raw event seqs sent before them.
+    async fn connect_snapshots(
+        state: &Arc<AppState>,
+        query: &str,
+    ) -> (serde_json::Value, serde_json::Value, Vec<u64>, Vec<String>) {
+        use futures_util::StreamExt;
+        let (mut socket, server) = connect_test_socket_query(state.clone(), query).await;
+        let (mut reduced, mut raw, mut kinds) = (None, Vec::new(), Vec::new());
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let message = socket.next().await.expect("socket remains open").unwrap();
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match value["kind"].as_str() {
+                    Some("transcript_snapshot") => return value,
+                    Some("reduced_state") => reduced = Some(value),
+                    Some(kind) => kinds.push(kind.to_string()),
+                    None => raw.push(value["seq"].as_u64().unwrap()),
+                }
+            }
+        })
+        .await
+        .expect("expected a snapshot");
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+        (reduced.expect("reduced_state first"), snapshot, raw, kinds)
+    }
+
+    /// A seeded connect sends what an unseeded fold of the whole log sends for the
+    /// snapshot's `base_seq`, and starts a new or far-behind cursor at the newest rung.
+    #[tokio::test]
+    async fn a_seeded_connect_matches_a_whole_log_fold() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 3_250;
+        record_varied(&store, 1..=head);
+        let state = state_with_store(store);
+        // (since, base_seq, has_more_history)
+        for (since, base, more) in [
+            (0, 3_000, true),
+            (900, 3_000, true),
+            (1_999, 1_999, false),
+            (2_000, 2_000, false),
+            (2_001, 2_001, false),
+            (head - 1, head - 1, false),
+            (head, head, false),
+        ] {
+            let (reduced, snapshot, raw, _) =
+                connect_snapshots(&state, &format!("since={since}")).await;
+            assert_eq!(
+                (
+                    &snapshot["seq"],
+                    &snapshot["base_seq"],
+                    &snapshot["has_more_history"]
+                ),
+                (&head.into(), &base.into(), &more.into()),
+                "since {since}"
+            );
+            assert_eq!(
+                raw.first().copied(),
+                (base < head).then_some(base + 1),
+                "since {since}"
+            );
+            let (expected_state, expected_rows) = unseeded_connect(&state.acp_event_store, base);
+            assert_eq!(
+                masked(reduced["state"].clone()),
+                expected_state,
+                "since {since}"
+            );
+            assert_eq!(
+                masked(snapshot["rows"].clone()),
+                expected_rows,
+                "since {since}"
+            );
+        }
+    }
+
+    /// A store that prunes keeps no rungs: the connect folds the retained log and
+    /// the snapshot resumes at the cursor.
+    #[tokio::test]
+    async fn a_pruning_store_connect_folds_the_retained_log() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(5_000).unwrap();
+        record_varied(&store, 1..=2_500);
+        let state = state_with_store(store);
+        for since in [0, 1_200] {
+            let (_, snapshot, _, _) = connect_snapshots(&state, &format!("since={since}")).await;
+            assert_eq!(snapshot["base_seq"], since);
+            assert_eq!(snapshot["has_more_history"], false);
+            let (_, rows) = unseeded_connect(&state.acp_event_store, since);
+            assert_eq!(masked(snapshot["rows"].clone()), rows);
+        }
+        let rung = crate::acp::transcript_rung::load(&state.acp_event_store, "s-1", 2_500);
+        assert!(rung.unwrap().is_none());
+    }
+
+    /// A cursor past the head restarts at the newest rung after the loss notice.
+    #[tokio::test]
+    async fn a_lost_cursor_restarts_at_the_newest_rung() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        record_varied(&store, 1..=2_500);
+        let state = state_with_store(store);
+        let (_, snapshot, _, kinds) = connect_snapshots(&state, "frames=0&since=5000").await;
+        assert_eq!(kinds, ["protocol", "cursor_outside_retained_history"]);
+        assert_eq!(
+            (
+                &snapshot["seq"],
+                &snapshot["base_seq"],
+                &snapshot["has_more_history"]
+            ),
+            (&2_500.into(), &2_000.into(), &true.into())
+        );
+        let (_, rows) = unseeded_connect(&state.acp_event_store, 2_000);
+        assert_eq!(masked(snapshot["rows"].clone()), rows);
+    }
+
+    /// A lag rebuild resumes from the rung below the socket's `base_seq`, not from seq 0.
+    #[tokio::test]
+    async fn a_lag_rebuild_reads_from_the_seeds() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 2_500;
+        // A switch away from the Instance's agent makes every control seed a full replay.
+        let event = |seq| match varied_event(seq) {
+            Event::AgentSwitched { .. } => crate::acp::state::test_support::chunk("x"),
+            event => event,
+        };
+        for seq in 1..=head {
+            store.record("s-1", seq, &event(seq)).unwrap();
+        }
+        let state = state_with_store(store);
+        let (mut socket, server) = connect_test_socket_since(state.clone(), head).await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        let before = state.acp_event_store.rows_read();
+        // No await in this burst: the current-thread receiver cannot drain its eight slots.
+        for seq in head + 1..=head + 16 {
+            let event = event(seq);
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
+            );
+        }
+        receive_kind(&mut socket, "lagged").await;
+        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
+        let rows_read = state.acp_event_store.rows_read() - before;
+        assert_eq!(
+            (
+                &rebuilt["seq"],
+                &rebuilt["base_seq"],
+                &rebuilt["has_more_history"]
+            ),
+            (&(head + 16).into(), &head.into(), &false.into())
+        );
+        let (_, rows) = unseeded_connect(&state.acp_event_store, head);
+        assert_eq!(masked(rebuilt["rows"].clone()), rows);
+        assert!(
+            rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
+            "rows read by the rebuild: {rows_read}"
+        );
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A failed seed read closes the socket for a retry and sends no snapshot.
+    #[tokio::test]
+    async fn a_failed_seed_read_closes_the_socket_without_a_snapshot() {
+        use futures_util::StreamExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        record_varied(&store, 1..=10);
+        store.test_set_unavailable(true);
+        let state = state_with_store(store);
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        let mut kinds = Vec::new();
+        let close = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match socket.next().await.expect("a close frame").unwrap() {
+                    tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        kinds.push(value["kind"].as_str().unwrap_or("event").to_string());
+                    }
+                    tokio_tungstenite::tungstenite::Message::Close(frame) => return frame,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("socket closes");
+        assert_eq!(kinds, ["protocol"]);
+        assert_eq!(
+            close.map(|frame| u16::from(frame.code)),
+            Some(CLOSE_CODE_TRY_AGAIN_LATER)
+        );
         server.abort();
         let _ = server.await;
     }
@@ -2909,9 +3383,7 @@ mod tests {
             if !projects {
                 continue;
             }
-            if let Some(payload) =
-                reduced_state_payload("s-1", seq, &state, SnapshotProjection::Full, &mut cold)
-            {
+            if let Some(payload) = reduced_state_payload("s-1", seq, &state, &mut cold) {
                 frames += 1;
                 bytes += payload.len();
             }
