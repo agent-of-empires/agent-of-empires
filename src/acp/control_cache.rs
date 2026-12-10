@@ -215,26 +215,44 @@ impl ControlStateCache {
     }
 
     /// The session's control state, running `hydrate` with the slot's
-    /// checkpoint gate on a miss. `hydrate` returns the fold, its last seq, and
-    /// the seq of the checkpoint it restored or wrote (0 for none).
+    /// checkpoint gate on a miss. `hydrate` returns the fold, its last seq, the
+    /// seq of the checkpoint it restored or wrote (0 for none), and whether the
+    /// log read succeeded.
     pub fn get_or_hydrate(
         &self,
         session_id: &str,
         hydrate: impl FnOnce(&CheckpointGate) -> (AcpState, u64, u64),
     ) -> AcpState {
+        self.get_or_hydrate_checked(session_id, |gate| {
+            let (state, last_seq, checkpointed) = hydrate(gate);
+            (state, last_seq, checkpointed, true)
+        })
+        .0
+    }
+
+    /// Like [`Self::get_or_hydrate`], but reports whether the log read
+    /// succeeded. A failed read is not cached, so the next call retries instead
+    /// of answering from a fold that never saw the session's events.
+    pub fn get_or_hydrate_checked(
+        &self,
+        session_id: &str,
+        hydrate: impl FnOnce(&CheckpointGate) -> (AcpState, u64, u64, bool),
+    ) -> (AcpState, bool) {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot.fold);
         if let Some(cached) = guard.as_ref() {
-            return cached.state.clone();
+            return (cached.state.clone(), true);
         }
-        let (state, last_seq, checkpointed_seq) = hydrate(&slot.gate);
-        *guard = Some(Cached {
-            state: state.clone(),
-            last_seq,
-            checkpointed_seq,
-            checkpoint_due: false,
-        });
-        state
+        let (state, last_seq, checkpointed_seq, read_ok) = hydrate(&slot.gate);
+        if read_ok {
+            *guard = Some(Cached {
+                state: state.clone(),
+                last_seq,
+                checkpointed_seq,
+                checkpoint_due: false,
+            });
+        }
+        (state, read_ok)
     }
 
     /// Whether the session has a hydrated fold, with no locking beyond the
@@ -281,9 +299,10 @@ pub fn checkpoint_through(
 
 /// Fold a session from its checkpoint plus the events after it, or from the
 /// whole log when there is no usable checkpoint. Returns the fold, the last seq
-/// read, the seq of the checkpoint it restored or wrote (0 for none), and the
-/// sidebar status at `mark` if the fold passed through it. A replay from the
-/// start or a long tail leaves a checkpoint behind while `gate` is open.
+/// read, the seq of the checkpoint it restored or wrote (0 for none), the
+/// sidebar status at `mark` if the fold passed through it, and whether the log
+/// read succeeded. A replay from the start or a long tail leaves a checkpoint
+/// behind while `gate` is open.
 pub fn hydrate(
     store: &EventStore,
     session_id: &str,
@@ -291,7 +310,7 @@ pub fn hydrate(
     model: Option<String>,
     mark: Option<u64>,
     gate: &CheckpointGate,
-) -> (AcpState, u64, u64, Option<Status>) {
+) -> (AcpState, u64, u64, Option<Status>, bool) {
     let cold = fold_cold(store, session_id, agent, model, mark);
     checkpoint_cold(store, session_id, gate, cold)
 }
@@ -304,6 +323,9 @@ struct ColdFold {
     since: u64,
     at_mark: Option<Status>,
     write: bool,
+    /// False when the read failed, so the empty fold is not mistaken for a
+    /// log with no events.
+    read_ok: bool,
 }
 
 fn fold_cold(
@@ -340,6 +362,7 @@ fn fold_cold(
                 since: 0,
                 at_mark: None,
                 write: false,
+                read_ok: false,
             };
         }
     };
@@ -384,6 +407,7 @@ fn fold_cold(
         since,
         at_mark,
         write,
+        read_ok: true,
     }
 }
 
@@ -441,13 +465,14 @@ fn checkpoint_cold(
     session_id: &str,
     gate: &CheckpointGate,
     cold: ColdFold,
-) -> (AcpState, u64, u64, Option<Status>) {
+) -> (AcpState, u64, u64, Option<Status>, bool) {
     let ColdFold {
         state,
         last_seq,
         since,
         at_mark,
         write,
+        read_ok,
     } = cold;
     let mut checkpointed = since;
     if write {
@@ -465,7 +490,7 @@ fn checkpoint_cold(
             }
         }
     }
-    (state, last_seq, checkpointed, at_mark)
+    (state, last_seq, checkpointed, at_mark, read_ok)
 }
 
 #[cfg(test)]
@@ -556,7 +581,7 @@ mod tests {
             );
 
             let before = store.rows_read();
-            let (state, last_seq, _, _) = hydrate(
+            let (state, last_seq, _, _, _) = hydrate(
                 &store,
                 "s-1",
                 claude(),
@@ -604,7 +629,7 @@ mod tests {
         assert!(checkpoint_through(&store, "s-1", 2).is_none());
 
         store.test_set_unavailable(true);
-        let (_, last_seq, _, _) = hydrate(
+        let (_, last_seq, _, _, read_ok) = hydrate(
             &store,
             "s-1",
             claude(),
@@ -614,7 +639,39 @@ mod tests {
         );
         store.test_set_unavailable(false);
         assert_eq!(last_seq, 0, "nothing was read");
+        assert!(!read_ok, "a failed read must not report as an empty log");
         assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 1);
+    }
+
+    /// A failed hydrate is not cached, so a reader that needs a verdict sees the
+    /// request once the store recovers instead of an empty fold forever.
+    #[test]
+    fn a_failed_hydrate_is_not_cached() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let claude = || AgentName("claude".into());
+        store.record("s-1", 1, &approval()).unwrap();
+        let cache = ControlStateCache::new();
+        let hydrate_once = || {
+            cache.get_or_hydrate_checked("s-1", |gate| {
+                let (state, last_seq, checkpointed, _, read_ok) =
+                    hydrate(&store, "s-1", claude(), None, None, gate);
+                (state, last_seq, checkpointed, read_ok)
+            })
+        };
+
+        store.test_set_unavailable(true);
+        let (failed, read_ok) = hydrate_once();
+        assert!(!read_ok, "the failed read is reported");
+        assert!(failed.pending_approvals.is_empty(), "nothing was folded");
+
+        store.test_set_unavailable(false);
+        let (state, read_ok) = hydrate_once();
+        assert!(read_ok, "the retry reads the log");
+        assert_eq!(
+            state.pending_approvals.len(),
+            1,
+            "the unanswered approval is still pending"
+        );
     }
 
     /// A prune-invalidated checkpoint whose prefix read fails is not replaced
@@ -640,7 +697,7 @@ mod tests {
         }
         assert!(store.pruned_past("s-1", 2));
         store.test_fail_through_reads();
-        let (_, _, checkpointed, _) = hydrate(
+        let (_, _, checkpointed, _, _) = hydrate(
             &store,
             "s-1",
             claude(),
@@ -672,12 +729,12 @@ mod tests {
             for (seq, event) in (1..).zip(new_log.clone()) {
                 store.record("s-1", seq, &event).unwrap();
             }
-            let (state, last_seq, checkpointed, _) = checkpoint_cold(&store, "s-1", gate, cold);
+            let (state, last_seq, checkpointed, _, _) = checkpoint_cold(&store, "s-1", gate, cold);
             (state, last_seq, checkpointed)
         });
         assert!(store.load_checkpoint("s-1").is_none(), "hydrate");
         let gate = CheckpointGate::default();
-        let (state, _, _, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
+        let (state, _, _, _, _) = hydrate(&store, "s-1", claude(), None, None, &gate);
         let mut full = seed();
         for (seq, event) in (1..).zip(new_log) {
             let _ = full.apply_event(seq, event);
@@ -734,7 +791,7 @@ mod tests {
         }
         let cache = ControlStateCache::new();
         cache.get_or_hydrate("s-1", |gate| {
-            let (state, last_seq, checkpointed, _) =
+            let (state, last_seq, checkpointed, _, _) =
                 hydrate(&store, "s-1", claude(), None, None, gate);
             (state, last_seq, checkpointed)
         });
@@ -778,7 +835,7 @@ mod tests {
             store.record("s-1", 4, &prompt("again")).unwrap();
 
             let before = store.rows_read();
-            let (mut state, last_seq, _, _) = hydrate(
+            let (mut state, last_seq, _, _, _) = hydrate(
                 &store,
                 "s-1",
                 codex(),
@@ -821,7 +878,7 @@ mod tests {
         }
         let counted = |model: Option<String>| {
             let before = store.rows_read();
-            let (state, last_seq, _, _) = hydrate(
+            let (state, last_seq, _, _, _) = hydrate(
                 &store,
                 "s-1",
                 claude(),

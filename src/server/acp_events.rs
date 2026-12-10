@@ -144,6 +144,10 @@ impl PendingRequest<'_> {
     }
 }
 
+/// Attempts at reading the fold after the window, and the pause between them.
+const PENDING_READ_ATTEMPTS: u32 = 3;
+const PENDING_READ_RETRY: Duration = Duration::from_millis(100);
+
 /// Whether a delayed approval or question push should still go out after the
 /// configured response window. Retention pins attention request and resolve
 /// rows, so the post-wait fold reads the request's own pending state even when
@@ -166,8 +170,33 @@ async fn response_window_allows(
         _ = tokio::time::sleep(wait) => {}
         _ = state.runtime.work.shutdown.cancelled() => return false,
     }
-    let fold = state.session_service.fold_control_state(session_id).await;
-    request.is_pending(&fold)
+    pending_after_wait(state, session_id, request).await
+}
+
+/// The request's pending state once the window is over. A failed read folds an
+/// empty state, which must not be mistaken for an answered request, so it is
+/// retried and then treated as still pending.
+async fn pending_after_wait(
+    state: &AppState,
+    session_id: &str,
+    request: PendingRequest<'_>,
+) -> bool {
+    for attempt in 0..PENDING_READ_ATTEMPTS {
+        if let Some(fold) = state
+            .session_service
+            .try_fold_control_state(session_id)
+            .await
+        {
+            return request.is_pending(&fold);
+        }
+        if attempt + 1 < PENDING_READ_ATTEMPTS {
+            tokio::select! {
+                _ = tokio::time::sleep(PENDING_READ_RETRY) => {}
+                _ = state.runtime.work.shutdown.cancelled() => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Seed deferred sessions whose logs moved, then replay turn ends the dropped
@@ -5310,6 +5339,40 @@ mod tests {
         assert!(
             question_delivers,
             "pruning must not suppress an unanswered question"
+        );
+    }
+
+    /// A failed log read must not read as an answered request: the push is kept
+    /// instead of silently dropped, and the empty fold is not cached.
+    #[tokio::test]
+    async fn an_unreadable_fold_after_the_window_still_delivers() {
+        use crate::acp::approvals::Nonce;
+
+        let state = test_support::build_test_app_state(vec![]);
+        let id = "s-window-unreadable";
+        state
+            .acp_event_store
+            .record(id, 1, &approval_requested("a"))
+            .expect("record");
+        assert!(!state.acp_control_cache.is_hydrated(id));
+
+        let a = Nonce("a".into());
+        state.acp_event_store.test_set_unavailable(true);
+        let delivers = response_window_allows(
+            &state,
+            id,
+            Duration::from_millis(20),
+            PendingRequest::Approval(&a),
+        )
+        .await;
+        state.acp_event_store.test_set_unavailable(false);
+        assert!(
+            delivers,
+            "an unreadable log must not suppress the unanswered approval"
+        );
+        assert!(
+            !state.acp_control_cache.is_hydrated(id),
+            "a failed fold must not be cached as an empty log"
         );
     }
 }

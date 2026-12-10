@@ -2606,7 +2606,25 @@ impl SessionService {
     /// session's log (68ms at 20k events, 342ms at 100k). A miss starts from the
     /// persisted checkpoint and replays only the events after it.
     pub(crate) async fn fold_control_state(&self, id: &str) -> crate::acp::state::AcpState {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        self.try_fold_control_state(id).await.unwrap_or_else(|| {
+            use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+            // The read failed or the blocking pool panicked or shut down. Assume
+            // a turn is in flight so a caller never mistakes this for idle.
+            let mut fallback =
+                AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
+            fallback.turn_active = true;
+            fallback
+        })
+    }
+
+    /// [`Self::fold_control_state`], but `None` when the fold could not be read.
+    /// A failed read answers with an empty fold, which a caller checking for a
+    /// pending request must not mistake for an answered one.
+    pub(crate) async fn try_fold_control_state(
+        &self,
+        id: &str,
+    ) -> Option<crate::acp::state::AcpState> {
+        use crate::acp::state::AgentName;
         let (agent, model) = {
             let instances = self.instances.read().await;
             instances
@@ -2625,25 +2643,20 @@ impl SessionService {
         let sid = id.to_string();
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
-        tokio::task::spawn_blocking(move || {
+        let (state, read_ok) = tokio::task::spawn_blocking(move || {
             let mark = cache.unresolved_mark(&sid);
-            cache.get_or_hydrate(&sid, |gate| {
-                let (state, last_seq, checkpointed, at_mark) =
+            cache.get_or_hydrate_checked(&sid, |gate| {
+                let (state, last_seq, checkpointed, at_mark, read_ok) =
                     crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
                 if let (Some(seq), Some(status)) = (mark, at_mark) {
                     cache.resolve_mark(&sid, seq, status);
                 }
-                (state, last_seq, checkpointed)
+                (state, last_seq, checkpointed, read_ok)
             })
         })
         .await
-        .unwrap_or_else(|_| {
-            // The blocking pool panicked or shut down.
-            let mut fallback =
-                AcpState::new(AcpSessionId(id.to_string()), AgentName(String::new()), None);
-            fallback.turn_active = true;
-            fallback
-        })
+        .ok()?;
+        read_ok.then_some(state)
     }
 
     /// Whether an event that bears a status (`status_policy`, as the live listener filters) has
