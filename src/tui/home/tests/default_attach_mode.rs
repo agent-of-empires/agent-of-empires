@@ -792,7 +792,10 @@ fn a_whitespace_only_enter_freezes_no_segment() {
     pending.submit();
     let (completed, draft) = pending.into_parts();
     assert!(completed.is_empty(), "no segment for what submits nothing");
-    assert_eq!(draft, "   ", "the text stays the draft the reader can edit");
+    assert_eq!(
+        draft.text, "   ",
+        "the text stays the draft the reader can edit"
+    );
 }
 
 /// A paste captured for another structured session gets its own entry, so the earlier

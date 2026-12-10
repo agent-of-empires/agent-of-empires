@@ -12,6 +12,7 @@ pub(super) const SESSION_RESET_IN_TASK_TIMEOUT: std::time::Duration =
 #[derive(Debug)]
 pub(super) enum ResetRequestError {
     Acp(agent_client_protocol::Error),
+    ExpiredBeforeRequest,
     TimedOut,
 }
 
@@ -26,7 +27,7 @@ where
     // `send_request` enqueues synchronously, so the request is built lazily:
     // a command that expired in the queue must send nothing.
     if tokio::time::Instant::now() >= deadline {
-        return Err(ResetRequestError::TimedOut);
+        return Err(ResetRequestError::ExpiredBeforeRequest);
     }
     match tokio::time::timeout_at(deadline, request()).await {
         Ok(Ok(response)) => Ok(response),
@@ -41,6 +42,8 @@ pub enum ResetSessionOutcome {
     Reset { new_acp_session_id: String },
     /// No reset happened and the conversation keeps its context.
     Failed { message: String },
+    /// A reset request may have reached the adapter.
+    Unknown { message: String },
 }
 
 #[cfg(all(test, unix))]
@@ -1417,7 +1420,7 @@ done
 
             if hold_new {
                 assert!(
-                    matches!(&first, ResetSessionOutcome::Failed { .. }),
+                    matches!(&first, ResetSessionOutcome::Unknown { .. }),
                     "{first:?}"
                 );
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

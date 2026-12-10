@@ -12,7 +12,7 @@ use crate::acp::protocol::{
     ApprovalDecisionWire, DiffCommentsPromptRequest, PromptRequest, ResolveApprovalRequest,
 };
 use crate::server::session_service::{
-    PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
+    PromptAdmission, PromptTouch, QueueSender, SendTurnError, SendTurnRequest, SessionCaller,
 };
 
 use super::*;
@@ -151,6 +151,28 @@ pub async fn acp_prompt(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
+    // An identified submission must finish committing even if the client disconnects.
+    if req.prompt_id.is_some() || req.queued_prompt_id.is_some() {
+        tokio::spawn(answer_prompt(state, id, headers, req))
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "prompt submission failed",
+                )
+                    .into_response()
+            })
+    } else {
+        answer_prompt(state, id, headers, req).await
+    }
+}
+
+async fn answer_prompt(
+    state: Arc<AppState>,
+    id: String,
+    headers: axum::http::HeaderMap,
+    req: PromptRequest,
+) -> Response {
     let submission = PromptSubmission {
         text: &req.text,
         uploads: &req.attachments,
@@ -161,7 +183,7 @@ pub async fn acp_prompt(
         origin: super::super::prompt_origin(&headers),
     };
     match submit_prompt(&state, &SessionCaller::User, &id, submission).await {
-        Ok(PromptSubmitted {
+        Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id,
             seq,
@@ -174,6 +196,17 @@ pub async fn acp_prompt(
             }),
         )
             .into_response(),
+        Ok(PromptSubmitted::Replayed(admission)) => {
+            let body = match admission {
+                PromptAdmission::Queued(row) => serde_json::json!({
+                    "disposition": "replayed", "outcome": "queued", "queued_id": row.id,
+                }),
+                PromptAdmission::Recorded(receipt) => serde_json::json!({
+                    "disposition": "replayed", "outcome": receipt,
+                }),
+            };
+            (StatusCode::ACCEPTED, Json(body)).into_response()
+        }
         Err(PromptSubmitError::SessionNotFound) => session_not_found(),
         Err(PromptSubmitError::RevivalRefused) => no_revive_refused(),
         Err(PromptSubmitError::WorkerNotReady) => worker_not_ready(),
@@ -210,6 +243,9 @@ pub async fn acp_prompt(
             SendTurnError::ModeApplication(e) => {
                 supervisor_error_response("mode application failed", &e)
             }
+            SendTurnError::PromptReceipt => {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
             SendTurnError::Send(e) => supervisor_error_response("prompt failed", &e),
         },
     }
@@ -231,13 +267,13 @@ pub(crate) struct PromptSubmission<'a> {
 }
 
 /// What [`submit_prompt`] did with a prompt.
-pub(crate) struct PromptSubmitted {
-    pub dispatch: PromptDispatch,
-    /// The queue row holding it, when `dispatch` is `Queued`.
-    pub queued_id: Option<String>,
-    /// The seq of its `UserPromptSent` event. `None` when it was queued, or when it was
-    /// sent but the event was not persisted.
-    pub seq: Option<u64>,
+pub(crate) enum PromptSubmitted {
+    Accepted {
+        dispatch: PromptDispatch,
+        queued_id: Option<String>,
+        seq: Option<u64>,
+    },
+    Replayed(PromptAdmission),
 }
 
 /// Why [`submit_prompt`] did not deliver a prompt.
@@ -296,6 +332,25 @@ pub(crate) async fn submit_prompt(
         return Err(PromptSubmitError::SessionNotFound);
     };
     let submission = Arc::new(submission);
+    if let Some(prompt_id) = &req.prompt_id {
+        if let Some(admission) = state.session_service.prompt_admission(id, prompt_id).await {
+            let promoting = req.queued_prompt_id.as_ref() == Some(prompt_id)
+                && matches!(admission, PromptAdmission::Queued(_));
+            if !promoting {
+                return Ok(PromptSubmitted::Replayed(admission));
+            }
+        }
+    }
+    let queued_row = match &req.queued_prompt_id {
+        Some(queued_id) => match state.session_service.prompt_admission(id, queued_id).await {
+            Some(PromptAdmission::Queued(row)) => Some(row),
+            Some(recorded) if req.prompt_id.is_some() => {
+                return Ok(PromptSubmitted::Replayed(recorded));
+            }
+            _ => return Err(PromptSubmitError::QueuedPromptGone),
+        },
+        None => None,
+    };
     let touch = if req.refuse_if_ignored {
         state
             .session_service
@@ -324,23 +379,6 @@ pub(crate) async fn submit_prompt(
     };
     let attachments = validate_attachments(state, id, uploads)
         .map_err(|(code, msg)| PromptSubmitError::Attachments(code, msg))?;
-    // "Send now" delivers a stored row under its stored sender. The row is only consumed
-    // once the turn is accepted, so any refusal leaves it for a retry.
-    let queued_row = match &req.queued_prompt_id {
-        Some(queued_id) => {
-            let row = state
-                .session_service
-                .queued_prompts_snapshot(id)
-                .await
-                .into_iter()
-                .find(|r| &r.id == queued_id);
-            match row {
-                Some(row) => Some(row),
-                None => return Err(PromptSubmitError::QueuedPromptGone),
-            }
-        }
-        None => None,
-    };
     if let Some(row) = &queued_row {
         if row.text != req.text {
             return Err(PromptSubmitError::QueuedPromptChanged);
@@ -410,7 +448,7 @@ pub(crate) async fn submit_prompt(
         // The named row is already the parked copy; queueing again would duplicate it.
         if let Some(row) = &queued_row {
             state.session_service.clear_pending_initial_turn(id).await;
-            return Ok(PromptSubmitted {
+            return Ok(PromptSubmitted::Accepted {
                 dispatch,
                 queued_id: Some(row.id.clone()),
                 seq: None,
@@ -444,7 +482,7 @@ pub(crate) async fn submit_prompt(
                     queued_id = %entry.id,
                     "prompt queued"
                 );
-                Ok(PromptSubmitted {
+                Ok(PromptSubmitted::Accepted {
                     dispatch,
                     queued_id: Some(entry.id),
                     seq: None,
@@ -602,13 +640,7 @@ pub(crate) async fn submit_prompt(
         ?origin,
         "prompt sent"
     );
-    if let Some(row) = &queued_row {
-        state
-            .session_service
-            .take_queued_prompt(id, row.id.clone())
-            .await;
-    }
-    Ok(PromptSubmitted {
+    Ok(PromptSubmitted::Accepted {
         dispatch,
         queued_id: None,
         seq,
