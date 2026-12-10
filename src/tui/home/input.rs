@@ -3468,8 +3468,10 @@ impl HomeView {
                 SidebarPosition::Right => self.shrink_list(),
             },
             KeyCode::Left | KeyCode::Char('h') => self.collapse_group_at_cursor(),
+            // Only Right enters the suggestions pane: with `l` too, `h` looked like the
+            // way back out but toggles the row instead. Tab and Enter also enter.
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.focus_suggestions_pane() {
+                if key.code == KeyCode::Right && self.focus_suggestions_pane() {
                     return None;
                 }
                 if let Some(Item::Group {
