@@ -244,8 +244,8 @@ The daemon folds the event stream once per WebSocket connection into two project
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
 With a `since` cursor, prefix events advance the projection watermark
-without recreating historical rows. Tool lifecycle and latest output survive
-the cursor, so later completions keep their correlation and turn ends close
+without recreating historical rows. Tool lifecycle, latest output and turn
+state survive the cursor, so later completions keep their correlation and turn ends close
 only still-open tools once. Turn endings discard orphaned output; metadata
 alone does not reopen completed or elicited tools. While `acp.replay_events`
 is 0, that prefix state is stored every 1,000 events (a rung), and a connect

@@ -174,7 +174,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 1;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 2;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -188,6 +188,9 @@ pub struct TranscriptPrefixState {
     retained_orphans: Vec<UnfinishedToolOutput>,
     last_message_id: Option<String>,
     last_thought_id: Option<String>,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -286,9 +289,9 @@ impl TranscriptModel {
             thought_start_pending: _,
             group_counter: _,
             last_seq,
-            turn_active: _,
-            turn_has_output: _,
-            steering: _,
+            turn_active,
+            turn_has_output,
+            steering,
         } = self;
         TranscriptPrefixState {
             last_seq: *last_seq,
@@ -301,6 +304,9 @@ impl TranscriptModel {
             retained_orphans: retained_orphans.clone(),
             last_message_id: last_message_id.clone(),
             last_thought_id: last_thought_id.clone(),
+            turn_active: *turn_active,
+            turn_has_output: *turn_has_output,
+            steering: *steering,
         }
     }
 
@@ -314,6 +320,9 @@ impl TranscriptModel {
             retained_orphans,
             last_message_id,
             last_thought_id,
+            turn_active,
+            turn_has_output,
+            steering,
         } = prefix;
         Self {
             rows: Vec::new(),
@@ -331,9 +340,9 @@ impl TranscriptModel {
             thought_start_pending: false,
             group_counter: 0,
             last_seq,
-            turn_active: false,
-            turn_has_output: false,
-            steering: false,
+            turn_active,
+            turn_has_output,
+            steering,
         }
     }
 
@@ -343,6 +352,7 @@ impl TranscriptModel {
             return;
         }
         self.last_seq = seq;
+        self.observe_turn(event);
         if let Event::AgentMessageChunk { text, .. } = event {
             self.turn_has_message_text |= !text.trim().is_empty();
         }
@@ -386,11 +396,6 @@ impl TranscriptModel {
                 message_id: Some(id),
                 ..
             } => self.last_thought_id = Some(id.clone()),
-            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
-                self.last_message_id = None;
-                self.last_thought_id = None;
-                self.turn_has_message_text = false;
-            }
             Event::Stopped { .. }
             | Event::AgentStartupError { .. }
             | Event::IncompatibleAgent { .. }
@@ -405,6 +410,47 @@ impl TranscriptModel {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// The turn flags `apply_event` leaves, judged from tool lifecycles instead of rows.
+    fn observe_turn(&mut self, event: &Event) {
+        match event {
+            Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => {
+                self.begin_turn()
+            }
+            Event::PromptCapabilities { steering, .. } => self.steering = *steering,
+            Event::Stopped { .. } | Event::IncompatibleAgent { .. } => self.turn_active = false,
+            Event::AgentStartupError { .. } => {
+                self.turn_active = false;
+                self.turn_has_output = true;
+            }
+            Event::ThinkingStarted => {
+                self.turn_active = true;
+                self.turn_has_output = true;
+            }
+            Event::ToolCallStarted { tool_call } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(&tool_call.id)
+            }
+            Event::ToolCallCompleted { tool_call_id, .. } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(tool_call_id)
+            }
+            // Only a call with no start row yet gets one synthesized.
+            Event::ToolCallUpdated { tool_call_id, .. } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(tool_call_id)
+                    && matches!(
+                        self.tools.get(tool_call_id),
+                        None | Some(ToolLifecycle::Buffered(_))
+                    )
+            }
+            // A reset assumes a prompt row precedes it, as one almost always does.
+            Event::AgentMessageChunk { .. }
+            | Event::AgentThoughtChunk { .. }
+            | Event::ConversationCompacted
+            | Event::SessionContextReset { .. }
+            | Event::PromptRuntimeError { .. }
+            | Event::SessionNotice { .. } => self.turn_has_output = true,
             _ => {}
         }
     }
@@ -1552,6 +1598,71 @@ mod tests {
                 assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
                 assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
                 assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
+            }
+        }
+    }
+
+    /// A model seeded at any rung renders the rows after it as a full fold from seq 0 does,
+    /// including the empty-output notice around a steered prompt.
+    #[test]
+    fn a_seeded_model_renders_the_rows_after_its_rung_like_a_full_fold() {
+        let caps = Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: None,
+            steering: true,
+        };
+        let steered = |output: Event| {
+            vec![
+                caps.clone(),
+                prompt("read src/acp"),
+                output,
+                prompt("just acp_client.rs"),
+                stopped("prompt_complete"),
+            ]
+        };
+        let logs = [
+            steered(chunk("on it")),
+            steered(started(tool("t", "Bash"))),
+            steered(Event::ThinkingStarted),
+            steered(Event::ConversationCompacted),
+            steered(Event::ToolCallUpdated {
+                tool_call_id: "t".into(),
+                title: None,
+                args_preview: None,
+                prompt: None,
+                started_at: None,
+                diffs: None,
+            }),
+            vec![
+                caps.clone(),
+                prompt("/usage"),
+                prompt("/cost"),
+                stopped("prompt_complete"),
+            ],
+            vec![prompt("/usage"), stopped("prompt_complete")],
+        ];
+        let kinds = |rows: &[TranscriptRow]| -> Vec<(String, TranscriptRowKind)> {
+            rows.iter().map(|r| (r.id.clone(), r.kind)).collect()
+        };
+        for (l, log) in logs.iter().enumerate() {
+            let full = fold(log.iter().cloned());
+            for c in 0..=log.len() {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let (seeded, _) = resume(
+                    TranscriptModel::from_prefix(prefix.prefix_state()),
+                    log,
+                    c,
+                    c,
+                );
+                let after: Vec<_> = full
+                    .rows()
+                    .iter()
+                    .filter(|r| full.row_seq[&r.id] > c as u64)
+                    .cloned()
+                    .collect();
+                assert_eq!(kinds(seeded.rows()), kinds(&after), "log {l}, rung {c}");
             }
         }
     }
