@@ -139,12 +139,7 @@ export function TerminalComposeSheet({
           <div className={SHEET_HANDLE} aria-hidden />
           {/* Focus stays until the click: a keyboard dropping mid-tap slides the sheet out from under the finger. */}
           <div className="flex items-center gap-2 pt-1" onMouseDown={(e) => e.preventDefault()}>
-            <button
-              type="button"
-              aria-label="Minimize. Your draft is kept"
-              className={HEADER_BUTTON}
-              onClick={dismiss}
-            >
+            <button type="button" aria-label="Minimize. Your draft is kept" className={HEADER_BUTTON} onClick={dismiss}>
               <StrokeIcon size={20} strokeWidth="1.75" hidden>
                 <polyline points="6 9 12 15 18 9" />
               </StrokeIcon>

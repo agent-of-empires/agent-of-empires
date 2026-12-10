@@ -262,26 +262,29 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
     const proxy = document.createElement("textarea");
     proxy.setAttribute("data-keyboard-proxy", "");
     document.body.append(proxy);
-    const input = await openTerminal();
-    act(() => {
-      proxy.focus();
-      terminal.onProxyFocusChange(true);
-      vv.height = KEYBOARD_UP_HEIGHT;
-      vv.dispatchEvent(new Event("resize"));
-      vi.advanceTimersByTime(1000);
-    });
+    try {
+      const input = await openTerminal();
+      act(() => {
+        proxy.focus();
+        terminal.onProxyFocusChange(true);
+        vv.height = KEYBOARD_UP_HEIGHT;
+        vv.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(1000);
+      });
 
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(1000);
-    });
+      act(() => {
+        setVisibility("hidden");
+        vv.height = FULL_HEIGHT;
+        setVisibility("visible");
+        vi.advanceTimersByTime(1000);
+      });
 
-    expect(document.activeElement).toBe(proxy);
-    act(() => screen.getByRole("button", { name: TYPE }).click());
-    expect(document.activeElement).toBe(input);
-    proxy.remove();
+      expect(document.activeElement).toBe(proxy);
+      act(() => screen.getByRole("button", { name: TYPE }).click());
+      expect(document.activeElement).toBe(input);
+    } finally {
+      proxy.remove();
+    }
   });
 
   // A hardware keyboard never occludes the viewport, so absence of occlusion says nothing about it.
