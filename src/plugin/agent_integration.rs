@@ -1155,6 +1155,27 @@ pub fn replies_configured(instance: &Instance) -> bool {
     configured_for(instance, true)
 }
 
+/// Whether an approved integration declares that it feeds this Session's pane transcript, which
+/// is what makes the structured surface of a pane runtime drawable. Deliberately not gated on
+/// live status: a stopped or archived pane keeps the turns it recorded, and `acp_replay` reads
+/// them, so discovery has to outlast the process.
+pub fn transcript_provided(instance: &Instance) -> bool {
+    !instance.is_structured()
+        && super::registry().active().any(|plugin| {
+            plugin
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c.as_str() == "session.transcript.provide")
+                && plugin
+                    .manifest
+                    .agent_integrations
+                    .iter()
+                    .any(|entry| entry.tool == instance.tool)
+        })
+        && custom_ownership(instance, &instance.tool) == CustomOwnership::Plugin
+}
+
 /// Where the session's effective configuration leaves a tool name.
 ///
 /// A blank command is not a selection: the plugin still supplies the launch.
@@ -2345,6 +2366,73 @@ oneshot_flag = "-p"
         }
     }
 
+    /// A pane feed declaration: the grant, plus the integration entry that ties it to a tool.
+    fn install_test_transcript_provider(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Transcript test"
+version = "1.0.0"
+api_version = 41
+capabilities = ["session.integration", "session.transcript.provide"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+"#
+        );
+        install_test_manifest_with(
+            plugin_id,
+            &manifest,
+            &["session.integration", "session.transcript.provide"],
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_transcript_stays_discoverable_after_the_pane_stops_or_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        install_test_transcript_provider("acme.transcript", "feed-bot");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+        instance.tool = "feed-bot".into();
+        instance.status = crate::session::Status::Running;
+        assert!(
+            transcript_provided(&instance),
+            "a running pane is discovered"
+        );
+
+        // The turns are on disk, and `acp_replay` reads them at any status, so the surface
+        // document must not drop the source when the process does.
+        for status in [
+            crate::session::Status::Stopped,
+            crate::session::Status::Idle,
+        ] {
+            instance.status = status;
+            assert!(transcript_provided(&instance), "{status:?}");
+        }
+        instance.archived_at = Some(crate::time::Timestamp::now());
+        assert!(
+            transcript_provided(&instance),
+            "an archived pane keeps its recorded turns"
+        );
+
+        // A worker records its own transcript, so no declaration advertises one for it.
+        let mut worker = instance.clone();
+        worker.view = crate::session::View::Structured;
+        assert!(!transcript_provided(&worker));
+    }
+
     fn install_test_integration(plugin_id: &str, tool: &str) {
         let manifest = format!(
             r#"
@@ -2392,6 +2480,10 @@ send_keys_enter_delay_ms = {delay_ms}
     }
 
     fn install_test_manifest(plugin_id: &str, manifest: &str) {
+        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
+    }
+
+    fn install_test_manifest_with(plugin_id: &str, manifest: &str, capabilities: &[&str]) {
         use crate::session::{CapabilityGrant, PluginConfig};
 
         let dir = super::super::plugins_dir().unwrap().join(plugin_id);
@@ -2411,7 +2503,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["session.integration".into()],
+                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),

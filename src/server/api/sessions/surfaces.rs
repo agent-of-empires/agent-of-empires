@@ -51,7 +51,7 @@ impl TerminalSurface {
 /// What the structured surface carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct StructuredSurface {
-    /// Where the transcript comes from: `worker` or `none`.
+    /// Where the transcript comes from: `worker`, `plugin` or `none`.
     pub transcript: &'static str,
     /// Where a composer prompt goes: `worker` or `none`.
     pub prompt: &'static str,
@@ -72,11 +72,18 @@ pub struct SurfacesResponse {
     pub structured: StructuredSurface,
 }
 
+/// What a pane runtime's plugin declares, which is all its structured surface has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PaneFeed {
+    /// The plugin feeds the Session's transcript through `sessions.transcript.append`.
+    transcript: bool,
+}
+
 /// The surfaces a runtime serves. A worker runtime owns the event log every Client folds from,
 /// so it answers every structured capability; a pane runtime's structured surface is only what
-/// the Daemon can carry, because core parses no provider transcript, a pane prompt is queued,
+/// its plugin observes, because core parses no provider transcript, a pane prompt is queued,
 /// and a pane integration's prompt is answered in process by the TUI alone.
-fn surfaces(runtime: Runtime) -> SurfacesResponse {
+fn surfaces(runtime: Runtime, pane: PaneFeed) -> SurfacesResponse {
     match runtime {
         Runtime::Worker => SurfacesResponse {
             runtime,
@@ -93,7 +100,8 @@ fn surfaces(runtime: Runtime) -> SurfacesResponse {
             runtime,
             terminal: Some(TerminalSurface::PANE),
             structured: StructuredSurface {
-                transcript: "none",
+                transcript: if pane.transcript { "plugin" } else { "none" },
+                // Every prompt to a pane is queued today, so no composer reaches one yet.
                 prompt: "none",
                 plan: "none",
                 // `plugin::agent_integration::respond` has no Daemon caller: the TUI reads the
@@ -111,7 +119,14 @@ fn surfaces_for(instance: &Instance) -> SurfacesResponse {
     } else {
         Runtime::Pane
     };
-    surfaces(runtime)
+    let pane = if runtime == Runtime::Pane {
+        PaneFeed {
+            transcript: crate::plugin::agent_integration::transcript_provided(instance),
+        }
+    } else {
+        PaneFeed::default()
+    };
+    surfaces(runtime, pane)
 }
 
 /// What this Session's runtime serves each Client. Derived from the declaration rather than a
@@ -134,31 +149,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_worker_runtime_serves_structured_only() {
-        // A worker's agent is a piped adapter, so nothing can buy it a terminal.
-        let value = serde_json::to_value(surfaces(Runtime::Worker)).unwrap();
-        assert_eq!(value["runtime"], "worker");
-        assert_eq!(value["terminal"], serde_json::Value::Null);
-        assert_eq!(value["structured"]["transcript"], "worker");
-        assert_eq!(value["structured"]["prompt"], "worker");
-        assert_eq!(value["structured"]["plan"], "worker");
-        assert_eq!(value["structured"]["approvals"], "control");
-        assert_eq!(value["structured"]["keys"], false);
+    fn a_worker_runtime_serves_structured_only_however_the_plugin_declares() {
+        // A worker's agent is a piped adapter, so no declaration can buy it a terminal.
+        for pane in [PaneFeed { transcript: true }, PaneFeed::default()] {
+            let value = serde_json::to_value(surfaces(Runtime::Worker, pane)).unwrap();
+            assert_eq!(value["runtime"], "worker");
+            assert_eq!(value["terminal"], serde_json::Value::Null);
+            assert_eq!(value["structured"]["transcript"], "worker");
+            assert_eq!(value["structured"]["prompt"], "worker");
+            assert_eq!(value["structured"]["plan"], "worker");
+            assert_eq!(value["structured"]["approvals"], "control");
+            assert_eq!(value["structured"]["keys"], false);
+        }
     }
 
     #[test]
-    fn a_pane_runtime_serves_a_terminal_and_offers_no_approval_path() {
-        let value = serde_json::to_value(surfaces(Runtime::Pane)).unwrap();
-        assert_eq!(value["runtime"], "pane");
-        assert_eq!(value["terminal"]["keys"], true);
-        assert_eq!(value["terminal"]["live_send"], "single");
-        assert_eq!(value["terminal"]["attachment"], "many");
-        // Nothing observes a pane's transcript, carries its composer prompt, or answers its
-        // integration's prompt over the API.
-        assert_eq!(value["structured"]["transcript"], "none");
-        assert_eq!(value["structured"]["prompt"], "none");
-        assert_eq!(value["structured"]["plan"], "none");
-        assert_eq!(value["structured"]["approvals"], "none");
-        assert_eq!(value["structured"]["keys"], false);
+    fn a_pane_runtime_serves_a_terminal_and_names_what_its_plugin_feeds() {
+        for (feed, transcript) in [
+            (PaneFeed { transcript: true }, "plugin"),
+            (PaneFeed::default(), "none"),
+        ] {
+            let value = serde_json::to_value(surfaces(Runtime::Pane, feed)).unwrap();
+            assert_eq!(value["runtime"], "pane");
+            assert_eq!(value["terminal"]["keys"], true);
+            assert_eq!(value["terminal"]["live_send"], "single");
+            assert_eq!(value["terminal"]["attachment"], "many");
+            assert_eq!(value["structured"]["transcript"], transcript);
+            // Nothing carries a pane's composer prompt yet: every prompt to one is queued, and
+            // no Daemon path answers a pane integration's prompt.
+            assert_eq!(value["structured"]["prompt"], "none");
+            assert_eq!(value["structured"]["plan"], "none");
+            assert_eq!(value["structured"]["approvals"], "none");
+            assert_eq!(value["structured"]["keys"], false);
+        }
     }
 }
