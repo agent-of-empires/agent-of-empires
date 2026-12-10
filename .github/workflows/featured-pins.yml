@@ -138,17 +138,21 @@ jobs:
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
-          if ! git fetch -q --depth=1 origin "$BRANCH" 2>/dev/null; then
+          # The parent commit is the branch's base, so the pins it gained are the
+          # ones it started without; a pin revoked on `main` since then is also
+          # missing from the local snapshot, but it is not a newer pin.
+          if ! git fetch -q --depth=2 origin "$BRANCH" 2>/dev/null; then
             exit 0
           fi
           if ! git show "FETCH_HEAD:plugins/featured.toml" > "$RUNNER_TEMP/branch.toml" 2>/dev/null; then
             exit 0
           fi
+          git show "FETCH_HEAD^:plugins/featured.toml" > "$RUNNER_TEMP/base.toml" 2>/dev/null || : > "$RUNNER_TEMP/base.toml"
           # Generation runs outside the per-plugin group, so a run that read an
           # older release list can reach the push last. Its pin set is a subset
           # of the newer one, so publishing it would drop pins and rewrite the
           # review surface from stale input.
-          python3 - "$RUNNER_TEMP/branch.toml" "$PIN/$ID.toml" "$ID" <<'PY'
+          python3 - "$RUNNER_TEMP/branch.toml" "$RUNNER_TEMP/base.toml" "$PIN/$ID.toml" "$ID" <<'PY'
           import os, sys
 
           try:
@@ -157,13 +161,16 @@ jobs:
               print("::warning::tomllib is unavailable, so the branch was not checked for a newer pin set")
               raise SystemExit(0)
 
-          branch_path, local_path, plugin = sys.argv[1:4]
+          branch_path, base_path, local_path, plugin = sys.argv[1:5]
 
           def versions(path):
-              with open(path, "rb") as file:
-                  return tomllib.load(file)["plugins"][plugin]["versions"]
+              try:
+                  with open(path, "rb") as file:
+                      return set(tomllib.load(file)["plugins"][plugin]["versions"])
+              except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+                  return set()
 
-          newer = sorted(set(versions(branch_path)) - set(versions(local_path)))
+          newer = sorted((versions(branch_path) - versions(base_path)) - versions(local_path))
           if not newer:
               raise SystemExit(0)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
