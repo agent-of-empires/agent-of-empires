@@ -830,6 +830,39 @@ describe("size owner", () => {
     }
   });
 
+  it("drops a Take control claim once the retries run out, so a later show dials for a vacant pane", () => {
+    vi.useFakeTimers();
+    try {
+      const { result } = mount();
+      act(() => result.current.reconnectAndClaim());
+      act(() => FakeWS.sockets[0]!.onclose?.(new CloseEvent("close")));
+
+      // Every dial fails before it opens, until the retries are spent and the takeover is given up.
+      for (let dial = 1; ; dial += 1) {
+        const failed = FakeWS.sockets[dial]!;
+        failed.readyState = FakeWS.CLOSED;
+        act(() => failed.onclose?.(new CloseEvent("close", { code: 1006 })));
+        if (!result.current.state.reconnecting) break;
+        act(() => vi.advanceTimersByTime(retryDelayMs(MAX_RETRIES)));
+      }
+      const spent = FakeWS.sockets.length;
+
+      // A show after the give-up redials, and this socket asks for a vacant pane rather than seizing one.
+      setVisibility("hidden");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      setVisibility("visible");
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      const shown = FakeWS.sockets[spent]!;
+      expect(shown).toBeDefined();
+      shown.open();
+      expect(claims(shown)).toEqual(["claim_if_vacant"]);
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps a resumed replacement waiting for a vacant claim when it dies before opening", () => {
     vi.useFakeTimers();
     try {

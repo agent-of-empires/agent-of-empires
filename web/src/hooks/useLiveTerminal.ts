@@ -96,7 +96,8 @@ export function useLiveTerminal(
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
   // The next socket that opens takes control outright instead of waiting for a vacant lock. A tap armed
-  // it, so a dial that fails before opening and a redial that asks for no claim both keep it.
+  // it, so a dial that fails before opening and a redial that asks for no claim both keep it until the retries
+  // are spent.
   const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
@@ -422,6 +423,8 @@ export function useLiveTerminal(
           setState((prev) => ({ ...prev, reconnecting: true, retryCount: count }));
           retryTimerRef.current = setTimeout(connect, retryDelayMs(count));
         } else {
+          // The retries are spent, so a tap's claim dies with them instead of taking a pane on a later dial.
+          claimOnOpenRef.current = false;
           setState((prev) => ({
             ...prev,
             reconnecting: false,
