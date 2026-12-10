@@ -4,7 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyAcpState } from "../lib/acpTypes";
-import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
+import { PENDING_KEY_PREFIX, STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
@@ -1906,6 +1906,51 @@ describe("server queue", () => {
       }
     },
   );
+
+  it("keeps the queue intact when a selected pending pause cannot be stored", async () => {
+    const sessionId = "sess-clear-quota";
+    const queuedPrompts = ["A", "B", "C"].map((id) => ({
+      id,
+      text: id,
+      queuedAt: "2026-01-01T00:00:00.000Z",
+      pending: true,
+    }));
+    cacheSet(sessionId, { ...emptyAcpState(), queuedPrompts });
+    const held = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostUncommitted = held.promise;
+    queuePostStarted = started.resolve;
+    const hook = await openSession(sessionId);
+    await started.promise;
+    queuePostUncommitted = null;
+    queuePostStarted = null;
+    clearReply = "lost";
+
+    const key = `${PENDING_KEY_PREFIX}${sessionId}:C`;
+    expect(localStorage.getItem(key)).not.toBeNull();
+    const setItem = Storage.prototype.setItem;
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
+      if (k === key && value.includes('"clearPending":true')) {
+        throw new DOMException("Full", "QuotaExceededError");
+      }
+      setItem.call(this, k, value);
+    });
+    try {
+      act(() => hook.result.current.clearQueue(["A", "B", "C"]));
+      held.resolve();
+      await waitFor(() => expect(hook.result.current.state.lastError).toMatch(/could not clear/i));
+      expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(0);
+      expect(hook.result.current.state.lastError).toMatch(/browser storage/i);
+      await waitFor(() => expect([...serverQueue.keys()].sort()).toEqual(["A", "B", "C"]));
+      expect(
+        posts("/queue")
+          .map((c) => JSON.parse(c.body!).id)
+          .sort(),
+      ).toEqual(["A", "B", "C"]);
+    } finally {
+      storage.mockRestore();
+    }
+  });
 
   it("keeps a cleared row gone when the POST acknowledgment arrives after Clear", async () => {
     const hook = renderHook(

@@ -28,7 +28,13 @@ import {
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
-import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
+import {
+  cacheGet,
+  cacheSet,
+  flushPersist,
+  hasPersistedQueuePauses,
+  sweepExpiredStorage,
+} from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
 import { useLatestRef } from "./useLatestRef";
@@ -688,13 +694,11 @@ export function useAcpSession(
       bumpQueueMutations();
       const clear = async () => {
         const settled = await selectedEnqueuesSettled(sessionId, ids);
-        const pause = new Set(
-          (cacheGet(sessionId)?.queuedPrompts ?? [])
-            .filter((q) => q.pending && !q.clearPending && ids.has(q.id))
-            .map((q) => q.id),
-        );
+        const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
+        const pause = new Set(pending.filter((q) => !q.clearPending).map((q) => q.id));
         if (settled && pause.size) acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: pause, defer: true });
-        const outcome = settled ? await clearServerQueue(sessionId, [...ids]) : "refused";
+        const canClear = settled && hasPersistedQueuePauses(sessionId, pending);
+        const outcome = canClear ? await clearServerQueue(sessionId, [...ids]) : "refused";
         queueClears.delete(sessionId);
         if (outcome === "accepted") {
           markQueuedRemoved(sessionId, ids);
@@ -716,13 +720,11 @@ export function useAcpSession(
             trackQueueWrite(sessionId, resumed);
           }
         }
-        const message = !settled
-          ? "Could not clear queued prompts. Wait for the selected prompt to reach the Daemon and try again."
-          : outcome === "unconfirmed"
-            ? "Could not clear queued prompts. The Daemon's response was unconfirmed."
-            : outcome === "unsupported"
-              ? "Could not clear queued prompts. Upgrade or restart the Daemon, then refresh the dashboard."
-              : "Could not clear queued prompts.";
+        let message = "Could not clear queued prompts.";
+        if (!settled) message += " Wait for the selected prompt to reach the Daemon and try again.";
+        else if (!canClear) message += " Browser storage could not save the change.";
+        else if (outcome === "unconfirmed") message += " The Daemon's response was unconfirmed.";
+        else if (outcome === "unsupported") message += " Upgrade or restart the Daemon, then refresh the dashboard.";
         acknowledgeQueued(sessionId, { kind: "error", message }, true);
       };
       trackQueueWrite(sessionId, clear());

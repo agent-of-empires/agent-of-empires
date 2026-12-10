@@ -127,17 +127,37 @@ function hasStored(key: string): boolean {
   }
 }
 
+function readPendingRow(key: string): QueuedPrompt | undefined {
+  const parsed = JSON.parse(window.localStorage.getItem(key) ?? "null") as PendingEntry | null;
+  if (parsed?.row && Date.now() - parsed.savedAt <= STATE_TTL_MS) return parsed.row;
+}
+
 function readPendingRows(sessionId: string): QueuedPrompt[] {
   const rows: QueuedPrompt[] = [];
   try {
     for (const k of keysWithPrefix(pendingPrefix(sessionId))) {
-      const parsed = JSON.parse(window.localStorage.getItem(k) ?? "null") as PendingEntry | null;
-      if (parsed?.row && Date.now() - parsed.savedAt <= STATE_TTL_MS) rows.push(parsed.row);
+      const row = readPendingRow(k);
+      if (row) rows.push(row);
     }
   } catch {
     // Storage unavailable or corrupt.
   }
   return rows.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt));
+}
+
+/** Confirm that a reload cannot replay the selected pending rows after an unconfirmed Clear. */
+export function hasPersistedQueuePauses(sessionId: string, pending: readonly QueuedPrompt[]): boolean {
+  try {
+    return pending.every((row) => {
+      if (row.attachments?.length) return true;
+      const stored = readPendingRow(pendingPrefix(sessionId) + row.id);
+      if (stored?.id === row.id && stored.clearPending === true) return true;
+      const done = parseEntry(window.localStorage.getItem(donePrefix(sessionId) + row.id));
+      return done !== null && Date.now() - done.savedAt <= STATE_TTL_MS;
+    });
+  } catch {
+    return false;
+  }
 }
 
 // Rows with attachments are never persisted: their bytes would blow the quota.

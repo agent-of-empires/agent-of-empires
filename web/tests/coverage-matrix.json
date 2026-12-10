@@ -6016,8 +6016,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. A refused Clear resumes deferred pending prompts. An unconfirmed Clear retries the same IDs and keeps deferred rows from replaying on remount."
+      "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
+      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. Clear resumes deferred pending prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs and keeps deferred rows from replaying on remount."
     },
     {
       "id": "acp.story.queue-clear-visible-rows",
