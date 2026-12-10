@@ -375,6 +375,20 @@ test.describe("Live terminal bundled font", () => {
       .toBe(true);
     await expect(scroller(page)).toHaveCSS("line-height", "18px");
   });
+
+  test("Nerd Font icons load the bundled symbols font only once one is on screen", async ({ page }) => {
+    const handle = await openLiveTerminal(page, { settings: null });
+    const symbolsStatus = () =>
+      page.evaluate(() => [...document.fonts].find((f) => f.family === "Symbols Nerd Font Mono")?.status);
+    await handle.pushLiveFrame({ content: "plain ascii\n", rows: 6, history: 0, cursor: null });
+    await expect.poll(() => liveContent(page).first().innerText()).toContain("plain ascii");
+    await page.evaluate(() => document.fonts.ready);
+    expect(await symbolsStatus()).toBe("unloaded");
+
+    // Powerline branch, a Font Awesome folder and a Material Design icon from the supplementary plane.
+    await handle.pushLiveFrame({ content: "  \u{f0001}\n", rows: 6, history: 0, cursor: null });
+    await expect.poll(symbolsStatus).toBe("loaded");
+  });
 });
 
 // #3342: rows rendered as one `white-space: pre` run take their column

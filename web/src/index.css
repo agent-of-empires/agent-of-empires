@@ -67,6 +67,21 @@
   font-display: swap;
 }
 
+/* Nerd Font icons and powerline symbols for any monospace font, fetched only when one is on screen.
+   MIT, with per-icon-set licenses: /fonts/SymbolsNerdFontMono-LICENSE.txt */
+@font-face {
+  font-family: "Symbols Nerd Font Mono";
+  src: url("/fonts/SymbolsNerdFontMono-Regular.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+23FB-23FE, U+2630, U+2665, U+26A1, U+276C-2771, U+2B58, U+E000-E00A, U+E0A0-E0A3, U+E0B0-E0C8, U+E0CA,
+    U+E0CC-E0D2, U+E0D4, U+E0D6-E0D7, U+E200-E2A9, U+E300-E3E3, U+E5FA-E6BB, U+E700-E958, U+EA60-EA88, U+EA8A-EA8C,
+    U+EA8F-EAC7, U+EAC9, U+EACC-EB09, U+EB0B-EB4E, U+EB50-EC5E, U+EC60-EC84, U+ED00-EFCF, U+F000-F385, U+F400-F533,
+    U+F0001-F1AF0;
+}
+
 @import "tailwindcss";
 
 /* Build-time fallback palette. Mirrors the `zinc` builtin theme
@@ -207,7 +222,7 @@
   /* Typography */
   /* `--aoe-app-font` is the font picked under Settings > Theme; useAppFont sets it on <html> for the whole app. */
   --font-sans: var(--aoe-app-font, "Geist Sans"), system-ui, -apple-system, sans-serif;
-  --font-mono: var(--aoe-app-font, "Geist Mono"), ui-monospace, "SFMono-Regular", monospace;
+  --font-mono: var(--aoe-app-font, "Geist Mono"), "Symbols Nerd Font Mono", ui-monospace, "SFMono-Regular", monospace;
   /* Conversation prose. Kept on the UI face: transcripts mix prose with paths and inline code. */
   --font-prose: var(--font-sans);
 

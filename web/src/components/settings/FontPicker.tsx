@@ -32,7 +32,7 @@ export function FontPicker({ value, onChange }: FontPickerProps) {
       <p className={FIELD_DESCRIPTION}>
         Font for the whole dashboard, terminals included. The default pairs Geist Sans with Geist Mono. Bundled fonts
         work everywhere; installed fonts are listed when this device has them, and the choice follows you to other
-        devices. Pick a Nerd Font to render powerline and icon glyphs.
+        devices. Powerline symbols and Nerd Font icons render with any of them.
       </p>
       <select
         id="font-family"
