@@ -406,12 +406,18 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
 
-      // The pageshow of the same resume arrives while that dial is younger than the grace, so it must
-      // not replace it.
+      // The redial opens, then the pageshow of the same resume arrives while that dial is younger than
+      // the grace, so it must leave the OPEN socket alone.
+      const redial = FakeWS.sockets[1]!;
+      redial.open();
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets).toHaveLength(2);
-      FakeWS.sockets[1]!.open();
-      expect(FakeWS.sockets[1]!.readyState).toBe(FakeWS.OPEN);
+      expect(redial.readyState).toBe(FakeWS.OPEN);
+      // A probe would ask the socket to prove itself, and replace it after the probe deadline.
+      expect(redial.json().filter((m) => m.type === "resync")).toHaveLength(0);
+      act(() => vi.advanceTimersByTime(3_001));
+      expect(FakeWS.sockets).toHaveLength(2);
+      expect(redial.readyState).toBe(FakeWS.OPEN);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
