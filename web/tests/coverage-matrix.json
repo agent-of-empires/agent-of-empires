@@ -7047,7 +7047,7 @@
       "risk": "medium",
       "specs": ["tests/standalone-app-height.spec.ts", "src/lib/editingFocus.test.ts"],
       "components": ["web/src/lib/editingFocus.ts"],
-      "notes": "The installed iOS app fills its window with no keyboard, whatever 100lvh or 100dvh report there, so the key row stays on screen and no band opens under it; with the keyboard up it keeps the 100dvh shrink. Chromium's viewport units equal the window, so the spec rewrites the app's 100lvh/100dvh to iOS's readings: it pins the CSS rule, and a device is the real check."
+      "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. Chromium's viewport units equal the window, so the spec rewrites the app's 100lvh/100dvh to iOS's readings: it pins the CSS rule, and a device is the real check."
     },
     {
       "id": "settings.search-empty-state",

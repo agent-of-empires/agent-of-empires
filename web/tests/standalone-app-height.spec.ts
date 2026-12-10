@@ -39,16 +39,9 @@ async function skewViewportUnit(page: Page, unit: "lvh" | "dvh", px: number) {
 
 /** What lib/editingFocus.ts marks on iOS standalone, which Chromium never matches. */
 async function markStandalone(page: Page) {
+  // Init scripts run before <html> exists.
   await page.addInitScript(() => {
-    // Init scripts run before <html> exists.
-    const mark = () => {
-      const html = document.documentElement;
-      html.setAttribute("data-ios-standalone", "");
-      const sync = () => html.toggleAttribute("data-editing", document.activeElement instanceof HTMLTextAreaElement);
-      document.addEventListener("focusin", sync);
-      document.addEventListener("focusout", () => queueMicrotask(sync));
-      sync();
-    };
+    const mark = () => document.documentElement.setAttribute("data-ios-standalone", "");
     if (document.documentElement) mark();
     else document.addEventListener("DOMContentLoaded", mark, { once: true });
   });
@@ -108,12 +101,30 @@ test("installed app, no keyboard: a 100dvh shorter than the window leaves no ban
   expect(l.rowBottom, "key row reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
 });
 
-test("installed app, keyboard up: the key row stays above the keyboard", async ({ page }) => {
+/** Opens the terminal's keyboard input, as a tap on Type in terminal does. */
+async function focusTerminalInput(page: Page) {
+  await page.locator("[data-terminal-typing-bar]").getByRole("button").first().tap();
+  await expect(page.locator('textarea[aria-label="Live terminal input"]')).toBeFocused();
+}
+
+test("installed app, keyboard dropped with the input still focused: no band under the key row", async ({ page }) => {
+  // iOS can drop the keyboard and keep the input focused, as after an app switch.
+  await markStandalone(page);
+  await openTerminal(page);
+  await skewViewportUnit(page, "dvh", -STATUS_BAR);
+  await focusTerminalInput(page);
+  await nextFrame(page);
+  const l = await expectRowOnScreen(page);
+  expect(l.shellBottom, "app reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
+  expect(l.rowBottom, "key row reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
+});
+
+test("installed app, keyboard up: the key row sits on the keyboard", async ({ page }) => {
   await markStandalone(page);
   await openTerminal(page);
   await skewViewportUnit(page, "lvh", STATUS_BAR);
-  await page.locator("[data-terminal-typing-bar]").getByRole("button").first().tap();
-  await expect(page.locator("html")).toHaveAttribute("data-editing", "");
+  await skewViewportUnit(page, "dvh", -STATUS_BAR);
+  await focusTerminalInput(page);
   const keyboard = 336;
   await page.evaluate((keyboard) => {
     const vv = window.visualViewport!;
@@ -122,7 +133,7 @@ test("installed app, keyboard up: the key row stays above the keyboard", async (
     Object.defineProperty(vv, "offsetTop", { get: () => 0, configurable: true });
     vv.dispatchEvent(new Event("resize"));
   }, keyboard);
-  await expect.poll(async () => (await layout(page)).rowBottom).toBeLessThanOrEqual(844 - keyboard + 0.5);
+  await expect.poll(async () => (await layout(page)).rowBottom).toBeCloseTo(844 - keyboard, 0);
   await expectRowOnScreen(page);
 });
 

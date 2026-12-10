@@ -290,10 +290,10 @@ body {
   height: 100%;
 }
 
-/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. With no
-   keyboard the app fills its window through the fixed root instead; lib/editingFocus.ts sets these attributes only
-   there, and `100dvh` keeps the keyboard shrink. */
-html[data-ios-standalone]:not([data-editing]) {
+/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. The app
+   fills its window through the fixed root instead, keyboard or not: useMobileKeyboard lifts the bottom rows by
+   `innerHeight` less the visible viewport, which only lands on the keyboard when the app is `innerHeight` tall. */
+html[data-ios-standalone] {
   --app-height: 100%;
 }
 
