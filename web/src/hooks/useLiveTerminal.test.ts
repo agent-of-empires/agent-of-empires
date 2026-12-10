@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_RETRIES, retryDelayMs } from "../lib/wsBackoff";
 import { applyPatch, frameLines, useLiveTerminal } from "./useLiveTerminal";
 
@@ -66,6 +66,8 @@ beforeEach(() => {
   FakeWS.sockets.length = 0;
   vi.stubGlobal("WebSocket", FakeWS);
 });
+
+afterEach(() => Reflect.deleteProperty(document, "visibilityState"));
 
 /** jsdom reports the page visible; a resume test drives its own hide and show. */
 function setVisibility(state: "visible" | "hidden") {
@@ -300,7 +302,6 @@ describe("reconnect", () => {
       expect(ws.readyState).toBe(FakeWS.OPEN);
       expect(result.current.state).toMatchObject({ connected: true, isOwner: true });
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -320,7 +321,6 @@ describe("reconnect", () => {
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -349,7 +349,6 @@ describe("reconnect", () => {
       FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
       expect(result.current.state).toMatchObject({ connected: true, isOwner: true });
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -378,7 +377,6 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(1);
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -469,7 +467,6 @@ describe("reconnect", () => {
       act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(3);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -488,7 +485,6 @@ describe("reconnect", () => {
       show();
       expect(FakeWS.sockets).toHaveLength(2);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -540,7 +536,6 @@ describe("reconnect", () => {
       act(() => FakeWS.sockets[1]!.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(3);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -863,7 +858,6 @@ describe("size owner", () => {
       shown.open();
       expect(claims(shown)).toEqual(["claim_if_vacant"]);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -891,7 +885,6 @@ describe("size owner", () => {
       retried.open();
       expect(claims(retried)).toEqual(["claim_if_vacant"]);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -961,7 +954,6 @@ describe("size owner", () => {
       next.open();
       expect(claims(next)).toEqual(["claim"]);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }
@@ -986,7 +978,6 @@ describe("size owner", () => {
       next.open();
       expect(claims(next)).toEqual(["claim"]);
     } finally {
-      Reflect.deleteProperty(document, "visibilityState");
       vi.clearAllTimers();
       vi.useRealTimers();
     }

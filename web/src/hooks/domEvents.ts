@@ -4,8 +4,8 @@ export const RESUME_DIAL_GRACE_MS = 2000;
 export const RESUME_HIDDEN_MIN_MS = 5000;
 
 /** Whether a page hidden at `hiddenAt` (0 while visible) stayed hidden long enough to be suspended. */
-export function hiddenLongEnough(hiddenAt: number, now = Date.now()): boolean {
-  return hiddenAt !== 0 && now - hiddenAt >= RESUME_HIDDEN_MIN_MS;
+export function hiddenLongEnough(hiddenAt: number): boolean {
+  return hiddenAt !== 0 && Date.now() - hiddenAt >= RESUME_HIDDEN_MIN_MS;
 }
 
 /** Register `handler` for every [target, type] pair and return a remover for all of them. */
