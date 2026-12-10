@@ -1945,6 +1945,7 @@ impl AcpState {
             Some(existing) => *existing = record,
             None => self.background_agents.push(record),
         }
+        self.cap_finished_background_agents();
     }
 
     /// The RFD snapshot is authoritative for the async agent that child
@@ -3333,6 +3334,39 @@ mod tests {
         };
         s.apply_event(s.last_seq + 1, reopened).unwrap();
         assert!(s.background_agents.iter().all(|a| a.agent_id != "a0"));
+    }
+
+    /// A launch whose child already finished adds a finished record, which
+    /// must respect the cap like any other finish.
+    #[test]
+    fn a_launch_of_an_already_finished_agent_respects_the_cap() {
+        let mut events = Vec::new();
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(Event::BackgroundAgentLaunched {
+                agent_id: format!("f{i}"),
+                tool_call_id: format!("tc-f{i}"),
+                description: String::new(),
+                prompt: String::new(),
+                model: String::new(),
+                output_file: String::new(),
+                started_at: Timestamp::now(),
+                workflow: None,
+            });
+            events.push(Event::BackgroundAgentCompleted {
+                agent_id: format!("f{i}"),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: Timestamp::now(),
+            });
+        }
+        events.push(subagent(SubagentState::Idle, Some("end_turn")));
+        events.push(launched());
+        let s = applied(events);
+        assert_eq!(s.background_agents.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert_eq!(s.background_agents[0].agent_id, "f1", "oldest dropped");
+        assert_eq!(s.background_agents.last().unwrap().agent_id, "a1");
     }
 
     fn launched() -> Event {
