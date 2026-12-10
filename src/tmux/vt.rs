@@ -1675,6 +1675,10 @@ fn assemble_seed_stream(
         out.extend_from_slice(b"\x1b[?1h");
     }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
+    // capture-pane leaves a row that runs to the edge styled, and tmux does not
+    // report the pane's pen, so start from a reset one: apps send no SGR for
+    // plain text after their own reset.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
     let cx = state.cursor_x + 1;
@@ -4610,6 +4614,36 @@ mod tests {
             assert_eq!(screen.cursor_position(), position, "{}", screen.contents());
             assert_eq!(screen.hide_cursor(), !cursor_visible, "{body:?}");
             assert!(screen.contents().contains(kept), "{}", screen.contents());
+        }
+    }
+
+    #[test]
+    fn seed_leaves_no_pen_from_a_last_row_ending_styled() {
+        // capture-pane leaves a row's style open when it runs to the edge.
+        for last_row in [
+            "\x1b[38;5;244m\u{2500}\u{2500}\u{2500}\u{2500}",
+            "\x1b[4mlink",
+        ] {
+            let body = format!("hello\n{last_row}\n");
+            let state = PaneSeedState {
+                cursor_y: 0,
+                pane_height: 2,
+                ..PaneSeedState::default()
+            };
+            let mut grid = new_parser(2, 4, 0);
+            feed_whole(
+                &mut grid,
+                &assemble_seed_stream(body.as_bytes(), &[], &state, (4, 2)),
+            );
+            // The app's pen is already reset, so its next write sends no SGR.
+            feed_whole(&mut grid, b"\x1b[1;1Hplain");
+            let cell = grid.screen().cell(0, 0).unwrap();
+            assert_eq!(cell.contents(), "p", "{last_row:?}");
+            assert_eq!(
+                (cell.fgcolor(), cell.underline()),
+                (vt100::Color::Default, false),
+                "{last_row:?}"
+            );
         }
     }
 
