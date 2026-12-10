@@ -326,6 +326,7 @@ async fn handle(
                             identity.clone(),
                         );
                         drain.fresh = false;
+                        drain.bounded = bounded;
                         while drain.next_page(&mut folds).await.is_some() {}
                         if drain.incomplete {
                             replay_incomplete = true;
@@ -3761,6 +3762,45 @@ mod tests {
         assert!(
             rows <= 2_500 + 2_000 + CHECKPOINT_INTERVAL,
             "rows read: {rows}"
+        );
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A `bounded=0` socket far behind rebuilds a lag from its cursor, not from a rung.
+    #[tokio::test]
+    async fn an_unbounded_lag_rebuild_keeps_the_cursor() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 5_000;
+        for seq in 1..=head {
+            store.record("s-1", seq, &steady_event(seq)).unwrap();
+        }
+        let state = state_with_store(store);
+        let (mut socket, server) =
+            connect_test_socket_query(state.clone(), "frames=0&since=100&bounded=0").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        // No await in this burst: the current-thread receiver cannot drain its eight slots.
+        for seq in head + 1..=head + 16 {
+            let event = steady_event(seq);
+            state.acp_event_store.record("s-1", seq, &event).unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
+            );
+        }
+        receive_kind(&mut socket, "lagged").await;
+        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(
+            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
+            (&100.into(), &false.into())
         );
         drop(socket);
         server.abort();
