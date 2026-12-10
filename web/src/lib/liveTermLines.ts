@@ -161,11 +161,21 @@ const HARD_BREAK_MARGIN = 2;
 const ENDS_IN_URL = /https?:\/\/\S+$/;
 const OPEN_TAIL = /^\S+$/;
 const INDENT = /^ */;
+// A continuation opens on a URL character and not on a second URL, so borders and adjacent links stay apart.
+const URL_TAIL_START = /^(?!https?:\/\/)[\w\-.~:/?#[\]@!$&'()*+,;=%]/;
+// Trimmed row widths by parsed row, which keeps its identity across frames.
+const trimmedWidths = new WeakMap<AnsiSegment[], number>();
+
+function trimmedWidth(row: AnsiSegment[]): number {
+  let w = trimmedWidths.get(row);
+  if (w === undefined) trimmedWidths.set(row, (w = textWidth(lineText(row).trimEnd())));
+  return w;
+}
 
 /**
  * Rows whose plain URL an app broke onto the next row itself, as Claude Code does, mapped to the indent the next row
  * opens with. A row qualifies when its URL runs to within HARD_BREAK_MARGIN cells of `cols` (or of the widest row, for
- * a pane wider than the render) and the next row resumes text no further right than the URL began.
+ * a pane wider than the render) and the next row resumes indented, no further right than the URL began.
  */
 function hardBreaks(lines: AnsiSegment[][], soft: ReadonlySet<number>, cols: number): Map<number, number> {
   const out = new Map<number, number>();
@@ -186,11 +196,14 @@ function hardBreaks(lines: AnsiSegment[][], soft: ReadonlySet<number>, cols: num
     }
     urlCol = -1;
     if (start < 0 || soft.has(i)) continue;
-    if (edge < 0) edge = lines.reduce((w, l) => Math.max(w, textWidth(lineText(l).trimEnd())), cols);
-    if (textWidth(text) < edge - HARD_BREAK_MARGIN) continue;
+    const width = trimmedWidth(row);
+    if (width < cols - HARD_BREAK_MARGIN) continue;
+    if (edge < 0) edge = lines.reduce((w, l) => Math.max(w, trimmedWidth(l)), cols);
+    if (width < edge - HARD_BREAK_MARGIN) continue;
     const next = lineText(lines[i + 1]!);
     const indent = INDENT.exec(next)![0].length;
-    if (indent >= next.length || indent > start || lines[i + 1]!.some((s) => s.url)) continue;
+    if (indent === 0 || indent > start || !URL_TAIL_START.test(next.slice(indent))) continue;
+    if (lines[i + 1]!.some((s) => s.url)) continue;
     out.set(i, indent);
     urlCol = start;
   }
@@ -248,8 +261,13 @@ export function linkifyWrappedRuns(
       first = last;
       continue;
     }
-    // An indent stays out of the joined text, so it neither ends the URL nor joins it.
-    const parts = group.map((row, i) => splitRow(row, indents[i]!));
+    // An indent, and the padding after a broken row, stay out of the joined text so neither ends the URL.
+    const parts = group.map((row, i) => {
+      const [indent, rest] = splitRow(row, indents[i]!);
+      const text = lineText(rest);
+      const keep = hard.has(first + i) ? text.trimEnd().length : text.length;
+      return [indent, ...splitRow(rest, keep)] as const;
+    });
     const ends: number[] = [];
     let at = 0;
     for (const [, body] of parts) ends.push((at += lineText(body).length));
@@ -262,6 +280,7 @@ export function linkifyWrappedRuns(
       rows[row]!.push(seg);
       pos += seg.text.length;
     }
+    parts.forEach(([, , pad], i) => rows[i]!.push(...pad));
     rows.forEach((r, i) => out.set(first + i, r));
     cache?.set(group[0]!, { group, rows, key });
     first = last;

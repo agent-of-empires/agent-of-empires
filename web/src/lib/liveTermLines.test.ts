@@ -301,11 +301,24 @@ describe("linkifyWrappedRuns", () => {
     ["a URL that ends at the edge before a blank row", ["https://ex.com/" + "a".repeat(27), ""]],
     ["a next row indented past the URL", ["https://ex.com/" + "a".repeat(27), "    x"]],
     ["an OSC 8 link, which carries its own target", null],
+    ["a next row back at the margin, like a shell prompt", ["https://ex.com/" + "a".repeat(27), "$ ls"]],
+    ["a second URL", ["  https://ex.com/" + "a".repeat(26), "  https://other.test/path"]],
+    ["a border below the URL", ["\u276f\u00a0https://ex.com/" + "a".repeat(26), "  \u2500\u2500\u2500"]],
   ])("keeps an unflagged break: %s", (_name, lines) => {
     const input = lines
       ? rows(...lines)
       : [[{ text: "https://ex.com/" + "a".repeat(27), style: {}, url: "https://ex.com/osc" }], [seg("bbb")]];
     expect(linkifyWrappedRuns(input, [], undefined, 44).size).toBe(0);
+  });
+
+  it("keeps a broken row's trailing padding out of the URL", () => {
+    const input = [[seg("  https://ex.com/" + "a".repeat(25)), seg("  ", "bg")], [seg("  tail")]];
+    const out = linkifyWrappedRuns(input, [], undefined, 44);
+    expect(links(out)).toEqual([
+      [0, [["https://ex.com/" + "a".repeat(25), "https://ex.com/" + "a".repeat(25) + "tail"]]],
+      [1, [["tail", "https://ex.com/" + "a".repeat(25) + "tail"]]],
+    ]);
+    expect(out.get(0)!.at(-1)).toEqual(seg("  ", "bg"));
   });
 
   it("keeps styles and empty rows in place across a run", () => {
