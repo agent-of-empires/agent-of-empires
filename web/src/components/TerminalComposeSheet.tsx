@@ -73,7 +73,12 @@ export function TerminalComposeSheet({
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
   useFocusTrap(() => dialogRef.current);
-  const swipe = useSwipeToClose(dialogRef, () => onClose(false));
+  // Closing without Send's hardware chord drops the keyboard too; iOS can keep it up for an unmounted textarea.
+  const dismiss = () => {
+    textRef.current?.blur();
+    onClose(false);
+  };
+  const swipe = useSwipeToClose(dialogRef, dismiss);
 
   useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
 
@@ -103,13 +108,13 @@ export function TerminalComposeSheet({
     discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
       toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
     );
-    onClose(false);
+    dismiss();
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
-      onClose(false);
+      dismiss();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       deliver(true);
@@ -121,7 +126,7 @@ export function TerminalComposeSheet({
       className="absolute inset-x-0 top-0 z-30 flex flex-col justify-end"
       style={{ bottom: `calc(${bottomInset}px + env(safe-area-inset-bottom))` }}
     >
-      <div className={`absolute inset-0 ${BACKDROP}`} onClick={() => onClose(false)} data-compose-backdrop />
+      <div className={`absolute inset-0 ${BACKDROP}`} onClick={dismiss} data-compose-backdrop />
       <div
         ref={dialogRef}
         role="dialog"
@@ -132,13 +137,9 @@ export function TerminalComposeSheet({
       >
         <div {...swipe} className="touch-none">
           <div className={SHEET_HANDLE} aria-hidden />
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              aria-label="Minimize. Your draft is kept"
-              className={HEADER_BUTTON}
-              onClick={() => onClose(false)}
-            >
+          {/* Focus stays until the click: a keyboard dropping mid-tap slides the sheet out from under the finger. */}
+          <div className="flex items-center gap-2 pt-1" onMouseDown={(e) => e.preventDefault()}>
+            <button type="button" aria-label="Minimize. Your draft is kept" className={HEADER_BUTTON} onClick={dismiss}>
               <StrokeIcon size={20} strokeWidth="1.75" hidden>
                 <polyline points="6 9 12 15 18 9" />
               </StrokeIcon>
