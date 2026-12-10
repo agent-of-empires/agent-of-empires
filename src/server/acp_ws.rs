@@ -664,6 +664,7 @@ fn pass_start(
     (agent, model): (AgentName, Option<String>),
 ) -> anyhow::Result<PassStart> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+    use crate::acp::event_store::TRANSCRIPT_RUNGS_KEPT;
     use crate::acp::transcript_rung;
     let (reduced, control_seq) = cache.seed(store, session_id, agent, model)?;
     if !store.keeps_full_history() {
@@ -681,7 +682,9 @@ fn pass_start(
     let stale = rung
         .as_ref()
         .is_none_or(|(seq, _)| at_most - seq >= CHECKPOINT_INTERVAL);
-    if stale && at_most >= CHECKPOINT_INTERVAL {
+    // A build keeps only rungs above this cursor.
+    let unreachable = !reset && head - at_most >= TRANSCRIPT_RUNGS_KEPT * CHECKPOINT_INTERVAL;
+    if stale && at_most >= CHECKPOINT_INTERVAL && !unreachable {
         if let Err(e) = cache.ensure_transcript_rung(store, session_id) {
             warn!(target: "acp.ws", session = %session_id, "build a transcript rung: {e}");
         }
@@ -3346,6 +3349,22 @@ mod tests {
             let (_, rows) = unseeded_connect(&state.acp_event_store, base, more);
             assert_eq!(masked(snapshot["rows"].clone()), rows, "{query}");
         }
+    }
+
+    /// An unbounded cursor below every rung a build would keep builds none.
+    #[tokio::test]
+    async fn an_unbounded_cursor_below_the_kept_rungs_builds_none() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 5_500;
+        record_varied(&store, 1..=head);
+        let state = state_with_store(store);
+        let (_, snapshot, _, _) = connect_snapshots(&state, "since=1000&bounded=0").await;
+        assert_eq!(snapshot["base_seq"], 1_000);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, 1_000, false);
+        assert_eq!(masked(snapshot["rows"].clone()), rows);
+        let rung = crate::acp::transcript_rung::load(&state.acp_event_store, "s-1", head);
+        assert!(rung.unwrap().is_none());
     }
 
     /// A socket that connected with no rows keeps them through a lag rebuild,
