@@ -249,6 +249,18 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   };
 
   useEffect(() => {
+    const cancel = (event: FocusEvent) => {
+      if (refocus.current === null) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target !== document.body) {
+        refocus.current = null;
+      }
+    };
+    document.addEventListener("focusin", cancel);
+    return () => document.removeEventListener("focusin", cancel);
+  }, []);
+
+  useEffect(() => {
     const pending = refocus.current;
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
     if (pending === null || toggles.busy || data === pending.prevData || ownList === pending.prevOwnList) return;
