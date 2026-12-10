@@ -858,6 +858,7 @@ pub async fn shutdown_acp(
                 instance.source_profile,
                 &id,
                 stop_claim.probe(),
+                None,
             )
             .await
             {
@@ -2142,6 +2143,7 @@ mod tests {
                     1,
                     &crate::acp::Event::Stopped {
                         reason: "user_stopped".into(),
+                        initiator: None,
                     },
                 )
                 .unwrap();
@@ -3208,7 +3210,7 @@ mod tests {
                 .replay_from(&id, 0)
                 .into_iter()
                 .filter_map(|(_, event)| match event {
-                    crate::acp::Event::Stopped { reason } => Some(reason),
+                    crate::acp::Event::Stopped { reason, .. } => Some(reason),
                     _ => None,
                 })
                 .collect();
@@ -4979,6 +4981,7 @@ mod tests {
         };
         let stopped = || crate::acp::Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         let events = [
             prompt(),

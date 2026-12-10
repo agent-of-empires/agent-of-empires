@@ -406,6 +406,7 @@ fn spawn_resume_idle_watchdog(
                     shared
                         .emit(Event::Stopped {
                             reason: "reattach_idle".into(),
+                            initiator: None,
                         })
                         .await;
                 }

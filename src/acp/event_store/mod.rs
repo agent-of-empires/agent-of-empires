@@ -497,7 +497,7 @@ impl EventStore {
         )?;
         for json in rows {
             match serde_json::from_str::<Event>(&json?)? {
-                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { reason, .. } if reason == "user_stopped" => return Ok(true),
                 Event::Stopped { .. } => {}
                 _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
             }

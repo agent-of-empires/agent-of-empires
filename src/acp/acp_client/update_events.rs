@@ -1546,6 +1546,7 @@ mod tests {
             (
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
                 false,
             ),

@@ -341,6 +341,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: "user_stopped".into(),
+                initiator: None,
             },
         )
         .1
@@ -364,6 +365,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: "user_forced".into(),
+                initiator: None,
             },
         );
     }

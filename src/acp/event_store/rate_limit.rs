@@ -269,7 +269,7 @@ impl EventStore {
         match terminator
             .and_then(|json| decode_logged(&json, session_id, "rate_limited_turn_prompt"))
         {
-            Some(Event::Stopped { reason }) if reason == "rate_limited" => {
+            Some(Event::Stopped { reason, .. }) if reason == "rate_limited" => {
                 Some((text, attachments))
             }
             _ => None,
@@ -426,7 +426,7 @@ pub(super) fn update_rate_limit_budget(
         }
         Event::UserPromptSent { .. } => Step::Spend,
         Event::AgentSwitched { .. } => Step::Reset,
-        Event::Stopped { reason } if reason != "rate_limited" => Step::Reset,
+        Event::Stopped { reason, .. } if reason != "rate_limited" => Step::Reset,
         _ => return,
     };
     let table = schema.rate_limit_budgets_table();

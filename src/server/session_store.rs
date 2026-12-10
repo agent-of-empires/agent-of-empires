@@ -1087,6 +1087,7 @@ mod tests {
                 );
                 let event = Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 };
                 state.acp_event_store.record(&id, 2, &event).unwrap();
                 let sidebar_status = state.acp_control_cache.apply_if_cached(&id, 2, &event);

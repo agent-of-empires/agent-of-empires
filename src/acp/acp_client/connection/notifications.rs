@@ -259,13 +259,19 @@ impl Shared {
         self.turns.end(owner);
         self.observe_turn_text(&Event::Stopped {
             reason: reason.clone(),
+            initiator: None,
         });
         let event_tx = self.event_tx.clone();
         let publication = tokio::spawn(async move {
             for event in preceding {
                 let _ = event_tx.send(event).await;
             }
-            let _ = event_tx.send(Event::Stopped { reason }).await;
+            let _ = event_tx
+                .send(Event::Stopped {
+                    reason,
+                    initiator: None,
+                })
+                .await;
         });
         let _ = publication.await;
     }

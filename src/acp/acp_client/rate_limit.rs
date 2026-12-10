@@ -822,6 +822,7 @@ mod tests {
         };
         let stopped = || Event::Stopped {
             reason: "agent_idle".into(),
+            initiator: None,
         };
         let tool = || Event::ToolCallStarted {
             tool_call: crate::acp::state::ToolCall {
