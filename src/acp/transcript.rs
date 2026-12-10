@@ -966,7 +966,7 @@ impl TranscriptModel {
             id: tool_call_id.to_string(),
             name: name
                 .filter(|n| !n.is_empty())
-                .unwrap_or("tool call")
+                .unwrap_or(PLACEHOLDER_TOOL_NAME)
                 .to_string(),
             kind: "other".to_string(),
             args_preview: args_preview.unwrap_or_default().to_string(),
@@ -1157,6 +1157,9 @@ fn patch(row: &TranscriptRow) -> TranscriptDelta {
     }
 }
 
+/// Name of a tool start synthesized from a late frame that carried none.
+const PLACEHOLDER_TOOL_NAME: &str = "tool call";
+
 /// Merge a repeated `ToolCallStarted` without letting a sparser frame clobber richer data.
 pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall {
     let pick = |use_incoming: bool, incoming: &String, prev: &String| {
@@ -1314,7 +1317,13 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
 fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
     if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
         if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
-            let merged = merge_tool_start(prev_tool, inc_tool);
+            // A synthesized start has neither the name nor the start time.
+            let mut inc_tool = inc_tool.clone();
+            if inc_tool.name == PLACEHOLDER_TOOL_NAME {
+                inc_tool.name.clear();
+                inc_tool.started_at = prev_tool.started_at;
+            }
+            let merged = merge_tool_start(prev_tool, &inc_tool);
             let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;

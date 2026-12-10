@@ -40,6 +40,7 @@ use crate::acp::client::{
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
+use crate::acp::transcript::TranscriptRow;
 use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
@@ -505,7 +506,7 @@ async fn apply_ws_message(
             }
         }
         Ok(WsMessage::TranscriptSnapshot {
-            mut rows,
+            rows,
             base_seq,
             has_more_history,
         }) => {
@@ -519,26 +520,14 @@ async fn apply_ws_message(
                 && rows
                     .last()
                     .is_some_and(|last| t.rows().iter().any(|r| r.id == last.id));
-            if !has_more_history && t.oldest_seq > base_seq + 1 {
-                // Rows after the last held one are newer than the held rows.
-                let held: std::collections::HashSet<&str> =
-                    t.rows().iter().map(|r| r.id.as_str()).collect();
-                let split = rows
-                    .iter()
-                    .rposition(|r| held.contains(r.id.as_str()))
-                    .map_or(rows.len(), |last| last + 1);
-                let newer = rows.split_off(split);
-                t.prepend_older_rows(rows);
-                t.merge_server_rows(newer);
-                t.oldest_seq = base_seq + 1;
-                t.has_more_older = base_seq > 0;
-            } else if !has_more_history || covers {
+            if !has_more_history {
+                reconcile_snapshot_rows(t, rows, base_seq);
+            } else if covers {
                 t.merge_server_rows(rows);
             } else {
                 state.transcript.drop_rows();
                 match load_tail_rows(state).await {
-                    // The snapshot rows that the tail lacks are older than it.
-                    None => state.transcript.prepend_older_rows(rows),
+                    None => reconcile_snapshot_rows(&mut state.transcript, rows, base_seq),
                     Some(e) => {
                         set_toast(
                             state,
@@ -2315,6 +2304,32 @@ async fn ws_connect_projections_only(
     ws_connect_with(endpoint, session_id, since, false).await
 }
 
+/// Fold snapshot rows into the held ones. Rows before the held rows go in
+/// front, so a snapshot reaching further back extends the history; the rest
+/// merge by id, which leaves the held rows' place and keeps a real tool start
+/// over the placeholder the snapshot synthesizes for a start below its base.
+fn reconcile_snapshot_rows(
+    t: &mut reducer::AcpTranscript,
+    mut rows: Vec<TranscriptRow>,
+    base_seq: u64,
+) {
+    if t.oldest_seq <= base_seq + 1 {
+        t.merge_server_rows(rows);
+        return;
+    }
+    // Rows after the last held one are newer than the held rows.
+    let held: std::collections::HashSet<&str> = t.rows().iter().map(|r| r.id.as_str()).collect();
+    let split = rows
+        .iter()
+        .rposition(|r| held.contains(r.id.as_str()))
+        .map_or(rows.len(), |last| last + 1);
+    let newer = rows.split_off(split);
+    t.prepend_older_rows(rows);
+    t.merge_server_rows(newer);
+    t.oldest_seq = base_seq + 1;
+    t.has_more_older = base_seq > 0;
+}
+
 /// Load the newest page of server-folded rows via `?view=rows&before=` and
 /// reconcile it into the row buffer; older rows page in on scroll. Used on
 /// open, after a lag and on a bounded reset.
@@ -3592,8 +3607,26 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        history_server_of(last, chunk_event).await
+    }
+
+    fn chunk_event(seq: u64) -> crate::acp::state::Event {
+        crate::acp::state::Event::AgentMessageChunk {
+            text: format!("m{seq}"),
+            message_id: None,
+        }
+    }
+
+    /// [`history_server`] serving `event(seq)` at each seq.
+    async fn history_server_of(
+        last: u64,
+        event: fn(u64) -> crate::acp::state::Event,
+    ) -> (
+        StructuredViewState,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use crate::acp::protocol::ReplayResponse;
-        use crate::acp::state::Event;
         use crate::acp::transcript::TranscriptModel;
         use axum::{extract::RawQuery, routing::get, Json, Router};
 
@@ -3617,13 +3650,7 @@ mod tests {
                     let low = (high + 1).saturating_sub(limit).max(1);
                     let mut model = TranscriptModel::new();
                     for seq in low..=high {
-                        model.apply_event(
-                            seq,
-                            &Event::AgentMessageChunk {
-                                text: format!("m{seq}"),
-                                message_id: None,
-                            },
-                        );
+                        model.apply_event(seq, &event(seq));
                     }
                     Json(ReplayResponse {
                         frames: Vec::new(),
@@ -3877,6 +3904,84 @@ mod tests {
             queries.lock().unwrap().len(),
             2,
             "a gap above the held rows reloads"
+        );
+        server.abort();
+    }
+
+    /// A tool that starts below the snapshot base and completes above it shows
+    /// in the snapshot as a placeholder start; the real start the tail holds
+    /// keeps its name, time and place.
+    #[tokio::test]
+    async fn a_bounded_reset_keeps_a_real_tool_start_the_snapshot_only_placeholders() {
+        use crate::acp::state::{Event, ToolCall};
+        use crate::time::Timestamp;
+
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        fn tool_event(seq: u64) -> Event {
+            let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+            match seq {
+                1900 => Event::ToolCallStarted {
+                    tool_call: ToolCall {
+                        prompt: None,
+                        id: "t-1".into(),
+                        name: "Bash".into(),
+                        kind: "execute".into(),
+                        args_preview: "{}".into(),
+                        started_at: at(100),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: Vec::new(),
+                    },
+                },
+                2100 => completion(at(200)),
+                _ => chunk_event(seq),
+            }
+        }
+        fn completion(completed_at: Timestamp) -> Event {
+            Event::ToolCallCompleted {
+                tool_call_id: "t-1".into(),
+                is_error: false,
+                content: "ok".into(),
+                output: Vec::new(),
+                completed_at,
+                async_subagent: false,
+            }
+        }
+
+        let (mut state, _queries, server) = history_server_of(2100, tool_event).await;
+        let mut snapshot_model = crate::acp::transcript::TranscriptModel::new();
+        for seq in 2001..=2099 {
+            snapshot_model.apply_event(seq, &chunk_event(seq));
+        }
+        snapshot_model.apply_event(2100, &completion(at(200)));
+        let snapshot = Ok(WsMessage::TranscriptSnapshot {
+            rows: snapshot_model.rows().to_vec(),
+            base_seq: 2000,
+            has_more_history: true,
+        });
+        apply_ws_message(&mut state, &mut None, snapshot).await;
+
+        let ids = row_ids(&state);
+        assert_eq!(ids.iter().filter(|id| *id == "start-t-1").count(), 1);
+        let want: Vec<String> = (1101..=2099)
+            .map(|seq| match seq {
+                1900 => "start-t-1".to_string(),
+                _ => format!("msg-{seq}"),
+            })
+            .chain(["done-t-1".to_string()])
+            .collect();
+        assert!(ids == want, "the card stays in seq order");
+        let start = state
+            .transcript
+            .rows()
+            .iter()
+            .find(|r| r.id == "start-t-1")
+            .and_then(|r| r.tool.as_ref())
+            .unwrap();
+        assert_eq!((start.name.as_str(), start.started_at), ("Bash", at(100)));
+        assert_eq!(
+            (state.transcript.oldest_seq, state.transcript.has_more_older),
+            (1101, true)
         );
         server.abort();
     }
