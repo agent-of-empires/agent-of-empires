@@ -1370,8 +1370,9 @@ impl Instance {
     }
 
     /// Whether this launch follows OMP's argv contract, by the predicate
-    /// `managed_argument_policy` is keyed on.
-    fn launches_omp_argv(&self) -> bool {
+    /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
+    /// word as a turn, so only it strips one or owes a replacement.
+    pub(crate) fn launches_omp_argv(&self) -> bool {
         self.effective_agent(super::execution::follows_omp_argv_contract)
             .unwrap_or(false)
     }

@@ -5886,6 +5886,10 @@ sandbox = "unsupported"
         for (arguments, allowed) in [
             ("--model haiku 'Reply with exactly: ok'", true),
             ("hello there", true),
+            // A delimiter is not a managed argument, so a stored command or argument list
+            // that carries one is refused before launch filtering can read a word after it
+            // as a turn.
+            ("-- 'Reply with exactly: ok'", false),
             ("--resume abc123", false),
             ("--no-session", false),
             ("--settings foreign.json", false),

@@ -2628,9 +2628,11 @@ struct ReplacedLaunch {
 /// extra arguments is not a replacement, and an option one half leaves pending still owns the
 /// first word of the other. `outgoing.0` is the effective command, so a row that stores none
 /// is read as the agent's default one rather than as unreadable text, and a cleared override
-/// reads as `default_command`, the launch it actually runs.
+/// reads as `default_command`, the launch it actually runs. `stored_command` is what a
+/// rollback puts back, so a row that stored no override does not adopt the default one.
 fn replaced_launch_fields(
     outgoing: (&str, &str),
+    stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
 ) -> ReplacedLaunch {
@@ -2655,7 +2657,7 @@ fn replaced_launch_fields(
         previous_command: body
             .command_override
             .is_some()
-            .then(|| outgoing.0.to_owned()),
+            .then(|| stored_command.to_owned()),
     }
 }
 
@@ -3982,6 +3984,7 @@ async fn prepare_agent_session_inner(
                 return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
             }
         }
+        let mut replaced = ReplacedLaunch::default();
         if let Some(body) = &worker_restart {
             let mut probe = outgoing.clone();
             if let Some(target) = target {
@@ -4004,6 +4007,23 @@ async fn prepare_agent_session_inner(
                 }
             }
             admit_restart(&mut probe, body, account_swap)?;
+            // A restart that substitutes a startup turn supplies one the conversation has not
+            // received, so this launch must still deliver it. An edit that keeps the same turn
+            // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
+            // supplies nothing new: the relaunch still drops the turn it already delivered. The
+            // launches are compared whole, so moving that turn between the two fields is not a
+            // replacement either. Only an OMP launch reads a positional word as a turn, so only
+            // it records one: another agent's option values are not startup turns.
+            if probe.launches_omp_argv() {
+                let outgoing_command = outgoing.get_tool_command();
+                let default_command = outgoing.get_default_tool_command();
+                replaced = replaced_launch_fields(
+                    (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
+                    &outgoing.command,
+                    default_command.as_ref(),
+                    body,
+                );
+            }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
                 // before them), and before anything below stops the agent or discards its
@@ -4029,24 +4049,6 @@ async fn prepare_agent_session_inner(
                 outgoing.capture_before_restart_in(&native)?;
             }
         }
-        // A restart that substitutes a startup turn supplies one the conversation has not
-        // received, so this launch must still deliver it. An edit that keeps the same turn
-        // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
-        // supplies nothing new: the relaunch still drops the turn it already delivered. The
-        // launches are compared whole, so moving that turn between the two fields is not a
-        // replacement either.
-        let outgoing_command = outgoing.get_tool_command();
-        let default_command = outgoing.get_default_tool_command();
-        let replaced = worker_restart
-            .as_ref()
-            .map(|body| {
-                replaced_launch_fields(
-                    (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
-                    default_command.as_ref(),
-                    body,
-                )
-            })
-            .unwrap_or_default();
         let mut started = if let (Some(body), Some(target_native)) =
             (&worker_restart, target_native)
         {
@@ -5969,7 +5971,9 @@ mod replaced_launch_tests {
         default_command: &str,
         body: &crate::daemon::RestartSessionBody,
     ) -> (bool, bool) {
-        let replaced = replaced_launch_fields(outgoing, default_command, body);
+        // Which fields a launch keeps does not depend on what a rollback would restore, so
+        // the stored command here is the effective one.
+        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
         (replaced.keep_extra_args, replaced.keep_command)
     }
 
@@ -6029,6 +6033,7 @@ mod replaced_launch_tests {
         let outgoing = ("omp --model haiku", "'fix the parser'");
         let replaced = replaced_launch_fields(
             outgoing,
+            outgoing.0,
             "omp",
             &restart(Some(""), Some("--model haiku 'fix the parser'")),
         );
@@ -6046,6 +6051,7 @@ mod replaced_launch_tests {
     fn a_command_edit_that_makes_an_unchanged_argument_positional_keeps_it() {
         let replaced = replaced_launch_fields(
             ("omp --model", "haiku"),
+            "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
         );
@@ -6053,5 +6059,30 @@ mod replaced_launch_tests {
         assert!(!replaced.keep_command);
         assert!(replaced.previous_extra_args.is_none());
         assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
+    }
+
+    /// A rollback puts back the command the row stored, not the default one its empty column
+    /// launches: restoring the effective command would leave an override behind.
+    #[test]
+    fn a_replaced_command_restores_the_stored_command() {
+        let replaced = replaced_launch_fields(
+            ("omp", "--yolo"),
+            "",
+            "omp",
+            &restart(Some("omp 'fix the parser'"), None),
+        );
+        assert!(replaced.keep_command);
+        assert_eq!(replaced.previous_command.as_deref(), Some(""));
+
+        let stored = replaced_launch_fields(
+            ("omp --model haiku", "--yolo"),
+            "omp --model haiku",
+            "omp",
+            &restart(Some("omp --model haiku 'fix the parser'"), None),
+        );
+        assert_eq!(
+            stored.previous_command.as_deref(),
+            Some("omp --model haiku")
+        );
     }
 }
