@@ -936,7 +936,7 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
-  /** A Clear covering this local row may have reached the Daemon. Pause automatic replay. */
+  /** In-memory replay pause for a pending row whose attachments are kept in this tab. */
   clearPending?: boolean;
 }
 

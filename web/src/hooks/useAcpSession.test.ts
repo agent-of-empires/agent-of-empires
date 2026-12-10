@@ -4,7 +4,13 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyAcpState } from "../lib/acpTypes";
-import { PENDING_KEY_PREFIX, STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
+import {
+  PENDING_KEY_PREFIX,
+  QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+  STATE_TTL_MS,
+  STORAGE_KEY_PREFIX,
+  getLiveQueueCount,
+} from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
@@ -1846,10 +1852,14 @@ describe("server queue", () => {
     await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(expected));
   });
 
-  it.each(["refused", "lost"] as const)(
-    "handles a %s Clear after deferring a pending prompt in the same mount",
-    async (reply) => {
-      const id = `sess-pending-clear-${reply}`;
+  it.each([
+    { reply: "refused", staleEdit: false },
+    { reply: "lost", staleEdit: false },
+    { reply: "lost", staleEdit: true },
+  ] as const)(
+    "handles a $reply Clear after deferring a pending prompt (stale tab edit: $staleEdit)",
+    async ({ reply, staleEdit }) => {
+      const id = `sess-pending-clear-${reply}-${staleEdit}`;
       const queuedPrompts = ["A", "B", "C"].map((id) => ({
         id,
         text: id,
@@ -1867,6 +1877,19 @@ describe("server queue", () => {
       queuePostUncommitted = null;
       queuePostStarted = null;
 
+      let editFromOtherTab: (() => void) | undefined;
+      if (staleEdit) {
+        vi.resetModules();
+        const otherTab = await import("./acpSession/stateCache");
+        const stale = otherTab.cacheGet(id)!;
+        editFromOtherTab = () => {
+          otherTab.cacheSet(id, {
+            ...stale,
+            queuedPrompts: stale.queuedPrompts.map((q) => (q.id === "B" ? { ...q, text: "edited in another tab" } : q)),
+          });
+          otherTab.flushPersist(id);
+        };
+      }
       const finish = Promise.withResolvers<void>();
       queueDeleteHeld = finish.promise;
       clearReply = reply;
@@ -1878,6 +1901,7 @@ describe("server queue", () => {
       await waitFor(() => expect(serverQueue.has("C")).toBe(true));
       expect(postIds()).toEqual(["A", "C"]);
       await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+      editFromOtherTab?.();
       finish.resolve();
 
       await waitFor(() => expect(hook.result.current.state.lastError).toMatch(/could not clear/i));
@@ -1892,11 +1916,17 @@ describe("server queue", () => {
         hook.unmount();
         expect(loadPersistedState(id)?.queuedPrompts.find((q) => q.id === "B")).toMatchObject({
           pending: true,
-          clearPending: true,
+          text: staleEdit ? "edited in another tab" : "B",
         });
-        const listed = vi.mocked(listServerQueue).mock.calls.length;
-        const again = await openSession(id);
-        await waitFor(() => expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed));
+        // A reload has neither the first hook's queue scheduler nor its in-memory cache.
+        vi.resetModules();
+        const { useAcpSession: useReloadedAcpSession } = await import("./useAcpSession");
+        const lists = () => calls.filter((c) => c.method === "GET" && c.url.endsWith("/queue")).length;
+        const listed = lists();
+        const again = renderHook(() => useReloadedAcpSession(id), { wrapper: profileWrapper });
+        await flushAsync();
+        lastSocket().open();
+        await waitFor(() => expect(lists()).toBeGreaterThan(listed));
         expect(again.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]);
         expect(postIds()).toEqual(["A", "C"]);
         expect(calls.filter((c) => c.method === "DELETE").map((c) => JSON.parse(c.body!))).toEqual([
@@ -1930,7 +1960,7 @@ describe("server queue", () => {
     expect(localStorage.getItem(key)).not.toBeNull();
     const setItem = Storage.prototype.setItem;
     const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k, value) {
-      if (k === key && value.includes('"clearPending":true')) {
+      if (k.startsWith(`${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`)) {
         throw new DOMException("Full", "QuotaExceededError");
       }
       setItem.call(this, k, value);

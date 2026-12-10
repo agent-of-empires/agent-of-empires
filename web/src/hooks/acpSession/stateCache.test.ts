@@ -12,14 +12,21 @@ import {
   type BackgroundAgent,
   type BackgroundTask,
 } from "../../lib/acpTypes";
-import { PENDING_DONE_KEY_PREFIX, PENDING_KEY_PREFIX, STORAGE_KEY_PREFIX } from "../../lib/acpStateStorage";
+import {
+  PENDING_DONE_KEY_PREFIX,
+  PENDING_KEY_PREFIX,
+  QUEUE_CLEAR_PAUSE_KEY_PREFIX,
+  STORAGE_KEY_PREFIX,
+} from "../../lib/acpStateStorage";
 import {
   cacheGet,
   cacheSet,
   clearAcpCache,
   evictOldestPersistedAcpState,
   flushPersist,
+  isQueuedReplayBlocked,
   loadPersistedState,
+  persistQueueClearPause,
   persistState,
   useBackgroundAgents,
   useBackgroundTasks,
@@ -361,6 +368,54 @@ describe("pending queued rows", () => {
     expect(pendingKeys("pr-tabs")).toEqual(["a", "b", "c"]);
     cacheSet("pr-tabs", withRows(row("a", { pending: false }), row("c")));
     expect(pendingKeys("pr-tabs")).toEqual(["b", "c"]);
+  });
+
+  it("releases only the refused Clear's pause and retires a pause once its rows finish", () => {
+    const sessionId = "pr-overlapping-clears";
+    cacheSet(sessionId, withRows(row("a"), row("b")));
+    const release = persistQueueClearPause(sessionId, ["a"]);
+    const other = persistQueueClearPause(sessionId, ["a", "b"]);
+    expect(release).not.toBeNull();
+    expect(other).not.toBeNull();
+
+    release!();
+    const pauses = () =>
+      Object.keys(localStorage).filter((k) => k.startsWith(`${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`));
+    expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows(row("b")));
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+    expect(pauses()).toHaveLength(1);
+    cacheSet(sessionId, withRows());
+    expect(pauses()).toEqual([]);
+    expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+    expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+  });
+
+  it("removes queue Clear pauses with the deleted Session's cache", () => {
+    persistQueueClearPause("deleted", ["a"]);
+    persistQueueClearPause("active", ["a"]);
+    clearAcpCache("deleted");
+    expect(isQueuedReplayBlocked("deleted", "a")).toBe(false);
+    expect(isQueuedReplayBlocked("active", "a")).toBe(true);
+  });
+
+  it("keeps an unconfirmed Clear paused while a later edit can still replay", async () => {
+    cacheSet("edited", withRows(row("a")));
+    cacheSet("expired", withRows(row("a")));
+    persistQueueClearPause("edited", ["a"]);
+    persistQueueClearPause("expired", ["a"]);
+    vi.setSystemTime(T + DAY_MS);
+    cacheSet("edited", withRows(row("a", { text: "edited" })));
+    vi.setSystemTime(T + 7 * DAY_MS + 1);
+
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    reloaded.sweepExpiredStorage();
+    expect(reloaded.loadPersistedState("edited")?.queuedPrompts).toMatchObject([{ id: "a", text: "edited" }]);
+    expect(reloaded.isQueuedReplayBlocked("edited", "a")).toBe(true);
+    expect(reloaded.loadPersistedState("expired")).toBeUndefined();
+    expect(reloaded.isQueuedReplayBlocked("expired", "a")).toBe(false);
   });
 
   it("persists an edit to a pending row, without recreating a row another tab removed", () => {

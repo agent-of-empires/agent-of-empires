@@ -32,7 +32,8 @@ import {
   cacheGet,
   cacheSet,
   flushPersist,
-  hasPersistedQueuePauses,
+  isQueuedReplayBlocked,
+  persistQueueClearPause,
   sweepExpiredStorage,
 } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
@@ -192,7 +193,7 @@ export function pendingRowsChanged(before: ReadonlySet<string>, state: AcpState)
 
 function acknowledgeQueued(sessionId: string, action: Action, relist = false): void {
   const targets = queueAckTargets.get(sessionId);
-  // Persist Clear's pause and removal before any remount can replay a selected row.
+  // Update the cache before a remount can replay a selected row.
   if (!targets?.size || action.kind === "clear_queue" || action.kind === "defer_queue_posts") {
     const stored = cacheGet(sessionId);
     if (stored) {
@@ -235,6 +236,7 @@ async function postQueuedRow(
     return "deferred";
   }
   if (cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === row.id && q.clearPending)) return "deferred";
+  if (isQueuedReplayBlocked(sessionId, row.id)) return "deferred";
   let sent = entry.edited.get(row.id) ?? row.text;
   const observed = Promise.withResolvers<"accepted">();
   const response = Promise.race([enqueueServerPrompt(sessionId, { ...row, text: sent }), observed.promise]);
@@ -695,9 +697,12 @@ export function useAcpSession(
       const clear = async () => {
         const settled = await selectedEnqueuesSettled(sessionId, ids);
         const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
-        const pause = new Set(pending.filter((q) => !q.clearPending).map((q) => q.id));
-        if (settled && pause.size) acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: pause, defer: true });
-        const canClear = settled && hasPersistedQueuePauses(sessionId, pending);
+        const storedIds = pending.filter((q) => !q.attachments?.length).map((q) => q.id);
+        const releasePause = settled && storedIds.length ? persistQueueClearPause(sessionId, storedIds) : undefined;
+        const canClear = settled && releasePause !== null;
+        const localPause = new Set(pending.filter((q) => q.attachments?.length && !q.clearPending).map((q) => q.id));
+        if (canClear && localPause.size)
+          acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: localPause, defer: true });
         const outcome = canClear ? await clearServerQueue(sessionId, [...ids]) : "refused";
         queueClears.delete(sessionId);
         if (outcome === "accepted") {
@@ -706,8 +711,9 @@ export function useAcpSession(
           return;
         }
         if (outcome === "refused" || outcome === "unsupported") {
-          if (settled && pause.size)
-            acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: pause, defer: false });
+          releasePause?.();
+          if (canClear && localPause.size)
+            acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: localPause, defer: false });
           if (deferred.size) {
             const resumed = postQueuedInOrder(sessionId, async (entry) => {
               const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
