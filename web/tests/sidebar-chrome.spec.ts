@@ -55,17 +55,16 @@ test.describe("resize handle and compact rail (#2288)", () => {
     { id: "s-b", title: "beta-session", project_path: "/tmp/repo-alpha", branch: "feat/b" },
   ];
   const panelWidth = (page: Page) => async () =>
-    (await page.locator('[data-tour="sidebar"]').boundingBox())?.width ?? 0;
+    (await page.getByRole("navigation", { name: "Sessions sidebar" }).boundingBox())?.width ?? 0;
 
   test("dragging below the minimum snaps to the rail, which hides extras and an open filter, stays tappable, and persists", async ({
     page,
   }) => {
     await openSidebar(page, SESSIONS);
-    const panel = page.locator('[data-tour="sidebar"]');
+    const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
     const width = panelWidth(page);
     await expect(panel).toBeVisible();
     await expect(page.getByTestId("sidebar-compact-toggle")).toHaveCount(0);
-    await expect(page.locator(COUNT).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "New session in repo-alpha" })).toBeVisible();
 
     // The drag follows the pointer down to the 200px minimum and holds there until the snap point.
@@ -78,13 +77,10 @@ test.describe("resize handle and compact rail (#2288)", () => {
     await dragSidebarHandle(page, 100);
     await expect(panel).toHaveAttribute("data-compact", "true");
     await expect.poll(width).toBeLessThan(120);
-    await expect(page.locator(COUNT)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "New session in repo-alpha" })).toHaveCount(0);
-    await page.locator('[data-tour="sidebar"]').getByText("alpha-session").click();
+    await page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session").click();
     // Wide uppercase footer labels used to spill past the rail.
     await expect.poll(() => panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
-    await expect(page.getByTestId("sidebar-projects-toggle")).toBeVisible();
-    await expect(page.getByTestId("sidebar-projects-add")).toHaveCount(0);
     // The wordmark stands down; the logo still links home.
     await expect(page.getByRole("button", { name: "Go to dashboard" })).toBeVisible();
     await expect(page.getByText("aoe", { exact: true })).toBeHidden();
@@ -95,7 +91,7 @@ test.describe("resize handle and compact rail (#2288)", () => {
     await dragSidebarHandle(page, 260);
     await expect(panel).not.toHaveAttribute("data-compact", "true");
     await expect.poll(width).toBe(260);
-    await expect(page.locator(COUNT).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "New session in repo-alpha" })).toBeVisible();
 
     // Entering compact hides an open filter and stops its query narrowing the list.
     await page.getByTestId("sidebar-view-toggle").click();
@@ -103,22 +99,22 @@ test.describe("resize handle and compact rail (#2288)", () => {
     const filterInput = page.getByTestId("sidebar-filter-input");
     // "beta" matches a title only; "alpha" would also match the project name.
     await filterInput.fill("beta");
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toHaveCount(0);
-    await expect(page.locator('[data-tour="sidebar"]').getByText("beta-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("beta-session")).toBeVisible();
     await dragSidebarHandle(page, 100);
     await expect(filterInput).toHaveCount(0);
     await expect(page.getByTestId("sidebar-view-toggle")).toHaveCount(0);
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toBeVisible();
     await dragSidebarHandle(page, 260);
     await expect(filterInput).toHaveValue("beta");
-    await expect(page.locator('[data-tour="sidebar"]').getByText("alpha-session")).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" }).getByText("alpha-session")).toHaveCount(0);
   });
 
   test("dragging past the rail closes the sidebar, and reopening restores the sidebar the drag started from", async ({
     page,
   }) => {
     await openSidebar(page, SESSIONS);
-    const panel = page.locator('[data-tour="sidebar"]');
+    const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
     const width = panelWidth(page);
     const toggle = page.getByRole("button", { name: "Toggle sidebar" });
     await dragSidebarHandle(page, 300);
@@ -156,7 +152,7 @@ test.describe("resize handle and compact rail (#2288)", () => {
     page,
   }) => {
     await openSidebar(page, SESSIONS);
-    const panel = page.locator('[data-tour="sidebar"]');
+    const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
     const width = panelWidth(page);
     const handle = page.getByRole("separator", { name: "Resize sidebar" });
     await handle.focus();
@@ -195,7 +191,6 @@ test.describe("resize handle and compact rail (#2288)", () => {
     // A CSS locator: the panel stays mounted, hidden, once the wider screen leaves it closed.
     const panel = page.locator('[role="navigation"][aria-label="Sessions sidebar"]');
     await expect(panel).not.toHaveAttribute("data-compact", "true");
-    await expect(page.locator(COUNT).first()).toBeVisible();
     // The drawer's own width, 85% of the phone, not the saved 480.
     expect((await panel.boundingBox())!.width).toBeCloseTo(390 * 0.85, 0);
 
@@ -237,7 +232,7 @@ test.describe("resize handle on a touch tablet (#2288)", () => {
   }) => {
     await installSidebarMocks(page, { sessions: threeSessionsInOneRepo() });
     await page.goto("/");
-    const panel = page.locator('[data-tour="sidebar"]');
+    const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
     const box = (await page.getByTestId("sidebar-resize-handle").boundingBox())!;
     const y = box.y + box.height / 2;
     // Playwright's touchscreen only taps, so the drag goes through CDP.
@@ -285,9 +280,9 @@ test("the two new-session buttons have distinct labels", async ({ page }) => {
   await expect(page.getByRole("tooltip")).toHaveText("New session");
 });
 
-// #2207: no grip; the icon and fold chevron swap on hover (group-hover opacity); the count always shows.
+// #2207: no grip; the icon and fold chevron swap on hover (group-hover opacity); the count shows only while folded.
 test.describe("project header row (#2207)", () => {
-  test("icon swaps for the fold chevron on hover, with no grab bar; the session count survives collapse", async ({
+  test("icon swaps for the fold chevron on hover, with no grab bar; the session count shows once folded", async ({
     page,
   }) => {
     await openSidebar(page, threeSessionsInOneRepo());
@@ -301,13 +296,15 @@ test.describe("project header row (#2207)", () => {
     await expect(icon).toHaveCSS("opacity", "0");
     await expect(chevron).toHaveCSS("opacity", "1");
 
+    const toggle = page.locator(HEADER).locator("button[aria-expanded]");
     await expect(page.locator(ROW)).toHaveCount(3);
-    await expect(page.locator(COUNT)).toHaveText("(3)");
-    await page.locator(COUNT).click();
+    await expect(page.locator(COUNT)).toHaveCount(0);
+    await toggle.click();
     await expect(page.locator(ROW)).toHaveCount(0);
     await expect(page.locator(COUNT)).toHaveText("(3)");
-    await page.locator(COUNT).click();
+    await toggle.click();
     await expect(page.locator(ROW)).toHaveCount(3);
+    await expect(page.locator(COUNT)).toHaveCount(0);
   });
 
   test("a drag on the header does not collapse it (trailing click suppressed)", async ({ page }) => {
@@ -322,7 +319,7 @@ test.describe("project header row (#2207)", () => {
     await page.mouse.move(x, y, { steps: 6 });
     await page.mouse.up();
     await expect(page.locator(ROW)).toHaveCount(3);
-    await expect(page.locator(COUNT)).toHaveText("(3)");
+    await expect(page.locator(COUNT)).toHaveCount(0);
   });
 });
 

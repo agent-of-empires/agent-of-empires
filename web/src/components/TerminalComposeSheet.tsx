@@ -4,6 +4,7 @@ import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
+  clearComposeDraftIfHeld,
   discardComposeDraft,
   markComposeDraftOpened,
   readComposeDraft,
@@ -92,7 +93,7 @@ export function TerminalComposeSheet({
       setRefused(notSentReason);
       return;
     }
-    setComposeDraft(draftKey, "");
+    clearComposeDraftIfHeld(draftKey, text);
     // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
     onClose(keepTyping);

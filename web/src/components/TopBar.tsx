@@ -7,7 +7,6 @@ import type { RightPanelView } from "../lib/rightPanelView";
 import type { SessionResponse, Workspace } from "../lib/types";
 import { PaletteTriggerPill } from "./PaletteTriggerPill";
 import { OPEN_HEADER_MENU_EVENT, OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { TOUR_ANCHORS, tourAnchor } from "../lib/tourSteps";
 import { PluginHeaderStartSegments, PluginStatusBarSegments } from "./plugin/PluginSlots";
 import { SandboxPullChip } from "./SandboxPullChip";
 import { PluginPageButtons } from "./plugin/PluginPageButtons";
@@ -60,7 +59,7 @@ interface Props {
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
-  /** The app's own items, ending the ⋯ menu: Help, the symbol legend, the tutorial, Tips, About, Sign out. */
+  /** The app's own items, ending the ⋯ menu: Help, the symbol legend, Tips, About, Sign out. */
   appMenu: OverflowItem[];
   onGoDashboard: () => void;
   /** Set in a focus-mode window: an "All Sessions" button replaces the sidebar toggle and the dashboard logo. */
@@ -139,7 +138,6 @@ export function TopBar({
 
   return (
     <header
-      {...tourAnchor(TOUR_ANCHORS.topbar)}
       // On a phone the bar dissolves: over a Session its controls float on the content scrolling beneath, as in
       // Muse; elsewhere it stays a sticky, solid box so iOS 26 tints the status bar from it rather than blurring.
       className={`h-12 md:bg-transparent flex items-stretch shrink-0 ${
@@ -365,7 +363,7 @@ export function TopBar({
 
         <OverflowMenu
           items={menuItems}
-          triggerDataTour={TOUR_ANCHORS.topbarMore}
+          appMenu
           phoneFloating
           openOn={phoneFloat ? OPEN_HEADER_MENU_EVENT : undefined}
         />

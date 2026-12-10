@@ -268,6 +268,19 @@ describe("SuggestionsSettings", () => {
     await screen.findByRole("button", { name: "Edit Review requests" });
   });
 
+  it("does not offer a structured-only agent", async () => {
+    open();
+    api.fetchAgents.mockResolvedValue([
+      { name: "aoe-agent", display_name: "aoe-agent", kind: "builtin", installed: true, structured_only: true },
+      { name: "codex", display_name: "Codex", kind: "builtin", installed: true },
+    ]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const picker = (await screen.findByLabelText("Agent")) as HTMLSelectElement;
+    // Only the loaded list offers codex; the stored agent shows before it lands.
+    await waitFor(() => expect([...picker.options].map((o) => o.value)).toContain("codex"));
+    expect([...picker.options].map((o) => o.value)).not.toContain("aoe-agent");
+  });
+
   it("the preview keeps the prompt's line breaks and spacing, and a save sends them unchanged", async () => {
     open();
     fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));

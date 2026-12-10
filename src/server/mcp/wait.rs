@@ -182,7 +182,11 @@ impl McpServer {
                 break false;
             }
             current = match self.next_change(&id, &mut changes, deadline).await {
-                Woke::Changed(status) => status,
+                // The notified status, not the latest: a newer change has its own notification.
+                Woke::Changed(status) => self
+                    .shown(&id, |session| session.shown_status_of(status))
+                    .await
+                    .ok_or_else(|| not_found(&id))?,
                 Woke::Lagged => self.status_of(&id).await.ok_or_else(|| not_found(&id))?,
                 Woke::Deadline => break true,
                 Woke::Shutdown => {
@@ -322,7 +326,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (i.status, i.view))
+            .map(|i| (i.shown_status(), i.view))
     }
 
     /// The next status change for `id`. Other sessions' changes are skipped here, so they cost
@@ -349,13 +353,21 @@ impl McpServer {
     }
 
     async fn status_of(&self, id: &str) -> Option<Status> {
+        self.shown(id, |session| session.shown_status()).await
+    }
+
+    async fn shown(
+        &self,
+        id: &str,
+        status: impl FnOnce(&crate::session::Instance) -> Status,
+    ) -> Option<Status> {
         self.state
             .instances
             .read()
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.status)
+            .map(status)
     }
 
     /// Whether `status` ends a wait for `states`. Status lags the event log, so with `after_seq`

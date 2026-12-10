@@ -38,14 +38,17 @@ export function RowGroup({ children }: { children: ReactNode }) {
   return <div className={INSET_CARD}>{children}</div>;
 }
 
-/** A row whose value is edited in a sub-panel, like a TUI Ctrl+P overlay. */
+/** A row whose value is edited in a sub-panel, like a TUI Ctrl+P overlay. Its name reads "Label: value". */
 export function NavRow({
   label,
   value,
   placeholder,
   onOpen,
   testId,
+  title,
   highlight = false,
+  autoFocus = false,
+  buttonRef,
 }: {
   label: string;
   value: ReactNode;
@@ -53,21 +56,32 @@ export function NavRow({
   placeholder?: string;
   onOpen: () => void;
   testId?: string;
+  title?: string;
   /** Draws attention to a required, still-empty row, or to one a failed create blames. */
   highlight?: boolean | "error";
+  autoFocus?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onOpen}
       data-testid={testId}
-      className={`${ROW} w-full text-left cursor-pointer hover:bg-surface-800 transition-colors ${highlightClass(
-        highlight,
-      )}`}
+      title={title}
+      autoFocus={autoFocus}
+      // Plain :focus, since the form focuses a row on open and browsers skip :focus-visible for that.
+      className={`${ROW} w-full text-left cursor-pointer hover:bg-surface-800 focus:bg-surface-800 transition-colors ${
+        highlightClass(highlight) || "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-brand-600"
+      }`}
     >
-      <Label>{label}</Label>
+      {/* Chromium names the label's flex item apart ("Project : x"), so the name is in the value's. */}
+      <Label>
+        <span aria-hidden="true">{label}</span>
+      </Label>
       <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
-        {value || <span className="text-text-dim">{placeholder}</span>}
+        {/* The space stays outside: accessible-name tools trim it from the hidden span. */}
+        <span className="sr-only">{label}:</span> {value || <span className="text-text-dim">{placeholder}</span>}
       </span>
       <Chevron />
     </button>
@@ -144,6 +158,7 @@ export function SegmentedRow<T extends string>({
   options,
   value,
   onChange,
+  onRepick,
   summary,
   testId,
   groupRef,
@@ -153,6 +168,8 @@ export function SegmentedRow<T extends string>({
   options: SegmentOption<T>[];
   value: T;
   onChange: (value: T) => void;
+  /** The shown option was picked again: no change, but an explicit pick. */
+  onRepick?: (value: T) => void;
   summary: ReactNode;
   testId?: string;
   groupRef?: Ref<HTMLDivElement>;
@@ -167,6 +184,7 @@ export function SegmentedRow<T extends string>({
     const next = enabled[(at + step + enabled.length) % enabled.length];
     if (!next) return;
     if (next.value !== value) onChange(next.value);
+    else onRepick?.(next.value);
     refs.current[options.indexOf(next)]?.focus();
   };
   return (
@@ -214,7 +232,7 @@ export function SegmentedRow<T extends string>({
               disabled={option.disabled}
               tabIndex={selected ? 0 : -1}
               // Re-picking the selected option must not overwrite a choice the row is overriding.
-              onClick={() => option.value !== value && onChange(option.value)}
+              onClick={() => (option.value !== value ? onChange(option.value) : onRepick?.(option.value))}
               className={`min-h-10 md:min-h-7 rounded-md px-3 md:px-2 text-[13px] md:text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                 selected ? "bg-brand-600 text-text-on-brand" : "text-text-primary hover:bg-surface-800"
               }`}
