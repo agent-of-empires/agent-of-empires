@@ -46,7 +46,7 @@ impl Default for CheckpointGate {
 
 impl CheckpointGate {
     /// Run `write`, or return `None` once the slot was forgotten.
-    pub fn write(&self, write: impl FnOnce() -> CheckpointWrite) -> Option<CheckpointWrite> {
+    pub fn write<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
         let open = lock(&self.0);
         open.then(write)
     }
@@ -61,6 +61,8 @@ impl CheckpointGate {
 struct Entry {
     fold: Mutex<Option<Cached>>,
     gate: CheckpointGate,
+    /// Held while a transcript rung builds, so one builds at a time.
+    rung_flight: Mutex<()>,
 }
 
 type Slot = Arc<Entry>;
@@ -252,6 +254,18 @@ impl ControlStateCache {
         let cold = try_fold_cold(store, session_id, agent, model, None)?;
         let (state, last_seq, _, _) = checkpoint_cold(store, session_id, &gate, cold);
         Ok((state, last_seq))
+    }
+
+    /// Bring the session's transcript rungs up to its head, one build at a
+    /// time; see [`super::transcript_rung::build`]. Blocking.
+    pub fn ensure_transcript_rung(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+    ) -> anyhow::Result<Option<u64>> {
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.rung_flight);
+        super::transcript_rung::build(store, session_id, &slot.gate)
     }
 
     /// Whether the session has a hydrated fold, with no locking beyond the
@@ -717,6 +731,45 @@ mod tests {
             due.gate.write(|| unreachable!("persister")),
             None,
             "persister"
+        );
+    }
+
+    /// Clearing a log deletes its transcript rungs, and a build that started
+    /// on the old log writes none for the log re-recorded over the same seqs.
+    #[test]
+    fn a_transcript_rung_never_outlives_its_log() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let record = |event: fn(&str) -> Event| {
+            for seq in 1..=CHECKPOINT_INTERVAL {
+                store.record("s-1", seq, &event("x")).unwrap();
+            }
+        };
+        let cache = ControlStateCache::new();
+        record(chunk);
+        assert_eq!(
+            cache.ensure_transcript_rung(&store, "s-1").unwrap(),
+            Some(CHECKPOINT_INTERVAL)
+        );
+        let in_flight = cache.slot("s-1");
+        // As `clear_session_events`, then session/load re-emitting history.
+        store.delete_session("s-1");
+        cache.forget("s-1");
+        record(prompt);
+        let found = crate::acp::transcript_rung::load(&store, "s-1", CHECKPOINT_INTERVAL);
+        assert!(found.unwrap().is_none(), "deleted with the log");
+        assert_eq!(
+            crate::acp::transcript_rung::build(&store, "s-1", &in_flight.gate).unwrap(),
+            None,
+            "a forgotten build writes nothing"
+        );
+        assert!(store
+            .load_transcript_checkpoint("s-1", CHECKPOINT_INTERVAL)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            cache.ensure_transcript_rung(&store, "s-1").unwrap(),
+            Some(CHECKPOINT_INTERVAL),
+            "the new log builds its own"
         );
     }
 

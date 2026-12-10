@@ -9,6 +9,7 @@ pub(crate) mod identity;
 mod rate_limit;
 mod replay;
 mod search;
+mod transcript_checkpoint;
 mod turns;
 mod wakeups;
 
@@ -162,6 +163,8 @@ impl EventStore {
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
+        transcript_checkpoint::ensure_schema(&conn)
+            .context("create transcript checkpoint table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -356,13 +359,19 @@ impl EventStore {
             duplicate = inserted == 0,
             "recorded event"
         );
-        events::prune_retention(
+        let pruned = events::prune_retention(
             &conn,
             &self.schema,
             session_id,
             self.max_events_per_session,
             RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
+        // A rung summarizes events a prune may have removed.
+        if pruned > 0 {
+            if let Err(e) = transcript_checkpoint::delete(&conn, session_id) {
+                warn!(target: "acp.event_store", session = %session_id, "delete transcript checkpoints: {e}");
+            }
+        }
         if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
             if let Some(cutoff) = events::retention_cutoff(
                 &conn,
@@ -477,6 +486,7 @@ impl EventStore {
             self.schema.pending_attachments_table(),
             self.schema.rate_limit_budgets_table(),
             checkpoint::CHECKPOINT_TABLE,
+            transcript_checkpoint::TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -510,9 +520,18 @@ impl EventStore {
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
         let deleted = {
-            let conn = self.conn();
-            checkpoint::delete(&conn, session_id);
-            events::delete_topic(&conn, &self.schema, session_id)
+            let mut conn = self.conn();
+            // One transaction, so no reader sees rungs of a deleted log.
+            let deleted = conn.transaction().and_then(|tx| {
+                checkpoint::delete(&tx, session_id);
+                transcript_checkpoint::delete(&tx, session_id)?;
+                let deleted = events::delete_topic(&tx, &self.schema, session_id);
+                tx.commit().map(|()| deleted)
+            });
+            deleted.unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", session = %session_id, "delete session: {e}");
+                0
+            })
         };
         self.bump_revision();
         debug!(

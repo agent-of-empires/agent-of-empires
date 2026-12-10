@@ -130,14 +130,14 @@ pub(crate) struct RetainedTranscript {
     pub unfinished_outputs: Vec<UnfinishedToolOutput>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UnfinishedToolOutput {
     pub tool_call_id: String,
     pub text: String,
     first_seq: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct BufferedToolOutput {
     first_seq: Option<u64>,
     text: String,
@@ -157,7 +157,7 @@ impl BufferedToolOutput {
 }
 
 /// Projection lifecycle is independent of whether its start row is in this page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum ToolLifecycle {
     Buffered(BufferedToolOutput),
     Open(BufferedToolOutput),
@@ -170,6 +170,24 @@ impl ToolLifecycle {
             Self::Buffered(output) | Self::Open(output) | Self::Terminal(output) => output,
         }
     }
+}
+
+/// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
+/// stored prefix states are rebuilt.
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 1;
+
+/// Everything `observe_prior` keeps, so a fold can resume after a stored
+/// prefix exactly as if it had observed that prefix itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptPrefixState {
+    last_seq: u64,
+    turn_has_message_text: bool,
+    /// In opening order.
+    tools: Vec<(String, ToolLifecycle)>,
+    elicitation_tool_ids: HashSet<String>,
+    retained_orphans: Vec<UnfinishedToolOutput>,
+    last_message_id: Option<String>,
+    last_thought_id: Option<String>,
 }
 
 /// Folds the ACP `Event` stream into an ordered [`TranscriptRow`] list.
@@ -247,6 +265,76 @@ impl TranscriptModel {
 
     pub fn last_seq(&self) -> u64 {
         self.last_seq
+    }
+
+    /// The prefix state of a model that has only observed events.
+    pub fn prefix_state(&self) -> TranscriptPrefixState {
+        // Exhaustive, so a new field must be classified here.
+        let Self {
+            rows: _,
+            row_ids: _,
+            row_seq: _,
+            tool_start_seq: _,
+            tools,
+            retained_orphans,
+            elicitation_tool_ids,
+            open_message_group: _,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group: _,
+            last_thought_id,
+            thought_start_pending: _,
+            group_counter: _,
+            last_seq,
+            turn_active: _,
+            turn_has_output: _,
+            steering: _,
+        } = self;
+        TranscriptPrefixState {
+            last_seq: *last_seq,
+            turn_has_message_text: *turn_has_message_text,
+            tools: tools
+                .iter()
+                .map(|(id, tool)| (id.clone(), tool.clone()))
+                .collect(),
+            elicitation_tool_ids: elicitation_tool_ids.clone(),
+            retained_orphans: retained_orphans.clone(),
+            last_message_id: last_message_id.clone(),
+            last_thought_id: last_thought_id.clone(),
+        }
+    }
+
+    /// The model that observed the prefix `prefix` was taken from.
+    pub fn from_prefix(prefix: TranscriptPrefixState) -> Self {
+        let TranscriptPrefixState {
+            last_seq,
+            turn_has_message_text,
+            tools,
+            elicitation_tool_ids,
+            retained_orphans,
+            last_message_id,
+            last_thought_id,
+        } = prefix;
+        Self {
+            rows: Vec::new(),
+            row_ids: HashSet::new(),
+            row_seq: HashMap::new(),
+            tool_start_seq: HashMap::new(),
+            tools: tools.into_iter().collect(),
+            retained_orphans,
+            elicitation_tool_ids,
+            open_message_group: None,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group: None,
+            last_thought_id,
+            thought_start_pending: false,
+            group_counter: 0,
+            last_seq,
+            turn_active: false,
+            turn_has_output: false,
+            steering: false,
+        }
     }
 
     /// Observe prefix lifecycle and context without rows, advancing the replay watermark.
@@ -1318,6 +1406,115 @@ mod tests {
             m.apply_event(i as u64 + 1, &e);
         }
         m
+    }
+
+    /// Wall-clock row times dropped, so two folds of one log compare equal.
+    fn masked(value: impl Serialize) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("at");
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(value).unwrap();
+        strip(&mut value);
+        value
+    }
+
+    /// Observing `(from, since]` and applying `(since, end]` of `log`.
+    fn resume(
+        mut model: TranscriptModel,
+        log: &[Event],
+        from: usize,
+        since: usize,
+    ) -> (TranscriptModel, Vec<TranscriptDelta>) {
+        let mut deltas = Vec::new();
+        for (seq, event) in (1..).zip(log).skip(from) {
+            if seq <= since as u64 {
+                model.observe_prior(seq, event);
+            } else {
+                deltas.extend(model.apply_event(seq, event));
+            }
+        }
+        (model, deltas)
+    }
+
+    /// A model restored from a stored prefix at any `c <= since` renders the
+    /// rest of the log exactly as one that observed everything up to `since`.
+    #[test]
+    fn a_restored_prefix_resumes_every_split_like_a_fold_from_the_start() {
+        let mut link = elicitation_requested("oauth");
+        let Event::ElicitationRequested { elicitation } = &mut link else {
+            unreachable!()
+        };
+        elicitation.nonce = Nonce("e-2".into());
+        elicitation.kind = ElicitationKind::Url {
+            url: "https://example.com/auth".into(),
+            elicitation_id: "el-2".into(),
+        };
+        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let log = [
+            prompt("one"),
+            message("hi", Some("m-1")),
+            Event::AgentThoughtChunk {
+                text: "hmm".into(),
+                message_id: Some("th-1".into()),
+            },
+            started(tool("span", "Bash")),
+            content("span", "partial"),
+            started(tool("reuse", "Read")),
+            completed("reuse", false, "first"),
+            content("orphan", "orphan text"),
+            elicitation_requested("ask"),
+            started(tool("ask", "AskUserQuestion")),
+            link,
+            started(tool("oauth", "Authorize")),
+            stopped("end_turn"),
+            prompt("two"),
+            Event::ElicitationResolved {
+                nonce: Nonce("e-1".into()),
+                outcome: ElicitationOutcome::Accepted,
+                answers: Vec::new(),
+            },
+            completed("ask", false, ""),
+            started(tool("reuse", "Read")),
+            content("span", "late"),
+            completed("span", false, "done"),
+            message("again", Some("m-2")),
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "rate_limit".into(),
+            },
+            prompt("three"),
+            completed("reuse", true, "second"),
+            message("x", None),
+            stopped("end_turn"),
+        ];
+        for since in 0..=log.len() {
+            let (expected, expected_deltas) = resume(TranscriptModel::new(), &log, 0, since);
+            for c in 0..=since {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let state = prefix.prefix_state();
+                let stored: TranscriptPrefixState =
+                    serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+                assert_eq!(stored, state, "c {c}: round trip");
+                let restored = TranscriptModel::from_prefix(stored);
+                assert_eq!(restored.prefix_state(), state, "c {c}: restore");
+                let (model, deltas) = resume(restored, &log, c, since);
+                let case = format!("c {c}, since {since}");
+                assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
+                assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
+                assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
+            }
+        }
     }
 
     #[test]

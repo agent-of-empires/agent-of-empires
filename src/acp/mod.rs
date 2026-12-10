@@ -40,6 +40,7 @@ pub mod supervisor;
 pub mod task_transcript;
 pub mod terminal_handler;
 pub mod transcript;
+pub mod transcript_rung;
 pub mod version_probe;
 pub mod workflow_journal;
 
