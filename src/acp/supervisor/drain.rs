@@ -181,6 +181,7 @@ impl<S: BroadcastSink> Drain<S> {
                         &self.session_id,
                         &Event::Stopped {
                             reason: "rate_limited".into(),
+                            initiator: None,
                         },
                     )
                     .1;
@@ -282,7 +283,7 @@ impl<S: BroadcastSink> Drain<S> {
                 continue;
             }
             match &event {
-                Event::Stopped { reason } => match reason.as_str() {
+                Event::Stopped { reason, .. } => match reason.as_str() {
                     "agent_unresponsive" | "prompt_orphaned" | "user_forced" => {
                         end.agent_unresponsive = true
                     }
@@ -397,7 +398,7 @@ impl<S: BroadcastSink> Drain<S> {
                 _ => {}
             }
             // Tagged so a frame queued by a replaced worker cannot mutate runtime state.
-            if matches!(&event, Event::Stopped { reason } if reason == "rate_limited") {
+            if matches!(&event, Event::Stopped { reason, .. } if reason == "rate_limited") {
                 rate_limit_write = Some(publish_with_next_seq(
                     &self.next_seqs,
                     &self.session_id,
@@ -680,6 +681,7 @@ impl<S: BroadcastSink> Drain<S> {
         if client.claim_lost_turn(loss) {
             self.publish(Event::Stopped {
                 reason: "runner_control_lost".into(),
+                initiator: None,
             });
         }
         // No reattach is left to run the carried prompts, so they end here.
@@ -692,6 +694,7 @@ impl<S: BroadcastSink> Drain<S> {
                     &self.session_id,
                     &Event::Stopped {
                         reason: "user_stopped".into(),
+                        initiator: None,
                     },
                 )
                 .1;
@@ -1816,6 +1819,7 @@ mod tests {
             let drain = sup.start_drain_task(id.into(), lease, rx, None);
             tx.send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await
             .unwrap();
@@ -2177,7 +2181,7 @@ mod tests {
             let kinds: Vec<_> = frames
                 .iter()
                 .filter_map(|(_, _, ev)| match ev {
-                    Event::Stopped { reason } => Some(reason.as_str()),
+                    Event::Stopped { reason, .. } => Some(reason.as_str()),
                     Event::IntegrationLost { .. } => Some("lost"),
                     Event::AgentStartupError { .. } => Some("startup"),
                     _ => None,
@@ -2850,6 +2854,7 @@ mod tests {
         // (session, events, crash message expected, handed to the reconciler)
         let rate_limited = vec![Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         }];
         let startup_error =
             Event::startup_error("ACP connection failed: native binary failed to launch");
@@ -2950,6 +2955,7 @@ mod tests {
         inbound_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await
             .unwrap();
@@ -2962,7 +2968,7 @@ mod tests {
             .replay_from(id, 1)
             .into_iter()
             .filter_map(|(_, ev)| match ev {
-                Event::Stopped { reason } => Some(reason),
+                Event::Stopped { reason, .. } => Some(reason),
                 _ => None,
             })
             .collect();
@@ -2983,7 +2989,7 @@ mod tests {
     }
 
     fn is_rate_limited_stop(event: &Event) -> bool {
-        matches!(event, Event::Stopped { reason } if reason == "rate_limited")
+        matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited")
     }
 
     fn failed_write() -> Persisted {
@@ -3067,6 +3073,7 @@ mod tests {
             inbound_tx
                 .send(Event::Stopped {
                     reason: "rate_limited".into(),
+                    initiator: None,
                 })
                 .await
                 .unwrap();
@@ -3080,7 +3087,7 @@ mod tests {
                     .replay_from(id, 1)
                     .into_iter()
                     .filter_map(|(_, ev)| match ev {
-                        Event::Stopped { reason } => Some(reason),
+                        Event::Stopped { reason, .. } => Some(reason),
                         _ => None,
                     })
                     .collect()
@@ -5287,6 +5294,7 @@ exit 0
         events
             .send(Event::Stopped {
                 reason: "user_forced".into(),
+                initiator: None,
             })
             .await
             .unwrap();
@@ -5352,6 +5360,7 @@ exit 0
         events
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await
             .unwrap();

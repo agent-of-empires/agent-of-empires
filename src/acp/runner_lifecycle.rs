@@ -152,6 +152,7 @@ pub struct Lease {
 #[derive(Debug, Clone)]
 pub(crate) struct StopCompletion {
     pub(crate) reason: Option<String>,
+    pub(crate) initiator: Option<String>,
     pub(crate) done: bool,
     pub(crate) terminal: StopTerminal,
 }
@@ -337,6 +338,15 @@ impl Lease {
     }
 
     pub(crate) fn owe_stop_completion_with(&self, reason: Option<&str>, terminal: StopTerminal) {
+        self.owe_stop_completion_with_initiator(reason, None, terminal);
+    }
+
+    pub(crate) fn owe_stop_completion_with_initiator(
+        &self,
+        reason: Option<&str>,
+        initiator: Option<&str>,
+        terminal: StopTerminal,
+    ) {
         let mut slot = self
             .construction
             .stop_completion
@@ -346,12 +356,14 @@ impl Lease {
             None => {
                 *slot = Some(StopCompletion {
                     reason: reason.map(str::to_owned),
+                    initiator: initiator.map(str::to_owned),
                     done: false,
                     terminal,
                 })
             }
             Some(debt) if debt.reason.is_none() && reason.is_some() => {
                 debt.reason = reason.map(str::to_owned);
+                debt.initiator = initiator.map(str::to_owned);
                 debt.done = false;
                 debt.terminal = terminal;
             }
@@ -362,6 +374,7 @@ impl Lease {
                     && debt.terminal == StopTerminal::Handoff =>
             {
                 debt.reason = reason.map(str::to_owned);
+                debt.initiator = initiator.map(str::to_owned);
                 debt.done = false;
                 debt.terminal = StopTerminal::Publish;
             }
@@ -1265,6 +1278,17 @@ impl LifecycleTable {
         delete_adapter_state: bool,
         terminal: StopTerminal,
     ) -> StopDecision {
+        self.begin_stop_with_initiator(session_id, reason, None, delete_adapter_state, terminal)
+    }
+
+    pub(crate) fn begin_stop_with_initiator(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        initiator: Option<&str>,
+        delete_adapter_state: bool,
+        terminal: StopTerminal,
+    ) -> StopDecision {
         let Some(lease) = self.current_lease(session_id) else {
             return StopDecision::NotOwned;
         };
@@ -1277,7 +1301,7 @@ impl LifecycleTable {
         }
         // Freeze retirement authority before waking an attaching observer.
         lease.claim_runner_ownership();
-        lease.owe_stop_completion_with(Some(reason), terminal);
+        lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
         lease.owe_previous_retirement();
         match &mut entry.phase {
             Phase::Starting { cancel, .. } | Phase::Respawning { cancel, .. } => {

@@ -1771,6 +1771,7 @@ mod tests {
             4,
             Event::Stopped {
                 reason: "cancelled".into(),
+                initiator: None,
             },
         );
         let folded = state.session_service.fold_control_state("s-fold").await;
@@ -2302,6 +2303,7 @@ mod tests {
                 let event = if seq == 3 {
                     Event::Stopped {
                         reason: "done".into(),
+                        initiator: None,
                     }
                 } else {
                     Event::ThinkingEnded
@@ -2422,6 +2424,7 @@ mod tests {
                 19,
                 Event::Stopped {
                     reason: "cancelled".into(),
+                    initiator: None,
                 },
             ),
             (20, Event::ThinkingEnded),
