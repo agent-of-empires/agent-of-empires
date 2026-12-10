@@ -446,10 +446,12 @@ mod tests {
             inst.view = crate::session::View::Structured;
             inst
         };
-        let state = crate::server::test_support::build_test_app_state(vec![
-            session("target"),
-            session("other"),
-        ]);
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            vec![session("target"), session("other")],
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+        );
         let blob = |id: &str| crate::acp::event_store::AttachmentBlob {
             id: id.into(),
             kind: crate::daemon::PromptAttachmentKind::Resource,
@@ -486,6 +488,7 @@ mod tests {
             let mut req = Request::builder()
                 .method(method)
                 .uri(format!("/api/sessions/{session}/queue"))
+                .header(axum::http::header::HOST, "localhost")
                 .extension(ConnectInfo(ConnectionPeer::UnixOwner {
                     uid: nix::unistd::geteuid().as_raw(),
                 }));
