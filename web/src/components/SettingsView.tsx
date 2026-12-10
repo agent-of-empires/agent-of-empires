@@ -358,12 +358,15 @@ export function SettingsView({
   // Deep link: once the schema loads, focus the `?field=` row if it is on the open tab.
   const [deepLinked, setDeepLinked] = useState<string | null>(null);
   if (!field && deepLinked) setDeepLinked(null);
+  // Recorded only once found here: a redirect that keeps this page mounted brings the field's page later.
   if (field && field !== deepLinked && !schemaLoading && !schemaError) {
-    setDeepLinked(field);
     const d = searchSchema.find(
       (x) => `${x.section}.${x.field}` === field && x.web_write.policy !== "local_only" && tabOf(x) === activeTab,
     );
-    if (d) setFocusRequest((prev) => ({ section: d.section, field: d.field, nonce: (prev?.nonce ?? 0) + 1 }));
+    if (d) {
+      setDeepLinked(field);
+      setFocusRequest((prev) => ({ section: d.section, field: d.field, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
   }
 
   useEffect(() => {

@@ -420,6 +420,17 @@ describe("SettingsView navigation", () => {
       await waitFor(() => expect(scrollIntoView).toHaveBeenCalledTimes(2));
     });
 
+    it("focuses the row once a later tab change brings its page, as a redirect that keeps the view mounted does", async () => {
+      const scrollIntoView = vi.fn();
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const { showTab } = renderView("updates", "sandbox.enabled_by_default");
+      await screen.findByText("check_mode");
+      expect(highlighted()).toBeNull();
+      showTab("sandbox");
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+      expect(highlighted()?.getAttribute("data-settings-field")).toBe("sandbox.enabled_by_default");
+    });
+
     it.each([["sandbox.nope"], ["updates.check_mode"]])("opens the tab without error for %s", async (field) => {
       renderView("sandbox", field);
       await screen.findByText("enabled_by_default");
