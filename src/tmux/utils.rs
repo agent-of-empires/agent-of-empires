@@ -896,10 +896,13 @@ pub(crate) fn remove_owned_pane(
     let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
     let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
-    let refusal = format!("aoe-probe-refused-{ownership}");
-    let refusal = crate::tmux::Session::tmux_command_format_string(&refusal);
     let pane_target = crate::tmux::Session::tmux_command_string_literal(&identity.pane_id);
-    let refusal = format!("display-message -p -t {pane_target} {refusal}");
+    // display-message expands time formats, which can consume the '%' in pane IDs.
+    let refusal = crate::tmux::Session::tmux_command_format_string(&ownership);
+    let refusal = format!(
+        "if-shell -t {pane_target} -F {refusal} \
+         \"display-message -p aoe-probe-non-exclusive\" \"display-message -p aoe-probe-unproven\""
+    );
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "if-shell",
@@ -926,7 +929,7 @@ pub(crate) fn remove_owned_pane(
         .find(|line| line.starts_with("aoe-probe-"))
     {
         Some("aoe-probe-stopped") => {}
-        Some("aoe-probe-refused-1") => {
+        Some("aoe-probe-non-exclusive") => {
             return Err(crate::session::LaunchIndeterminateCause::NonExclusivePane.into());
         }
         _ => bail!(
