@@ -2433,7 +2433,9 @@ impl HomeView {
                         ConfirmDialog::new(
                             "Turn on auto start",
                             &format!(
-                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away, and after each refresh, this kind's suggestions start with their preset, up to 3 per refresh and once each. A suggestion with no single Start project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
+                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away and from each refresh, this kind's suggestions start with their preset: up to {cap} per refresh, and {in_flight} running at once in a project. One with no single Start project, or whose hooks need a review, stays a suggestion with a note.\n\nTurn it on?",
+                                cap = crate::plugin::suggestions::DEFAULT_CAP,
+                                in_flight = crate::plugin::suggestions::DEFAULT_IN_FLIGHT,
                             ),
                             "suggestion_auto_start",
                         )
