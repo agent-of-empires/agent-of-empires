@@ -74,6 +74,7 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
+import { useDeviceSurface } from "./hooks/useSessionSurfaces";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -1019,6 +1020,22 @@ function AppContent({
   const activeSessionIdRef = useLatestRef(activeSessionId);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
+  // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
+  // terminal and, where its plugin feeds one, a structured surface.
+  const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const surface = deviceSurface.surface;
+  // The views the panel keeps mounted: every worker's, plus the active Session when this device
+  // reads its cards on a pane runtime.
+  const structuredSessions = useMemo(() => {
+    const structured = new Set(sessions.filter((s) => s.view === "structured").map((s) => s.id));
+    if (activeSessionId && surface === "structured") structured.add(activeSessionId);
+    return sessions.filter((s) => structured.has(s.id));
+  }, [sessions, activeSessionId, surface]);
+  // Offered only where the runtime serves both, so the choice has something to change.
+  const surfaceChoice = useMemo(
+    () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
+    [deviceSurface.canChoose, deviceSurface.choose, surface],
+  );
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
   // picker lists the same ones, so its views can't drift from desktop's capability and session gating.
   const dockPaneIds = useMemo(
@@ -2422,6 +2439,7 @@ function AppContent({
     // An installed dashboard on a phone cannot open a second window.
     onOpenFocusWindow: isCoarse ? undefined : openFocusWindow,
     onExitFocusMode: exitFocusMode,
+    deviceSurface: surfaceChoice,
   });
 
   const openSettings = useCallback(
@@ -2571,18 +2589,19 @@ function AppContent({
                     ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
-                  {activeSession?.view === "structured" ? (
+                  {surface === "structured" ? (
                     <StructuredSessionStack
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       active={!fileShown}
                       activeSessionId={activeSessionId!}
-                      sessions={sessions.filter((session) => session.view === "structured")}
+                      sessions={structuredSessions}
                       persistent={webSettings.persistentStructuredViews}
                       maxPersistentViews={webSettings.maxPersistentStructuredViews}
                       renderSession={(session, active, selected) => (
                         <StructuredView
                           active={active}
                           selected={selected}
+                          feedOnly={session.view !== "structured"}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
@@ -2929,6 +2948,7 @@ function AppContent({
             mobileShellShown && setShellMode(mobileShellShown.sessionId, mobileShellShown.index, mode)
           }
           pairedMounted={pairedMounted}
+          surface={surface}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
           sessions={sessions}

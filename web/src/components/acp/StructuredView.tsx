@@ -95,6 +95,11 @@ interface Props {
   serverReadOnly?: boolean;
   /** Opens the switch-view confirmation; omitted on a read-only server. */
   onSwitchToTerminal?: () => void;
+  /**
+   * A pane runtime whose plugin feeds the transcript: cards and history without the worker's
+   * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
+   */
+  feedOnly?: boolean;
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -220,12 +225,14 @@ function AcpChrome({
   onToggleToolDensity,
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
+  const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
   const agentName = useAgentDisplayNames();
-  const startingAgent = isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-    ? agentName(state.agent ?? acpAgent)
-    : null;
-  const notRunning = notRunningCopy(state, agentName(state.agent ?? acpAgent));
+  const startingAgent =
+    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
+      ? agentName(state.agent ?? acpAgent)
+      : null;
+  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   // Rows before the latest `/clear` divider are the hidden history.
@@ -329,7 +336,13 @@ function AcpChrome({
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
-                  <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  {feedOnly ? (
+                    <div data-testid="acp-empty-fed" className="mt-12 text-center text-sm text-text-muted">
+                      Nothing from this agent's conversation yet.
+                    </div>
+                  ) : (
+                    <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  )}
                 </ThreadPrimitive.Empty>
               )}
 
@@ -426,7 +439,7 @@ function AcpChrome({
 
         {/* Always mounted: the scroll observers need it even for a read-only session. */}
         <div ref={belowViewportRef}>
-          {!readOnly && (
+          {!readOnly && !feedOnly && (
             <ComposerDock
               view={view}
               ctx={ctx}

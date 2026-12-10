@@ -37,8 +37,9 @@ export function defaultSurface(view: "terminal" | "structured"): Surface {
 }
 
 /**
- * Resolve what to draw. Without a document (a failed or in-flight read) the dashboard's own
- * rule stands, so a Client never blanks a Session over a surface read it could not finish.
+ * Resolve what to draw. Without a document (a failed or in-flight read) only what this device
+ * already knows stands: its own preference, or the dashboard's rule while it has none. That
+ * keeps a read in flight from swapping the panel for a frame and remounting a terminal.
  */
 export function resolveSurface(
   surfaces: SessionSurfaces | null,
@@ -46,7 +47,7 @@ export function resolveSurface(
   view: "terminal" | "structured",
 ): ResolvedSurface {
   if (!surfaces) {
-    const surface = defaultSurface(view);
+    const surface = preference === "auto" ? defaultSurface(view) : preference;
     return { surface, wanted: surface, fallback: null };
   }
   const wanted = preference === "auto" ? defaultSurface(view) : preference;

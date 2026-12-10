@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { readSurfacePreference, SURFACE_PREFERENCE_KEY, writeSurfacePreference } from "./surfacePreference";
+import {
+  preferenceFor,
+  readSurfacePreference,
+  SURFACE_PREFERENCE_KEY,
+  writeSurfacePreference,
+} from "./surfacePreference";
 
 afterEach(() => {
   localStorage.clear();
@@ -18,6 +23,14 @@ describe("surface preference", () => {
       expect(localStorage.getItem(SURFACE_PREFERENCE_KEY)).toBe(preference);
       expect(readSurfacePreference()).toBe(preference);
     }
+  });
+
+  it("pins only a choice the Session's runtime does not already make", () => {
+    // A choice that matches the default leaves the device following its runtime again.
+    expect(preferenceFor("terminal", "terminal")).toBe("auto");
+    expect(preferenceFor("structured", "structured")).toBe("auto");
+    expect(preferenceFor("structured", "terminal")).toBe("structured");
+    expect(preferenceFor("terminal", "structured")).toBe("terminal");
   });
 
   it("ignores a value this version does not know", () => {

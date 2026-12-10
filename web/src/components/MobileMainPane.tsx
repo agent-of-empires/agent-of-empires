@@ -19,6 +19,7 @@ import type { useDiffComments } from "../hooks/useDiffComments";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
 import type { ServerAbout } from "../lib/api";
+import type { Surface } from "../lib/sessionSurface";
 import { autoResumeSettingsHref } from "../lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "../lib/agentModelDefault";
 import { lazyView } from "../lib/lazyView";
@@ -60,6 +61,8 @@ interface Props {
   shellMode: ShellMode;
   onShellModeChange: (mode: ShellMode) => void;
   pairedMounted: boolean;
+  /** The surface this device draws for `activeSession`, which is not always its runtime's own. */
+  surface: Surface;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
   sessions: SessionResponse[];
@@ -120,6 +123,7 @@ export function MobileMainPane({
   shellMode,
   onShellModeChange,
   pairedMounted,
+  surface,
   activeSession,
   activeSessionId,
   sessions,
@@ -175,18 +179,19 @@ export function MobileMainPane({
       )}
       <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
-          {activeSession?.view === "structured" ? (
+          {surface === "structured" ? (
             <StructuredSessionStack
               onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
-              sessions={sessions.filter((session) => session.view === "structured")}
+              sessions={sessions.filter((session) => session.view === "structured" || session.id === activeSessionId)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
               renderSession={(session, active, selected) => (
                 <StructuredView
                   active={active}
                   selected={selected}
+                  feedOnly={session.view !== "structured"}
                   sessionId={session.id}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}

@@ -2,6 +2,23 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "agent.per-device-surface",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/sessionSurface.test.ts",
+        "src/lib/surfacePreference.test.ts",
+        "src/components/__tests__/MobileMainPane.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx"
+      ],
+      "components": [
+        "web/src/components/MobileMainPane.tsx",
+        "web/src/components/StructuredSessionStack.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "Which surface a Client draws is this device's choice, not the Session's runtime: the dashboard reads the Session's surface document and keeps the choice in this browser's storage, defaulting to the runtime's own surface. A pane runtime's structured surface draws only where its plugin feeds a transcript and falls back to the terminal otherwise, and it carries no composer or worker strips since every prompt to a pane is queued. A worker runtime has no terminal, so asking for one keeps the cards. A choice that matches the runtime default is not pinned, and a read still in flight never swaps the panel for a frame."
+    },
+    {
       "id": "files.edit-eligibility-recovery",
       "kind": "vitest",
       "risk": "high",

@@ -24,12 +24,18 @@ const worker: SessionSurfaces = {
 describe("resolveSurface", () => {
   it("keeps the dashboard's own rule until the document arrives", () => {
     for (const view of ["terminal", "structured"] as const) {
-      expect(resolveSurface(null, "structured", view)).toEqual({
+      expect(resolveSurface(null, "auto", view)).toEqual({
         surface: defaultSurface(view),
         wanted: defaultSurface(view),
         fallback: null,
       });
     }
+  });
+
+  it("holds this device's chosen surface while the read is in flight", () => {
+    // Falling back to the runtime default here would swap the panel and remount a terminal for a frame.
+    expect(resolveSurface(null, "structured", "terminal").surface).toBe("structured");
+    expect(resolveSurface(null, "terminal", "structured").surface).toBe("terminal");
   });
 
   it("draws the surface this device asked for when the runtime serves it", () => {
@@ -71,6 +77,11 @@ describe("resolveSurface", () => {
   it("lets auto follow the session and an explicit choice override it", () => {
     expect(resolveSurface(worker, "auto", "structured").surface).toBe("structured");
     expect(resolveSurface(pane("plugin"), "auto", "terminal").surface).toBe("terminal");
+    expect(resolveSurface(worker, "structured", "structured")).toEqual({
+      surface: "structured",
+      wanted: "structured",
+      fallback: null,
+    });
     expect(resolveSurface(pane("plugin"), "structured", "terminal").surface).toBe("structured");
   });
 

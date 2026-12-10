@@ -5,28 +5,29 @@
 // their desk. `auto` keeps the dashboard's own rule and is the default, so an upgrade
 // changes nothing for anyone who never touches it.
 
-import type { SurfacePreference } from "./sessionSurface";
+import { safeGetItem, safeSetItem } from "./safeStorage";
+import { defaultSurface, type Surface, type SurfacePreference } from "./sessionSurface";
 
 /** Per-browser view state, so it is not part of the `aoe-web-settings` mirror. */
 export const SURFACE_PREFERENCE_KEY = "aoe-web-surface-preference";
 
 const PREFERENCES: readonly SurfacePreference[] = ["auto", "terminal", "structured"];
 
+/** Storage that is denied outright reads as no choice, which is the default. */
 export function readSurfacePreference(): SurfacePreference {
-  try {
-    const raw = localStorage.getItem(SURFACE_PREFERENCE_KEY);
-    return PREFERENCES.find((value) => value === raw) ?? "auto";
-  } catch {
-    // Storage can be denied outright (private modes, disabled cookies), and a lost
-    // preference is not worth failing the dashboard over.
-    return "auto";
-  }
+  const raw = safeGetItem(SURFACE_PREFERENCE_KEY);
+  return PREFERENCES.find((value) => value === raw) ?? "auto";
 }
 
+/**
+ * The preference that draws `surface`, `auto` included: a choice that matches what the Session
+ * already does by default is not worth pinning, so the device follows its runtime again.
+ */
+export function preferenceFor(surface: Surface, view: "terminal" | "structured"): SurfacePreference {
+  return surface === defaultSurface(view) ? "auto" : surface;
+}
+
+/** A denied write leaves the choice standing until the page reloads. */
 export function writeSurfacePreference(preference: SurfacePreference): void {
-  try {
-    localStorage.setItem(SURFACE_PREFERENCE_KEY, preference);
-  } catch {
-    // Same as a read failure: the choice applies until the page reloads.
-  }
+  safeSetItem(SURFACE_PREFERENCE_KEY, preference);
 }
