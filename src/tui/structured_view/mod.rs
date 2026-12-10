@@ -2325,7 +2325,13 @@ fn reconcile_snapshot_rows(
         return;
     }
     if t.oldest_seq <= base_seq + 1 {
+        // No rows and no cursor after a failed reload: older history sits below the base.
+        let lost_cursor = t.oldest_seq == 0 && base_seq > 0 && t.rows().is_empty();
         t.merge_server_rows(rows);
+        if lost_cursor {
+            t.oldest_seq = base_seq + 1;
+            t.has_more_older = true;
+        }
         return;
     }
     // Rows after the last held one are newer than the held rows.
@@ -3817,6 +3823,15 @@ mod tests {
         );
         assert!(!queries[0].contains("since="), "{queries:?}");
         server.abort();
+    }
+
+    #[test]
+    fn a_failed_lag_reload_keeps_older_history_pageable() {
+        let mut t = reducer::AcpTranscript::new("s");
+        t.merge_server_rows(vec![chunk_row(2)]);
+        t.drop_rows();
+        reconcile_snapshot_rows(&mut t, vec![chunk_row(9), chunk_row(10)], 10, 8);
+        assert_eq!((t.oldest_seq, t.has_more_older), (9, true));
     }
 
     #[tokio::test]
