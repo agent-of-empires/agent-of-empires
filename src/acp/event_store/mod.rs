@@ -300,6 +300,22 @@ impl EventStore {
         self.record_json(session_id, seq, event, json)
     }
 
+    /// Append `events` as seqs `1..` in one transaction, for seeding long logs.
+    #[cfg(test)]
+    pub(crate) fn test_record_all(&self, session_id: &str, events: &[Event]) {
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction().unwrap();
+        for (i, event) in events.iter().enumerate() {
+            let json = serde_json::to_string(event).unwrap();
+            events::insert_event(&tx, &self.schema, session_id, i as u64 + 1, &json, now_ms)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        self.bump_revision();
+    }
+
     /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
     /// reset was originally reported and the window it was reported for. Only an inherited reset
     /// carries the stamp; any other `RateLimit` is observed when it is recorded.

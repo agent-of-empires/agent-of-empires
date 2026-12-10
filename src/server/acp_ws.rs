@@ -2974,12 +2974,9 @@ mod tests {
             |_| {},
             |supervisor| supervisor,
         );
-        let mut seq = 0;
-        let mut record = |event: Event| {
-            seq += 1;
-            state.acp_event_store.record("s-1", seq, &event).unwrap();
-        };
-        for turn in 0..3_000 {
+        let mut events = Vec::new();
+        let mut record = |event: Event| events.push(event);
+        for turn in 0..14_300 {
             let id = format!("t-{turn}");
             record(prompt("go"));
             record(Event::ToolCallStarted {
@@ -3009,8 +3006,9 @@ mod tests {
             record(stopped("end_turn"));
         }
         record(prompt("last"));
-        let head = seq;
-        assert!(head > 20_000 && head % 1_000 != 0);
+        state.acp_event_store.test_record_all("s-1", &events);
+        let head = events.len() as u64;
+        assert!(head > 100_000 && !head.is_multiple_of(1_000));
         let mut rows = Vec::new();
         // The first connect may build what later connects resume from.
         for _ in 0..2 {
