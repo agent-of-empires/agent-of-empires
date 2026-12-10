@@ -360,7 +360,9 @@ export function SuggestionsSettings({
                     </div>
                     <div className="truncate text-xs text-text-dim">{summary}</div>
                     {source.auto_start && (
-                      <div className="text-xs text-text-dim">{`Auto start · up to ${source.auto_start.cap} per refresh`}</div>
+                      <div className="text-xs text-text-dim">
+                        {`Auto start · up to ${source.auto_start.cap} per refresh, ${source.auto_start.in_flight} in flight per Project`}
+                      </div>
                     )}
                     {fromOtherPeople(source.criterion) && (
                       <div className="text-xs text-text-dim">{FROM_OTHER_PEOPLE_NOTE}</div>

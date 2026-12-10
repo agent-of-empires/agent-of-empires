@@ -7574,12 +7574,16 @@ ready_markers = ["ask anything"]
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
         let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        // Both conditions, because the fixture's own `sh -c` reports as a shell before it
+        // prints the marker or execs the shell the pane settles on.
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let shell = crate::tmux::test_helpers::wait_for_pane_shell(&pane_id);
         wait_for_pane(&pane, |screen| screen.contains("ask anything"));
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()
                 .is_none(),
-            "a shell is not the agent, even with its marker on screen"
+            "a shell ({shell}) is not the agent, even with its marker on screen"
         );
     }
 

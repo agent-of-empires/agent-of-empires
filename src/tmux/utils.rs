@@ -864,7 +864,7 @@ pub(crate) fn remove_owned_pane(
     let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
     let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
-    let refusal = format!("#{{?{ownership},aoe-probe-non-exclusive,aoe-probe-unproven}}");
+    let refusal = format!("aoe-probe-refused-{ownership}");
     let refusal = crate::tmux::Session::tmux_command_format_string(&refusal);
     let refusal = format!("display-message -p {refusal}");
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
@@ -893,11 +893,12 @@ pub(crate) fn remove_owned_pane(
         .find(|line| line.starts_with("aoe-probe-"))
     {
         Some("aoe-probe-stopped") => {}
-        Some("aoe-probe-non-exclusive") => {
+        Some("aoe-probe-refused-1") => {
             return Err(crate::session::LaunchIndeterminateCause::NonExclusivePane.into());
         }
         _ => bail!(
-            "owned pane changed before removal: {}",
+            "owned pane changed before removal: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ),
     }
@@ -2713,6 +2714,49 @@ mod pane_probe_tests {
             "a live-process authorization must not consume a corpse: {removed:?}"
         );
         assert_eq!(pane_field(&expected.identity.pane_id, "#{pane_dead}"), "1");
+        assert!(session.exists_live());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn live_pane_guard_classifies_an_atomic_peer_split_as_non_exclusive() {
+        use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let instance =
+            crate::session::Instance::new("atomic-peer-split", root.path().to_str().unwrap());
+        let session = instance.tmux_session().unwrap();
+        let _pane = TmuxTestSession::from_name(session.name());
+        let expected = create_observed_test_pane(&instance, root.path());
+        let _split = owned_probe_test_support::SharedBeforeRemoval::install(
+            expected.server.socket.clone(),
+            expected.identity.pane_id.clone(),
+            |target| {
+                let output = crate::tmux::tmux_command()
+                    .args([
+                        "split-window",
+                        "-d",
+                        "-t",
+                        &target.identity.pane_id,
+                        "exec sleep 60",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            },
+        );
+
+        let error = remove_owned_pane(&expected, false).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::session::LaunchIndeterminateCause>(),
+            Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane)
+        );
+        assert_eq!(
+            pane_field(&expected.identity.pane_id, "#{window_panes}"),
+            "2"
+        );
         assert!(session.exists_live());
     }
 

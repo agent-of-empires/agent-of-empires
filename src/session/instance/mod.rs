@@ -922,6 +922,33 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only, launch-scoped: a restart replaced `extra_args`, so their
+    /// positional words are input this launch still has to deliver, not a replay
+    /// of the startup prompt the conversation already received. Only the
+    /// restart handler sets it, on the row it launches; never serialized.
+    #[serde(skip)]
+    pub(crate) extra_args_replaced: bool,
+
+    /// Runtime-only, launch-scoped: the `extra_args` the restart replaced, so a launch
+    /// that never started can put them back and keep the prompt undelivered.
+    #[serde(skip)]
+    pub(crate) replaced_extra_args: Option<String>,
+
+    /// Runtime-only, launch-scoped: a restart replaced the stored command, whose positional
+    /// words are input this launch still has to deliver.
+    #[serde(skip)]
+    pub(crate) command_replaced: bool,
+
+    /// Runtime-only, launch-scoped: the command the restart replaced, kept for the same
+    /// reason as `replaced_extra_args`.
+    #[serde(skip)]
+    pub(crate) replaced_command: Option<String>,
+
+    /// Runtime-only, launch-scoped: this launch created the pane that runs its command, so
+    /// its startup prompt may have been read already.
+    #[serde(skip)]
+    pub(crate) launch_created_pane: bool,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]

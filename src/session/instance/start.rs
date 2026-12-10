@@ -1010,6 +1010,9 @@ impl Instance {
                     scope.as_ref(),
                 )?
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            // The pane runs the command from here on, so its startup prompt may be read before
+            // any later step of this launch can still fail.
+            self.launch_created_pane = true;
             if let Some(metadata) = omp_capture_metadata.as_ref() {
                 let pane_generation = crate::tmux::env::get_env(
                     session.name(),
