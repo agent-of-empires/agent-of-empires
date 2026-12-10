@@ -507,6 +507,7 @@ async fn apply_ws_message(
         }
         Ok(WsMessage::TranscriptSnapshot {
             rows,
+            seq,
             base_seq,
             has_more_history,
         }) => {
@@ -522,13 +523,13 @@ async fn apply_ws_message(
                     .last()
                     .is_none_or(|last| t.rows().iter().any(|r| r.id == last.id));
             if !has_more_history {
-                reconcile_snapshot_rows(t, rows, base_seq);
+                reconcile_snapshot_rows(t, rows, seq, base_seq);
             } else if covers {
                 t.merge_server_rows(rows);
             } else {
                 state.transcript.drop_rows();
                 match load_tail_rows(state).await {
-                    None => reconcile_snapshot_rows(&mut state.transcript, rows, base_seq),
+                    None => reconcile_snapshot_rows(&mut state.transcript, rows, seq, base_seq),
                     Some(e) => {
                         set_toast(
                             state,
@@ -2314,8 +2315,15 @@ async fn ws_connect_projections_only(
 fn reconcile_snapshot_rows(
     t: &mut reducer::AcpTranscript,
     mut rows: Vec<TranscriptRow>,
+    seq: u64,
     base_seq: u64,
 ) {
+    // Held rows starting above the snapshot head leave a gap the snapshot cannot
+    // fill: both are older history for paging.
+    if t.oldest_seq > seq + 1 {
+        t.has_more_older = true;
+        return;
+    }
     if t.oldest_seq <= base_seq + 1 {
         t.merge_server_rows(rows);
         return;
@@ -3817,6 +3825,7 @@ mod tests {
         let snapshot = |has_more_history| {
             Ok(WsMessage::TranscriptSnapshot {
                 rows: vec![chunk_row(2499), chunk_row(2500)],
+                seq: 2500,
                 base_seq: 2498,
                 has_more_history,
             })
@@ -3863,6 +3872,7 @@ mod tests {
             }
             let snapshot = Ok(WsMessage::TranscriptSnapshot {
                 rows: (base + 1..=head).map(chunk_row).collect(),
+                seq: head,
                 base_seq: base,
                 has_more_history: false,
             });
@@ -3889,6 +3899,7 @@ mod tests {
         let snapshot = |rows: Vec<u64>| {
             Ok(WsMessage::TranscriptSnapshot {
                 rows: rows.into_iter().map(chunk_row).collect(),
+                seq: 2500,
                 base_seq: 2000,
                 has_more_history: true,
             })
@@ -3964,6 +3975,7 @@ mod tests {
         snapshot_model.apply_event(2100, &completion(at(200)));
         let snapshot = Ok(WsMessage::TranscriptSnapshot {
             rows: snapshot_model.rows().to_vec(),
+            seq: 2100,
             base_seq: 2000,
             has_more_history: true,
         });
@@ -4042,6 +4054,7 @@ mod tests {
         assert_eq!(rows.last().map(|r| r.id.as_str()), Some("start-t"));
         let snapshot = Ok(WsMessage::TranscriptSnapshot {
             rows,
+            seq: 8001,
             base_seq: 8000,
             has_more_history: true,
         });
@@ -4063,6 +4076,7 @@ mod tests {
         state.transcript.merge_server_rows(vec![chunk_row(2)]);
         let snapshot = Ok(WsMessage::TranscriptSnapshot {
             rows: vec![chunk_row(2499), chunk_row(2500)],
+            seq: 2500,
             base_seq: 2498,
             has_more_history: true,
         });
@@ -4074,5 +4088,41 @@ mod tests {
             (state.transcript.oldest_seq, state.transcript.has_more_older),
             (2499, true)
         );
+    }
+
+    /// The log moves past a page between the snapshot and the tail GET: the tail
+    /// shares no row with the snapshot, so the snapshot rows are older history
+    /// for paging, not rows to prepend.
+    #[tokio::test]
+    async fn a_snapshot_the_tail_does_not_reach_is_left_to_paging() {
+        for has_more_history in [true, false] {
+            let (mut state, _queries, server) = history_server(5000).await;
+            if !has_more_history {
+                assert_eq!(load_tail_rows(&mut state).await, None);
+            }
+            let snapshot = Ok(WsMessage::TranscriptSnapshot {
+                rows: (2001..=2500).map(chunk_row).collect(),
+                seq: 2500,
+                base_seq: 2000,
+                has_more_history,
+            });
+            apply_ws_message(&mut state, &mut None, snapshot).await;
+            let want: Vec<String> = (4001..=5000).map(|seq| format!("msg-{seq}")).collect();
+            assert_eq!(row_ids(&state), want, "has_more_history {has_more_history}");
+            assert_eq!(
+                (state.transcript.oldest_seq, state.transcript.has_more_older),
+                (4001, true)
+            );
+            for seq in 5001..=5002 {
+                state.transcript.apply_transcript_delta(
+                    seq,
+                    crate::acp::transcript::TranscriptDelta::Append(chunk_row(seq)),
+                );
+            }
+            let ids = row_ids(&state);
+            assert_eq!(ids.len(), 1002);
+            assert_eq!(ids[1001], "msg-5002");
+            server.abort();
+        }
     }
 }

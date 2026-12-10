@@ -87,6 +87,7 @@ pub enum WsMessage {
     /// older ones over `?view=rows&before=`; without it, it keeps them.
     TranscriptSnapshot {
         rows: Vec<TranscriptRow>,
+        seq: u64,
         base_seq: u64,
         has_more_history: bool,
     },
@@ -442,6 +443,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     #[derive(serde::Deserialize)]
     struct TranscriptSnapshotFrame {
         rows: Vec<TranscriptRow>,
+        seq: u64,
         #[serde(default)]
         base_seq: u64,
         #[serde(default)]
@@ -475,6 +477,7 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
                 return Ok(Some(WsMessage::TranscriptSnapshot {
                     rows: frame.rows,
+                    seq: frame.seq,
                     base_seq: frame.base_seq,
                     has_more_history: frame.has_more_history,
                 }));
