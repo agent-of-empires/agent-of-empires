@@ -316,7 +316,6 @@ describe("reconnect", () => {
       ws.deliver(frame(2, "a\nb\nc\n"));
       expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
 
-      // Still one resume: its pageshow asks the socket nothing more.
       act(() => vi.advanceTimersByTime(1_000));
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(ws.json().filter(({ type }) => type === "resync")).toHaveLength(1);
@@ -342,8 +341,7 @@ describe("reconnect", () => {
       act(() => ws.onclose?.(new CloseEvent("close")));
       expect(FakeWS.sockets).toHaveLength(2);
       FakeWS.sockets[1]!.open();
-      // The dead socket never delivered the verdict that revoked the pane, so the replacement must not
-      // take it from whoever holds it now.
+      // The dead socket never said the pane was free, so the replacement may only take it if vacant.
       expect(FakeWS.sockets[1]!.json()).toContainEqual(expect.objectContaining({ type: "claim_if_vacant" }));
       expect(FakeWS.sockets[1]!.json()).not.toContainEqual(expect.objectContaining({ type: "claim" }));
       FakeWS.sockets[1]!.deliver({ type: "size_owner", is_owner: true });
@@ -359,6 +357,10 @@ describe("reconnect", () => {
     try {
       mount();
       act(() => window.dispatchEvent(new Event("pageshow")));
+      expect(FakeWS.sockets).toHaveLength(1);
+      // A probe would ask the socket to answer, and redial on its deadline.
+      expect(FakeWS.sockets[0]!.json().filter(({ type }) => type === "resync")).toHaveLength(0);
+      act(() => vi.advanceTimersByTime(3_001));
       expect(FakeWS.sockets).toHaveLength(1);
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.OPEN);
     } finally {
@@ -404,8 +406,7 @@ describe("reconnect", () => {
       expect(FakeWS.sockets).toHaveLength(2);
       expect(FakeWS.sockets[0]!.readyState).toBe(FakeWS.CLOSED);
 
-      // The redial opens, then the pageshow of the same resume arrives while that dial is younger than
-      // the grace, so it must leave the OPEN socket alone.
+      // That same resume's pageshow arrives while its redial is younger than the grace.
       const redial = FakeWS.sockets[1]!;
       redial.open();
       act(() => window.dispatchEvent(new Event("pageshow")));
@@ -435,8 +436,7 @@ describe("reconnect", () => {
       act(() => vi.advanceTimersByTime(2_001));
       expect(FakeWS.sockets).toHaveLength(2);
 
-      // The replacement is this resume's redial, so the resume's next event leaves it alone,
-      // even well past the window the resume first opened.
+      // Still this resume's redial, so its next event leaves it alone past the first window.
       act(() => vi.advanceTimersByTime(1_500));
       act(() => window.dispatchEvent(new Event("pageshow")));
       expect(FakeWS.sockets).toHaveLength(2);

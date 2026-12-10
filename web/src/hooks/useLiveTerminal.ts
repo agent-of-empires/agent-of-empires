@@ -18,9 +18,7 @@ const CLOSE_CODE_PTY_DEAD = 4001;
 const MAX_PENDING_INPUT_BYTES = 64 * 1024;
 // A close handshake can stall for a minute on a dead network, so a redial stops waiting for it.
 const REDIAL_CLOSE_TIMEOUT_MS = 2000;
-// A resumed socket that never answers a one-frame probe is dead, whatever its readyState claims. A
-// cellular wake can take a few seconds to deliver the answer, and replacing a live socket costs its
-// pane claim, so the window is generous.
+// A resumed socket silent for this long is dead, whatever its readyState claims.
 const RESUME_PROBE_MS = 3000;
 
 export interface LiveStats {
@@ -95,9 +93,7 @@ export function useLiveTerminal(
   const retryCountRef = useRef(0);
   // The live socket a user redial closed; its onclose reconnects instead of backing off.
   const redialRef = useRef<WebSocket | null>(null);
-  // The next socket that opens takes control outright instead of waiting for a vacant lock. A tap armed
-  // it, so a dial that fails before opening and a redial that asks for no claim both keep it until the retries
-  // are spent.
+  // A tap arms the next socket to open to take control outright; only spent retries drop it.
   const claimOnOpenRef = useRef(false);
   const connectRef = useRef<(() => void) | null>(null);
   const desiredRef = useRef<{
