@@ -379,9 +379,9 @@ test.describe("Live terminal bundled font", () => {
   test("Nerd Font icons load the bundled symbols font only once one is on screen", async ({ page }) => {
     const handle = await openLiveTerminal(page, { settings: null });
     const symbolsStatus = () =>
-      page.evaluate(() => [...document.fonts].find((f) => f.family === "Symbols Nerd Font Mono")?.status);
-    await handle.pushLiveFrame({ content: "plain ascii\n", rows: 6, history: 0, cursor: null });
-    await expect.poll(() => liveContent(page).first().innerText()).toContain("plain ascii");
+      page.evaluate(() => [...document.fonts].find((f) => f.family === "Symbols Nerd Font")?.status);
+    await handle.pushLiveFrame({ content: "❯ plain text ⚡♥\n", rows: 6, history: 0, cursor: null });
+    await expect.poll(() => liveContent(page).first().innerText()).toContain("plain text");
     await page.evaluate(() => document.fonts.ready);
     expect(await symbolsStatus()).toBe("unloaded");
 
