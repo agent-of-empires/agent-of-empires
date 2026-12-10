@@ -67,6 +67,7 @@ mod tests {
                 1,
                 &Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             )
             .unwrap();

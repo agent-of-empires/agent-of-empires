@@ -353,6 +353,7 @@ mod tests {
                     2,
                     &Event::Stopped {
                         reason: "prompt_complete".into(),
+                        initiator: None,
                     },
                 )
                 .unwrap();

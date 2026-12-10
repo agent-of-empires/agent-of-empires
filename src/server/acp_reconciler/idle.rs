@@ -422,6 +422,7 @@ mod tests {
                     1,
                     &Event::Stopped {
                         reason: "rate_limited".into(),
+                        initiator: None,
                     },
                     stale_ms,
                 )
@@ -680,6 +681,7 @@ mod tests {
                 prompt("continue"),
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::ToolCallStarted {
                     tool_call: tool_call("t1"),
@@ -725,6 +727,7 @@ mod tests {
             prompt("go"),
             Event::Stopped {
                 reason: "prompt_complete".to_string(),
+                initiator: None,
             },
             limit_text(),
             usage(true),
@@ -852,6 +855,7 @@ mod tests {
                 .collect();
             let stop = |reason: &str| Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             };
             let want = match expected {
                 None => vec![],
@@ -899,6 +903,7 @@ mod tests {
             let events = [
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
+                    initiator: None,
                 },
                 Event::AgentMessageChunk {
                     text: "You've hit your 5-hour limit · resets 10pm (America/New_York)"
@@ -945,6 +950,7 @@ mod tests {
                     last_seq + 2,
                     &Event::Stopped {
                         reason: "rate_limited".to_string(),
+                        initiator: None,
                     },
                     Timestamp::now().as_millis(),
                 )

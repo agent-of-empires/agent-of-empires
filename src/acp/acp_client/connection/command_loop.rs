@@ -624,6 +624,7 @@ impl Session {
                 self.shared
                     .emit(Event::Stopped {
                         reason: "session_reset".into(),
+                        initiator: None,
                     })
                     .await;
                 let _ = respond_to.send(ResetSessionOutcome::Reset {
@@ -650,6 +651,7 @@ impl Session {
         self.shared
             .emit(Event::Stopped {
                 reason: "session_reset_failed".into(),
+                initiator: None,
             })
             .await;
         let _ = respond_to.send(ResetSessionOutcome::Failed { message });

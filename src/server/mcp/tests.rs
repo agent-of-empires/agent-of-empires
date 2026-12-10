@@ -2518,6 +2518,7 @@ async fn wait_for_after_seq_waits_for_that_turn_and_returns_its_messages() {
         },
         crate::acp::Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         },
     ];
     for (seq, event) in (2..).zip(&rest) {

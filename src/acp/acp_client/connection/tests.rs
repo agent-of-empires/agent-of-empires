@@ -505,7 +505,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
     let stopped: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Stopped { reason } => Some(reason.as_str()),
+            Event::Stopped { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();
@@ -932,7 +932,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         });
         let stopped = seen
             .iter()
-            .position(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
+            .position(|e| matches!(e, Event::Stopped { reason, .. } if reason == "rate_limited"));
         assert!(
             limit.is_some() && limit < stopped,
             "{name}: RateLimit then Stopped(rate_limited) expected: {seen:?}"
@@ -1109,7 +1109,7 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
         .position(|e| matches!(e, Event::ConversationCompacted));
     let stopped = seen
         .iter()
-        .position(|e| matches!(e, Event::Stopped { reason } if reason == "agent_idle"));
+        .position(|e| matches!(e, Event::Stopped { reason, .. } if reason == "agent_idle"));
     assert!(
         matches!((started, completed, stopped), (Some(a), Some(b), Some(c)) if a < b && b < c),
         "compaction start, completion, then Stopped(agent_idle) expected: {seen:?}"
@@ -1180,7 +1180,7 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
         });
         let stopped_reason = match seen.last() {
-            Some(Event::Stopped { reason }) => reason.as_str(),
+            Some(Event::Stopped { reason, .. }) => reason.as_str(),
             other => panic!("expected a terminal Stopped: {other:?}"),
         };
         if parks {
@@ -1220,7 +1220,7 @@ async fn prompt_turn(fake: &mut FakeConnection, text: &str) -> (Vec<Event>, Stri
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match fake.event_rx.recv().await.expect("connection remains open") {
-                Event::Stopped { reason } => return (seen, reason),
+                Event::Stopped { reason, .. } => return (seen, reason),
                 event => seen.push(event),
             }
         }
@@ -1432,7 +1432,7 @@ async fn an_idle_cancel_is_stale_only_when_conditional() {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
             fake.event_rx.recv().await.expect("connection remains open"),
-            Event::Stopped { reason } if reason == "cancelled"
+            Event::Stopped { reason, .. } if reason == "cancelled"
         ) {}
     })
     .await
@@ -2857,7 +2857,7 @@ async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
     let mut reasons = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = fx.event_rx.recv().await {
-            if let Event::Stopped { reason } = event {
+            if let Event::Stopped { reason, .. } = event {
                 reasons.push(reason);
             }
         }
@@ -2895,7 +2895,7 @@ async fn carried_prompt_stop_leaves_the_rate_limit_last() {
     let reasons: Vec<&str> = seen
         .iter()
         .filter_map(|event| match event {
-            Event::Stopped { reason } => Some(reason.as_str()),
+            Event::Stopped { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();
@@ -3102,7 +3102,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
         peer.await.unwrap();
         let user_stopped = events
             .iter()
-            .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+            .filter(|e| matches!(e, Event::Stopped { reason, .. } if reason == "user_stopped"))
             .count();
         assert_eq!(user_stopped, 0, "{name}: {events:?}");
         assert!(!carried.is_empty(), "{name}");
@@ -3260,7 +3260,7 @@ async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carri
     peer.await.unwrap();
     let user_stopped = events
         .iter()
-        .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+        .filter(|e| matches!(e, Event::Stopped { reason, .. } if reason == "user_stopped"))
         .count();
     assert_eq!(user_stopped, 1, "{events:?}");
     assert!(carried.is_empty());

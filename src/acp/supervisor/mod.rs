@@ -783,6 +783,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.retired_through).get(session_id).copied()
     }
 
+    /// The last seq allocated for `session_id`, whether or not its event reached the store.
+    pub(crate) fn allocated_seq(&self, session_id: &str) -> u64 {
+        lock_recover(&self.next_seqs)
+            .get(session_id)
+            .map(|counter| counter.last.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     /// The running epoch, for a caller that must stop only that epoch.
     pub(crate) fn running_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle)

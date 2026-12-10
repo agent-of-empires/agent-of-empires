@@ -413,7 +413,7 @@ pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
         .iter()
         .filter(|(id, _, _)| id == session_id)
         .filter_map(|(_, _, ev)| match ev {
-            Event::Stopped { reason } => Some(reason.clone()),
+            Event::Stopped { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .collect()

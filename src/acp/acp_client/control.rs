@@ -1636,15 +1636,15 @@ mod tests {
                 while let Some(event) = client.next_event().await {
                     match event {
                         Event::SessionContextReset { .. } => recovery.push("reset"),
-                        Event::Stopped { reason } if reason == "stored_session_rejected" => {
+                        Event::Stopped { reason, .. } if reason == "stored_session_rejected" => {
                             recovery.push("stopped");
                         }
                         // Any other rejection ends only the turn (#5662).
-                        Event::Stopped { reason } if reason == "prompt_rejected" => {
+                        Event::Stopped { reason, .. } if reason == "prompt_rejected" => {
                             recovery.push("rejected");
                             break;
                         }
-                        Event::Stopped { reason } => panic!("{message}: stopped as {reason}"),
+                        Event::Stopped { reason, .. } => panic!("{message}: stopped as {reason}"),
                         Event::AgentStartupError { message: error, .. } => {
                             assert!(error.contains(message), "{error}");
                             recovery.push("startup_error");

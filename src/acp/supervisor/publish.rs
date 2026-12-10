@@ -75,6 +75,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
             expected_seq,
         )
@@ -143,6 +144,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             session_id,
             &Event::Stopped {
                 reason: reason.to_string(),
+                initiator: None,
             },
         );
         info!(
@@ -562,6 +564,7 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
         }
         publish(Event::Stopped {
             reason: "approval_cancelled_on_restart".to_string(),
+            initiator: None,
         });
     }
     let elicitations = sink.unresolved_elicitation_nonces(session_id);
@@ -720,7 +723,7 @@ mod tests {
             "must land immediately after the observed seq"
         );
         assert!(
-            matches!(&frames[0].2, Event::Stopped { reason } if reason == "inferred_prompt_complete")
+            matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
     }
@@ -936,7 +939,7 @@ inherits-claude = "claude"
                     assert_eq!(*decision, ApprovalDecision::Cancelled);
                     format!("approval:{}", nonce.0)
                 }
-                Event::Stopped { reason } => format!("stopped:{reason}"),
+                Event::Stopped { reason, .. } => format!("stopped:{reason}"),
                 Event::ElicitationResolved { nonce, outcome, .. } => {
                     assert!(matches!(outcome, ElicitationOutcome::Cancelled));
                     format!("elicitation:{}", nonce.0)

@@ -1698,6 +1698,7 @@ mod tests {
                 65,
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             )
             .unwrap();
@@ -1781,7 +1782,7 @@ mod tests {
             }
             assert_eq!(replay.frames[64].seq, 65);
             assert!(
-                matches!(&*replay.frames[64].event, Event::Stopped { reason } if reason == "prompt_complete")
+                matches!(&*replay.frames[64].event, Event::Stopped { reason, .. } if reason == "prompt_complete")
             );
             drop(replay);
             let (rows, lost) = client.replay_rows_paged(&baseline_id, 0, 64).await.unwrap();

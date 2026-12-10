@@ -493,6 +493,7 @@ pub(super) async fn run_connection_task<W, R>(
                 .event_tx
                 .send(Event::Stopped {
                     reason: "user_stopped".into(),
+                    initiator: None,
                 })
                 .await;
         }
@@ -581,6 +582,7 @@ async fn report_connection_error(
         let _ = event_tx
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             })
             .await;
     } else if shared.context_reset_emitted.load(Ordering::Relaxed) {
@@ -589,6 +591,7 @@ async fn report_connection_error(
         let _ = event_tx
             .send(Event::Stopped {
                 reason: "stored_session_rejected".into(),
+                initiator: None,
             })
             .await;
     } else if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {

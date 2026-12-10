@@ -1172,6 +1172,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             },
             Event::AgentMessageChunk {
                 text: "woken".into(),
@@ -1186,6 +1187,7 @@ mod tests {
 
         let stop = Event::Stopped {
             reason: "agent_idle".into(),
+            initiator: None,
         };
         store.record(id, 4, &stop).unwrap();
         assert_eq!(open_turn_kinds(store, id), Some((false, false)));
@@ -1757,6 +1759,7 @@ mod tests {
                 2,
                 &crate::acp::Event::Stopped {
                     reason: "rate_limited".into(),
+                    initiator: None,
                 },
             )
             .unwrap();

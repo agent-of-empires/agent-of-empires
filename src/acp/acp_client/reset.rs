@@ -948,7 +948,7 @@ done
         let events = identity_events_until_stop(&mut client).await;
         assert!(events
             .iter()
-            .any(|event| matches!(event, Event::Stopped { reason } if reason == "cancelled")));
+            .any(|event| matches!(event, Event::Stopped { reason, .. } if reason == "cancelled")));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let wire = std::fs::read_to_string(&capture).unwrap();
@@ -1503,7 +1503,7 @@ done
         );
         assert!(cleared < reset && reset < assigned, "{events:?}");
         assert!(
-            matches!(events.last(), Some(Event::Stopped { reason }) if reason == "session_reset")
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "session_reset")
         );
 
         client.send_prompt("hello", &[]).await.unwrap();

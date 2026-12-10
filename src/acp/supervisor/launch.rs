@@ -1249,6 +1249,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             });
         }
         _ => return false,
@@ -6628,7 +6629,7 @@ time.sleep(60)
             let stops: Vec<_> = events
                 .iter()
                 .filter_map(|(_, event)| match event {
-                    Event::Stopped { reason } => Some(reason.as_str()),
+                    Event::Stopped { reason, .. } => Some(reason.as_str()),
                     _ => None,
                 })
                 .collect();

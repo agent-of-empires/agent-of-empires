@@ -4946,6 +4946,7 @@ mod tests {
             let mut events = vec![tool_event("msg-1", "Explore repo", None)];
             events.push(Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             });
             t.set_rows(server_rows(&events));
             t.set_subagents(vec![SubagentRecord {

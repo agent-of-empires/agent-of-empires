@@ -174,6 +174,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let submission_held = state.session_service.prompt_submission(&row.id).await;
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
+            initiator: None,
         };
         state.acp_event_store.record(&row.id, 17, &sentinel)?;
         let replacement_commands = if recovered_with_replacement_worker {
@@ -233,7 +234,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
             "original purge erased replacement event counter"
         );
         assert!(state.acp_event_store.replay_from(&row.id, 0).iter().any(|(_, event)| {
-        matches!(event, crate::acp::Event::Stopped { reason } if reason == "replacement transcript sentinel")
+        matches!(event, crate::acp::Event::Stopped { reason, .. } if reason == "replacement transcript sentinel")
     }));
         assert_eq!(storage.load()?[0].title, replacement.title);
         assert!(scratch.exists());
@@ -8559,11 +8560,28 @@ async fn archive_session_notifies_plugins_of_the_idle_it_settles_to() {
 #[tokio::test]
 async fn stop_session_notifies_plugins() {
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut inst = make_test_instance();
+    let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
     inst.view = crate::session::View::Structured;
-    inst.source_profile = "default".to_string();
+    inst.status = Status::Idle;
+    inst.source_profile = "stop-if-6765".into();
     let id = inst.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    let storage = Storage::new("stop-if-6765", state.file_watch.clone()).expect("storage");
+    storage
+        .update(|rows, _| {
+            rows.push(inst);
+            Ok(())
+        })
+        .expect("seed committed row");
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)
+            .expect("load profiles")
+            .metadata;
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
     let mut feed = PluginStatusFeed::attach(&state, "default").await;
 
     stop_session(
@@ -17646,6 +17664,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     };
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
+        initiator: None,
     };
     for id in ["parked", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
@@ -18034,6 +18053,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18104,6 +18124,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18210,6 +18231,7 @@ async fn failing_failover_swap_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18496,6 +18518,7 @@ async fn failover_pool_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18755,6 +18778,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     let mut head = state.acp_event_store.highest_seq(&row.id);
@@ -19079,6 +19103,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             };
             let stopped = Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             };
             state.acp_event_store.record(id, 2, &limit).unwrap();
             state.acp_event_store.record(id, 3, &stopped).unwrap();
@@ -20434,4 +20459,123 @@ async fn a_structured_row_shelved_after_the_early_check_gets_the_shelved_refusal
 #[serial_test::serial]
 async fn a_terminal_row_shelved_after_the_early_check_gets_the_shelved_refusal() {
     shelved_after_the_early_check_gets_the_shelved_refusal(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_session_if_highest_seq_and_initiator() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
+    inst.view = crate::session::View::Structured;
+    inst.status = Status::Idle;
+    inst.source_profile = "stop-if-6765".into();
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    let storage = Storage::new("stop-if-6765", state.file_watch.clone()).expect("storage");
+    storage
+        .update(|rows, _| {
+            rows.push(inst);
+            Ok(())
+        })
+        .expect("seed committed row");
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)
+            .expect("load profiles")
+            .metadata;
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
+    // Seed two events so highest_seq == 2.
+    state
+        .acp_event_store
+        .record(&id, 1, &crate::acp::state::test_support::prompt("hello"))
+        .expect("record 1");
+    state
+        .acp_event_store
+        .record(
+            &id,
+            2,
+            &crate::acp::Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        )
+        .expect("record 2");
+    state
+        .acp_supervisor
+        .hydrate_seqs(state.acp_event_store.all_session_seqs());
+
+    // 1. Both if_turn_seq and if_highest_seq -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_turn_seq":1,"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Empty initiator -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"initiator":"   "}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Stale if_highest_seq -> 409 stale_target, session unchanged.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":1}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read stale body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse stale json");
+    assert_eq!(json["error"], "stale_target");
+    assert_eq!(json["highest_seq"], 2);
+
+    // 4. Matching if_highest_seq + initiator -> 200 with outcome.stopped_at_seq == 2.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2,"initiator":"cos-reaper"}"#),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read ok body");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse ok json");
+    assert_eq!(json["outcome"]["stopped_at_seq"], 2);
+
+    // Verify Stopped event serialization round-trip with initiator.
+    let ev = crate::acp::Event::Stopped {
+        reason: "user_stopped".into(),
+        initiator: Some("cos-reaper".into()),
+    };
+    let ser = serde_json::to_value(&ev).expect("serialize Stopped");
+    assert_eq!(ser["Stopped"]["reason"], "user_stopped");
+    assert_eq!(ser["Stopped"]["initiator"], "cos-reaper");
+    let ev_none = crate::acp::Event::Stopped {
+        reason: "user_stopped".into(),
+        initiator: None,
+    };
+    let ser_none = serde_json::to_value(&ev_none).expect("serialize Stopped none");
+    assert!(ser_none["Stopped"].get("initiator").is_none());
 }

@@ -125,6 +125,7 @@ fn park_on_armed_rate_limit(state: &AppState, id: &str) {
             2,
             &Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         )
         .expect("seed the park");
@@ -686,6 +687,7 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
             3,
             &Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             },
             crate::time::Timestamp::now().as_millis(),
         )
@@ -2123,6 +2125,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     if busy {

@@ -1033,6 +1033,7 @@ mod tests {
             let mut seq = 0;
             for event in orphan.iter().chain([&Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             }]) {
                 seq += 1;
                 state.acp_event_store.record(&id, seq, event).unwrap();
@@ -1171,6 +1172,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
@@ -1179,6 +1181,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
