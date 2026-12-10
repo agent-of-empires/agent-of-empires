@@ -164,6 +164,7 @@ pub fn registry() -> Arc<PluginRegistry> {
     let config = crate::session::Config::load_or_warn();
     let reg = Arc::new(PluginRegistry::load(&config));
     *slot = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
     reg
 }
 
@@ -180,6 +181,7 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let config = crate::session::Config::load_or_warn();
     let reg = Arc::new(PluginRegistry::load(&config));
     *REGISTRY.write_safe() = Some(reg.clone());
+    agent_integration::install_pane_rules(&reg);
     reg
 }
 
@@ -196,7 +198,12 @@ pub(crate) struct TestRegistryGuard {
 #[cfg(test)]
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
-        *REGISTRY.write_safe() = self.previous.take();
+        let previous = self.previous.take();
+        *REGISTRY.write_safe() = previous.clone();
+        match previous {
+            Some(registry) => agent_integration::install_pane_rules(&registry),
+            None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
+        }
     }
 }
 
@@ -205,9 +212,9 @@ pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryG
     let reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let previous = REGISTRY
-        .write_safe()
-        .replace(Arc::new(PluginRegistry::from_test_plugins(plugins)));
+    let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
+    let previous = REGISTRY.write_safe().replace(registry.clone());
+    agent_integration::install_pane_rules(&registry);
     TestRegistryGuard {
         previous,
         _reload: reload,

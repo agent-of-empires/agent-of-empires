@@ -72,6 +72,21 @@ describe("agentIntegrationDetails", () => {
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
   });
 
+  it("discloses declared pane rules", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        detection: {
+          mode: "native_or_pane",
+          pane: [
+            { status: "running", contains: "Working" },
+            { status: "waiting", regex: "^proceed\\?" },
+          ],
+        },
+      }),
+    ).toEqual(["detection: native_or_pane", "pane rules: 2", "native replies: no"]);
+  });
+
   it("discloses alternative launch variants", () => {
     expect(
       agentIntegrationDetails(
