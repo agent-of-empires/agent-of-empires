@@ -6017,7 +6017,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts", "src/hooks/acpSession/stateCache.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
-      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. It also prevents replay when storage reads fail on a same-page reopen. A refused Clear releases its own pause."
+      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
     },
     {
       "id": "acp.story.queue-clear-visible-rows",

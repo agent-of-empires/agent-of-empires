@@ -408,6 +408,27 @@ describe("pending queued rows", () => {
     expect(isQueuedReplayBlocked("active", "a")).toBe(true);
   });
 
+  it("remembers restored pauses and drops the one released by another tab", async () => {
+    const sessionId = "pr-restored-clears";
+    const release = persistQueueClearPause(sessionId, ["a"]);
+    persistQueueClearPause(sessionId, ["b"]);
+    vi.resetModules();
+    const reloaded = await import("./stateCache");
+    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+
+    release!();
+    expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
+    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      expect(reloaded.isQueuedReplayBlocked(sessionId, "a")).toBe(false);
+      expect(reloaded.isQueuedReplayBlocked(sessionId, "b")).toBe(true);
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
   it("keeps an unconfirmed Clear paused while a later edit can still replay", async () => {
     cacheSet("edited", withRows(row("a")));
     cacheSet("expired", withRows(row("a")));

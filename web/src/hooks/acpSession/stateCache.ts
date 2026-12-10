@@ -127,12 +127,33 @@ interface QueueClearPause {
   ids: readonly string[];
 }
 
-// Keep this tab's attempts across remounts when storage becomes unreadable.
-const pageQueueClearPauses = new Map<string, Set<QueueClearPause>>();
+const pageQueueClearPauses = new Map<string, Map<string, QueueClearPause>>();
 
 function readQueueClearPause(key: string): QueueClearPause | null {
   const pause = parseEntry<QueueClearPause>(window.localStorage.getItem(key));
   return pause && Array.isArray(pause.ids) ? pause : null;
+}
+
+function queueClearPauses(sessionId: string): ReadonlyMap<string, QueueClearPause> | undefined {
+  try {
+    const pauses = new Map<string, QueueClearPause>();
+    for (const key of keysWithPrefix(clearPausePrefix(sessionId))) {
+      const pause = readQueueClearPause(key);
+      if (pause) pauses.set(key, pause);
+    }
+    if (pauses.size) pageQueueClearPauses.set(sessionId, pauses);
+    else pageQueueClearPauses.delete(sessionId);
+  } catch {
+    // Keep the last known scopes when storage becomes unreadable.
+  }
+  return pageQueueClearPauses.get(sessionId);
+}
+
+function removeQueueClearPauses(sessionId: string, keys: string[]): void {
+  const pauses = pageQueueClearPauses.get(sessionId);
+  for (const key of keys) pauses?.delete(key);
+  if (pauses?.size === 0) pageQueueClearPauses.delete(sessionId);
+  removePersisted(() => keys);
 }
 
 /** Keep each attempt's scope in one write, and give its owner a way to release it after a refusal. */
@@ -144,15 +165,10 @@ export function persistQueueClearPause(sessionId: string, ids: readonly string[]
     safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
   if (!saved) return null;
 
-  const pauses = pageQueueClearPauses.get(sessionId) ?? new Set<QueueClearPause>();
-  pauses.add(pause);
+  const pauses = pageQueueClearPauses.get(sessionId) ?? new Map<string, QueueClearPause>();
+  pauses.set(key, pause);
   pageQueueClearPauses.set(sessionId, pauses);
-  return () => {
-    const active = pageQueueClearPauses.get(sessionId);
-    active?.delete(pause);
-    if (active?.size === 0) pageQueueClearPauses.delete(sessionId);
-    removePersisted(() => [key]);
-  };
+  return () => removeQueueClearPauses(sessionId, [key]);
 }
 
 function hasStored(key: string): boolean {
@@ -177,34 +193,19 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
 }
 
 export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
-  for (const pause of pageQueueClearPauses.get(sessionId) ?? []) {
+  if (hasStored(donePrefix(sessionId) + id)) return true;
+  for (const pause of queueClearPauses(sessionId)?.values() ?? []) {
     if (pause.ids.includes(id)) return true;
   }
-  try {
-    return (
-      hasStored(donePrefix(sessionId) + id) ||
-      keysWithPrefix(clearPausePrefix(sessionId)).some((key) => readQueueClearPause(key)?.ids.includes(id))
-    );
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 function retireQueueClearPauses(sessionId: string): void {
-  const finished = (pause: QueueClearPause) => pause.ids.every((id) => hasStored(donePrefix(sessionId) + id));
-  const local = pageQueueClearPauses.get(sessionId);
-  if (local) {
-    for (const pause of local) {
-      if (finished(pause)) local.delete(pause);
-    }
-    if (local.size === 0) pageQueueClearPauses.delete(sessionId);
+  const finished: string[] = [];
+  for (const [key, pause] of queueClearPauses(sessionId) ?? []) {
+    if (pause.ids.every((id) => hasStored(donePrefix(sessionId) + id))) finished.push(key);
   }
-  removePersisted(() =>
-    keysWithPrefix(clearPausePrefix(sessionId)).filter((key) => {
-      const pause = readQueueClearPause(key);
-      return !pause || finished(pause);
-    }),
-  );
+  removeQueueClearPauses(sessionId, finished);
 }
 
 // Rows with attachments are never persisted: their bytes would blow the quota.

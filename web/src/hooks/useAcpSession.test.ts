@@ -1857,6 +1857,7 @@ describe("server queue", () => {
     { reply: "lost", recovery: "reload" },
     { reply: "lost", recovery: "reload after a stale tab edit" },
     { reply: "lost", recovery: "reopen with unreadable storage" },
+    { reply: "lost", recovery: "reload then reopen with unreadable storage" },
   ] as const)(
     "handles a $reply Clear after deferring a pending prompt during queue migration ($recovery)",
     async ({ reply, recovery }) => {
@@ -1920,28 +1921,36 @@ describe("server queue", () => {
           pending: true,
           text: staleEdit ? "edited in another tab" : "B",
         });
-        const unreadable = recovery === "reopen with unreadable storage";
+        const samePage = recovery === "reopen with unreadable storage";
+        const reloadThenFail = recovery === "reload then reopen with unreadable storage";
         let useReopenedAcpSession = useAcpSession;
-        if (!unreadable) {
+        if (!samePage) {
           vi.resetModules();
           useReopenedAcpSession = (await import("./useAcpSession")).useAcpSession;
         }
         const lists = () => calls.filter((c) => c.method === "GET" && c.url.endsWith("/queue")).length;
-        const listed = lists();
-        const getItem = Storage.prototype.getItem;
-        const storage = unreadable
-          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
-              if (key.startsWith(QUEUE_CLEAR_PAUSE_KEY_PREFIX)) throw new DOMException("Denied", "SecurityError");
-              return getItem.call(this, key);
-            })
-          : undefined;
-        try {
+        const reopenAndCheck = async () => {
+          const listed = lists();
           const again = renderHook(() => useReopenedAcpSession(id), { wrapper: profileWrapper });
           await flushAsync();
           lastSocket().open();
           await waitFor(() => expect(lists()).toBeGreaterThan(listed));
           expect(postIds()).toEqual(["A", "C"]);
           expect(again.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]);
+          again.unmount();
+        };
+        if (reloadThenFail) await reopenAndCheck();
+
+        const getItem = Storage.prototype.getItem;
+        const storage =
+          samePage || reloadThenFail
+            ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+                if (key.startsWith(QUEUE_CLEAR_PAUSE_KEY_PREFIX)) throw new DOMException("Denied", "SecurityError");
+                return getItem.call(this, key);
+              })
+            : undefined;
+        try {
+          await reopenAndCheck();
         } finally {
           storage?.mockRestore();
         }
