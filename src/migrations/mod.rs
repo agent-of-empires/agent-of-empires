@@ -87,6 +87,7 @@ mod v073_suggestion_dismissal_trigger;
 mod v074_live_attach_default;
 mod v075_elicitation_mode_tag;
 mod v076_retire_web_tour_seen;
+mod v077_projects_more_options;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -127,7 +128,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 76;
+const CURRENT_VERSION: u32 = 77;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -374,6 +375,7 @@ const MIGRATIONS: &[Migration] = &[
     (74, "live_attach_default", v074_live_attach_default::run),
     (75, "elicitation_mode_tag", v075_elicitation_mode_tag::run),
     (76, "retire_web_tour_seen", v076_retire_web_tour_seen::run),
+    (77, "projects_more_options", v077_projects_more_options::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
