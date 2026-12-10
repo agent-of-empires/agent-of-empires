@@ -1,0 +1,136 @@
+// An installed iOS app's viewport units can miss its window: with an opaque status bar `100lvh` is the whole screen,
+// taller than the window below the bar, and with a translucent one `100dvh` came up short. Chromium's units always
+// equal the window, so these tests rewrite the app's own `100lvh`/`100dvh` values to what iOS reports and check the
+// layout still fills the window exactly, with the phone key row on screen.
+
+import { devices, type Page } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { openLiveSession } from "./helpers/liveTerminal";
+import { mockTerminalApis } from "./helpers/terminal-mocks";
+
+const { defaultBrowserType: _browser, ...iphone } = devices["iPhone 13"];
+test.use({ ...iphone, viewport: { width: 390, height: 844 } });
+
+/** A status bar's height on current iPhones, and the top inset #4196 measured `100dvh` short by. */
+const STATUS_BAR = 54;
+
+/** Rewrites every `100lvh` / `100dvh` in the app's stylesheets by `px`, as an installed iOS app reports them. */
+async function skewViewportUnit(page: Page, unit: "lvh" | "dvh", px: number) {
+  await page.evaluate(
+    ({ unit, px }) => {
+      const token = `100${unit}`;
+      const visit = (rules: CSSRuleList) => {
+        for (const rule of Array.from(rules)) {
+          if (rule instanceof CSSStyleRule) {
+            for (const name of Array.from(rule.style)) {
+              const value = rule.style.getPropertyValue(name);
+              if (value.includes(token))
+                rule.style.setProperty(name, value.replaceAll(token, `calc(${token} + ${px}px)`));
+            }
+          }
+          if ("cssRules" in rule) visit((rule as CSSGroupingRule).cssRules);
+        }
+      };
+      for (const sheet of Array.from(document.styleSheets)) visit(sheet.cssRules);
+    },
+    { unit, px },
+  );
+}
+
+/** What lib/editingFocus.ts marks on iOS standalone, which Chromium never matches. */
+async function markStandalone(page: Page) {
+  await page.addInitScript(() => {
+    // Init scripts run before <html> exists.
+    const mark = () => {
+      const html = document.documentElement;
+      html.setAttribute("data-ios-standalone", "");
+      const sync = () => html.toggleAttribute("data-editing", document.activeElement instanceof HTMLTextAreaElement);
+      document.addEventListener("focusin", sync);
+      document.addEventListener("focusout", () => queueMicrotask(sync));
+      sync();
+    };
+    if (document.documentElement) mark();
+    else document.addEventListener("DOMContentLoaded", mark, { once: true });
+  });
+}
+
+async function openTerminal(page: Page) {
+  const handle = await mockTerminalApis(page);
+  await page.route("**/api/settings", (r) => r.fulfill({ json: { web: { mobile_key_bar: "always" } } }));
+  await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
+  await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+  await expect(page.locator("[data-terminal-toolbar]")).toBeVisible();
+}
+
+async function layout(page: Page) {
+  return page.evaluate(() => {
+    const bottom = (sel: string) => document.querySelector(sel)?.getBoundingClientRect().bottom ?? NaN;
+    const top = (sel: string) => document.querySelector(sel)?.getBoundingClientRect().top ?? NaN;
+    return {
+      visibleBottom: Math.min(window.innerHeight, window.visualViewport?.height ?? window.innerHeight),
+      innerHeight: window.innerHeight,
+      shellBottom: bottom('div[class~="h-(--app-height)"]'),
+      barBottom: bottom("[data-terminal-typing-bar]"),
+      rowTop: top("[data-terminal-toolbar]"),
+      rowBottom: bottom("[data-terminal-toolbar]"),
+    };
+  });
+}
+
+/** One frame after a style change, so layout reads the new values. */
+const nextFrame = (page: Page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+
+async function expectRowOnScreen(page: Page) {
+  const l = await layout(page);
+  expect(l.rowBottom, "key row bottom within the visible window").toBeLessThanOrEqual(l.visibleBottom + 0.5);
+  expect(l.barBottom, "typing bar sits above the key row").toBeLessThanOrEqual(l.rowTop + 0.5);
+  return l;
+}
+
+test("installed app, no keyboard: a 100lvh taller than the window leaves the key row on screen", async ({ page }) => {
+  await markStandalone(page);
+  await openTerminal(page);
+  await skewViewportUnit(page, "lvh", STATUS_BAR);
+  await nextFrame(page);
+  const l = await expectRowOnScreen(page);
+  expect(l.shellBottom, "app fills the window, no more").toBeCloseTo(l.innerHeight, 0);
+});
+
+test("installed app, no keyboard: a 100dvh shorter than the window leaves no band under the key row", async ({
+  page,
+}) => {
+  await markStandalone(page);
+  await openTerminal(page);
+  await skewViewportUnit(page, "dvh", -STATUS_BAR);
+  await nextFrame(page);
+  const l = await expectRowOnScreen(page);
+  expect(l.shellBottom, "app reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
+  expect(l.rowBottom, "key row reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
+});
+
+test("installed app, keyboard up: the key row stays above the keyboard", async ({ page }) => {
+  await markStandalone(page);
+  await openTerminal(page);
+  await skewViewportUnit(page, "lvh", STATUS_BAR);
+  await page.locator("[data-terminal-typing-bar]").getByRole("button").first().tap();
+  await expect(page.locator("html")).toHaveAttribute("data-editing", "");
+  const keyboard = 336;
+  await page.evaluate((keyboard) => {
+    const vv = window.visualViewport!;
+    const height = window.innerHeight - keyboard;
+    Object.defineProperty(vv, "height", { get: () => height, configurable: true });
+    Object.defineProperty(vv, "offsetTop", { get: () => 0, configurable: true });
+    vv.dispatchEvent(new Event("resize"));
+  }, keyboard);
+  await expect.poll(async () => (await layout(page)).rowBottom).toBeLessThanOrEqual(844 - keyboard + 0.5);
+  await expectRowOnScreen(page);
+});
+
+test("Safari tab: the viewport units are left alone and the key row is on screen", async ({ page }) => {
+  await openTerminal(page);
+  await skewViewportUnit(page, "lvh", STATUS_BAR);
+  await nextFrame(page);
+  await expect(page.locator("html")).not.toHaveAttribute("data-ios-standalone", "");
+  const l = await expectRowOnScreen(page);
+  expect(l.shellBottom).toBeCloseTo(l.innerHeight, 0);
+});
