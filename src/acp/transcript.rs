@@ -1238,10 +1238,10 @@ pub(crate) fn merge_transcript_rows(
     }
 }
 
-/// Insert an older page's rows in front of `rows`, in page order. A tool start
-/// the newer page synthesized from its completion moves to the older page's
-/// position with its real start time and richer data; any other repeat keeps
-/// the newer row where it is.
+/// Insert an older page's rows in front of `rows`, in page order. A held tool
+/// start takes the older page's real start time and richer data, and moves to
+/// the older page's position when a row new to `rows` follows it there; any
+/// other repeat keeps the held row where it is.
 pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
     use std::collections::{HashMap, HashSet};
 
@@ -1252,12 +1252,19 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
         .map(|(idx, row)| (row.id.clone(), idx))
         .collect();
     let mut seen = HashSet::new();
+    let older: Vec<_> = older
+        .into_iter()
+        .filter(|row| seen.insert(row.id.clone()))
+        .collect();
+    let mut new_after = vec![false; older.len()];
+    let mut any_new = false;
+    for (i, row) in older.iter().enumerate().rev() {
+        new_after[i] = any_new;
+        any_new |= !held.contains_key(&row.id);
+    }
     let mut moved = HashSet::new();
     let mut front = Vec::with_capacity(older.len());
-    for row in older {
-        if !seen.insert(row.id.clone()) {
-            continue;
-        }
+    for (row, new_after) in older.into_iter().zip(new_after) {
         let Some(&idx) = held.get(&row.id) else {
             front.push(row);
             continue;
@@ -1273,8 +1280,12 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
             row.text = merged.name.clone();
             row.at = merged.started_at;
             row.tool = Some(merged);
-            front.push(row);
-            moved.insert(idx);
+            if new_after {
+                front.push(row);
+                moved.insert(idx);
+            } else {
+                rows[idx] = row;
+            }
         }
     }
     let mut idx = 0;
@@ -3377,6 +3388,19 @@ mod tests {
         prepend_transcript_rows(&mut rows, older);
         assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
         assert_eq!(tool_of_rows(&rows, "start-t").name, "Bash");
+    }
+
+    /// An older page that repeats the rows held moves none of them.
+    #[test]
+    fn an_overlapping_older_page_keeps_a_held_tool_start_in_place() {
+        let held = page([
+            chunk_at(1),
+            (2, started(tool("t", "Bash"))),
+            (3, completed("t", false, "out")),
+        ]);
+        let mut rows = held.clone();
+        prepend_transcript_rows(&mut rows, held);
+        assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"]);
     }
 
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {
