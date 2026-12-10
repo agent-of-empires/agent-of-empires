@@ -69,6 +69,16 @@ test("Enter opens the keyboard on a free-text option the terminal wrapped mid-wo
   await expect(page.locator(INPUT)).toBeFocused();
 });
 
+test("Enter opens the keyboard on a free-text option drawn as a hyperlink", async ({ page }) => {
+  const handle = await open(page, "Waiting");
+  const link = (text: string) => `\x1b]8;;https://example.com/options\x1b\\${text}\x1b]8;;\x1b\\`;
+  const rows = ["Which database should the cache use?", "", "   1. Postgres", `   2. ${link("SQLite")}`];
+  rows.push(` ❯ 3. ${link("Type something.")}`);
+  await handle.pushLiveFrame({ content: rows.join("\n") + "\n", rows: 24, history: 0, cursor: { x: 0, y: 4 } });
+  await tapEnter(page, handle);
+  await expect(page.locator(INPUT)).toBeFocused();
+});
+
 test("Enter on the same option while the Agent isn't waiting leaves the keyboard closed", async ({ page }) => {
   const handle = await open(page, "Running");
   await handle.pushLiveFrame(optionFrame(3));
