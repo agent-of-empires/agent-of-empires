@@ -1259,10 +1259,10 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
         .collect();
     let mut held = HashSet::new();
     let mut moved: HashMap<usize, (usize, TranscriptRow)> = HashMap::new();
+    let mut merged_in_place = Vec::new();
     // Lowest older page position of a held row that stays.
     let mut anchor = usize::MAX;
-    for idx in 0..rows.len() {
-        let prev = &rows[idx];
+    for (idx, prev) in rows.iter().enumerate() {
         let Some(&pos) = page_pos.get(&prev.id) else {
             continue;
         };
@@ -1283,10 +1283,13 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
         row.at = merged.started_at;
         row.tool = Some(merged);
         if anchor < pos {
-            rows[idx] = row;
+            merged_in_place.push((idx, row));
         } else {
             moved.insert(pos, (idx, row));
         }
+    }
+    for (idx, row) in merged_in_place {
+        rows[idx] = row;
     }
     let front: Vec<_> = older
         .into_iter()
