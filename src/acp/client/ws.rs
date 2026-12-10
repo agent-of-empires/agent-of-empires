@@ -181,14 +181,16 @@ impl WsHandle {
 }
 
 /// Connect to the structured view broadcast stream for `session_id` starting
-/// after `since` (use `0` for full replay). Returns a handle whose
-/// `recv()` yields decoded messages until the stream ends or errors.
+/// after `since` (use `0` for full replay), with every frame after it however
+/// far behind it is. Returns a handle whose `recv()` yields decoded messages
+/// until the stream ends or errors.
 pub async fn connect(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
 ) -> Result<WsHandle, WsError> {
-    connect_with(endpoint, session_id, since, true).await
+    let query = format!("since={since}&frames=1&bounded=0&protocol={RUNTIME_PROTOCOL_VERSION}");
+    open(endpoint, session_id, &query).await
 }
 
 /// [`connect`], with control over whether the server forwards the raw event
@@ -201,13 +203,21 @@ pub async fn connect_with(
     since: u64,
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
-    let session_id = crate::daemon::transport::path_segment(session_id)?;
-    let path = format!("/sessions/{session_id}/acp/ws");
     let query = format!(
         "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
-    match connect_session(endpoint, &path, &query).await {
+    open(endpoint, session_id, &query).await
+}
+
+async fn open(
+    endpoint: &DaemonEndpoint,
+    session_id: &str,
+    query: &str,
+) -> Result<WsHandle, WsError> {
+    let session_id = crate::daemon::transport::path_segment(session_id)?;
+    let path = format!("/sessions/{session_id}/acp/ws");
+    match connect_session(endpoint, &path, query).await {
         Ok(NativeSocket::Unix(stream)) => start_reader(*stream).await,
         Ok(NativeSocket::Tcp(stream)) => start_reader(*stream).await,
         Err(WsError::Rejected {

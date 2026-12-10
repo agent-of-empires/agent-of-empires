@@ -52,6 +52,10 @@ pub struct AcpWsQuery {
     /// are built from.
     #[serde(default)]
     pub frames: Option<u8>,
+    /// Set `bounded=0` to replay everything after `since`, instead of restarting a new
+    /// or far-behind cursor at the newest transcript rung.
+    #[serde(default)]
+    pub bounded: Option<u8>,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -85,18 +89,28 @@ pub async fn acp_ws(
     // Logged at DEBUG so we can prove the route was reached even when the upgrade fails.
     let since = q.since.unwrap_or(0);
     let forward_frames = q.frames.unwrap_or(1) != 0;
+    let bounded = q.bounded.unwrap_or(1) != 0;
     debug!(
         target: "acp.ws",
         session = %id,
         since,
         forward_frames,
+        bounded,
         "agent ws route entered, beginning upgrade"
     );
     let session_for_handler = id.clone();
     ws.protocols(["aoe-auth"])
         .on_upgrade(move |socket| async move {
             debug!(target: "acp.ws", session = %session_for_handler, "agent ws upgrade complete");
-            handle(socket, session_for_handler, state, since, forward_frames).await
+            handle(
+                socket,
+                session_for_handler,
+                state,
+                since,
+                forward_frames,
+                bounded,
+            )
+            .await
         })
         .into_response()
 }
@@ -107,6 +121,7 @@ async fn handle(
     state: Arc<AppState>,
     since: u64,
     forward_frames: bool,
+    bounded: bool,
 ) {
     // Clone the shutdown token so this handler exits promptly when the daemon receives
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
@@ -153,6 +168,7 @@ async fn handle(
         identity.clone(),
     );
     drain.report_cursor = since != 0;
+    drain.bounded = bounded;
     let Some((replay_count, mut base_seq)) =
         drain_replay_into_socket(&mut socket, drain, &mut folds).await
     else {
@@ -395,6 +411,8 @@ struct ReplayDrain {
     seeded: bool,
     /// A `since` of 0 is a client with no rows, not a lag rebuild from base 0.
     fresh: bool,
+    /// Whether a fresh or far-behind cursor restarts at the newest rung.
+    bounded: bool,
     /// Seq of the rung the transcript was seeded from, or 0.
     rung_seq: u64,
     page_rows: usize,
@@ -441,6 +459,7 @@ impl ReplayDrain {
             identity,
             seeded: false,
             fresh: since == 0,
+            bounded: true,
             rung_seq: 0,
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
@@ -478,8 +497,9 @@ impl ReplayDrain {
         let cache = Arc::clone(&self.cache);
         let session = self.session_id.clone();
         let (since, fresh, identity) = (self.since, self.fresh, self.identity.clone());
+        let bounded = self.bounded;
         let start = tokio::task::spawn_blocking(move || {
-            pass_start(&store, &cache, &session, since, fresh, identity)
+            pass_start(&store, &cache, &session, since, fresh, bounded, identity)
         })
         .await??;
         let (rung_seq, transcript) = start.rung.unwrap_or_default();
@@ -621,7 +641,8 @@ struct PassStart {
     control_seq: u64,
     /// The newest rung at or below the cursor, or at or below the head on a reset.
     rung: Option<(u64, TranscriptModel)>,
-    /// The cursor is fresh or more than [`CATCHUP_BUDGET`] behind, so the pass starts at `rung`.
+    /// The pass is bounded and the cursor is fresh or more than [`CATCHUP_BUDGET`] behind,
+    /// so it starts at `rung`.
     reset: bool,
 }
 
@@ -633,6 +654,7 @@ fn pass_start(
     session_id: &str,
     since: u64,
     fresh: bool,
+    bounded: bool,
     (agent, model): (AgentName, Option<String>),
 ) -> anyhow::Result<PassStart> {
     use crate::acp::control_cache::CHECKPOINT_INTERVAL;
@@ -647,7 +669,7 @@ fn pass_start(
         });
     }
     let head = store.highest_seq_checked(session_id)?;
-    let reset = fresh || head.saturating_sub(since) > CATCHUP_BUDGET;
+    let reset = bounded && (fresh || head.saturating_sub(since) > CATCHUP_BUDGET);
     let at_most = if reset { head } else { since.min(head) };
     let mut rung = transcript_rung::load(store, session_id, at_most)?;
     let stale = rung
@@ -3139,6 +3161,34 @@ mod tests {
                     "since {since}"
                 );
             }
+        }
+    }
+
+    /// `bounded=0` replays and forwards everything after `since`; the default restarts
+    /// a new or far-behind cursor at the newest rung.
+    #[tokio::test]
+    async fn an_unbounded_connect_forwards_every_frame_from_seq_one() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let head = 2_500;
+        record_varied(&store, 1..=head);
+        let state = state_with_store(store);
+        // (query, base_seq, has_more_history)
+        for (query, base, more) in [
+            ("since=0&bounded=0", 0, false),
+            ("since=100&bounded=0", 100, false),
+            ("since=0", 2_000, true),
+            ("since=100", 2_000, true),
+        ] {
+            let (_, snapshot, raw, _) = connect_snapshots(&state, query).await;
+            assert_eq!(
+                (&snapshot["base_seq"], &snapshot["has_more_history"]),
+                (&base.into(), &more.into()),
+                "{query}"
+            );
+            assert_eq!(raw, (base + 1..=head).collect::<Vec<_>>(), "{query}");
+            let (_, rows) = unseeded_connect(&state.acp_event_store, base);
+            assert_eq!(masked(snapshot["rows"].clone()), rows, "{query}");
         }
     }
 
