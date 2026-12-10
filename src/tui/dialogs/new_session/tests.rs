@@ -3641,3 +3641,49 @@ fn ctrl_p_on_path_reports_an_unreadable_registry() {
     assert!(!dialog.recent_picker.is_active());
     assert!(dialog.dir_picker.is_active(), "browsing stays available");
 }
+
+/// A registry error clears once the registry reads again, and nothing else does.
+#[test]
+#[serial_test::serial]
+fn ctrl_p_clears_only_the_registry_error_once_it_reads_again() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let registry = crate::session::get_app_dir()
+        .expect("app dir")
+        .join("projects.json");
+    fs::create_dir_all(registry.parent().expect("app dir")).expect("create app dir");
+
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+    dialog.focused_field = dialog.path_field();
+
+    fs::write(&registry, "{ not json").expect("break registry");
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert!(
+        dialog
+            .error_message
+            .as_deref()
+            .is_some_and(|e| e.contains("Could not load registered Projects")),
+        "got {:?}",
+        dialog.error_message
+    );
+
+    dialog.handle_key(key(KeyCode::Esc));
+    fs::write(&registry, "[]").expect("fix registry");
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert_eq!(dialog.error_message, None);
+
+    let unrelated = "Pick a project path before starting.".to_string();
+    dialog.handle_key(key(KeyCode::Esc));
+    dialog.error_message = Some(unrelated.clone());
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert_eq!(dialog.error_message, Some(unrelated.clone()));
+
+    dialog.handle_key(key(KeyCode::Esc));
+    fs::write(&registry, "{ not json").expect("break registry");
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    dialog.handle_key(key(KeyCode::Esc));
+    dialog.error_message = Some(unrelated.clone());
+    fs::write(&registry, "[]").expect("fix registry");
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    assert_eq!(dialog.error_message, Some(unrelated));
+}
