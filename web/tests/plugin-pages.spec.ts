@@ -37,7 +37,8 @@ fetch("/api/sessions").then(() => "reached", (e) => "blocked:" + e.name).then((a
 </script>`;
 
 // A page driving the bridge the way the docs/plugin-api.md client snippet does.
-const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button><script>
+const BRIDGE_FIXTURE = `<!doctype html><p>bridge fixture</p><button id="tab" onclick="call('openSession', { id: 'sess-a', newTab: true })">tab</button>
+<button id="url" onclick="call('openUrl', { url: 'http:example.org/docs' }).then((r) => parent.postMessage({ kind: 'openUrl', r }, '*'))">url</button><script>
 let next = 0;
 const pending = new Map();
 const pushes = [];
@@ -300,6 +301,46 @@ test.describe("Plugin pages (#4460)", () => {
     expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
+  });
+
+  test("openUrl opens the parsed URL in a new tab without an opener, and a blocked tab's toast keeps the page", async ({
+    page,
+  }) => {
+    await mockApis(page, [{ ...PAGE, capabilities: ["session.read", "browser_open"] }]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page
+      .context()
+      .route("http://example.org/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>docs</p>" }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+
+    // The fixture sends `http:example.org/docs`, which window.open would resolve against this http dashboard unparsed.
+    const popup = page.waitForEvent("popup");
+    await frame.locator("#url").click();
+    const tab = await popup;
+    expect(tab.url()).toBe("http://example.org/docs");
+    expect(await tab.evaluate(() => window.opener === null)).toBe(true);
+    await expect.poll(() => latestReport(page, "openUrl")).toMatchObject({ r: { result: { opened: true } } });
+    await tab.close();
+
+    // A blocked tab: the next window.open returns null, so the dashboard offers the link in a toast instead.
+    await page.evaluate(() => {
+      const open = window.open;
+      window.open = () => {
+        window.open = open;
+        return null;
+      };
+    });
+    await frame.locator("#url").click();
+    await expect.poll(() => latestReport(page, "openUrl")).toMatchObject({ r: { result: { opened: false } } });
+    const fallback = page.waitForEvent("popup");
+    await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
+    expect((await fallback).url()).toBe("http://example.org/docs");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
   });
 
   test("split view shows the opened session below the page and tells the page", async ({ page }) => {

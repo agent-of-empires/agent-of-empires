@@ -1,13 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
-import {
-  fetchPluginUiState,
-  fetchPluginSessions,
-  invokePluginAction,
-  mintPluginPageTicket,
-  setSessionArchive,
-  trashSession,
-} from "../../lib/api";
+import { mintPluginPageTicket } from "../../lib/api";
 import {
   BRIDGE_VERSION,
   BridgeRefusal,
@@ -17,8 +10,8 @@ import {
   parseRequest,
   resolveRequest,
   themePayload,
-  type BridgeCall,
 } from "../../lib/pluginBridge";
+import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
@@ -46,15 +39,6 @@ interface Props {
   renderSession: () => { title: string; view: ReactNode } | null;
   /** The host session menu for `session.contextMenu`. */
   renderSessionMenu: (request: SessionMenuRequest) => ReactNode;
-}
-
-type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
-
-interface PageHost {
-  /** `newTab` opens the session page in a new browser tab, split view or not. */
-  openSession: (id: string, newTab: boolean) => void;
-  /** Resolves with the picked page item's id, or null. */
-  openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
 }
 
 const SPLIT_HEIGHT_KEY = "aoe-plugin-page-split-height";
@@ -91,55 +75,6 @@ function closePort(port: { current: MessagePort | null }) {
 function newNonce(): string {
   // getRandomValues, unlike randomUUID, also works on a plain-HTTP dashboard.
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
-  switch (call.method) {
-    case "ready":
-      return null;
-    case "sessions.list": {
-      const reply = await fetchPluginSessions(pluginId);
-      if (!reply) throw new Error("sessions unavailable");
-      return reply.sessions;
-    }
-    case "plugins.uiState": {
-      const reply = await fetchPluginUiState();
-      if (!reply) throw new Error("ui state unavailable");
-      return reply;
-    }
-    case "action": {
-      // Always the frame's own plugin: a page can never reach another plugin's worker.
-      const reply = await invokePluginAction(pluginId, call.action, call.sessionId, call.params);
-      if (!reply) throw new Error("action refused");
-      return reply;
-    }
-    case "openSession":
-      host.openSession(call.sessionId, call.newTab);
-      return null;
-    // Null, not the session row, which is wider than the summary sessions.list hands a page.
-    case "session.archive":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
-      return null;
-    case "session.trash":
-      await requireListed(pluginId, call.sessionId);
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
-      return null;
-    case "session.contextMenu": {
-      await requireListed(pluginId, call.sessionId);
-      const { sessionId, x, y, items } = call;
-      return host.openMenu({ sessionId, x, y, items });
-    }
-  }
-}
-
-/** Only an exact id from sessions.list, which is scoped to the plugin host's profile, reaches the lifecycle API. */
-async function requireListed(pluginId: string, sessionId: string) {
-  const reply = await fetchPluginSessions(pluginId);
-  if (!reply) throw new Error("sessions unavailable");
-  if (!reply.sessions.some((s) => s.id === sessionId)) {
-    throw new BridgeRefusal("invalid_params", `No session ${sessionId} in this profile.`);
-  }
 }
 
 /** A plugin page, full width. The frame gets an opaque origin: no dashboard storage, cookies, token or API; the bridge is its only data path. */
@@ -260,7 +195,7 @@ export function PluginPageView({
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
-    const grants = { capabilities: page.capabilities, readOnly, cityhall };
+    const grants = { capabilities: page.capabilities, readOnly, cityhall, origin: window.location.origin };
     const serve = (channel: MessagePort) => (e: MessageEvent) => {
       const call = parseRequest(e.data);
       if (!call) return;

@@ -3,7 +3,8 @@ import { parseRequest, resolveRequest, type BridgeGrants } from "../pluginBridge
 
 const RW = ["session.read", "session.write"];
 const MENU = { id: "s", x: 10, y: 20 };
-const open: BridgeGrants = { capabilities: ["session.read"], readOnly: false, cityhall: false };
+const DASHBOARD = "https://aoe.example";
+const open: BridgeGrants = { capabilities: ["session.read"], readOnly: false, cityhall: false, origin: DASHBOARD };
 
 describe("parseRequest", () => {
   it.each([
@@ -32,7 +33,7 @@ describe("parseRequest", () => {
 });
 
 describe("openSession newTab", () => {
-  const grants: BridgeGrants = { capabilities: [], readOnly: false, cityhall: false };
+  const grants: BridgeGrants = { capabilities: [], readOnly: false, cityhall: false, origin: DASHBOARD };
   const call = (params: Record<string, unknown>) => resolveRequest({ id: 1, method: "openSession", params }, grants);
 
   it("carries newTab through, false when absent", () => {
@@ -40,6 +41,54 @@ describe("openSession newTab", () => {
     expect(call({ id: "s", newTab: true })).toEqual({ call: { method: "openSession", sessionId: "s", newTab: true } });
     expect(call({ id: "s", newTab: false })).toEqual({
       call: { method: "openSession", sessionId: "s", newTab: false },
+    });
+  });
+});
+
+describe("openUrl", () => {
+  const grants: BridgeGrants = { capabilities: ["browser_open"], readOnly: false, cityhall: false, origin: DASHBOARD };
+  const call = (params: Record<string, unknown>, g: Partial<BridgeGrants> = {}) =>
+    resolveRequest({ id: 1, method: "openUrl", params }, { ...grants, ...g });
+
+  it.each([
+    ["https://example.org/a?b=c#d", "https://example.org/a?b=c#d"],
+    ["http://example.org", "http://example.org/"],
+    // Without the canonical form window.open would resolve these two against the dashboard.
+    ["https:example.org", "https://example.org/"],
+    ["https:/session/x", "https://session/x"],
+    ["  https://example.org/a", "https://example.org/a"],
+    ["HTTPS://Example.ORG", "https://example.org/"],
+    // Another scheme on the dashboard's host is another origin, so it opens in a new tab like any other site.
+    ["http://aoe.example/x", "http://aoe.example/x"],
+  ])("accepts %s as its parsed href", (url, href) => {
+    expect(call({ url })).toEqual({ call: { method: "openUrl", url: href } });
+  });
+
+  it.each([
+    ["a javascript: url", "javascript:alert(1)"],
+    ["a data: url", "data:text/html,x"],
+    ["a relative path", "/session/s"],
+    ["a scheme-relative url", "//example.org"],
+    ["a dashboard-origin url", `${DASHBOARD}/session/s`],
+    ["a dashboard-origin url without its slashes", "https:aoe.example/session/s"],
+    ["a dashboard-origin url with its default port", "https://AOE.example:443/"],
+    ["a dashboard-origin url with userinfo", "https://u:p@aoe.example/"],
+    ["a dashboard-origin url with backslashes", "https:\\\\aoe.example\\x"],
+    ["a non-string", 42],
+    ["a missing url", undefined],
+  ])("refuses %s", (_name, url) => {
+    expect(call({ url })).toEqual(expect.objectContaining({ error: "invalid_params" }));
+  });
+
+  it("requires browser_open", () => {
+    expect(call({ url: "https://example.org" }, { capabilities: ["session.read"] })).toEqual(
+      expect.objectContaining({ error: "capability_denied" }),
+    );
+  });
+
+  it("is allowed read-only and in CityHall mode", () => {
+    expect(call({ url: "https://example.org" }, { readOnly: true, cityhall: true })).toEqual({
+      call: { method: "openUrl", url: "https://example.org/" },
     });
   });
 });
