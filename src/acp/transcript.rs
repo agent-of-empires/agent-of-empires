@@ -174,7 +174,7 @@ impl ToolLifecycle {
 
 /// Bump when `observe_prior` or [`TranscriptPrefixState`] changes meaning, so
 /// stored prefix states are rebuilt.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 3;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 4;
 
 /// Everything `observe_prior` keeps, so a fold can resume after a stored
 /// prefix exactly as if it had observed that prefix itself.
@@ -190,6 +190,7 @@ pub struct TranscriptPrefixState {
     last_thought_id: Option<String>,
     open_message_group: Option<String>,
     open_thought_group: Option<String>,
+    thought_start_pending: bool,
     turn_active: bool,
     turn_has_output: bool,
     steering: bool,
@@ -288,7 +289,7 @@ impl TranscriptModel {
             turn_has_message_text,
             open_thought_group,
             last_thought_id,
-            thought_start_pending: _,
+            thought_start_pending,
             last_seq,
             turn_active,
             turn_has_output,
@@ -307,6 +308,7 @@ impl TranscriptModel {
             last_thought_id: last_thought_id.clone(),
             open_message_group: open_message_group.clone(),
             open_thought_group: open_thought_group.clone(),
+            thought_start_pending: *thought_start_pending,
             turn_active: *turn_active,
             turn_has_output: *turn_has_output,
             steering: *steering,
@@ -325,6 +327,7 @@ impl TranscriptModel {
             last_thought_id,
             open_message_group,
             open_thought_group,
+            thought_start_pending,
             turn_active,
             turn_has_output,
             steering,
@@ -342,7 +345,7 @@ impl TranscriptModel {
             turn_has_message_text,
             open_thought_group,
             last_thought_id,
-            thought_start_pending: false,
+            thought_start_pending,
             last_seq,
             turn_active,
             turn_has_output,
@@ -488,9 +491,7 @@ impl TranscriptModel {
             }
             Event::AgentThoughtChunk { text, message_id } => {
                 self.turn_has_output = true;
-                let (group_id, new_thought) = self.thought_chunk(text, message_id);
-                self.thought_start_pending |= new_thought;
-                let Some(group_id) = group_id else {
+                let Some((group_id, message_start)) = self.thought_chunk(text, message_id) else {
                     return Vec::new();
                 };
                 let mut row = TranscriptRow::new(
@@ -499,7 +500,7 @@ impl TranscriptModel {
                     TranscriptRowKind::Thinking,
                     text.clone(),
                 );
-                row.message_start = std::mem::take(&mut self.thought_start_pending);
+                row.message_start = message_start;
                 vec![self.append(row)]
             }
             Event::UserPromptSent {
@@ -1084,24 +1085,28 @@ impl TranscriptModel {
         (group.clone(), message_start)
     }
 
-    /// Track a thought chunk; returns its group, or `None` for a blank chunk
-    /// that opens none, and whether a new thought id starts a thought.
-    fn thought_chunk(&mut self, text: &str, message_id: &Option<String>) -> (Option<String>, bool) {
+    /// Track a thought chunk; returns its group and whether it starts a thought,
+    /// or `None` for a blank chunk that opens none.
+    fn thought_chunk(&mut self, text: &str, message_id: &Option<String>) -> Option<(String, bool)> {
         let new_thought = message_id.is_some()
             && self.last_thought_id.is_some()
             && self.last_thought_id != *message_id;
         if new_thought {
             self.open_thought_group = None;
+            self.thought_start_pending = true;
         }
         if message_id.is_some() {
             self.last_thought_id = message_id.clone();
         }
         if text.trim().is_empty() && self.open_thought_group.is_none() {
-            return (None, new_thought);
+            return None;
         }
         let seq = self.last_seq;
         let group = self.open_thought_group.get_or_insert_with(|| group_at(seq));
-        (Some(group.clone()), new_thought)
+        Some((
+            group.clone(),
+            std::mem::take(&mut self.thought_start_pending),
+        ))
     }
 
     fn begin_turn(&mut self) {
@@ -1658,9 +1663,9 @@ mod tests {
         }
     }
 
-    /// A row has the group a full fold gives it in a model seeded at any rung, so
-    /// rows stitched across the rung neither split a message or thought nor
-    /// merge two.
+    /// A row has the group and start a full fold gives it in a model seeded at
+    /// any rung, so rows stitched across the rung neither split a message or
+    /// thought nor merge two.
     #[test]
     fn a_seeded_model_keeps_the_group_ids_of_a_full_fold() {
         let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
@@ -1704,9 +1709,9 @@ mod tests {
         ];
         for log in logs {
             let full = fold(log.clone());
-            let groups = |rows: &[TranscriptRow]| -> Vec<(String, String)> {
+            let groups = |rows: &[TranscriptRow]| -> Vec<(String, String, bool)> {
                 rows.iter()
-                    .map(|r| (r.id.clone(), r.group_id.clone()))
+                    .map(|r| (r.id.clone(), r.group_id.clone(), r.message_start))
                     .collect()
             };
             for c in 0..=log.len() {
@@ -1724,6 +1729,10 @@ mod tests {
     /// including the empty-output notice around a steered prompt.
     #[test]
     fn a_seeded_model_renders_the_rows_after_its_rung_like_a_full_fold() {
+        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
         let caps = Event::PromptCapabilities {
             image: false,
             audio: false,
@@ -1760,9 +1769,18 @@ mod tests {
                 stopped("prompt_complete"),
             ],
             vec![prompt("/usage"), stopped("prompt_complete")],
+            vec![
+                prompt("think"),
+                thought("x", Some("t-a")),
+                thought(" ", Some("t-b")),
+                thought("y", Some("t-b")),
+                stopped("prompt_complete"),
+            ],
         ];
-        let kinds = |rows: &[TranscriptRow]| -> Vec<(String, TranscriptRowKind)> {
-            rows.iter().map(|r| (r.id.clone(), r.kind)).collect()
+        let kinds = |rows: &[TranscriptRow]| -> Vec<(String, TranscriptRowKind, bool)> {
+            rows.iter()
+                .map(|r| (r.id.clone(), r.kind, r.message_start))
+                .collect()
         };
         for (l, log) in logs.iter().enumerate() {
             let full = fold(log.iter().cloned());

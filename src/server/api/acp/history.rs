@@ -1107,7 +1107,7 @@ done
     }
 
     /// A rows page starting inside a message or thought gives its rows the
-    /// group a fold from the start gives them, past a split in the run below.
+    /// group and start a fold from the start gives them, past a split in the run below.
     #[tokio::test]
     async fn acp_replay_view_rows_keeps_the_group_a_page_continues() {
         let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
@@ -1172,7 +1172,11 @@ done
                     .expect("rows present");
                 for row in &rows {
                     let want = full.rows().iter().find(|r| r.id == row.id).unwrap();
-                    assert_eq!(row.group_id, want.group_id, "since {since}: {log:?}");
+                    assert_eq!(
+                        (&row.group_id, row.message_start),
+                        (&want.group_id, want.message_start),
+                        "since {since}: {log:?}"
+                    );
                 }
             }
         }
