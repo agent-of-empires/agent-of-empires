@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 38
+api_version = 41
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -323,6 +323,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
 | `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 41`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
 A capability this host version does not recognize is rejected, not granted.
@@ -530,7 +531,8 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 | `sessions.create` | `session.create` (+ `session.prompt` for an initial turn, + `session.unattended` for an unattended mode) | Create a structured session, optionally with an initial turn and a plugin-scoped idempotency key. |
 | `sessions.turn.send` | `session.prompt` | Deliver a turn to a session **this plugin created**. |
 | `sessions.message.send` | `session.message` | Deliver a short text message to **any** session, like `aoe send`. See [Messaging any session](#messaging-any-session). `api_version >= 15`. |
-| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a structured session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.last_turn.get` | `session.transcript.read` | Read the text of a session's last completed agent turn. See [Reading the last turn](#reading-the-last-turn). `api_version >= 32`. |
+| `sessions.transcript.append` | `session.transcript.provide` | Record one finished turn of a pane session's agent, so the structured surface of a terminal session shows the same cards a worker's events produce. See [Providing a pane transcript](#providing-a-pane-transcript). `api_version >= 41`. |
 | `plugin.storage.get` / `set` / `cas` / `remove` | `runtime.worker` | Plugin-private durable key/value storage (see [Plugin storage](#plugin-storage)). |
 | `suggestions.set` / `error` / `sources` / `checks.set` | `runtime.worker` | Publish suggested sessions (see [Suggested sessions](#suggested-sessions)). `api_version >= 23`. |
 | `projects.list` | `session.read` | Registered projects of the host profile, `{ projects: [{ name, path }] }`. `api_version >= 23`. |
@@ -735,7 +737,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 Only a turn that ended cleanly counts. A turn that was cancelled, stopped or parked by a rate limit is skipped, so the result can be older than the latest activity; compare `turn_id` and `mid_turn` rather than assuming it is the newest turn. The text comes from the retained event log. A turn whose start was pruned returns the surviving end with `truncated: true`, and one whose closing event was pruned is not found.
 
-**Terminal sessions** have no turns to read and are refused with `not_structured`. The host does not guess from the pane.
+**Terminal sessions** are refused with `not_structured` until their plugin provides a turn through `sessions.transcript.append`, after which the provided turns are read like a worker's. The host does not guess from the pane.
 
 **Errors.** All carry a stable `data.kind`:
 
@@ -747,6 +749,41 @@ Only a turn that ended cleanly counts. A turn that was cancelled, stopped or par
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.read`. |
 
 A failed read of the event log is an internal error with no `data.kind`, not `no_completed_turn`. Retry it.
+
+## Providing a pane transcript
+
+A pane session's agent writes to its terminal, so the Daemon sees no ACP events for it. `sessions.transcript.append` lets the plugin that observes that terminal record a finished turn in the Session's event log, which assigns `seq` in the same store and folds the same row projections a worker's turn does, so Clients that read cards need no pane-specific path. It needs `session.transcript.provide` (`api_version >= 41`).
+
+Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
+
+**Request.** `{ session_id, turn_id, entries }`.
+
+| Field | Meaning |
+|---|---|
+| `turn_id` | The provider's identity for the turn, 1 to 256 bytes. It also groups the turn's agent text, and appending the same id twice writes nothing. |
+| `entries` | 1 to 256 entries, in the order they happened. |
+
+An entry is one of:
+
+| Entry | Fields |
+|---|---|
+| `{ "kind": "agent" }` | `text`, 1 to 64 KiB. Recorded as one assistant message of the turn. |
+| `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content`, `failed` and `running`. A call that is not `running` is recorded as finished, with `failed` choosing an error result. |
+
+**Result.** `{ appended, last_seq }`. `appended` is false when the turn was already in the log, and `last_seq` is then 0; the call is safe to retry.
+
+A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. The recorded turn is what `sessions.last_turn.get` returns afterwards.
+
+**Errors.** All carry a stable `data.kind`:
+
+| `data.kind` | Meaning |
+|---|---|
+| `session_not_found` | No such session. |
+| `worker_runtime` | The session runs a worker, which records its own transcript. |
+| `invalid_turn_id`, `invalid_entries`, `invalid_text`, `invalid_tool` | A field is empty, too large or malformed; nothing was written. |
+| `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |
+
+The feed carries the agent's side of a turn. It does not carry the user's prompt into a pane, which still needs the pane's own input path.
 
 ## Plugin storage
 

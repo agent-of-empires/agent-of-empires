@@ -62,6 +62,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "mcp.rewrite",
     "mcp.serve",
     "session.transcript.read",
+    "session.transcript.provide",
     "acp.agent.provide",
 ];
 

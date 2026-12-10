@@ -112,6 +112,37 @@ pub struct EventStore {
     _temp_directory: Option<tempfile::TempDir>,
 }
 
+/// What recording a provider-pushed turn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAppend {
+    /// The seq the turn ends on.
+    Appended { last_seq: u64 },
+    /// The turn was already in the log, so nothing was written.
+    Duplicate,
+}
+
+/// Whether `turn_id` already names a turn in this session's log. A provider turn stamps its id
+/// on every agent chunk it appends, so a re-push finds the earlier one.
+fn transcript_turn_present(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT 1 FROM {} WHERE session_id = ?1 AND discriminant = 'AgentMessageChunk' \
+                 AND json_extract(event_json, '$.AgentMessageChunk.message_id') = ?2 LIMIT 1",
+                schema.events_table()
+            ),
+            rusqlite::params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 fn open_reader(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -332,6 +363,50 @@ impl EventStore {
             created_at_ms,
         )?;
         Ok(())
+    }
+
+    /// Record a provider-pushed pane turn as one contiguous seq block in a single transaction,
+    /// so a Client folding the log sees a whole turn or none of it. A `turn_id` the log already
+    /// holds is refused instead of appended twice.
+    pub fn append_provider_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        events: &[Event],
+    ) -> Result<TurnAppend> {
+        if events.is_empty() {
+            anyhow::bail!("a transcript append needs at least one event");
+        }
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if transcript_turn_present(&tx, &self.schema, session_id, turn_id)? {
+            return Ok(TurnAppend::Duplicate);
+        }
+        let highest: i64 = tx.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?;
+        let mut last_seq = u64::try_from(highest)?;
+        for event in events {
+            last_seq += 1;
+            let json = serde_json::to_string(event)?;
+            events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+        }
+        tx.commit()?;
+        self.bump_revision();
+        events::prune_retention(
+            &conn,
+            &self.schema,
+            session_id,
+            self.max_events_per_session,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        );
+        Ok(TurnAppend::Appended { last_seq })
     }
 
     fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
@@ -1284,6 +1359,58 @@ mod tests {
         assert!(
             !kept.contains(&3),
             "non-pinned NULL rows survived: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_turn_lands_as_one_contiguous_block() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_complete".into(),
+                },
+            )
+            .unwrap();
+        let turn = |id: &str, text: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                },
+            ]
+        };
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Appended { last_seq: 3 }
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A re-pushed turn writes nothing, so its seqs never move.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Duplicate
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A later turn continues after the one before it.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t2", &turn("t2", "b"))
+                .unwrap(),
+            TurnAppend::Appended { last_seq: 5 }
+        );
+        assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
+        assert!(
+            store.append_provider_turn("s", "t3", &[]).is_err(),
+            "an empty turn is not a turn"
         );
     }
 }

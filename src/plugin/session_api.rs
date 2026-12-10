@@ -19,11 +19,12 @@ use aoe_plugin_api::acp::{
 };
 use aoe_plugin_api::session::{
     LastTurnRequest, LastTurnResponse, MessageDisposition, MessageSendRequest, MessageSendResponse,
-    SessionsCreateRequest, SessionsCreateResponse, TurnSendRequest,
+    SessionsCreateRequest, SessionsCreateResponse, TranscriptAppendRequest,
+    TranscriptAppendResponse, TranscriptEntry, TurnSendRequest,
 };
 
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
-use crate::acp::state::ConfigOptionCategory;
+use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
     classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
@@ -47,6 +48,12 @@ const CAP_SESSION_PROMPT: &str = "session.prompt";
 const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 const CAP_SESSION_MESSAGE: &str = "session.message";
 const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
+const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+
+/// Bounds on one appended turn, so a plugin cannot fill the log in a single call.
+const MAX_TRANSCRIPT_ENTRIES: usize = 256;
+const MAX_TRANSCRIPT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_ARGS_BYTES: usize = 16 * 1024;
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Most agent text `sessions.last_turn.get` returns; the end of the turn is kept.
@@ -84,6 +91,7 @@ pub(crate) fn handles(method: &str) -> bool {
             | "sessions.create"
             | "sessions.turn.send"
             | "sessions.last_turn.get"
+            | "sessions.transcript.append"
     )
 }
 
@@ -98,6 +106,7 @@ pub(crate) fn required_capability(method: &str) -> Option<&'static str> {
         "sessions.turn.send" => Some(CAP_SESSION_PROMPT),
         "sessions.message.send" => Some(CAP_SESSION_MESSAGE),
         "sessions.last_turn.get" => Some(CAP_SESSION_TRANSCRIPT_READ),
+        "sessions.transcript.append" => Some(CAP_SESSION_TRANSCRIPT_PROVIDE),
         _ => None,
     }
 }
@@ -132,6 +141,10 @@ pub(crate) async fn dispatch(
         "sessions.last_turn.get" => {
             ctx.require(CAP_SESSION_TRANSCRIPT_READ)?;
             sessions_last_turn_get(deps, ctx, params).await
+        }
+        "sessions.transcript.append" => {
+            ctx.require(CAP_SESSION_TRANSCRIPT_PROVIDE)?;
+            sessions_transcript_append(deps, ctx, params).await
         }
         other => Err(DispatchError::internal(format!(
             "session_api routed unknown method {other:?}"
@@ -965,6 +978,183 @@ async fn sessions_last_turn_get(
         .map_err(|e| DispatchError::internal(format!("last turn response encode failed: {e}")))
 }
 
+/// Record one provider-observed turn on a pane Session's log, so the structured surface of a
+/// terminal Session folds the cards a worker's own events produce.
+async fn sessions_transcript_append(
+    deps: &Arc<SessionRpcDeps>,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let req: TranscriptAppendRequest = serde_json::from_value(params.clone()).map_err(|e| {
+        DispatchError::invalid_params(format!("sessions.transcript.append params: {e}"))
+    })?;
+    let result = append_transcript(deps, &req).await;
+    deps.policy.audit(
+        &ctx.plugin_id,
+        serde_json::json!({
+            "op": "sessions.transcript.append",
+            "session": req.session_id,
+            "decision": if result.is_ok() { "ok" } else { "denied" },
+            "kind": result.as_ref().err().and_then(|e| {
+                e.data.as_ref().and_then(|d| d.get("kind")).cloned()
+            }),
+        }),
+    );
+    serde_json::to_value(result?)
+        .map_err(|e| DispatchError::internal(format!("transcript response encode failed: {e}")))
+}
+
+async fn append_transcript(
+    deps: &Arc<SessionRpcDeps>,
+    req: &TranscriptAppendRequest,
+) -> Result<TranscriptAppendResponse, DispatchError> {
+    validate_transcript(&req.turn_id, &req.entries)?;
+    let pane = {
+        let instances = deps.session_service.instances.read().await;
+        !instances
+            .iter()
+            .find(|i| i.id == req.session_id)
+            .ok_or_else(session_not_found)?
+            .is_structured()
+    };
+    if !pane {
+        return Err(DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "worker_runtime",
+            "the Daemon records a worker runtime's transcript from the worker's own events",
+        ));
+    }
+    let events = transcript_events(req);
+    let store = Arc::clone(&deps.session_service.acp_event_store);
+    let (id, turn) = (req.session_id.clone(), req.turn_id.clone());
+    let appended =
+        tokio::task::spawn_blocking(move || store.append_provider_turn(&id, &turn, &events))
+            .await
+            .map_err(|e| DispatchError::internal(format!("transcript append failed: {e}")))?
+            .map_err(|e| DispatchError::internal(format!("transcript append failed: {e:#}")))?;
+    Ok(match appended {
+        crate::acp::event_store::TurnAppend::Appended { last_seq } => TranscriptAppendResponse {
+            appended: true,
+            last_seq,
+        },
+        crate::acp::event_store::TurnAppend::Duplicate => TranscriptAppendResponse {
+            appended: false,
+            last_seq: 0,
+        },
+    })
+}
+
+/// Reject a turn the log should not hold, before anything is written.
+fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(), DispatchError> {
+    let invalid = |kind: &str, message: String| {
+        DispatchError::with_kind(codes::INVALID_PARAMS, kind, message)
+    };
+    if turn_id.trim().is_empty() || turn_id.len() > 256 {
+        return Err(invalid(
+            "invalid_turn_id",
+            "turn_id must be 1 to 256 bytes".to_string(),
+        ));
+    }
+    if entries.is_empty() || entries.len() > MAX_TRANSCRIPT_ENTRIES {
+        return Err(invalid(
+            "invalid_entries",
+            format!("entries must be 1 to {MAX_TRANSCRIPT_ENTRIES}"),
+        ));
+    }
+    for entry in entries {
+        match entry {
+            TranscriptEntry::Agent { text } => {
+                if text.trim().is_empty() || text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
+                    return Err(invalid(
+                        "invalid_text",
+                        format!("agent text must be 1 to {MAX_TRANSCRIPT_TEXT_BYTES} bytes"),
+                    ));
+                }
+            }
+            TranscriptEntry::Tool {
+                id,
+                name,
+                args_preview,
+                content,
+                ..
+            } => {
+                if id.trim().is_empty()
+                    || id.len() > 256
+                    || name.trim().is_empty()
+                    || name.len() > 256
+                {
+                    return Err(invalid(
+                        "invalid_tool",
+                        "a tool needs an id and a name of 1 to 256 bytes".to_string(),
+                    ));
+                }
+                if args_preview.len() > MAX_TRANSCRIPT_ARGS_BYTES
+                    || content.len() > MAX_TRANSCRIPT_TEXT_BYTES
+                {
+                    return Err(invalid(
+                        "invalid_tool",
+                        "tool arguments or result exceed the size cap".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The events one pane turn records: its agent text and cards, then the turn end the transcript
+/// and `sessions.last_turn.get` both read.
+fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
+    let now = crate::time::Timestamp::now();
+    let mut events = Vec::with_capacity(req.entries.len() + 1);
+    for entry in &req.entries {
+        match entry {
+            TranscriptEntry::Agent { text } => events.push(Event::AgentMessageChunk {
+                text: text.clone(),
+                message_id: Some(req.turn_id.clone()),
+            }),
+            TranscriptEntry::Tool {
+                id,
+                name,
+                args_preview,
+                content,
+                failed,
+                running,
+            } => {
+                events.push(Event::ToolCallStarted {
+                    tool_call: ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        // The provider names its own tools; a card claiming no ACP kind is
+                        // still drawn as one.
+                        kind: "other".to_string(),
+                        args_preview: args_preview.clone(),
+                        prompt: None,
+                        started_at: now,
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        diffs: Vec::new(),
+                    },
+                });
+                if !running {
+                    events.push(Event::ToolCallCompleted {
+                        tool_call_id: id.clone(),
+                        is_error: *failed,
+                        content: content.clone(),
+                        output: Vec::new(),
+                        completed_at: now,
+                        async_subagent: false,
+                    });
+                }
+            }
+        }
+    }
+    events.push(Event::Stopped {
+        reason: "prompt_complete".to_string(),
+    });
+    events
+}
+
 async fn last_turn(
     deps: &Arc<SessionRpcDeps>,
     session_id: &str,
@@ -977,13 +1167,6 @@ async fn last_turn(
             .ok_or_else(session_not_found)?
             .is_structured()
     };
-    if !is_structured {
-        return Err(DispatchError::with_kind(
-            codes::FAILED_PRECONDITION,
-            "not_structured",
-            "only structured sessions have readable turns",
-        ));
-    }
     let store = Arc::clone(&deps.session_service.acp_event_store);
     let id = session_id.to_string();
     let (turn, open) = tokio::task::spawn_blocking(move || {
@@ -993,15 +1176,26 @@ async fn last_turn(
     })
     .await
     .map_err(|e| DispatchError::internal(format!("last turn read failed: {e}")))?;
-    let turn = turn
-        .ok_or_else(|| DispatchError::internal("the transcript could not be read"))?
-        .ok_or_else(|| {
-            DispatchError::with_kind(
+    let turn = turn.ok_or_else(|| DispatchError::internal("the transcript could not be read"))?;
+    // A pane runtime's turns exist only once its plugin provides them, so an empty transcript
+    // there is the unreadable pane rather than a turn that has not finished.
+    let turn = match turn {
+        Some(turn) => turn,
+        None if is_structured => {
+            return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
                 "no_completed_turn",
                 "the session has no cleanly completed agent turn",
-            )
-        })?;
+            ))
+        }
+        None => {
+            return Err(DispatchError::with_kind(
+                codes::FAILED_PRECONDITION,
+                "not_structured",
+                "only structured sessions have readable turns",
+            ))
+        }
+    };
     let (text, cut) = keep_tail(turn.text, MAX_LAST_TURN_BYTES);
     let at = crate::time::Timestamp::from_millis(turn.end_at_ms)
         .ok_or_else(|| DispatchError::internal("turn timestamp out of range"))?;
@@ -3514,5 +3708,143 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn pane(id: &str) -> Instance {
+        let mut inst = Instance::new("pane", "/tmp/aoe-last-turn-project");
+        inst.id = id.to_string();
+        inst
+    }
+
+    fn append_params(session: &str, turn: &str, entries: serde_json::Value) -> Value {
+        serde_json::json!({ "session_id": session, "turn_id": turn, "entries": entries })
+    }
+
+    #[tokio::test]
+    async fn transcript_append_needs_its_own_capability() {
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let params = append_params(
+            "s",
+            "turn-1",
+            serde_json::json!([{"kind": "agent", "text": "hi"}]),
+        );
+        for caps in [
+            &["session.read", "session.message", "session.transcript.read"][..],
+            &[][..],
+        ] {
+            let err = dispatch(
+                &deps,
+                &ctx_with(caps),
+                "sessions.transcript.append",
+                &params,
+            )
+            .await
+            .expect_err("only session.transcript.provide grants an append");
+            assert_eq!(err.code, codes::FORBIDDEN);
+            assert_eq!(kind(&err), "capability_missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_append_rejects_a_turn_it_cannot_record() {
+        let (deps, _state, _dir) = test_deps(vec![pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let cases = [
+            (
+                "empty entries",
+                append_params("pane", "turn-1", serde_json::json!([])),
+                "invalid_entries",
+            ),
+            (
+                "blank turn id",
+                append_params(
+                    "pane",
+                    "  ",
+                    serde_json::json!([{"kind": "agent", "text": "x"}]),
+                ),
+                "invalid_turn_id",
+            ),
+            (
+                "blank agent text",
+                append_params(
+                    "pane",
+                    "turn-2",
+                    serde_json::json!([{"kind": "agent", "text": " "}]),
+                ),
+                "invalid_text",
+            ),
+            (
+                "tool without a name",
+                append_params(
+                    "pane",
+                    "turn-3",
+                    serde_json::json!([{"kind": "tool", "id": "t1", "name": ""}]),
+                ),
+                "invalid_tool",
+            ),
+        ];
+        for (what, params, want) in cases {
+            let err = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+                .await
+                .expect_err(what);
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{what}");
+            assert_eq!(kind(&err), want, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_append_records_a_pane_turn_once() {
+        let (deps, _state, _dir) = test_deps(vec![pane("pane"), structured("worker")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let params = append_params(
+            "pane",
+            "turn-1",
+            serde_json::json!([
+                {"kind": "agent", "text": "reading the file"},
+                {"kind": "tool", "id": "t1", "name": "Read", "content": "ok"},
+                {"kind": "tool", "id": "t2", "name": "Bash", "running": true},
+                {"kind": "agent", "text": "done"},
+            ]),
+        );
+        let first = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+            .await
+            .expect("first append");
+        assert_eq!(first["appended"], true, "{first}");
+        assert!(first["last_seq"].as_u64().unwrap() > 0, "{first}");
+
+        // The same turn again adds nothing.
+        let again = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
+            .await
+            .expect("repeat append");
+        assert_eq!(again["appended"], false, "{again}");
+        assert_eq!(again["last_seq"], 0, "{again}");
+
+        // A worker runtime records its own transcript, so the feed refuses it.
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "worker",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "x"}]),
+            ),
+        )
+        .await
+        .expect_err("a worker owns its own log");
+        assert_eq!(kind(&err), "worker_runtime");
+
+        // The appended turn reads back as a completed turn.
+        let read = dispatch(
+            &deps,
+            &ctx_with(&["session.transcript.read"]),
+            "sessions.last_turn.get",
+            &last_turn_params("pane"),
+        )
+        .await
+        .expect("last turn");
+        let text = read["text"].as_str().unwrap_or_default();
+        assert!(text.contains("reading the file"), "{read}");
+        assert!(text.contains("done"), "{read}");
     }
 }

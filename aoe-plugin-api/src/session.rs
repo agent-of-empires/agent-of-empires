@@ -103,6 +103,52 @@ pub struct LastTurnResponse {
     pub mid_turn: bool,
 }
 
+/// Request of `sessions.transcript.append`: one provider-normalized turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptAppendRequest {
+    pub session_id: String,
+    /// The provider's identity for the turn, which also groups its agent text. Appending the
+    /// same id twice adds nothing.
+    pub turn_id: String,
+    /// What the agent produced, in the order it happened.
+    pub entries: Vec<TranscriptEntry>,
+}
+
+/// One thing a provider observed during a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptEntry {
+    /// Assistant prose.
+    Agent { text: String },
+    /// A tool the agent called.
+    Tool {
+        id: String,
+        name: String,
+        /// The call's arguments, as the agent sent them.
+        #[serde(default)]
+        args_preview: String,
+        /// The call's result text, when the plugin already has it.
+        #[serde(default)]
+        content: String,
+        /// The call failed; ignored for a call still running.
+        #[serde(default)]
+        failed: bool,
+        /// The call has not finished, so no result is recorded yet.
+        #[serde(default)]
+        running: bool,
+    },
+}
+
+/// Response of `sessions.transcript.append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptAppendResponse {
+    /// False when the turn was already in the log, in which case nothing was written.
+    pub appended: bool,
+    /// The seq the turn ends on, or 0 when nothing was written.
+    pub last_seq: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
