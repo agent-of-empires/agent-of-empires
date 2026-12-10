@@ -273,10 +273,11 @@ body {
   height: 100%;
 }
 
-/* iOS 26 installed apps report `100dvh` short by the top safe-area inset; lib/editingFocus.ts sets these attributes
-   only there, so `100lvh` spans the screen with no keyboard and `100dvh` keeps the keyboard shrink. */
+/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. With no
+   keyboard the app fills its window through the fixed root instead; lib/editingFocus.ts sets these attributes only
+   there, and `100dvh` keeps the keyboard shrink. */
 html[data-ios-standalone]:not([data-editing]) {
-  --app-height: 100lvh;
+  --app-height: 100%;
 }
 
 /* iOS 26 blurs an installed app's top and bottom edges unless a fixed or sticky box there paints one solid colour,

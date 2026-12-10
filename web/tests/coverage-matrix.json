@@ -7039,6 +7039,14 @@
       "notes": "Settings › Terminal › Key bar, the Daemon's web.mobile_key_bar for every browser: Always (default, the compact row stays with the keyboard closed) or Only with keyboard (the row shows while the keyboard is up, and on the tap before it reports; once it has opened, closing it hides the row even if the input keeps focus). The typing bar stays either way, and with no key row below it, it keeps the row's gap above the screen edge plus the home-indicator inset. #6435."
     },
     {
+      "id": "terminal.installed-ios-app-height",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/standalone-app-height.spec.ts", "src/lib/editingFocus.test.ts"],
+      "components": ["web/src/lib/editingFocus.ts"],
+      "notes": "The installed iOS app fills its window with no keyboard, whatever 100lvh or 100dvh report there, so the key row stays on screen and no band opens under it; with the keyboard up it keeps the 100dvh shrink. Chromium's viewport units equal the window, so the spec rewrites the app's 100lvh/100dvh to iOS's readings: it pins the CSS rule, and a device is the real check."
+    },
+    {
       "id": "settings.search-empty-state",
       "kind": "mocked-playwright",
       "risk": "low",
