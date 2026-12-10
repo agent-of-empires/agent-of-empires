@@ -1238,10 +1238,10 @@ pub(crate) fn merge_transcript_rows(
     }
 }
 
-/// Insert an older page's rows in front of `rows`, in page order. A row id
-/// already held stays where it is: a tool start the newer page synthesized
-/// from its completion takes the older page's real start time and richer data,
-/// any other repeat keeps the newer row.
+/// Insert an older page's rows in front of `rows`, in page order. A tool start
+/// the newer page synthesized from its completion moves to the older page's
+/// position with its real start time and richer data; any other repeat keeps
+/// the newer row where it is.
 pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
     use std::collections::{HashMap, HashSet};
 
@@ -1252,6 +1252,7 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
         .map(|(idx, row)| (row.id.clone(), idx))
         .collect();
     let mut seen = HashSet::new();
+    let mut moved = HashSet::new();
     let mut front = Vec::with_capacity(older.len());
     for row in older {
         if !seen.insert(row.id.clone()) {
@@ -1268,12 +1269,19 @@ pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<
             // The placeholder carries the completion time, which would zero the duration.
             let mut merged = merge_tool_start(prev_tool, start);
             merged.started_at = start.started_at;
-            let row = &mut rows[idx];
+            let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
             row.tool = Some(merged);
+            front.push(row);
+            moved.insert(idx);
         }
     }
+    let mut idx = 0;
+    rows.retain(|_| {
+        idx += 1;
+        !moved.contains(&(idx - 1))
+    });
     rows.splice(0..0, front);
 }
 
@@ -3359,6 +3367,16 @@ mod tests {
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
         assert_eq!(rows[1].at, at(100));
+    }
+
+    /// A row between the real start and the page seam stays after the merged start.
+    #[test]
+    fn a_merged_tool_start_takes_the_older_page_position() {
+        let older = page([(1, started(tool("t", "Bash"))), chunk_at(2)]);
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
+        assert_eq!(tool_of_rows(&rows, "start-t").name, "Bash");
     }
 
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {

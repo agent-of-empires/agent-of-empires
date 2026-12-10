@@ -284,8 +284,7 @@ impl AcpTranscript {
         self.projection_revision += 1;
     }
 
-    /// Insert older rows in front of the ones held, in order. A row already
-    /// held keeps its place and data.
+    /// Insert older rows in front of the ones held; see [`prepend_transcript_rows`].
     pub fn prepend_older_rows(&mut self, rows: Vec<TranscriptRow>) {
         prepend_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
