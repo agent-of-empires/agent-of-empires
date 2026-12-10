@@ -79,8 +79,10 @@ mod tests {
         }
     }
 
+    // These tests replace the process-wide registry, so they share the `hook_base` key
+    // with the plugin tests that reload it in order to install these rules.
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn declared_rules_read_the_screen_in_declaration_order() {
         install(vec![(
             "declared-agent".to_string(),
@@ -108,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn reinstalling_unchanged_rules_keeps_the_compiled_detector() {
         let rules = vec![contains(Status::Running, "working")];
         install(vec![("declared-reinstall".to_string(), rules.clone())]);
@@ -120,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn an_uncompilable_rule_leaves_the_agent_without_a_detector() {
         install(vec![(
             "declared-broken".to_string(),
@@ -131,6 +133,31 @@ mod tests {
             }],
         )]);
         assert!(detector("declared-broken").is_none());
+        install(Vec::new());
+    }
+
+    /// A cached verdict is only reusable under the detector that produced it, so
+    /// replacing an agent's rules must change the observation key even though the
+    /// agent name and the screen are unchanged.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn replacing_rules_changes_the_observation_key() {
+        let key = |agent: &str| {
+            detector(agent).map(|detector| {
+                detector.observation_key(&super::super::Observation::new("π", None, true))
+            })
+        };
+        install(vec![(
+            "declared-cache".to_string(),
+            vec![contains(Status::Running, "working")],
+        )]);
+        let before = key("declared-cache");
+        assert!(before.is_some(), "a declared detector has a cache identity");
+        install(vec![(
+            "declared-cache".to_string(),
+            vec![contains(Status::Running, "busy")],
+        )]);
+        assert_ne!(before, key("declared-cache"));
         install(Vec::new());
     }
 }

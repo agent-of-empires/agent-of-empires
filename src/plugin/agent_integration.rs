@@ -1095,8 +1095,11 @@ pub(crate) fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<Stri
 ///
 /// A tool two active plugins claim is dropped, because `declared_agent` refuses
 /// an ambiguous declaration and a pane verdict for such a row would name a
-/// provider the host did not pick.
+/// provider the host did not pick. Claims are counted over every applicable
+/// declaration, not only the ones carrying rules, so a claim without rules still
+/// makes the name ambiguous.
 pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
+    let mut claims: HashMap<&str, usize> = HashMap::new();
     let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
@@ -1106,6 +1109,7 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
             {
                 continue;
             }
+            *claims.entry(entry.tool.as_str()).or_default() += 1;
             let Some(pane) = entry
                 .detection
                 .as_ref()
@@ -1116,10 +1120,6 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
             let rules = pane.iter().filter_map(pane_rule).collect();
             declared.push((entry.tool.as_str(), rules));
         }
-    }
-    let mut claims: HashMap<&str, usize> = HashMap::new();
-    for (tool, _) in &declared {
-        *claims.entry(tool).or_default() += 1;
     }
     crate::tmux::detect::install_declared_pane_rules(
         declared
@@ -1229,6 +1229,19 @@ enum CustomOwnership {
     Unavailable,
 }
 
+/// Whether this profile's configuration launches its own command under `tool`, so a
+/// plugin's declared pane rules would describe a different program. A configuration
+/// that cannot be read may hide such an entry, so it counts as one.
+pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
+    config_for_profile(profile).map_or(true, |config| {
+        config
+            .session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty())
+    })
+}
+
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
     match effective_config(instance) {
         Ok(config) => {
@@ -1307,6 +1320,10 @@ fn stamp(path: &std::path::Path) -> ConfigStamp {
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
 fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+    config_for_profile(&instance.effective_profile())
+}
+
+fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     type Identity = (std::path::PathBuf, String);
     type CacheKey = (Identity, Vec<ConfigStamp>);
     static CACHE: std::sync::LazyLock<
@@ -1315,7 +1332,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
         >,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let profile = instance.effective_profile();
+    let profile = profile.to_string();
     let global_path = crate::session::config::config_path().map_err(|_| ())?;
     let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
     let identity = (global_path.clone(), profile.clone());
@@ -2115,7 +2132,7 @@ provider_versions = [">=1.0.0"]
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn declared_pane_rules_read_the_screen_while_no_report_arrives() {
         let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
             "acme.panes",
@@ -2153,7 +2170,7 @@ contains = "working"
     }
 
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn two_plugins_claiming_one_tool_publish_no_pane_rules() {
         let rules = |status: &str| {
             format!(
@@ -2161,16 +2178,55 @@ contains = "working"
                  [[agent_integrations.detection.pane]]\nstatus = \"{status}\"\ncontains = \"working\"\n"
             )
         };
-        let first = rules("running");
-        let second = rules("idle");
-        let _registry = super::super::install_test_registry(pane_rule_plugins(&[
-            ("acme.first", &first),
-            ("acme.second", &second),
-        ]));
+        // A claim without pane rules still makes the name ambiguous, so the other
+        // provider's rules must not be published either.
+        for (first, second) in [
+            (rules("running"), rules("idle")),
+            (rules("running"), String::new()),
+            (String::new(), rules("running")),
+        ] {
+            let _registry = super::super::install_test_registry(pane_rule_plugins(&[
+                ("acme.first", &first),
+                ("acme.second", &second),
+            ]));
+            assert!(
+                crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                    .is_none(),
+                "an ambiguous declaration must not publish a pane verdict: {first:?} {second:?}"
+            );
+        }
+    }
+
+    /// A custom command under the declared name is a different program, so neither
+    /// polling nor a one-shot capture reads it with the plugin's rules.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_custom_command_under_a_declared_name_keeps_its_own_detector() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\ncustom_agents = { helper = \"my-helper\" }\n",
+        )
+        .unwrap();
+        let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
+            "acme.panes",
+            "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+             [[agent_integrations.detection.pane]]\nstatus = \"waiting\"\ncontains = \"proceed?\"\n",
+        )]));
+        assert!(
+            super::profile_launches_own_command("pane-rules-test", "helper"),
+            "the isolated configuration names a custom helper"
+        );
         assert!(
             crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
                 .is_none(),
-            "an ambiguous declaration must not publish a pane verdict"
+            "a custom command of that name is not the program the declaration describes"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Idle,
+            "a one-shot capture leaves the custom program's screen alone"
         );
     }
 
