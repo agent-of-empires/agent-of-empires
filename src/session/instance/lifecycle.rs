@@ -978,9 +978,7 @@ mod tests {
     #[serial_test::serial]
     fn managed_refusal_retains_cleanup_diagnostics_without_public_reflection() {
         use crate::process::worker_registry::ScopeOwnership;
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
 
         for cleanup_pane in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -1898,9 +1896,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
         let profile = "lifecycle-rollback-scope";
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
             .and_set("AOE_TMUX_SOCKET", temp.path().join("tmux.sock"));
         let held_at_release = Rc::new(RefCell::new(Vec::new()));

@@ -2327,9 +2327,7 @@ mod tests {
             }
         }
 
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         const SID: &str = "11111111-2222-4333-8444-555555555555";
         for resumed in [true, false] {
             for fault in [
@@ -5118,9 +5116,7 @@ exec sleep 60
     #[test]
     #[serial]
     fn owned_dead_pane_without_durable_launch_owner_is_preserved() {
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let _env = isolate_resume_environment(root.path());
@@ -5252,9 +5248,7 @@ exec sleep 60
     #[test]
     #[serial]
     fn shared_dead_probe_preserves_peers_and_only_justified_failure_markers() {
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         for after_marker in [false, true] {
             let root = tempdir().unwrap();
             let _app = crate::session::test_support::isolate_app_dir_at(root.path());
@@ -5375,9 +5369,7 @@ exec sleep 60
     #[serial]
     #[serial(hook_base)]
     fn omp_pin_confirmation_during_grace_keeps_only_the_captured_launch_owner() {
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         const SID: &str = "11111111-2222-4333-8444-555555555555";
         const PEER_SID: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
         for change in ["confirmed", "repinned", "generation", "execution"] {

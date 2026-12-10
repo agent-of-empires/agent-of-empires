@@ -2584,9 +2584,7 @@ mod pane_probe_tests {
         use crate::tmux::test_helpers::{wait_for_pane_dead, TmuxTestSession};
 
         if std::env::var_os("AOE_TEST_PIPE_SOCKET_CHILD").is_none() {
-            if !crate::tmux::test_helpers::tmux_available() {
-                return;
-            }
+            crate::tmux::test_helpers::require_tmux!();
             let root = tempfile::tempdir().unwrap();
             let socket = root.path().join("probe-|é.sock");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2803,9 +2801,7 @@ mod pane_probe_tests {
             pane_field, wait_for_pane_command, wait_for_pane_dead, TmuxTestSession,
         };
 
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let instance = crate::session::Instance::new("shared-probe", root.path().to_str().unwrap());

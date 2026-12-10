@@ -390,9 +390,7 @@ mod tests {
     #[serial_test::serial]
     fn cached_presence_never_makes_an_unknown_probe_ready() {
         if std::env::var_os("AOE_TEST_READY_UNKNOWN_CHILD").is_none() {
-            if !crate::tmux::test_helpers::tmux_available() {
-                return;
-            }
+            crate::tmux::test_helpers::require_tmux!();
             let root = tempfile::tempdir().unwrap();
             let not_directory = root.path().join("not-directory");
             std::fs::write(&not_directory, b"not a socket directory").unwrap();
