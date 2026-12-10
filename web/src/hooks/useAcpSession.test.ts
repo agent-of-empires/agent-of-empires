@@ -1853,13 +1853,15 @@ describe("server queue", () => {
   });
 
   it.each([
-    { reply: "refused", staleEdit: false },
-    { reply: "lost", staleEdit: false },
-    { reply: "lost", staleEdit: true },
+    { reply: "refused", recovery: "same mount" },
+    { reply: "lost", recovery: "reload" },
+    { reply: "lost", recovery: "reload after a stale tab edit" },
+    { reply: "lost", recovery: "reopen with unreadable storage" },
   ] as const)(
-    "handles a $reply Clear after deferring a pending prompt (stale tab edit: $staleEdit)",
-    async ({ reply, staleEdit }) => {
-      const id = `sess-pending-clear-${reply}-${staleEdit}`;
+    "handles a $reply Clear after deferring a pending prompt during queue migration ($recovery)",
+    async ({ reply, recovery }) => {
+      const id = `sess-pending-clear-${reply}-${recovery.replaceAll(" ", "-")}`;
+      const staleEdit = recovery === "reload after a stale tab edit";
       const queuedPrompts = ["A", "B", "C"].map((id) => ({
         id,
         text: id,
@@ -1918,17 +1920,31 @@ describe("server queue", () => {
           pending: true,
           text: staleEdit ? "edited in another tab" : "B",
         });
-        // A reload has neither the first hook's queue scheduler nor its in-memory cache.
-        vi.resetModules();
-        const { useAcpSession: useReloadedAcpSession } = await import("./useAcpSession");
+        const unreadable = recovery === "reopen with unreadable storage";
+        let useReopenedAcpSession = useAcpSession;
+        if (!unreadable) {
+          vi.resetModules();
+          useReopenedAcpSession = (await import("./useAcpSession")).useAcpSession;
+        }
         const lists = () => calls.filter((c) => c.method === "GET" && c.url.endsWith("/queue")).length;
         const listed = lists();
-        const again = renderHook(() => useReloadedAcpSession(id), { wrapper: profileWrapper });
-        await flushAsync();
-        lastSocket().open();
-        await waitFor(() => expect(lists()).toBeGreaterThan(listed));
-        expect(again.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]);
-        expect(postIds()).toEqual(["A", "C"]);
+        const getItem = Storage.prototype.getItem;
+        const storage = unreadable
+          ? vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key) {
+              if (key.startsWith(QUEUE_CLEAR_PAUSE_KEY_PREFIX)) throw new DOMException("Denied", "SecurityError");
+              return getItem.call(this, key);
+            })
+          : undefined;
+        try {
+          const again = renderHook(() => useReopenedAcpSession(id), { wrapper: profileWrapper });
+          await flushAsync();
+          lastSocket().open();
+          await waitFor(() => expect(lists()).toBeGreaterThan(listed));
+          expect(postIds()).toEqual(["A", "C"]);
+          expect(again.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]);
+        } finally {
+          storage?.mockRestore();
+        }
         expect(calls.filter((c) => c.method === "DELETE").map((c) => JSON.parse(c.body!))).toEqual([
           { ids: ["A", "B"] },
           { ids: ["A", "B"] },

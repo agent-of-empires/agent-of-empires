@@ -372,8 +372,8 @@ describe("pending queued rows", () => {
 
   it("releases only the refused Clear's pause and retires a pause once its rows finish", () => {
     const sessionId = "pr-overlapping-clears";
-    cacheSet(sessionId, withRows(row("a"), row("b")));
-    const release = persistQueueClearPause(sessionId, ["a"]);
+    cacheSet(sessionId, withRows(row("a"), row("b"), row("c")));
+    const release = persistQueueClearPause(sessionId, ["a", "c"]);
     const other = persistQueueClearPause(sessionId, ["a", "b"]);
     expect(release).not.toBeNull();
     expect(other).not.toBeNull();
@@ -381,12 +381,20 @@ describe("pending queued rows", () => {
     release!();
     const pauses = () =>
       Object.keys(localStorage).filter((k) => k.startsWith(`${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${sessionId}:`));
-    expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+    const storage = vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("Denied", "SecurityError");
+    });
+    try {
+      expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
+      expect(isQueuedReplayBlocked(sessionId, "c")).toBe(false);
+    } finally {
+      storage.mockRestore();
+    }
     expect(pauses()).toHaveLength(1);
-    cacheSet(sessionId, withRows(row("b")));
+    cacheSet(sessionId, withRows(row("b"), row("c")));
     expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);
     expect(pauses()).toHaveLength(1);
-    cacheSet(sessionId, withRows());
+    cacheSet(sessionId, withRows(row("c")));
     expect(pauses()).toEqual([]);
     expect(isQueuedReplayBlocked(sessionId, "a")).toBe(true);
     expect(isQueuedReplayBlocked(sessionId, "b")).toBe(true);

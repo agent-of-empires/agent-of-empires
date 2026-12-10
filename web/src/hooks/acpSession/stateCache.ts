@@ -127,6 +127,9 @@ interface QueueClearPause {
   ids: readonly string[];
 }
 
+// Keep this tab's attempts across remounts when storage becomes unreadable.
+const pageQueueClearPauses = new Map<string, Set<QueueClearPause>>();
+
 function readQueueClearPause(key: string): QueueClearPause | null {
   const pause = parseEntry<QueueClearPause>(window.localStorage.getItem(key));
   return pause && Array.isArray(pause.ids) ? pause : null;
@@ -135,10 +138,21 @@ function readQueueClearPause(key: string): QueueClearPause | null {
 /** Keep each attempt's scope in one write, and give its owner a way to release it after a refusal. */
 export function persistQueueClearPause(sessionId: string, ids: readonly string[]): (() => void) | null {
   const key = clearPausePrefix(sessionId) + newRandomId();
-  const body = JSON.stringify({ savedAt: Date.now(), ids } satisfies QueueClearPause);
+  const pause: QueueClearPause = { savedAt: Date.now(), ids: [...ids] };
+  const body = JSON.stringify(pause);
   const saved =
     safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body));
-  return saved ? () => removePersisted(() => [key]) : null;
+  if (!saved) return null;
+
+  const pauses = pageQueueClearPauses.get(sessionId) ?? new Set<QueueClearPause>();
+  pauses.add(pause);
+  pageQueueClearPauses.set(sessionId, pauses);
+  return () => {
+    const active = pageQueueClearPauses.get(sessionId);
+    active?.delete(pause);
+    if (active?.size === 0) pageQueueClearPauses.delete(sessionId);
+    removePersisted(() => [key]);
+  };
 }
 
 function hasStored(key: string): boolean {
@@ -163,6 +177,9 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
 }
 
 export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
+  for (const pause of pageQueueClearPauses.get(sessionId) ?? []) {
+    if (pause.ids.includes(id)) return true;
+  }
   try {
     return (
       hasStored(donePrefix(sessionId) + id) ||
@@ -174,10 +191,18 @@ export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
 }
 
 function retireQueueClearPauses(sessionId: string): void {
+  const finished = (pause: QueueClearPause) => pause.ids.every((id) => hasStored(donePrefix(sessionId) + id));
+  const local = pageQueueClearPauses.get(sessionId);
+  if (local) {
+    for (const pause of local) {
+      if (finished(pause)) local.delete(pause);
+    }
+    if (local.size === 0) pageQueueClearPauses.delete(sessionId);
+  }
   removePersisted(() =>
     keysWithPrefix(clearPausePrefix(sessionId)).filter((key) => {
       const pause = readQueueClearPause(key);
-      return !pause || pause.ids.every((id) => hasStored(donePrefix(sessionId) + id));
+      return !pause || finished(pause);
     }),
   );
 }
@@ -521,6 +546,7 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.clear();
     knownPendingIds.clear();
     writtenPendingText.clear();
+    pageQueueClearPauses.clear();
     removePersisted(persistedKeys);
     removePersisted(() => keysWithPrefix(PENDING_KEY_PREFIX));
     removePersisted(() => keysWithPrefix(PENDING_DONE_KEY_PREFIX));
@@ -529,6 +555,7 @@ export function clearAcpCache(sessionId?: string): void {
     stateCache.delete(sessionId);
     knownPendingIds.delete(sessionId);
     writtenPendingText.delete(sessionId);
+    pageQueueClearPauses.delete(sessionId);
     removePersisted(() => [
       storageKey(sessionId),
       ...keysWithPrefix(pendingPrefix(sessionId)),
