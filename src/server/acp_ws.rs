@@ -618,6 +618,9 @@ impl ReplayDrain {
                 }
                 _ => self.done = true,
             }
+            if self.has_more_history() {
+                folds.transcript.hold_no_prior_rows();
+            }
             let forward_after = self.since.max(self.forwarded_through).max(self.fold_since);
             let to_forward = fold_connect_history(
                 events,
@@ -3131,7 +3134,7 @@ mod tests {
         fn strip(value: &mut serde_json::Value) {
             match value {
                 serde_json::Value::Object(map) => {
-                    for key in ["at", "updated_at", "switched_at"] {
+                    for key in ["at", "started_at", "updated_at", "switched_at"] {
                         map.remove(key);
                     }
                     map.values_mut().for_each(strip);
@@ -3145,13 +3148,18 @@ mod tests {
     }
 
     /// The control state and transcript rows of an unseeded fold of the whole log
-    /// with `since` as the transcript cursor.
+    /// with `since` as the transcript cursor, for a client holding rows below it
+    /// unless `more`.
     fn unseeded_connect(
         store: &crate::acp::event_store::EventStore,
         since: u64,
+        more: bool,
     ) -> (serde_json::Value, serde_json::Value) {
         let mut reduced = AcpState::new(AcpSessionId("s-1".into()), AgentName(String::new()), None);
         let mut transcript = TranscriptModel::new();
+        if more {
+            transcript.hold_no_prior_rows();
+        }
         for (seq, event) in store.replay_from("s-1", 0) {
             if seq <= since {
                 transcript.observe_prior(seq, &event);
@@ -3238,7 +3246,7 @@ mod tests {
                     "since {since}"
                 );
                 let (expected_state, expected_rows) =
-                    unseeded_connect(&state.acp_event_store, base);
+                    unseeded_connect(&state.acp_event_store, base, more);
                 assert_eq!(
                     masked(reduced["state"].clone()),
                     expected_state,
@@ -3276,7 +3284,7 @@ mod tests {
                 "{query}"
             );
             assert_eq!(raw, (base + 1..=head).collect::<Vec<_>>(), "{query}");
-            let (_, rows) = unseeded_connect(&state.acp_event_store, base);
+            let (_, rows) = unseeded_connect(&state.acp_event_store, base, more);
             assert_eq!(masked(snapshot["rows"].clone()), rows, "{query}");
         }
     }
@@ -3316,7 +3324,7 @@ mod tests {
             (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
             (&head.into(), &false.into())
         );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, head);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, head, false);
         assert_eq!(masked(rebuilt["rows"].clone()), rows);
         drop(socket);
         server.abort();
@@ -3335,7 +3343,7 @@ mod tests {
             let (_, snapshot, _, _) = connect_snapshots(&state, &format!("since={since}")).await;
             assert_eq!(snapshot["base_seq"], since);
             assert_eq!(snapshot["has_more_history"], false);
-            let (_, rows) = unseeded_connect(&state.acp_event_store, since);
+            let (_, rows) = unseeded_connect(&state.acp_event_store, since, false);
             assert_eq!(masked(snapshot["rows"].clone()), rows);
         }
         let rung = crate::acp::transcript_rung::load(&state.acp_event_store, "s-1", 2_500);
@@ -3359,8 +3367,62 @@ mod tests {
             ),
             (&2_500.into(), &2_000.into(), &true.into())
         );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, 2_000);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, 2_000, true);
         assert_eq!(masked(snapshot["rows"].clone()), rows);
+    }
+
+    /// A snapshot that starts at a rung gives each tool that opened below it a
+    /// start when it ends, as the client holds no rows below the rung.
+    #[tokio::test]
+    async fn a_rung_snapshot_gives_a_tool_opened_below_it_a_start() {
+        use crate::acp::state::test_support::{chunk, prompt, stopped};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let started = |id: &str| Event::ToolCallStarted {
+            tool_call: crate::acp::state::ToolCall {
+                prompt: None,
+                id: id.into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        };
+        store.record("s-1", 1, &prompt("go")).unwrap();
+        store.record("s-1", 2, &started("t")).unwrap();
+        store.record("s-1", 3, &started("u")).unwrap();
+        for seq in 4..=1_000 {
+            store.record("s-1", seq, &chunk("x")).unwrap();
+        }
+        let completed = Event::ToolCallCompleted {
+            tool_call_id: "t".into(),
+            is_error: false,
+            content: "ok".into(),
+            output: Vec::new(),
+            completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
+            async_subagent: false,
+        };
+        store.record("s-1", 1_001, &completed).unwrap();
+        store.record("s-1", 1_002, &stopped("end_turn")).unwrap();
+        let state = state_with_store(store);
+        for query in ["since=0", "since=5000"] {
+            let (_, snapshot, _, _) = connect_snapshots(&state, query).await;
+            assert_eq!(snapshot["base_seq"], 1_000, "{query}");
+            let ids: Vec<_> = snapshot["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                ids,
+                ["start-t", "done-t", "start-u", "stopped-u-1002"],
+                "{query}"
+            );
+        }
     }
 
     /// A lag rebuild resumes from the rung below the socket's `base_seq`, not from seq 0.
@@ -3402,7 +3464,7 @@ mod tests {
             ),
             (&(head + 16).into(), &head.into(), &false.into())
         );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, head);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, head, false);
         assert_eq!(masked(rebuilt["rows"].clone()), rows);
         assert!(
             rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
@@ -3469,7 +3531,7 @@ mod tests {
             ),
             (&(folded + 16).into(), &folded.into(), &false.into())
         );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, folded);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, folded, false);
         assert_eq!(masked(rebuilt["rows"].clone()), rows);
         assert!(
             rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
