@@ -1317,9 +1317,11 @@ mod tests {
 
     #[tokio::test]
     async fn queue_drain_ignores_background_work_but_preserves_foreground_barriers() {
+        use crate::acp::dispatch::PromptReceipt;
         use crate::acp::state::test_support::{chunk, prompt, stopped};
         use crate::acp::state::Event;
         use crate::acp::supervisor::{BroadcastSink, ChannelSink};
+        use crate::server::session_service::PromptAdmission;
         use crate::session::{Instance, Status, View};
 
         let _app_dir = crate::session::test_support::isolate_app_dir();
@@ -1385,7 +1387,7 @@ mod tests {
             inst.agent_name = Some("claude".into());
             // The display stays busy even after the foreground turn ends.
             inst.status = Status::Running;
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
             let commands = state
                 .acp_supervisor
                 .test_insert_worker_cmd_recording(name)
@@ -1415,17 +1417,21 @@ mod tests {
             if drains {
                 drain_queued_prompts(&state).await;
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    while !state
-                        .session_service
-                        .queued_prompts_snapshot(name)
-                        .await
-                        .is_empty()
-                    {
+                    while !matches!(
+                        state.session_service.prompt_admission(name, "q").await,
+                        Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+                    ) {
                         tokio::task::yield_now().await;
                     }
                 })
                 .await
                 .expect("reconciler must deliver while background work runs");
+                let _submission = state.session_service.prompt_submission(name).await;
+                assert!(state
+                    .session_service
+                    .queued_prompts_snapshot(name)
+                    .await
+                    .is_empty());
             } else {
                 // Await the delivery path itself before asserting non-delivery.
                 state.session_service.drain_queued_prompts_once(name).await;
