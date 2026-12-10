@@ -169,9 +169,7 @@ async fn handle(
     );
     drain.report_cursor = since != 0;
     drain.bounded = bounded;
-    let Some((replay_count, mut base_seq)) =
-        drain_replay_into_socket(&mut socket, drain, &mut folds).await
-    else {
+    let Some(replay_count) = drain_replay_into_socket(&mut socket, drain, &mut folds).await else {
         let _ = socket
             .send(Message::Close(Some(replay_incomplete_close())))
             .await;
@@ -304,6 +302,7 @@ async fn handle(
                             .send(Message::Text(gap.to_string().into()))
                             .await;
                         // Rebuild both folds before a later Stop reaches missed terminals.
+                        let folded = transcript.last_seq();
                         let mut rebuilt = AcpState::new(
                             AcpSessionId(session_id.clone()),
                             identity.0.clone(),
@@ -316,12 +315,12 @@ async fn handle(
                             cold: &mut cold,
                             last_applied_seq: 0,
                         };
-                        // Resumes from the rows this socket holds, or restarts at a rung.
+                        // Resumes after the last event this socket folded, or restarts at a rung.
                         let mut drain = ReplayDrain::new(
                             Arc::clone(&state.acp_event_store),
                             Arc::clone(&state.acp_control_cache),
                             &session_id,
-                            base_seq,
+                            folded,
                             false,
                             identity.clone(),
                         );
@@ -333,8 +332,8 @@ async fn handle(
                             break;
                         }
                         let highest = folds.last_applied_seq;
-                        let has_more_history = drain.has_more_history();
-                        base_seq = drain.base_seq();
+                        let (base_seq, has_more_history) =
+                            (drain.base_seq(), drain.has_more_history());
                         reduced = rebuilt;
                         transcript = rebuilt_transcript;
                         last_applied_seq = highest;
@@ -789,12 +788,12 @@ async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
 /// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
-/// Returns the frames sent and the snapshot's `base_seq`.
+/// Returns the frames sent.
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
     mut drain: ReplayDrain,
     folds: &mut ConnectionFolds<'_>,
-) -> Option<(usize, u64)> {
+) -> Option<usize> {
     let mut sent = 0usize;
     let session_id = drain.session_id.clone();
     let session_id = session_id.as_str();
@@ -825,7 +824,7 @@ async fn drain_replay_into_socket(
                 }
             };
             if socket.send(Message::Text(payload.into())).await.is_err() {
-                return Some((sent, drain.base_seq()));
+                return Some(sent);
             }
             sent += 1;
             forwarded_since_report = true;
@@ -856,7 +855,7 @@ async fn drain_replay_into_socket(
         folds.transcript,
     )
     .await;
-    Some((sent, drain.base_seq()))
+    Some(sent)
 }
 
 /// State fields large enough, and static enough, to be worth suppressing when they have not
@@ -1008,8 +1007,8 @@ struct TranscriptSnapshotFrame<'a> {
     /// Highest seq folded; the cursor resumes after it.
     seq: u64,
     /// Exclusive lower bound: `rows` are what the events in `(base_seq, seq]` render. On a
-    /// resume it is the requested cursor (the lag rebuild's is the socket's last
-    /// `base_seq`), and the client keeps its rows at or below it.
+    /// resume it is the requested cursor (the lag rebuild's is the last seq the socket
+    /// folded), and the client keeps its rows at or below it.
     base_seq: u64,
     /// The snapshot starts somewhere other than the requested cursor and events at or below
     /// `base_seq` exist: the client drops its rows and pages older ones over REST with
@@ -2688,7 +2687,11 @@ mod tests {
         }
         receive_kind(&mut socket, "lagged").await;
         let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
-        assert_eq!(rebuilt["rows"].as_array().unwrap().len(), 2);
+        // The rebuild resumes after the held rows, not at the rejected cursor.
+        assert_eq!(
+            (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
+            (&6.into(), &false.into())
+        );
         state.shutdown.cancel();
         drop(socket);
         server.abort();
@@ -3278,7 +3281,8 @@ mod tests {
         }
     }
 
-    /// A socket that connected with no rows keeps them through a lag rebuild within budget.
+    /// A socket that connected with no rows keeps them through a lag rebuild,
+    /// which resumes after them.
     #[tokio::test]
     async fn a_lag_rebuild_from_base_zero_keeps_every_row() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -3310,9 +3314,9 @@ mod tests {
         let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
         assert_eq!(
             (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
-            (&0.into(), &false.into())
+            (&head.into(), &false.into())
         );
-        let (_, rows) = unseeded_connect(&state.acp_event_store, 0);
+        let (_, rows) = unseeded_connect(&state.acp_event_store, head);
         assert_eq!(masked(rebuilt["rows"].clone()), rows);
         drop(socket);
         server.abort();
@@ -3403,6 +3407,84 @@ mod tests {
         assert!(
             rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
             "rows read by the rebuild: {rows_read}"
+        );
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A lag rebuild resumes from the last seq this socket folded, however far the
+    /// stream has run since connect, and resets only past the catch-up budget.
+    #[tokio::test]
+    async fn a_lag_rebuild_resumes_from_the_last_folded_seq() {
+        use crate::acp::state::test_support::chunk;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        for seq in 1..=10 {
+            store.record("s-1", seq, &steady_event(seq)).unwrap();
+        }
+        let state = state_with_store(store);
+        let (mut socket, server) = connect_test_socket_since(state.clone(), 10).await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        let record = |seq: u64| {
+            state
+                .acp_event_store
+                .record("s-1", seq, &chunk("x"))
+                .unwrap();
+            publish(
+                &state,
+                AcpBroadcastFrame {
+                    session_id: "s-1".into(),
+                    seq,
+                    event: Arc::new(chunk("x")),
+                    worker_generation: None,
+                    sidebar_status: None,
+                },
+            );
+        };
+        // Past the catch-up budget, in batches the receiver keeps up with.
+        let batches = CATCHUP_BUDGET / 8 + 10;
+        let folded = 10 + 8 * batches;
+        for end in (1..=batches).map(|batch| 10 + 8 * batch) {
+            (end - 7..=end).for_each(record);
+            while receive_kind(&mut socket, "transcript_delta").await["seq"] != end {}
+        }
+        // Both seeds current, as the boot warm-up leaves them.
+        let (store, cache) = (&state.acp_event_store, &state.acp_control_cache);
+        cache
+            .seed(store, "s-1", AgentName(String::new()), None)
+            .unwrap();
+        cache.ensure_transcript_rung(store, "s-1").unwrap();
+        let before = state.acp_event_store.rows_read();
+        // No await in this burst: the current-thread receiver cannot drain its eight slots.
+        (folded + 1..=folded + 16).for_each(record);
+        receive_kind(&mut socket, "lagged").await;
+        let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
+        let rows_read = state.acp_event_store.rows_read() - before;
+        assert_eq!(
+            (
+                &rebuilt["seq"],
+                &rebuilt["base_seq"],
+                &rebuilt["has_more_history"]
+            ),
+            (&(folded + 16).into(), &folded.into(), &false.into())
+        );
+        let (_, rows) = unseeded_connect(&state.acp_event_store, folded);
+        assert_eq!(masked(rebuilt["rows"].clone()), rows);
+        assert!(
+            rows_read <= crate::acp::control_cache::CHECKPOINT_INTERVAL,
+            "rows read by the rebuild: {rows_read}"
+        );
+        // A socket more than the budget behind its last folded seq still resets.
+        let head = folded + 16 + CATCHUP_BUDGET + 100;
+        (folded + 17..=head).for_each(record);
+        receive_kind(&mut socket, "lagged").await;
+        let reset = receive_kind(&mut socket, "transcript_snapshot").await;
+        assert_eq!(reset["has_more_history"], true);
+        assert!(
+            reset["base_seq"].as_u64().unwrap() > folded + 16,
+            "{}",
+            reset["base_seq"]
         );
         drop(socket);
         server.abort();
@@ -3766,7 +3848,7 @@ mod tests {
         let _ = server.await;
     }
 
-    /// A `bounded=0` socket far behind rebuilds a lag from its cursor, not from a rung.
+    /// A `bounded=0` socket far behind rebuilds a lag after its last folded seq, not from a rung.
     #[tokio::test]
     async fn an_unbounded_lag_rebuild_keeps_the_cursor() {
         let _home = crate::session::test_support::isolate_app_dir();
@@ -3780,7 +3862,7 @@ mod tests {
             connect_test_socket_query(state.clone(), "frames=0&since=100&bounded=0").await;
         receive_kind(&mut socket, "transcript_snapshot").await;
         // No await in this burst: the current-thread receiver cannot drain its eight slots.
-        for seq in head + 1..=head + 16 {
+        for seq in head + 1..=head + CATCHUP_BUDGET + 16 {
             let event = steady_event(seq);
             state.acp_event_store.record("s-1", seq, &event).unwrap();
             publish(
@@ -3798,7 +3880,7 @@ mod tests {
         let rebuilt = receive_kind(&mut socket, "transcript_snapshot").await;
         assert_eq!(
             (&rebuilt["base_seq"], &rebuilt["has_more_history"]),
-            (&100.into(), &false.into())
+            (&head.into(), &false.into())
         );
         drop(socket);
         server.abort();

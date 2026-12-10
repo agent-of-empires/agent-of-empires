@@ -259,8 +259,8 @@ instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
 true, and older rows come from the replay endpoint with
 `before=base_seq+1`. Raw frames start after `base_seq` too. `bounded=0`
 (sent by `aoe acp tail`) keeps the cursor instead. After broadcast
-lag, both projections rebuild the same way from the socket's last `base_seq`
-before processing queued frames.
+lag, both projections rebuild the same way from the last seq the socket
+folded, as if it were the cursor, before processing queued frames.
 
 A non-zero `since` outside the retained window makes the daemon send one
 `cursor_outside_retained_history` frame (`since`, `lowest_seq`,
