@@ -505,7 +505,7 @@ async fn apply_ws_message(
             }
         }
         Ok(WsMessage::TranscriptSnapshot {
-            rows,
+            mut rows,
             base_seq,
             has_more_history,
         }) => {
@@ -520,7 +520,16 @@ async fn apply_ws_message(
                     .last()
                     .is_some_and(|last| t.rows().iter().any(|r| r.id == last.id));
             if !has_more_history && t.oldest_seq > base_seq + 1 {
+                // Rows after the last held one are newer than the held rows.
+                let held: std::collections::HashSet<&str> =
+                    t.rows().iter().map(|r| r.id.as_str()).collect();
+                let split = rows
+                    .iter()
+                    .rposition(|r| held.contains(r.id.as_str()))
+                    .map_or(rows.len(), |last| last + 1);
+                let newer = rows.split_off(split);
                 t.prepend_older_rows(rows);
+                t.merge_server_rows(newer);
                 t.oldest_seq = base_seq + 1;
                 t.has_more_older = base_seq > 0;
             } else if !has_more_history || covers {
@@ -3796,14 +3805,15 @@ mod tests {
         server.abort();
     }
 
-    /// A snapshot reaching below the tail held puts the rows the tail lacks in
-    /// front: a lag rebuild after the tail reload, or a capped-retention open.
+    /// A snapshot reaching below the tail held puts its older rows in front and
+    /// any newer than the tail after it: a lag rebuild after the tail reload,
+    /// or a capped-retention open.
     #[tokio::test]
     async fn a_snapshot_reaching_below_the_tail_lands_in_front() {
-        // (history, after a lag, base_seq, paging state after)
-        for (last, lagged, base, paging) in [
-            (5000, true, 3500, (3501, true)),
-            (2300, false, 0, (1, false)),
+        // (history, after a lag, base_seq, snapshot head, paging state after)
+        for (last, lagged, base, head, paging) in [
+            (5000, true, 3500, 5010, (3501, true)),
+            (2300, false, 0, 2300, (1, false)),
         ] {
             let (mut state, _queries, server) = history_server(last).await;
             let mut deadline = None;
@@ -3813,12 +3823,12 @@ mod tests {
                 assert_eq!(load_tail_rows(&mut state).await, None);
             }
             let snapshot = Ok(WsMessage::TranscriptSnapshot {
-                rows: (base + 1..=last).map(chunk_row).collect(),
+                rows: (base + 1..=head).map(chunk_row).collect(),
                 base_seq: base,
                 has_more_history: false,
             });
             apply_ws_message(&mut state, &mut deadline, snapshot).await;
-            let want: Vec<String> = (base + 1..=last).map(|seq| format!("msg-{seq}")).collect();
+            let want: Vec<String> = (base + 1..=head).map(|seq| format!("msg-{seq}")).collect();
             assert_eq!(row_ids(&state), want, "lagged {lagged}");
             assert_eq!(
                 (state.transcript.oldest_seq, state.transcript.has_more_older),
