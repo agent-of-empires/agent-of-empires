@@ -2117,7 +2117,25 @@ report the issue.
 ❯ No, wait for CI\n\
 ──────────────────────────────\n\
   ? for shortcuts";
-        assert_eq!(detect_claude_status(typed_reply), Status::Idle);
+        let quoted = "● The permission dialog reads:\n  Do you want to proceed?\n  ❯ No\n    Yes\n";
+        let cases = [
+            (typed_reply.to_string(), Status::Idle),
+            (
+                format!("{quoted}✶ Working… (4s · ↓ 88 tokens)\n  esc to interrupt"),
+                Status::Running,
+            ),
+            (
+                format!("{quoted}✻ Worked for 12s\n──────\n❯ \n──────\n  ? for shortcuts"),
+                Status::Idle,
+            ),
+            (
+                format!("{CLAUDE_UNNUMBERED_MCP_PROMPT}\n✶ Herding… (53s · ↓ 7.0k tokens)"),
+                Status::Waiting,
+            ),
+        ];
+        for (pane, expected) in cases {
+            assert_eq!(detect_claude_status(&pane), expected, "{pane}");
+        }
     }
 
     const CLAUDE_FOLDER_TRUST_PROMPT: &str = "\

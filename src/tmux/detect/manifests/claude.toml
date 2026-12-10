@@ -33,14 +33,23 @@ region = "osc_title"
 visible = true
 regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}]']
 
-# A tool-permission prompt. Some list bare `Yes`/`No` options; those are
-# indented, unlike a typed reply in the input box at column 0.
+# A tool-permission prompt.
 [[rules]]
 extends = "approval_prompt"
 id = "approval_prompt"
 priority = 980
 contains_any = ["do you want to", "would you like to proceed"]
-line_regex = ['^(?:\s*\x{276F}\s*[1-9]\.|\s+\x{276F}\s*(?:Yes|No)\b)']
+line_regex = ['^\s*\x{276F}\s*[1-9]\.']
+
+# A tool-permission prompt with bare `Yes`/`No` options. The row is indented,
+# unlike a typed reply at column 0, and the dialog's own footer must follow it,
+# so prose quoting the dialog does not match.
+[[rules]]
+extends = "approval_prompt"
+id = "approval_prompt_unnumbered"
+priority = 980
+contains_any = ["do you want to", "would you like to proceed"]
+regex = ['(?ms)^[ \t]+\x{276F}[ \t]*(?:Yes|No)\b.*^[^\n]*(?i:esc to cancel)']
 
 # The `AskUserQuestion` selection UI.
 [[rules]]
