@@ -1845,7 +1845,7 @@
       "kind": "deferred",
       "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6848",
       "risk": "low",
-      "reason": "Styling only: primary buttons draw their label in the projected text-on-brand and hover to the projected brand-hover. resolved.rs holds the label at 4.5:1 or more on brand-600 and on brand-hover in every builtin theme and in the custom mid-amber fixture.",
+      "reason": "Styling only: primary buttons draw their label in the projected text-on-brand and hover to the projected brand-hover. resolved.rs holds the label at 4.5:1 or more on brand-600 and on brand-hover in every builtin theme and in the custom mid-amber fixture. A theme cached without brand-hover falls back to its own brand-600 through the stylesheet default.",
       "components": [
         "web/src/lib/surfaces.ts",
         "web/src/components/NotificationSettings.tsx",
