@@ -4898,14 +4898,14 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback, keeps held rows visible on uncertain replays, and retires cleared rows. Reopening preserves a pending edit, reconciliation keeps the latest text, and an accepted row that has since drained clears from the composer. When a queued edit is refused or a save fails, the row returns to the server's text and the user sees the reason. An intentional repeat gets a new ID."
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. Reopening preserves a pending edit, reconciliation keeps the latest text, and an accepted row that has since drained clears from the composer. When a queued edit is refused or a save fails, the row returns to the server's text and the user sees the reason. An intentional repeat gets a new ID."
     },
     {
       "id": "acp.prompt-idempotency",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-prompt-idempotency.spec.ts"],
-      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart and blocks Send now and edits to the held row. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
+      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart. GET /queue marks the held row, Send now and edits are blocked, and dropping the marked row lets the follow-up drain. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
     },
     {
       "id": "acp.queued-strip-tooltip",
@@ -4926,7 +4926,8 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "The queue strip explains an unconfirmed delivery, leaves the held row removable, and disables Send now while it holds the queue."
     },
     {
       "id": "acp.submit-repins-transcript",

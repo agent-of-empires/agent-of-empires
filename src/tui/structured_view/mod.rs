@@ -40,7 +40,7 @@ use crate::acp::client::{
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
-use crate::daemon::{DaemonEndpoint, QueuedPromptEntry, WsError};
+use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
@@ -201,7 +201,7 @@ pub(crate) struct ViewSideInfo {
     notice_policy: crate::session::config::NoticePolicy,
     /// Initial daemon-owned prompt-queue snapshot, so the queue strip and
     /// ArrowUp recall reflect prompts queued elsewhere. Empty on a fetch error.
-    queued: Vec<QueuedPromptEntry>,
+    queued: Vec<QueuedPromptView>,
 }
 
 /// Hydrate the transcript via /replay, open the WebSocket, and spawn the
@@ -2449,7 +2449,7 @@ mod tests {
             .route("/api/sessions/s-1/acp/prompt", routing::post(post))
             .route(
                 "/api/sessions/s-1/queue",
-                routing::get(|| async { Json(Vec::<QueuedPromptEntry>::new()) }),
+                routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let mut deadline = None;

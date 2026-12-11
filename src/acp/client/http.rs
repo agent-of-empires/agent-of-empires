@@ -841,7 +841,7 @@ impl HttpClient {
     pub async fn queue_list(
         &self,
         session_id: &str,
-    ) -> Result<Vec<crate::daemon::QueuedPromptEntry>, HttpError> {
+    ) -> Result<Vec<crate::daemon::QueuedPromptView>, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,

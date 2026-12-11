@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
@@ -22,6 +22,7 @@ function renderWithProfile(
   toolKey: string,
   queued: QueuedPrompt[],
   opts: {
+    onRemove?: (id: string) => void;
     onSendNow?: (prompt: QueuedPrompt) => void;
     canSendNow?: boolean;
     onStartAndSend?: () => void;
@@ -36,7 +37,7 @@ function renderWithProfile(
     <AgentProfileProvider profile={profile}>
       <QueuedPromptsStrip
         queued={queued}
-        onRemove={() => {}}
+        onRemove={opts.onRemove ?? (() => {})}
         onEdit={() => {}}
         onClear={() => {}}
         onSendNow={opts.onSendNow ?? (() => {})}
@@ -53,6 +54,20 @@ function renderWithProfile(
 }
 
 describe("QueuedPromptsStrip", () => {
+  it("explains why a held prompt blocks the queue and offers to remove that row", () => {
+    const onRemove = vi.fn();
+    renderWithProfile("claude", [{ ...mk("held", "/clear"), held: true }, mk("after", "follow-up")], { onRemove });
+    expect(screen.getByTestId("queued-strip-reason").textContent).toContain("Remove all held prompts to continue.");
+    const held = screen.getByRole("button", { name: "/clear" }).closest("li")!;
+    expect(within(held).getByText("Delivery unconfirmed").textContent).toBe("Delivery unconfirmed");
+    expect((within(held).getByRole("button", { name: "/clear" }) as HTMLButtonElement).disabled).toBe(true);
+    for (const send of screen.getAllByTestId("queued-send-now")) {
+      expect(send.getAttribute("aria-disabled")).toBe("true");
+    }
+    fireEvent.click(within(held).getByTitle("Drop this queued message"));
+    expect(onRemove).toHaveBeenCalledExactlyOnceWith("held");
+  });
+
   it.each([
     [
       "a pointer",

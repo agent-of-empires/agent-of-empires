@@ -2241,6 +2241,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;

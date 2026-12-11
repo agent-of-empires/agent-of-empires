@@ -1273,6 +1273,9 @@ describe("sendPrompt outcomes", () => {
     const rows: ServerQueuedPrompt[] = [];
     calls = installAcpFakes(({ url, method, body }) => {
       if (method === "GET" && url.endsWith("/queue")) return json(rows);
+      if (method === "DELETE" && url.includes("/queue/")) {
+        return new Response("the queue change could not be saved; try again", { status: 500 });
+      }
       if (url.includes("/acp/prompt")) {
         if (rows.length) return reply.promise;
         const { prompt_id: id, text } = JSON.parse(body!) as { prompt_id: string; text: string };
@@ -1294,15 +1297,19 @@ describe("sendPrompt outcomes", () => {
     await flushAsync();
     const lists = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
     const listed = lists();
+    rows[0]!.held = true;
     await act(async () => {
       reply.resolve(json({ disposition: "replayed", outcome: "delivery_unknown" }, 202));
       await sending;
     });
     await waitFor(() => {
       expect(lists()).toBeGreaterThan(listed);
-      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
       expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
     });
+    act(() => result.current.removeQueuedPrompt(rows[0]!.id));
+    expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
+    await waitFor(() => expect(result.current.state.lastError).toMatch(/could not remove/i));
   });
 
   it.each(["cleared", "delivery_unknown"])("reuses the ID through retry and a %s queue receipt", async (outcome) => {

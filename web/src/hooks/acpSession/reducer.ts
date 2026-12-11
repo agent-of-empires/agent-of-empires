@@ -199,7 +199,7 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
   const localById = new Map(state.queuedPrompts.map((q) => [q.id, q]));
   const merged: QueuedPrompt[] = rows.map((r) => {
     const local = localById.get(r.id);
-    const pendingEdit = local?.pendingEdit && local.text !== r.text ? local.text : undefined;
+    const pendingEdit = !r.held && local?.pendingEdit && local.text !== r.text ? local.text : undefined;
     const attachments: PromptAttachmentInput[] | undefined = local?.attachments?.length
       ? local.attachments
       : r.attachments && r.attachments.length > 0
@@ -214,6 +214,7 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
       id: r.id,
       text: pendingEdit ?? r.text,
       queuedAt: r.created_at || local?.queuedAt || new Date().toISOString(),
+      ...(r.held ? { held: true } : {}),
       ...(attachments ? { attachments } : {}),
       ...(pendingEdit !== undefined ? { pending: true, pendingEdit: true } : {}),
     };

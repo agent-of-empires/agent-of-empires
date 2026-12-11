@@ -932,6 +932,7 @@ export interface QueuedPrompt {
   id: string;
   text: string;
   queuedAt: string;
+  held?: boolean;
   /** Server-side after enqueue; local rows keep base64 only for the thumbnail and are never persisted with it. */
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */

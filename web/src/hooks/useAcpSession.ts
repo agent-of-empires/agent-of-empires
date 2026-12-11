@@ -658,13 +658,23 @@ export function useAcpSession(
   // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
   const removeQueuedPrompt = useCallback(
     (id: string) => {
-      dispatch({ kind: "dequeue_prompt", id });
+      const held = queuedPromptsRef.current.some((q) => q.id === id && q.held);
+      if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      trackQueueWrite(sessionId, removeServerQueuedPrompt(sessionId, id));
+      const write = removeServerQueuedPrompt(sessionId, id).then((removed) => {
+        if (!held) return;
+        if (removed) {
+          acknowledgeQueued(sessionId, { kind: "dequeue_prompt", id });
+          return;
+        }
+        acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not remove the queued prompt." });
+        refreshQueue();
+      });
+      trackQueueWrite(sessionId, write);
     },
-    [sessionId],
+    [sessionId, queuedPromptsRef],
   );
 
   const editQueuedPrompt = useCallback(

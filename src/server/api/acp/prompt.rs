@@ -160,29 +160,7 @@ pub async fn acp_prompt(
     else {
         return session_not_found();
     };
-    // Only the request holding the guard may outlive its HTTP connection.
-    if req.prompt_id.is_some() || req.queued_prompt_id.is_some() {
-        tokio::spawn(answer_prompt(state, id, headers, req, Arc::new(guard)))
-            .await
-            .unwrap_or_else(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "prompt submission failed",
-                )
-                    .into_response()
-            })
-    } else {
-        answer_prompt(state, id, headers, req, Arc::new(guard)).await
-    }
-}
-
-async fn answer_prompt(
-    state: Arc<AppState>,
-    id: String,
-    headers: axum::http::HeaderMap,
-    req: PromptRequest,
-    guard: SubmissionHold,
-) -> Response {
+    // The router's mutation scope owns the handoff through disconnect and shutdown.
     let submission = PromptSubmission {
         text: &req.text,
         uploads: &req.attachments,
@@ -192,7 +170,15 @@ async fn answer_prompt(
         refuse_if_ignored: false,
         origin: super::super::prompt_origin(&headers),
     };
-    match submit_prompt_locked(&state, &SessionCaller::User, &id, submission, guard).await {
+    match submit_prompt_locked(
+        &state,
+        &SessionCaller::User,
+        &id,
+        submission,
+        Arc::new(guard),
+    )
+    .await
+    {
         Ok(PromptSubmitted::Accepted {
             dispatch,
             queued_id,

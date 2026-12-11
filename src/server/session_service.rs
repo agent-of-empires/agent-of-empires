@@ -2798,6 +2798,26 @@ impl SessionService {
             .unwrap_or_default()
     }
 
+    pub(crate) async fn queued_prompt_views(
+        &self,
+        id: &str,
+    ) -> Vec<crate::daemon::QueuedPromptView> {
+        let instances = self.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = inst
+            .queued_prompts
+            .iter()
+            .map(|entry| crate::daemon::QueuedPromptView {
+                held: prompt_receipt(inst, &entry.id) == Some(PromptReceipt::DeliveryUnknown),
+                entry: entry.clone(),
+            })
+            .collect();
+        rows.sort_by_key(|row| row.entry.seq);
+        rows
+    }
+
     /// The daemon's live control state for a session, folded once at the
     /// publish choke point and hydrated from the event log on a cache miss.
     ///

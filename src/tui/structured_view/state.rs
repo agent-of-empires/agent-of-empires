@@ -17,7 +17,7 @@ use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::QueuedPromptEntry;
+use crate::daemon::QueuedPromptView;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -668,7 +668,7 @@ impl StructuredViewState {
     /// browse pointed at the same entry across a server-side drain. The entry is
     /// tracked by stable id, so drains reindex it correctly; if it is gone the
     /// browse ends, leaving the composer text as a normal draft.
-    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptEntry>) {
+    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptView>) {
         let browsed_id = self
             .recall
             .as_ref()

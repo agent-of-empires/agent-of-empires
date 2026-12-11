@@ -1674,6 +1674,11 @@ An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
   The Daemon keeps the ID reserved. If the prompt came from the queue, its row
   holds the queue until the row is removed.
 
+`GET /api/sessions/{id}/queue` marks each held row with `"held": true`.
+Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
+following prompts drain. An ID whose delivery is still unconfirmed replays
+as `delivery_unknown` after removal.
+
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.
 `PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.

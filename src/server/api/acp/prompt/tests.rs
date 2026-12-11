@@ -49,73 +49,79 @@ fn prompt_req(text: &str) -> Result<Json<PromptRequest>, axum::extract::rejectio
 }
 
 #[tokio::test]
-async fn identified_prompt_disconnect_only_detaches_after_claiming_the_session() {
+async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
+    use tower::ServiceExt;
+
     let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "disconnect-before-and-after-admission";
+    let id = "send-now-disconnect";
     let state = structured_state(id, true).await;
     let service = &state.session_service;
     let prompts = state
         .acp_supervisor
         .test_insert_worker_prompt_recording(id)
         .await;
-    let start = |prompt_id: String| {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let Ok(Json(mut req)) = prompt_req("once") else {
-                unreachable!()
-            };
-            req.prompt_id = Some(prompt_id);
-            acp_prompt(
-                State(state),
-                Path(id.into()),
-                dashboard_headers(),
-                Ok(Json(req)),
-            )
-            .await
-            .into_response()
-        })
-    };
-
-    assert_eq!(
-        start("é".repeat(129)).await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
-    let held = service.prompt_submission(id).await;
-    let mut claims = service.watch_submission_claims();
-    let waiting = start("stable".into());
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), claims.recv())
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(id)
-    );
-    waiting.abort();
-    assert!(waiting.await.unwrap_err().is_cancelled());
-    drop(held);
-    {
-        let _settled = service.prompt_submission(id).await;
-        assert!(service.prompt_admission(id, "stable").await.is_none());
-    }
+    service
+        .enqueue_prompt(
+            id,
+            "stable".into(),
+            "once".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        )
+        .await
+        .unwrap();
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/acp/prompt"))
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .extension(axum::extract::ConnectInfo(
+            crate::server::peer::ConnectionPeer::UnixOwner {
+                uid: nix::unistd::geteuid().as_raw(),
+            },
+        ))
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "prompt_id": "stable", "queued_prompt_id": "stable", "text": "once"
+            })
+            .to_string(),
+        ))
+        .unwrap();
 
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     state.acp_supervisor.test_gate_prompt_publish(gate.clone());
-    let publishing = start("stable".into());
+    let router = crate::server::test_support::build_router_for_test(state.clone());
+    let publishing = tokio::spawn(router.oneshot(request));
     tokio::time::timeout(Duration::from_secs(5), gate.wait())
         .await
         .unwrap();
     publishing.abort();
     assert!(publishing.await.unwrap_err().is_cancelled());
+
+    state.shutdown.cancel();
+    let mut shutdown = Box::pin(state.runtime.work.drain());
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
     tokio::time::timeout(Duration::from_secs(5), gate.wait())
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
 
-    let replay = start("stable".into()).await.unwrap();
-    assert_eq!(replay.status(), StatusCode::ACCEPTED);
-    let replay: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
-    assert_eq!(replay["outcome"], "delivered");
     state.acp_supervisor.test_flush_worker_commands(id).await;
     assert_eq!(*prompts.lock().unwrap(), ["once"]);
+    assert!(matches!(
+        service.prompt_admission(id, "stable").await,
+        Some(PromptAdmission::Recorded(
+            crate::acp::dispatch::PromptReceipt::Delivered
+        ))
+    ));
+    let rows = crate::session::Storage::new_unwatched("default")
+        .unwrap()
+        .load()
+        .unwrap();
+    assert!(rows[0].queued_prompts.is_empty());
 }
 
 #[tokio::test]

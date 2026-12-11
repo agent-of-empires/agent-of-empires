@@ -308,6 +308,11 @@ export function QueuedPromptsStrip({
   const touchOnly = useIsMobileInput();
   const [expanded, setExpanded] = useState(false);
   if (queued.length === 0) return null;
+  const heldReason = queued.some((q) => q.held)
+    ? "Delivery unconfirmed. Remove all held prompts to continue."
+    : undefined;
+  const queueReason = heldReason ?? reason.reason;
+  const sendBlocked = heldReason ?? blockedReason;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
   const visible = queued.slice(0, layout.visibleCount);
   return (
@@ -317,9 +322,10 @@ export function QueuedPromptsStrip({
         <Tooltip
           multiline
           text={
-            queued.some((q) => q.pending)
+            heldReason ??
+            (queued.some((q) => q.pending)
               ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-              : `Sends when ${agent} is free, even if you close this tab.`
+              : `Sends when ${agent} is free, even if you close this tab.`)
           }
         >
           <span
@@ -332,9 +338,9 @@ export function QueuedPromptsStrip({
               {`${reason.label} (${queued.length})`}
             </span>
             {/* Sentence case after the label; at a narrow width it wraps under it rather than truncating. */}
-            {reason.reason && (
+            {queueReason && (
               <span data-testid="queued-strip-reason" className="min-w-0 wrap-anywhere">
-                · {reason.reason}
+                · {queueReason}
               </span>
             )}
           </span>
@@ -379,10 +385,10 @@ export function QueuedPromptsStrip({
                 onStopTurn={onStopTurn}
                 canSendNow={canSendNow}
                 action={
-                  blockedReason ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
+                  sendBlocked ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
                 }
                 disabledReason={
-                  blockedReason ??
+                  sendBlocked ??
                   reason.disabledReason ??
                   // Only a "sends …" reason reads as a sentence after "this message".
                   (reason.reason?.startsWith("sends ") ? `Waiting: this message ${reason.reason}` : undefined)
@@ -393,9 +399,11 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
-        {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
-      </p>
+      {queued.some((q) => !q.held) && (
+        <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
+          {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
+        </p>
+      )}
       {layout.toggleLabel && (
         <button
           type="button"
@@ -472,7 +480,8 @@ function QueuedPromptRow({
             <button
               type="button"
               onClick={() => setEditing(true)}
-              title="Click to edit"
+              disabled={prompt.held}
+              title={prompt.held ? undefined : "Click to edit"}
               className={[
                 "w-full text-left text-xs leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
@@ -482,6 +491,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"
