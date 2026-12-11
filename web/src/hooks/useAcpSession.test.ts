@@ -704,6 +704,31 @@ describe("bounded reset snapshot (#6787)", () => {
     expect(result.current.state.oldestSeq).toBe(4001);
   });
 
+  it("drops a snapshot whose head sits right below the reloaded tail", async () => {
+    cached("sess-adjacent-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2501 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-adjacent-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2501);
+  });
+
   it("takes the older cursor and has_more from the rows response, not the frames response", async () => {
     cached("sess-split-cursor", 100, [row("old-1")]);
     installAcpFakes(({ url }) => {

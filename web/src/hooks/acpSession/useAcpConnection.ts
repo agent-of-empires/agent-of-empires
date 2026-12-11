@@ -348,9 +348,9 @@ export function useAcpConnection(
         recovering = false;
         const unbridged = boundBase !== undefined && !committed;
         if (unbridged) resetAware({ kind: "drop_rows" });
-        // A snapshot wholly below the tail would append its older rows after the newer ones.
+        // A snapshot ending below the tail (even adjacent to it) would append its older rows after the newer ones.
         const snap = fallback;
-        const belowTail = committed && snap?.seq !== undefined && tailOldest > snap.seq + 1;
+        const belowTail = committed && snap?.seq !== undefined && tailOldest > snap.seq;
         if (snap && !belowTail) dispatch(snapshotAction(snap.rows, snap.seq));
         fallback = null;
         // Without the tail, base_seq is the only hint of where older history ends.
