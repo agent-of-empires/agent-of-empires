@@ -164,8 +164,13 @@ async fn response_window_allows(
     }
     // Warm the live fold so the post-wait check reads memory. Correctness does
     // not depend on this: retention pins the request and resolve rows, so a cold
-    // fold after the wait would still see the request.
-    let _ = state.session_service.fold_control_state(session_id).await;
+    // fold after the wait would still see the request. Raced against shutdown
+    // because the read is a blocking scan this task would otherwise hold the
+    // drain open for.
+    tokio::select! {
+        _ = state.session_service.fold_control_state(session_id) => {}
+        _ = state.runtime.work.shutdown.cancelled() => return false,
+    }
     tokio::select! {
         _ = tokio::time::sleep(wait) => {}
         _ = state.runtime.work.shutdown.cancelled() => return false,
@@ -182,11 +187,11 @@ async fn pending_after_wait(
     request: PendingRequest<'_>,
 ) -> bool {
     for attempt in 0..PENDING_READ_ATTEMPTS {
-        if let Some(fold) = state
-            .session_service
-            .try_fold_control_state(session_id)
-            .await
-        {
+        let read = tokio::select! {
+            read = state.session_service.try_fold_control_state(session_id) => read,
+            _ = state.runtime.work.shutdown.cancelled() => return false,
+        };
+        if let Some(fold) = read {
             return request.is_pending(&fold);
         }
         if attempt + 1 < PENDING_READ_ATTEMPTS {
