@@ -213,6 +213,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
     <form
       className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
       role="alertdialog"
+      data-nonce={elicitation.nonce}
       aria-label="Question from the agent"
       noValidate
       onSubmit={(e) => {

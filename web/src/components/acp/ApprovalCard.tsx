@@ -190,6 +190,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         approval.destructive ? "border-status-error/40 bg-status-error/5" : "border-brand-700/40 bg-surface-850",
       ].join(" ")}
       role="alertdialog"
+      data-nonce={approval.nonce}
       aria-label={`${isChoice && !approval.destructive ? "Question" : "Approval needed"}: ${humanizePermissionTitle(
         approval.tool_call.name,
       )}`}

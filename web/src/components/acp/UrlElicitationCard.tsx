@@ -94,6 +94,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       ref={cardRef}
       className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
       role="alertdialog"
+      data-nonce={elicitation.nonce}
       aria-label="Link requested by the agent"
     >
       <div className={PROMPT_CARD_HEADER}>

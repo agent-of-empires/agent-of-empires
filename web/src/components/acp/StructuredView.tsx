@@ -40,6 +40,7 @@ import { StartupErrorScreen } from "./StartupErrorScreen";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
+import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
@@ -494,6 +495,13 @@ function ComposerDock({
     state.startupError && state.startupCause?.kind === "container_missing"
       ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
       : null;
+  // Keep planning hands the reply to the composer, opening it first when a phone has it folded away.
+  const focusComposer = () => {
+    if (collapsible && collapsed) onToggleCollapsed();
+    requestAnimationFrame(() =>
+      document.getElementById(`conversation-composer-${sessionId}`)?.querySelector("textarea")?.focus(),
+    );
+  };
   return (
     <>
       <UsageLimitSection
@@ -577,6 +585,8 @@ function ComposerDock({
           onDismiss={ctx.dismissCompactionReminder}
         />
       )}
+
+      {collapsible && <NeedsYouBar ctx={ctx} onKeepPlanning={focusComposer} />}
 
       {collapsible && (
         <ChromeCollapseHandle
