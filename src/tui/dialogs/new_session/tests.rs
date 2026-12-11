@@ -3865,6 +3865,38 @@ fn esc_steps_back_from_browse_to_recent_to_the_form_in_one_box() {
     assert_eq!(boxes, 1);
 }
 
+/// In a terminal narrower than the form, the Browse title is cut to the frame actually drawn, so the
+/// folder's name at the end of the path stays visible in both hosts.
+#[test]
+fn browse_title_keeps_the_folder_name_in_a_terminal_narrower_than_the_form() {
+    let tree = tempfile::tempdir().expect("tree");
+    let leaf = "a-folder-name-long-enough-to-be-cut-from-the-left";
+    let browsed = tree.path().join(leaf);
+    fs::create_dir_all(browsed.join("alpha")).expect("subdir");
+    let root = browsed.display().to_string();
+    let tail = &leaf[leaf.len() - 20..];
+    let mut wrong = Vec::new();
+    for width in [60u16, 70] {
+        for worktree in [false, true] {
+            let mut dialog = single_tool_dialog();
+            dialog.worktree_config_mode = worktree;
+            dialog.dir_picker.activate(&root);
+            let buf = crate::tui::dialogs::test_render::draw(width, 30, |f, theme| {
+                dialog.render(f, f.area(), theme)
+            });
+            let text = crate::tui::dialogs::test_render::text(&buf);
+            let row = text
+                .lines()
+                .find(|row| row.contains("Browse: "))
+                .unwrap_or_default();
+            if !row.contains(&format!("{tail} ")) {
+                wrong.push(format!("{width} cols, worktree={worktree}: {row:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "folder name cut off: {wrong:#?}");
+}
+
 /// The `?` help sizes the box itself, so every line shows when no entry is listed and the form is short.
 #[test]
 fn browse_help_shows_every_line_when_no_entry_is_listed() {

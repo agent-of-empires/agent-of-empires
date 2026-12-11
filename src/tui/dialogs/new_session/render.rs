@@ -686,8 +686,10 @@ impl NewSessionDialog {
         theme: &Theme,
     ) -> bool {
         let prefix = format!("{dialog} \u{203a} ");
-        // The border takes 2 columns and the title's padding spaces 2 more.
-        let title_room = (width as usize).saturating_sub(4 + prefix.chars().count());
+        let form = crate::tui::dialogs::centered_rect(area, width, form_height);
+        // The frame is drawn at the form's width, which a narrow terminal cuts below `width`. The
+        // border takes 2 columns and the title's padding spaces 2 more.
+        let title_room = (form.width as usize).saturating_sub(4 + prefix.chars().count());
         let (title, body_height) = if self.dir_picker.is_active() {
             (
                 self.dir_picker.browse_title(title_room),
@@ -698,7 +700,6 @@ impl NewSessionDialog {
         } else {
             return false;
         };
-        let form = crate::tui::dialogs::centered_rect(area, width, form_height);
         let height = form_height.max(body_height + 2).min(area.height);
         // Down from the form's top edge, moved up only as far as the screen's bottom needs.
         let y = form.y.min(area.bottom().saturating_sub(height));
