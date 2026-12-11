@@ -243,9 +243,11 @@ async fn purge_session_artifacts_inner(
         }
     } else {
         let result = tokio::task::spawn_blocking(move || transaction.complete()).await?;
-        // A pane Session records no worker events, but its plugin may have provided turns:
-        // they belong to the Session that was just removed.
-        if matches!(result.disposition, DeletionDisposition::Removed) {
+        // A pane Session records no worker events, but its plugin may have provided turns;
+        // they belong to the Session that was removed, so ask the store rather than the
+        // disposition, which reports `Failed` for a directory sync that failed after the
+        // row was already replaced.
+        if pane_session_row_removed(state, id, &profile, result.disposition).await {
             state.acp_event_store.delete_session(id);
         }
         result
@@ -380,6 +382,54 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
         })
     })
     .await?)
+}
+
+/// Whether a pane Session's row is gone, which is what makes its provided turns orphaned.
+/// Keeping an orphan is recoverable; dropping a surviving Session's turns is not, so a row
+/// that cannot be read keeps them.
+async fn pane_session_row_removed(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+    disposition: crate::session::deletion::DeletionDisposition,
+) -> bool {
+    use crate::session::deletion::DeletionDisposition;
+    match disposition {
+        DeletionDisposition::Removed => true,
+        DeletionDisposition::Failed => {
+            let (worker_state, worker_id, worker_profile) =
+                (state.clone(), id.to_owned(), profile.to_owned());
+            let checked = tokio::task::spawn_blocking(move || {
+                session_row_present(&worker_state, &worker_id, &worker_profile)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|present| present.map_err(|error| error.to_string()));
+            match checked {
+                Ok(present) => !present,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "http.api.sessions",
+                        %error,
+                        session = %id,
+                        "could not confirm whether a failed pane purge removed its row"
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn session_row_present(state: &Arc<AppState>, id: &str, profile: &str) -> anyhow::Result<bool> {
+    use crate::session::SessionStore;
+    let store =
+        crate::server::session_store::NativeSessionStore::open(state.clone(), profile, None)?;
+    let _identity = crate::session::acquire_session_identity_lock()?;
+    let _lifecycle = store.storage().acquire_instance_lifecycle_lock(id)?;
+    store.check_available()?;
+    Ok(store.load()?.iter().any(|row| row.id == id))
 }
 
 fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {

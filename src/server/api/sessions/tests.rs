@@ -3218,6 +3218,58 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript kept", "/tmp/pane-transcript-kept");
+    row.source_profile = "pane-transcript-kept".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript-kept", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+        },
+    ];
+    assert!(
+        matches!(
+            state
+                .acp_event_store
+                .append_provider_turn(&id, "turn-1", &turn)?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    // The row survives, so its turns must too: the purge never removed the Session.
+    let failed_writes = storage.fail_writes_for_test();
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert!(!response.status().is_success());
+    drop(failed_writes);
+    assert!(
+        !state.acp_event_store.replay_from(&id, 0).is_empty(),
+        "a purge that kept the session row must keep its provided turns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() -> anyhow::Result<()>
 {
     use axum::body::to_bytes;
