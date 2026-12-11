@@ -13190,6 +13190,7 @@ async fn a_claimed_link_carries_the_items_source() {
         Some(&origin),
         "new",
         crate::plugin::suggestions::StartedVia::Wizard,
+        None,
     )
     .await
     .expect("the link is free")
