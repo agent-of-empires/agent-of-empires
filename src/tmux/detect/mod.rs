@@ -32,11 +32,6 @@ const MANIFEST_SOURCES: &[(&str, &str, &Adapter)] = &[
         include_str!("manifests/cursor.toml"),
         &adapter::PLAIN,
     ),
-    (
-        "opencode",
-        include_str!("manifests/opencode.toml"),
-        &adapter::PLAIN,
-    ),
     ("vibe", include_str!("manifests/vibe.toml"), &adapter::PLAIN),
     (
         "droid",
