@@ -1848,6 +1848,14 @@
       "components": ["web/src/components/profiles/HooksReadOnlyPanel.tsx"]
     },
     {
+      "id": "profiles.override-badge-contrast",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6845",
+      "risk": "low",
+      "reason": "Styling only: the Profile override hooks badge reads in brand-300, which clears 7:1 on its chip in every builtin theme. The badge and its label are covered by profiles.hooks-readonly.",
+      "components": ["web/src/components/profiles/HooksReadOnlyPanel.tsx"]
+    },
+    {
       "id": "profiles.write-guard",
       "kind": "vitest",
       "risk": "high",
