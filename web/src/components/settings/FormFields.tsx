@@ -186,6 +186,7 @@ export function TextField({
   mono,
   multiline,
   row,
+  onDraft,
 }: {
   label: string;
   description?: string;
@@ -195,10 +196,21 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
+  /** Called with the text as typed, before it is saved. */
+  onDraft?: (draft: string) => void;
 }) {
   const draft = useDraft(value, (next) => {
     if (next !== value) onChange(next);
   });
+  const inputProps = onDraft
+    ? {
+        ...draft.props,
+        onChange: (e: { target: { value: string } }) => {
+          draft.props.onChange(e);
+          onDraft(e.target.value);
+        },
+      }
+    : draft.props;
 
   const cls = `${CONTROL} placeholder:text-text-dim ${FOCUS} ${mono ? "font-mono" : ""}`;
   return (
@@ -206,7 +218,7 @@ export function TextField({
       {multiline ? (
         <textarea
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
               e.preventDefault();
@@ -221,7 +233,7 @@ export function TextField({
         <input
           type="text"
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e)) draft.commit();
           }}
