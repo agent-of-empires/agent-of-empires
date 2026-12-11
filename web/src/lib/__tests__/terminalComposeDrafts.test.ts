@@ -169,85 +169,44 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("reads a draft stored before ids whole until its next write, which removes it and writes only the new key", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
-    window.localStorage.setItem(old, "typed\u001fwith a unit separator");
-    expect(getComposeDraft(key), "read whole").toBe("typed\u001fwith a unit separator");
-    expect(setComposeDraft(key, "rewritten"), "stored").toBe(true);
-    expect(window.localStorage.getItem(old), "the old key is gone").toBeNull();
-    expect(getComposeDraft(key)).toBe("rewritten");
-    setComposeDraft(composeDraftKey("b", "agent", 0), "");
-    expect(
-      Object.keys(window.localStorage).filter((k) => k.startsWith("terminal:compose-draft:")),
-      "old prefix",
-    ).toEqual([]);
-  });
-
-  it("keeps a draft an older page saves under the old key after this page holds one, when this page sends its own", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
-    setComposeDraft(key, "A");
-    window.localStorage.setItem(old, "B");
-    expect(clearComposeDraftIfHeld(key, "A"), "sent").toBe(true);
-    expect(window.localStorage.getItem(old), "the older page's draft").toBe("B");
-    expect(getComposeDraft(key), "which this page now reads").toBe("B");
-  });
-
-  it("removes an old-key draft this page reads behind a clear, by a clear or an edit, and keeps one it can't see", () => {
-    const key = composeDraftKey("a", "agent", 0);
-    const old = "terminal:compose-draft:a:agent:0";
-    for (const [held, write, after] of [
-      ["", "", ""],
-      ["", "edited", "edited"],
-    ]) {
-      setComposeDraft(key, held);
-      window.localStorage.setItem(old, "B");
-      expect(getComposeDraft(key), `read behind a clear, then "${write}"`).toBe("B");
-      setComposeDraft(key, write);
-      expect([window.localStorage.getItem(old), getComposeDraft(key)], `"${write}"`).toEqual([null, after]);
-    }
-    setComposeDraft(key, "A");
-    window.localStorage.setItem(old, "B");
-    setComposeDraft(key, "A2");
-    expect([window.localStorage.getItem(old), getComposeDraft(key)], "behind text").toEqual(["B", "A2"]);
-  });
-
-  it("gives a refused draft up to an older page's later write under the old key, only where that key is read", () => {
+  it("never reads, writes or clears a draft under the old key, which an older page may still be editing", () => {
     const key = composeDraftKey("a", "agent", 0);
     const old = "terminal:compose-draft:a:agent:0";
     const olderPageWrites = (text: string) => {
       window.localStorage.setItem(old, text);
       window.dispatchEvent(new StorageEvent("storage", { key: old, newValue: text }));
     };
-    window.localStorage.setItem(old, "earlier");
-    let spy = refuseWrites();
-    setComposeDraft(key, "A");
-    spy.mockRestore();
-    expect(readComposeDraft(key), "over the earlier old-key draft").toEqual({ text: "A", stored: false });
-    olderPageWrites("B");
-    expect(readComposeDraft(key), "after the older page's write").toEqual({ text: "B", stored: true });
-    expect(clearComposeDraftIfHeld(key, "A"), "sending the refused copy").toBe(false);
-    expect(window.localStorage.getItem(old), "keeps that write").toBe("B");
-
-    window.localStorage.clear();
+    olderPageWrites("L");
+    expect(getComposeDraft(key), "not read").toBe("");
+    const spy = refuseWrites();
     setComposeDraft(key, "X");
-    spy = refuseWrites();
-    setComposeDraft(key, "A");
     spy.mockRestore();
-    olderPageWrites("B");
-    expect(getComposeDraft(key), "behind stored text, the old key is not read").toBe("A");
+    olderPageWrites("M");
+    olderPageWrites("L");
+    expect(readComposeDraft(key), "an edit and a restore there leave this page's copy").toEqual({
+      text: "X",
+      stored: false,
+    });
+    expect(clearComposeDraftIfHeld(key, "X"), "sending it").toBe(true);
+    setComposeDraft(key, "Y");
+    setComposeDraft(composeDraftKey("b", "agent", 0), "");
+    expect(window.localStorage.getItem(old), "the older page's draft").toBe("L");
+    expect(
+      Object.keys(window.localStorage).filter((k) => k.startsWith("terminal:compose-draft:")),
+      "old prefix",
+    ).toEqual([old]);
   });
 
-  it("doesn't bring back a draft stored before ids once one typed over it while refused is sent", () => {
+  it("drops a draft refused with none stored once another tab saves, even if that tab's clear then removes the key", () => {
     const key = composeDraftKey("a", "agent", 0);
-    window.localStorage.setItem("terminal:compose-draft:a:agent:0", "L");
     const spy = refuseWrites();
-    setComposeDraft(key, "L typed on");
+    setComposeDraft(key, "X");
     spy.mockRestore();
-    setComposeDraft(key, "L typed on more");
-    clearComposeDraftIfHeld(key, "L typed on more");
-    expect(getComposeDraft(key)).toBe("");
+    // The other tab saves, then its clear falls back to removal; this page hears of both only afterwards.
+    const saved = otherTabWrites(key, "A");
+    window.localStorage.removeItem(key);
+    deliver(saved, new StorageEvent("storage", { key, oldValue: saved.newValue, newValue: null }));
+    expect(readComposeDraft(key)).toEqual({ text: "", stored: true });
   });
 
   it("clears a draft by removing it when storage is too full for the empty record", () => {

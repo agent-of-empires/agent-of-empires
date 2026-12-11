@@ -5,11 +5,10 @@ import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const PREFIX = "terminal:compose-draft-v2:";
-// Drafts stored as plain text before ids, which a page still on that code goes on writing: read while the draft under
-// PREFIX is absent or a clear, and removed only by a write made while read so. That page never reads PREFIX's keys,
-// since none starts with this one.
+// Drafts stored as plain text before ids, which a page still on that code goes on writing. Never read or written here,
+// so this page can't hide or clear such a draft; only the orphan sweep removes them. That page never reads PREFIX's
+// keys, since none starts with this one.
 const OLD_PREFIX = "terminal:compose-draft:";
-const oldKey = (key: string) => OLD_PREFIX + key.slice(PREFIX.length);
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
   return `${PREFIX}${sessionId}:${surface}:${terminalIndex}`;
@@ -32,14 +31,17 @@ function subscribe(cb: () => void): () => void {
 const SEP = "\u001f";
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
-// the values storage held at the refusal under both prefixes.
-const unstored = new Map<string, { text: string; over: string | null; overOld: string | null }>();
+// the value storage held at the refusal.
+const unstored = new Map<string, { text: string; over: string | null }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
+// With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
-    if (e.key === null) unstored.clear();
-    else if (e.key.startsWith(PREFIX) && safeGetItem(e.key) !== unstored.get(e.key)?.over) unstored.delete(e.key);
+    if (e.key === null) return unstored.clear();
+    const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
+    if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
+      unstored.delete(e.key);
   });
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
@@ -54,35 +56,21 @@ function bump(key: string): void {
   dismiss?.();
 }
 
-// The text stored under PREFIX; "" when there is none or it is a clear.
-function storedText(key: string): string {
-  const stored = safeGetItem(key);
-  return stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
-}
-
-// The refused copy, unless an older page has written the old key since the refusal while that key is read.
-function held(key: string): string | undefined {
-  const refused = unstored.get(key);
-  if (refused && (storedText(key) || safeGetItem(oldKey(key)) === refused.overOld)) return refused.text;
-}
-
 export function getComposeDraft(key: string): string {
-  return held(key) ?? (storedText(key) || (safeGetItem(oldKey(key)) ?? ""));
+  const stored = safeGetItem(key);
+  return unstored.get(key)?.text ?? (stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1));
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
   const kept = text.trim() ? text : "";
-  const oldShown = !storedText(key);
   const record = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`;
   // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
   // leaves the old text there, so an empty entry here hides it until a reload.
   const stored = safeSetItem(key, record) || (!kept && safeRemoveItem(key));
-  if (stored) {
-    unstored.delete(key);
-    if (oldShown) safeRemoveItem(oldKey(key));
-  } else unstored.set(key, { text: kept, over: safeGetItem(key), overOld: safeGetItem(oldKey(key)) });
+  if (stored) unstored.delete(key);
+  else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
 }
@@ -97,7 +85,7 @@ export function clearComposeDraftIfHeld(key: string, text: string): boolean {
 
 /** The draft and whether storage holds it, read without side effects so a render can call it. */
 export function readComposeDraft(key: string): { text: string; stored: boolean } {
-  return { text: getComposeDraft(key), stored: held(key) === undefined };
+  return { text: getComposeDraft(key), stored: !unstored.has(key) };
 }
 
 /** Marks the draft as opened in the sheet, so an Undo from before then no longer applies. Dismisses that Undo's toast,
