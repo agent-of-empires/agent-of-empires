@@ -311,6 +311,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                     worktree: worktreeOverride,
                     container: sandboxOverride,
                     rename: smartRenameOverride,
+                    mcpAccess: accessOverride,
                   })}
                 </span>
               </>
@@ -347,32 +348,33 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                 <div key={label} className={FIELD}>
                   <label className={labelClass}>{label}</label>
                   <select value={value} onChange={(e) => set(e.target.value as OverrideChoice)} className={fieldClass}>
-                    <option value="inherit">{globalDefaultLabel(global)}</option>
+                    {/* A global project reaches every profile, each with its own default, so only a profile's can be named. */}
+                    <option value="inherit">{globalDefaultLabel(scope === "global" ? undefined : global)}</option>
                     <option value="on">On</option>
                     <option value="off">Off</option>
                   </select>
                 </div>
               ))}
+
+              <div className={FIELD}>
+                <label htmlFor="project-mcp-access" className={labelClass}>
+                  How far a Session's aoe tools reach
+                </label>
+                <select
+                  id="project-mcp-access"
+                  value={accessOverride}
+                  onChange={(e) => setAccessOverride(e.target.value as McpAccessChoice)}
+                  className={fieldClass}
+                >
+                  <option value="inherit">Use the profile or global setting</option>
+                  <option value="tree">Own tree</option>
+                  <option value="profile">Whole profile</option>
+                  <option value="full">Everything</option>
+                </select>
+                <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
+              </div>
             </div>
           )}
-        </div>
-
-        <div className={FIELD}>
-          <label htmlFor="project-mcp-access" className={labelClass}>
-            How far a Session's aoe tools reach
-          </label>
-          <select
-            id="project-mcp-access"
-            value={accessOverride}
-            onChange={(e) => setAccessOverride(e.target.value as McpAccessChoice)}
-            className={fieldClass}
-          >
-            <option value="inherit">Use the profile or global setting</option>
-            <option value="tree">Own tree</option>
-            <option value="profile">Whole profile</option>
-            <option value="full">Everything</option>
-          </select>
-          <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
         </div>
 
         <ProjectPluginSettings

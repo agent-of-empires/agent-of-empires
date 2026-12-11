@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { globalDefaultLabel, moreOptionsSummary, type MoreOptionsValues } from "./projectMoreOptions";
 
-const none: MoreOptionsValues = { baseBranch: "", worktree: "inherit", container: "inherit", rename: "inherit" };
+const none: MoreOptionsValues = {
+  baseBranch: "",
+  worktree: "inherit",
+  container: "inherit",
+  rename: "inherit",
+  mcpAccess: "inherit",
+};
 
 describe("moreOptionsSummary", () => {
   it.each([
@@ -15,6 +21,18 @@ describe("moreOptionsSummary", () => {
     {
       values: { ...none, baseBranch: "  ", container: "off", rename: "on" },
       line: "container off · rename on · worktree: global",
+    },
+    {
+      values: { ...none, worktree: "on", mcpAccess: "tree" },
+      line: "worktree on · tools own tree · container and rename: global",
+    },
+    {
+      values: { ...none, rename: "off", mcpAccess: "profile" },
+      line: "rename off · tools whole profile · worktree and container: global",
+    },
+    {
+      values: { ...none, worktree: "on", container: "on", rename: "on", mcpAccess: "full" },
+      line: "worktree on · container on · rename on · tools everything",
     },
   ] as { values: MoreOptionsValues; line: string }[])("$line", ({ values, line }) => {
     expect(moreOptionsSummary(values)).toBe(line);

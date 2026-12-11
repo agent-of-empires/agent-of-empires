@@ -2117,7 +2117,7 @@
     },
     {
       "id": "settings.project-mcp-access",
-      "notes": "The project form offers how far a Session's aoe tools reach (inherit, own tree, whole profile, everything): creating sends the chosen level, editing patches only a changed choice and sends null to inherit again, and saving a change needs a recent passphrase on the server.",
+      "notes": "The project form offers how far a Session's aoe tools reach (inherit, own tree, whole profile, everything) under More options: creating sends the chosen level, editing patches only a changed choice and sends null to inherit again, and saving a change needs a recent passphrase on the server.",
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
@@ -5375,7 +5375,7 @@
         "web/src/components/ProjectPluginSettings.tsx",
         "web/src/lib/projectMoreOptions.ts"
       ],
-      "notes": "Add and Edit project share one layout: Path and Name on top (and Scope and Allow override when adding), then More options, folded by default with a one-line summary of what is set and remembered open per browser. The disclosure keeps one accessible name in both states, describes itself with the summary while folded and points at the group only while it is open. Opened it is the \"New sessions in this project\" group: Base branch, Worktree, Start in container, Smart rename, each default reading \"Global default (on|off)\" from the profile's settings, or plain \"Global default\" when they can't load. An existing project's fixed scope sits in the footer, in the Add form's words (Global (all profiles) or Profile-only)."
+      "notes": "Add and Edit project share one layout: Path and Name on top (and Scope and Allow override when adding), then More options, folded by default with a one-line summary of what is set and remembered open per browser. The disclosure keeps one accessible name in both states, describes itself with the summary while folded and points at the group only while it is open. Opened it is the \"New sessions in this project\" group: Base branch, Worktree, Start in container, Smart rename and how far a Session's aoe tools reach, each toggle default reading \"Global default (on|off)\" from the profile's settings for a Profile-only project, or plain \"Global default\" for a global one, which reaches every profile, or when they can't load. The summary names a set aoe tools reach after rename (tools own tree, tools whole profile, tools everything) and leaves an inherited one out. An existing project's fixed scope sits in the footer, in the Add form's words (Global (all profiles) or Profile-only)."
     },
     {
       "id": "scratch-overrides-modal",

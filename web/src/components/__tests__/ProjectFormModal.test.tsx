@@ -83,7 +83,13 @@ describe("ProjectFormModal", () => {
     expect(screen.getByRole("button", { name: "More options for new sessions in this project" })).toBe(more);
     expect(more.getAttribute("aria-expanded")).toBe("true");
     expect(more.getAttribute("aria-controls")).toBe(group.id);
-    for (const label of ["Base branch", "Worktree", "Start in container", "Smart rename"])
+    for (const label of [
+      "Base branch",
+      "Worktree",
+      "Start in container",
+      "Smart rename",
+      "How far a Session's aoe tools reach",
+    ])
       expect(group.contains(screen.getByText(label)), label).toBe(true);
     expect(group.contains(screen.getByText("Path"))).toBe(false);
     cleanup();
@@ -93,7 +99,17 @@ describe("ProjectFormModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /More options/ }));
     cleanup();
     render(<Form />);
-    expect(screen.getByRole("button", { name: /More options/ }).getAttribute("aria-expanded")).toBe("false");
+    const folded = screen.getByRole("button", { name: /More options/ });
+    expect(folded.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(folded);
+    fireEvent.change(screen.getByText("How far a Session's aoe tools reach").nextElementSibling!, {
+      target: { value: "tree" },
+    });
+    fireEvent.click(folded);
+    expect(document.getElementById(folded.getAttribute("aria-describedby")!)?.textContent, "a set reach").toBe(
+      "base develop · tools own tree · worktree, container and rename: global",
+    );
   });
 
   it("names the global value each default inherits, once settings load", async () => {
@@ -109,6 +125,28 @@ describe("ProjectFormModal", () => {
     expect(inherited("Start in container")).toBe("Global default (off)");
     expect(inherited("Smart rename")).toBe("Global default (on)");
     expect(fetchSettings).toHaveBeenCalledWith("alpha");
+  });
+
+  it("names a default's value only for a profile project, since a global one reaches every profile", async () => {
+    vi.mocked(fetchSettings).mockResolvedValue({
+      worktree: { enabled: true },
+      sandbox: { enabled_by_default: false },
+      session: { smart_rename: true },
+    } as unknown as Awaited<ReturnType<typeof fetchSettings>>);
+    render(<ProjectFormModal profile="alpha" onClose={() => {}} onSaved={async () => {}} />);
+    const inherited = () =>
+      ["Worktree", "Start in container", "Smart rename"].map(
+        (label) => (screen.getByText(label).nextElementSibling as HTMLSelectElement).options[0]!.textContent,
+      );
+    await waitFor(() => expect(fetchSettings).toHaveBeenCalledWith("alpha"));
+    await act(async () => {});
+    expect(inherited(), "Add, global scope").toEqual(["Global default", "Global default", "Global default"]);
+    fireEvent.click(screen.getByRole("button", { name: "Profile-only" }));
+    expect(inherited(), "Add, profile scope").toEqual([
+      "Global default (on)",
+      "Global default (off)",
+      "Global default (on)",
+    ]);
   });
 
   it("keeps the defaults' labels plain when the profile's settings fail to load", async () => {

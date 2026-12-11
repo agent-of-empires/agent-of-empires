@@ -1,3 +1,5 @@
+import type { McpAccessChoice } from "./types";
+
 /** A project override: the global default, or set on or off for this project. */
 export type OverrideChoice = "inherit" | "on" | "off";
 
@@ -6,7 +8,10 @@ export interface MoreOptionsValues {
   worktree: OverrideChoice;
   container: OverrideChoice;
   rename: OverrideChoice;
+  mcpAccess: McpAccessChoice;
 }
+
+const MCP_ACCESS_WORDS = { tree: "tools own tree", profile: "tools whole profile", full: "tools everything" } as const;
 
 function listed(names: string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
@@ -14,7 +19,8 @@ function listed(names: string[]): string {
 
 /**
  * The folded More options line, in the words the TUI's add-project form uses too (#6736): set values in order, then the
- * toggles left to the global default as one "<list>: global" part.
+ * toggles left to the global default as one "<list>: global" part. MCP access inherits from the profile or global
+ * setting, so only a set one is named.
  */
 export function moreOptionsSummary(v: MoreOptionsValues): string {
   const parts: string[] = [];
@@ -29,6 +35,7 @@ export function moreOptionsSummary(v: MoreOptionsValues): string {
     if (choice === "inherit") inherited.push(name);
     else parts.push(`${name} ${choice}`);
   }
+  if (v.mcpAccess !== "inherit") parts.push(MCP_ACCESS_WORDS[v.mcpAccess]);
   if (inherited.length) parts.push(`${listed(inherited)}: global`);
   return parts.join(" · ");
 }
