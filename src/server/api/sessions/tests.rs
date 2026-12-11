@@ -3270,6 +3270,55 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
 
 #[tokio::test]
 #[serial_test::serial]
+async fn only_a_removed_row_authorizes_dropping_a_panes_provided_turns() -> anyhow::Result<()> {
+    use crate::session::deletion::DeletionDisposition;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("pane row decision", "/tmp/pane-row-decision");
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Removed
+        )
+        .await,
+        "a purge that removed the row drops its turns"
+    );
+    assert!(
+        !super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a failed purge whose row survived keeps its provided turns"
+    );
+
+    let mut other = Instance::new("pane row remainer", "/tmp/pane-row-remainer");
+    other.source_profile = "default".into();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![other]);
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a failed purge that did remove the row orphans its provided turns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() -> anyhow::Result<()>
 {
     use axum::body::to_bytes;
