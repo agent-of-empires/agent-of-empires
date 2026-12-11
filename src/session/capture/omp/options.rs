@@ -100,7 +100,14 @@ impl OmpCliCaptureOptions {
 ///
 /// `None` means the argv could not be read, so the caller keeps it verbatim.
 /// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
-pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Option<String> {
+pub(crate) fn strip_startup_messages(
+    command: &[String],
+    extra_args: &str,
+    delivered: Option<&[String]>,
+) -> Option<String> {
+    if delivered.is_some() {
+        return Some(extra_args.to_string());
+    }
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
     if words.len() != argv.len() {
@@ -153,7 +160,14 @@ pub(crate) fn strip_startup_messages(command: &[String], extra_args: &str) -> Op
 /// `None` means the argv could not be read, or the program word is not `program`: a wrapper
 /// (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps it verbatim rather
 /// than guess which of the wrapper's words are messages.
-pub(crate) fn strip_startup_prompt(command: &str, program: &str) -> Option<String> {
+pub(crate) fn strip_startup_prompt(
+    command: &str,
+    program: &str,
+    delivered: Option<&[String]>,
+) -> Option<String> {
+    if delivered.is_some() {
+        return Some(command.to_string());
+    }
     let words = inspect_shell_syntax(command).ok()?;
     let argv = shell_words::split(command).ok()?;
     if words.len() != argv.len() || argv.is_empty() {
@@ -246,6 +260,13 @@ pub(crate) fn changed_startup_fields(
         }
         _ => (previous.1 != candidate.1, previous.0 != candidate.0),
     }
+}
+
+pub(crate) fn delivered_startup_turns(
+    _previous: LaunchText<'_>,
+    _candidate: LaunchText<'_>,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    (Some(Vec::new()), Some(Vec::new()))
 }
 
 /// The startup turns each half of a launch contributes, as `(command, extra_args)`.
@@ -614,7 +635,7 @@ mod tests {
 
     /// Strips from extra arguments appended to a bare `omp` command.
     fn strip_alone(extra_args: &str) -> Option<String> {
-        strip_startup_messages(&["omp".to_string()], extra_args)
+        strip_startup_messages(&["omp".to_string()], extra_args, None)
     }
 
     #[test]
@@ -682,7 +703,7 @@ mod tests {
             ("omp -- 'hi'", "omp"),
         ] {
             assert_eq!(
-                strip_startup_prompt(command, "omp").as_deref(),
+                strip_startup_prompt(command, "omp", None).as_deref(),
                 Some(expected),
                 "{command}"
             );
@@ -690,7 +711,7 @@ mod tests {
         // A path-valued declaration command is the same program as its bare name.
         for program in ["/opt/bin/omp", "omp"] {
             assert_eq!(
-                strip_startup_prompt("/opt/bin/omp --yolo 'review this'", program).as_deref(),
+                strip_startup_prompt("/opt/bin/omp --yolo 'review this'", program, None).as_deref(),
                 Some("/opt/bin/omp --yolo"),
                 "{program}"
             );
@@ -706,7 +727,11 @@ mod tests {
             // Another program is not this agent's argv either.
             "wrapper --yolo 'hi'",
         ] {
-            assert_eq!(strip_startup_prompt(unchanged, "omp"), None, "{unchanged}");
+            assert_eq!(
+                strip_startup_prompt(unchanged, "omp", None),
+                None,
+                "{unchanged}"
+            );
         }
     }
 
@@ -714,7 +739,7 @@ mod tests {
     fn a_trailing_option_takes_the_first_appended_word_only_when_it_can_be_a_value() {
         let strip = |command: &[&str], extra_args: &str| {
             let command: Vec<String> = command.iter().map(|word| (*word).to_string()).collect();
-            strip_startup_messages(&command, extra_args)
+            strip_startup_messages(&command, extra_args, None)
         };
         for (command, extra_args, expected) in [
             (vec!["omp"], "haiku 'hi'", ""),
@@ -812,6 +837,130 @@ mod tests {
                 replaces_startup_turn((previous, extra_args), (candidate, extra_args)),
                 replaced,
                 "{previous} -> {candidate} + {extra_args}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relaunch_drops_only_the_turns_the_outgoing_launch_delivered() {
+        type Launch = (&'static str, &'static str);
+        let rows: [(&str, Launch, Launch, Launch); 12] = [
+            (
+                "extra args gain a turn, options keep their quoting",
+                ("omp", "--model haiku 'a'"),
+                ("omp", "--model haiku 'a' 'b'"),
+                ("omp", "--model haiku 'b'"),
+            ),
+            (
+                "a turn moves from extra args to the command",
+                ("omp", "'a'"),
+                ("omp 'a' 'b'", ""),
+                ("omp 'b'", ""),
+            ),
+            (
+                "an edit makes an unchanged word positional",
+                ("omp --model", "haiku 'x'"),
+                ("omp --model sonnet", "haiku 'x'"),
+                ("omp --model sonnet", "haiku 'x'"),
+            ),
+            (
+                "a turn repeated after a new one",
+                ("omp", "'a'"),
+                ("omp", "'a' 'b' 'a'"),
+                ("omp", "'b' 'a'"),
+            ),
+            (
+                "a reorder",
+                ("omp", "'a'"),
+                ("omp", "'b' 'a'"),
+                ("omp", "'b' 'a'"),
+            ),
+            (
+                "an unreadable outgoing launch",
+                ("omp", "--model $MODEL 'a'"),
+                ("omp", "'a' 'b'"),
+                ("omp", "'a' 'b'"),
+            ),
+            (
+                "a removed turn",
+                ("omp", "'a' 'b'"),
+                ("omp", "'a'"),
+                ("omp", ""),
+            ),
+            (
+                "the command gains a turn, extra args unchanged",
+                ("omp 'a'", "'x'"),
+                ("omp 'a' 'b'", "'x'"),
+                ("omp 'b'", ""),
+            ),
+            (
+                "the command gains a leading turn, extra args unchanged",
+                ("omp", "'a'"),
+                ("omp 'b'", "'a'"),
+                ("omp 'b'", ""),
+            ),
+            (
+                "a standalone -- in extra args",
+                ("omp", "'a'"),
+                ("omp", "'a' -- 'b'"),
+                ("omp", "-- 'b'"),
+            ),
+            (
+                "a standalone -- in the command",
+                ("omp --", "'a'"),
+                ("omp --", "'a' 'b'"),
+                ("omp", "'a' 'b'"),
+            ),
+            (
+                "a turn added to a command-only launch",
+                ("omp 'a'", ""),
+                ("omp 'a' 'b'", ""),
+                ("omp 'b'", ""),
+            ),
+        ];
+        for (label, outgoing, candidate, (command, extra_args)) in rows {
+            let (extra_delivered, command_delivered) = delivered_startup_turns(outgoing, candidate);
+            let words = shell_words::split(candidate.0).unwrap();
+            assert_eq!(
+                strip_startup_prompt(candidate.0, "omp", command_delivered.as_deref()).as_deref(),
+                Some(command),
+                "{label}: command"
+            );
+            assert_eq!(
+                strip_startup_messages(&words, candidate.1, extra_delivered.as_deref()).as_deref(),
+                Some(extra_args),
+                "{label}: extra args"
+            );
+        }
+    }
+
+    #[test]
+    fn delivered_startup_turns_are_the_leading_turns_both_launches_share() {
+        let turns = |words: &[&str]| Some(words.iter().map(|word| (*word).to_string()).collect());
+        for (label, outgoing, candidate, expected) in [
+            (
+                "a turn moves from extra args to the command",
+                ("omp", "'a'"),
+                ("omp 'a' 'b'", ""),
+                (turns(&[]), turns(&["a"])),
+            ),
+            (
+                "an unchanged half is not read",
+                ("omp 'a'", "'x'"),
+                ("omp 'a' 'b'", "'x'"),
+                (None, turns(&["a"])),
+            ),
+            (
+                "an unreadable outgoing launch keeps a changed half whole",
+                ("omp", "$MODEL"),
+                ("omp", "'a'"),
+                (turns(&[]), None),
+            ),
+        ] {
+            assert_eq!(
+                delivered_startup_turns(outgoing, candidate),
+                expected,
+                "{label}"
             );
         }
     }

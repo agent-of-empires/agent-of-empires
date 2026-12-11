@@ -1400,7 +1400,9 @@ impl Instance {
         }
         let stripped = self.effective_agent(|agent| {
             super::execution::follows_omp_argv_contract(agent)
-                .then(|| crate::session::capture::strip_startup_prompt(&supplied, agent.binary))
+                .then(|| {
+                    crate::session::capture::strip_startup_prompt(&supplied, agent.binary, None)
+                })
                 .flatten()
         });
         stripped.flatten().unwrap_or(supplied)
@@ -1420,7 +1422,7 @@ impl Instance {
             return self.extra_args.clone();
         };
         let Some(stripped) =
-            crate::session::capture::strip_startup_messages(&command, &self.extra_args)
+            crate::session::capture::strip_startup_messages(&command, &self.extra_args, None)
         else {
             return self.extra_args.clone();
         };
