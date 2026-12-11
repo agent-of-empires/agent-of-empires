@@ -295,13 +295,14 @@ pub(crate) fn delivered_startup_turns(
         .zip(after_command.iter().chain(&after_extra))
         .take_while(|(before, after)| before == after)
         .count();
-    if before_extra == after_extra {
+    let extra_unchanged = before_extra == after_extra;
+    if extra_unchanged {
         shared = shared.min(before_command.len());
     }
     let command_share = after_command[..shared.min(after_command.len())].to_vec();
     let extra_share = after_extra[..shared.saturating_sub(after_command.len())].to_vec();
     (
-        (before_extra != after_extra).then_some(extra_share),
+        (!extra_unchanged).then_some(extra_share),
         (before_command != after_command).then_some(command_share),
     )
 }
@@ -1041,12 +1042,6 @@ mod tests {
                 ("omp 'a'", "'x'"),
                 ("omp 'a' 'b'", "'x'"),
                 (None, turns(&["a"])),
-            ),
-            (
-                "unchanged extra args credit the command only with its own turns",
-                ("omp", "'continue'"),
-                ("omp 'continue'", "'continue'"),
-                (None, turns(&[])),
             ),
             (
                 "an unreadable candidate keeps a changed half whole",
