@@ -18,10 +18,15 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::common::shim_node;
 
 const STUB_TEXT: &str = "stub-reply-7c1f";
-/// Outside the spawned session's `cwd`, so the daemon refuses the `Read`.
+/// Outside the spawned session's `cwd`, so the daemon refuses the `Read`
+/// and the `Write`.
 const OUTSIDE_PATH: &str = "/etc/hosts";
 /// `FsError::OutsideRoots` text, which the adapter used to drop.
 const OUTSIDE_REASON: &str = "path is outside session roots";
+/// Not on the PATH, so `terminal/create` fails to spawn it.
+const MISSING_PROGRAM: &str = "aoe-no-such-program-7c1f";
+/// `TerminalError::Io` text, which the adapter used to drop.
+const MISSING_PROGRAM_REASON: &str = "io error: No such file or directory";
 
 fn agent_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("acp-worker/aoe-agent")
@@ -85,7 +90,29 @@ fn sse_body() -> String {
     sse_events(&events)
 }
 
-/// First turn: the model asks to read a file outside the session roots.
+/// The three SSE events that start a `tool_use` block and send its input.
+fn tool_use_block(
+    index: usize,
+    id: &str,
+    name: &str,
+    input: serde_json::Value,
+) -> [serde_json::Value; 3] {
+    [
+        serde_json::json!({
+            "type": "content_block_start", "index": index,
+            "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} },
+        }),
+        serde_json::json!({
+            "type": "content_block_delta", "index": index,
+            "delta": { "type": "input_json_delta", "partial_json": input.to_string() },
+        }),
+        serde_json::json!({ "type": "content_block_stop", "index": index }),
+    ]
+}
+
+/// First turn: the model asks for one of each tool, and the daemon refuses
+/// all three. Each tool's `execute()` issues its own ACP method, so one
+/// refused call per method proves every call site reports its reason.
 fn sse_tool_use_body() -> String {
     let start = serde_json::json!({
         "type": "message_start",
@@ -96,22 +123,37 @@ fn sse_tool_use_body() -> String {
             "usage": { "input_tokens": 1, "output_tokens": 0 },
         },
     });
-    let block = serde_json::json!({
-        "type": "content_block_start", "index": 0,
-        "content_block": { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": {} },
-    });
-    let input = serde_json::json!({
-        "type": "content_block_delta", "index": 0,
-        "delta": {
-            "type": "input_json_delta",
-            "partial_json": serde_json::json!({ "path": OUTSIDE_PATH }).to_string(),
-        },
-    });
+    let read = tool_use_block(
+        0,
+        "toolu_read",
+        "Read",
+        serde_json::json!({ "path": OUTSIDE_PATH }),
+    );
+    let write = tool_use_block(
+        1,
+        "toolu_write",
+        "Write",
+        serde_json::json!({ "path": OUTSIDE_PATH, "content": "clobbered" }),
+    );
+    // `args` makes `command` the program rather than a shell line, so
+    // `terminal/create` itself fails to spawn it.
+    let bash = tool_use_block(
+        2,
+        "toolu_bash",
+        "Bash",
+        serde_json::json!({ "command": MISSING_PROGRAM, "args": [] }),
+    );
     let events = [
         start,
-        block,
-        input,
-        serde_json::json!({ "type": "content_block_stop", "index": 0 }),
+        read[0].clone(),
+        read[1].clone(),
+        read[2].clone(),
+        write[0].clone(),
+        write[1].clone(),
+        write[2].clone(),
+        bash[0].clone(),
+        bash[1].clone(),
+        bash[2].clone(),
         serde_json::json!({
             "type": "message_delta",
             "delta": { "stop_reason": "tool_use", "stop_sequence": null },
@@ -338,7 +380,7 @@ async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
 
     let mut client = spawn_agent(port).await;
     client
-        .send_prompt("read it", &[])
+        .send_prompt("use all three tools", &[])
         .await
         .expect("send_prompt");
     let events = collect_until_stopped(&mut client).await;
@@ -357,10 +399,12 @@ async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
         "expected a follow-up request after the tool result; got {bodies:?}"
     );
     let follow_up = &bodies[1];
-    assert!(
-        follow_up.contains(OUTSIDE_REASON),
-        "expected the tool result to carry \"{OUTSIDE_REASON}\"; got {follow_up}"
-    );
+    for reason in [OUTSIDE_REASON, MISSING_PROGRAM_REASON] {
+        assert!(
+            follow_up.contains(reason),
+            "expected a tool result to carry \"{reason}\"; got {follow_up}"
+        );
+    }
     assert!(
         !follow_up.contains("Internal error"),
         "the model should not see the bare JSON-RPC message; got {follow_up}"
