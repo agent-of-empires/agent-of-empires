@@ -1218,16 +1218,22 @@ pub(super) async fn claim_suggestion_link(
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
             )?;
             if matches!(claim, Claim::Won) {
-                // The item alone, not its project mapping: an undecodable mapping is
-                // a tolerated store state and must not cost the Session its source.
-                source_url = crate::plugin::suggestions::providers()
+                if let Some(provider) = crate::plugin::suggestions::providers()
                     .into_iter()
                     .find(|p| p.id == item.provider_id)
-                    .and_then(|p| {
-                        crate::plugin::suggestions::item_source(conn, &profile, &p, &item.id)
-                            .ok()
-                            .flatten()
-                    });
+                {
+                    let source = crate::plugin::suggestions::item_source(
+                        conn, &profile, &provider, &item.id,
+                    );
+                    match source {
+                        Ok(url) => source_url = url,
+                        Err(error) => tracing::warn!(
+                            target: "plugin.suggestions",
+                            %error,
+                            "could not read the claimed item's source"
+                        ),
+                    }
+                }
             }
             Ok::<_, rusqlite::Error>(claim)
         })?;
