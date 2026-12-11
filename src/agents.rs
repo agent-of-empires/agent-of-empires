@@ -2498,10 +2498,8 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         }
         let slow_answer_time = std::time::Duration::from_secs(6);
         assert_eq!(
-            answer!(&slow, true, |timeout| {
-                now.set(now.get() + timeout.min(slow_answer_time));
-                (timeout >= slow_answer_time).then(|| help.to_owned())
-            }),
+            answer!(&slow, true, |timeout| (timeout >= slow_answer_time)
+                .then(|| help.to_owned())),
             help,
             "the first probe gave up before a slow binary answered"
         );
@@ -2520,7 +2518,15 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
-        assert_eq!(answer!(&failed, true, |_| None), "");
+        let reprobes = std::cell::Cell::new(0);
+        assert_eq!(
+            answer!(&failed, true, |_| {
+                reprobes.set(reprobes.get() + 1);
+                None
+            }),
+            ""
+        );
+        assert_eq!(reprobes.get(), 1, "the cooldown ended without a new probe");
         now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("renewed cooldown")),
