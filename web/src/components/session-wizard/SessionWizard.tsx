@@ -1562,13 +1562,14 @@ export function SessionWizard({
   const foldedSummary = [
     profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.title.trim() && `title ${d.title.trim()}`,
     d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
     d.sandboxEnabled && "sandbox",
     d.group && `group ${d.group}`,
+    // Last, so a long title cannot truncate the switches out of the one-line summary.
+    d.title.trim() && `title ${d.title.trim()}`,
   ]
     .filter(Boolean)
     .join(", ");

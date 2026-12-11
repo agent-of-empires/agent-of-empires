@@ -3822,7 +3822,7 @@ describe("SessionWizard More options", () => {
     fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
     fireEvent.click(toggle());
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
-    expect(toggle().textContent).toContain("title night shift, yolo, aoe tools tree, group work");
+    expect(toggle().textContent).toContain("yolo, aoe tools tree, group work, title night shift");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload()).toMatchObject({ title: "night shift", yolo_mode: true, mcp_access: "tree", group: "work" });
