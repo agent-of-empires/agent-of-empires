@@ -201,6 +201,27 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/session/sess-a");
   });
 
+  test("a phone lists the page in the session drawer, not the header", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/session/sess-a");
+    const header = page.getByRole("banner").getByRole("button", { name: "Board", exact: true });
+
+    await page.getByTestId("topbar-menu").click();
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Board" });
+    await expect(row).toBeVisible();
+    // After the row, so the pages have rendered.
+    await expect(header).toHaveCount(0);
+    expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await row.click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL("/session/sess-a");
+    await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
+  });
+
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await searchPalette(page, "board");

@@ -335,7 +335,8 @@ export function TopBar({
               <PaletteTriggerPill onClick={onOpenPalette} />
             </div>
           )}
-          <PluginPageButtons />
+          {/* A phone with the session drawer lists plugin pages there instead. */}
+          {!phoneFloat && <PluginPageButtons />}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
       </div>
