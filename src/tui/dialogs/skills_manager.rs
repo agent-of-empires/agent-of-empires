@@ -753,10 +753,134 @@ impl SkillsManagerDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::dialogs::test_render::{draw, find, text};
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn dialog_in(tmp: &std::path::Path) -> SkillsManagerDialog {
+        SkillsManagerDialog {
+            rows: Vec::new(),
+            selected: 0,
+            info: None,
+            popup: None,
+            home: tmp.join("home"),
+            app_dir: tmp.join("app"),
+            sync_worker: None,
+            syncing: false,
+            mouse: RefCell::default(),
+        }
+    }
+
+    struct ViewRows {
+        rows: Vec<String>,
+        top: usize,
+        bottom: usize,
+    }
+
+    impl ViewRows {
+        fn top_row(&self) -> &str {
+            &self.rows[self.top]
+        }
+
+        fn bottom_row(&self) -> &str {
+            &self.rows[self.bottom]
+        }
+
+        fn body(&self) -> &[String] {
+            &self.rows[self.top..=self.bottom]
+        }
+    }
+
+    fn draw_view(dialog: &SkillsManagerDialog, height: u16) -> ViewRows {
+        let buf = draw(60, height, |f, theme| dialog.render(f, f.area(), theme));
+        ViewRows {
+            rows: text(&buf).lines().map(str::to_string).collect(),
+            top: usize::from(find(&buf, "SKILL.md").1) + 1,
+            bottom: usize::from(find(&buf, "j/k scroll").1) - 1,
+        }
+    }
+
+    fn wrapping_skill(lines: usize) -> String {
+        let mut content = String::new();
+        for n in 0..lines {
+            let words: Vec<String> = (0..20).map(|w| format!("w{n:02}x{w:02}")).collect();
+            content.push_str(&format!("line{n:02} {}\n", words.join(" ")));
+        }
+        content.push_str("LAST-MARKER");
+        content
+    }
+
+    #[test]
+    fn view_scrolls_to_the_last_wrapped_row_and_stops_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dialog = dialog_in(tmp.path());
+        dialog.popup = Some(Popup::View {
+            content: wrapping_skill(20),
+            scroll: 0,
+        });
+        draw_view(&dialog, 20);
+
+        for _ in 0..80 {
+            dialog.handle_key(key(KeyCode::Char('j')));
+            draw_view(&dialog, 20);
+        }
+        let at_end = draw_view(&dialog, 20);
+        assert!(
+            at_end.rows.iter().any(|r| r.contains("LAST-MARKER")),
+            "pressing j repeatedly must bring the last line into view"
+        );
+        assert!(
+            at_end.bottom_row().contains("LAST-MARKER"),
+            "the last line must sit on the bottom body row, got {:?}",
+            at_end.bottom_row()
+        );
+
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let past_end = draw_view(&dialog, 20);
+        assert_eq!(
+            past_end.rows, at_end.rows,
+            "j past the end must not move the view"
+        );
+
+        let grown = draw_view(&dialog, 28);
+        assert!(
+            grown.bottom_row().contains("LAST-MARKER"),
+            "after the view grows the last line must stay on the bottom body row, got {:?}",
+            grown.bottom_row()
+        );
+        assert!(
+            grown
+                .body()
+                .iter()
+                .all(|r| !r.trim_matches(['│', ' ']).is_empty()),
+            "growing the view must not leave blank rows under the last line"
+        );
+
+        let top_before_k = grown.top_row().to_string();
+        dialog.handle_key(key(KeyCode::Char('k')));
+        let after_k = draw_view(&dialog, 28);
+        assert_eq!(
+            after_k.rows[after_k.top + 1],
+            top_before_k,
+            "one k must move the view up exactly one row"
+        );
+
+        dialog.popup = Some(Popup::View {
+            content: "FIRST-LINE\nsecond line\nthird line".to_string(),
+            scroll: 0,
+        });
+        draw_view(&dialog, 20);
+
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let after = draw_view(&dialog, 20);
+        assert!(
+            after.top_row().contains("FIRST-LINE"),
+            "a skill that fits must keep its first line on the top body row, got {:?}",
+            after.top_row()
+        );
     }
 
     fn write_host_skill(home: &std::path::Path, directory: &str) {
@@ -775,22 +899,9 @@ mod tests {
     /// message and whether a popup opened.
     fn press_on(directory: &str, code: KeyCode) -> (Option<String>, bool) {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        write_host_skill(&home, "host1");
-
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
+        let mut dialog = dialog_in(tmp.path());
+        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
+        write_host_skill(&dialog.home, "host1");
         dialog.reload();
         dialog.selected = dialog
             .rows
@@ -805,20 +916,8 @@ mod tests {
     #[test]
     fn paste_lands_in_the_open_popup_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
+        let mut dialog = dialog_in(tmp.path());
+        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
         dialog.reload();
 
         dialog.handle_paste("ignored");
