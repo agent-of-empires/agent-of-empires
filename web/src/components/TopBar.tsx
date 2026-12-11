@@ -12,6 +12,7 @@ import { SandboxPullChip } from "./SandboxPullChip";
 import { PluginPageButtons } from "./plugin/PluginPageButtons";
 import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelControl";
 import { useWebSettings } from "../hooks/useWebSettings";
+import { useIsWideViewport } from "../hooks/useIsWideViewport";
 import { StrokeIcon } from "./icons";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
@@ -125,6 +126,7 @@ export function TopBar({
     );
   }, [phoneViews, sessionItems, appMenu]);
   const phoneFloat = phoneFloating && !onExitFocusMode;
+  const wide = useIsWideViewport();
   const idleDecayWindowMs = useIdleDecayWindowMs();
 
   // The left zone only borrows the sidebar's width while that column is visible, so the compact rail only crowds
@@ -329,7 +331,8 @@ export function TopBar({
               <PaletteTriggerPill onClick={onOpenPalette} />
             </div>
           )}
-          <PluginPageButtons />
+          {/* A phone lists plugin pages in its session drawer instead. */}
+          {wide && <PluginPageButtons />}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
       </div>

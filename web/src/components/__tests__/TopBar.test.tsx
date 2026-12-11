@@ -10,6 +10,13 @@ import { TopBar } from "../TopBar";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 import type { SessionResponse, Workspace } from "../../lib/types";
+import type { PluginPage } from "../../lib/api";
+
+const plugin = vi.hoisted(() => ({ pages: null as PluginPage[] | null }));
+vi.mock("../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
+  usePluginPages: () => plugin.pages,
+}));
 
 afterEach(() => {
   cleanup();
@@ -52,6 +59,27 @@ function renderTopBar(overrides: TopBarOverrides = {}) {
 }
 
 describe("TopBar", () => {
+  it("shows plugin page buttons from md up, and none on a phone", () => {
+    plugin.pages = [
+      { plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] },
+    ];
+    try {
+      for (const wide of [false, true]) {
+        vi.stubGlobal("matchMedia", (query: string) => ({
+          matches: wide,
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }));
+        const view = renderTopBar();
+        expect(view.queryAllByRole("button", { name: "Board" })).toHaveLength(wide ? 1 : 0);
+        view.unmount();
+      }
+    } finally {
+      plugin.pages = null;
+    }
+  });
+
   it("renders the DEV badge only on a debug build", () => {
     const off = renderTopBar({ isDevBuild: false });
     expect(off.queryByLabelText("Debug build")).toBeNull();
