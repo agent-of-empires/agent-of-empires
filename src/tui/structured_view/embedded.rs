@@ -510,12 +510,7 @@ impl EmbeddedView {
     /// Park the draft with its submission ID while the preview is away.
     pub(in crate::tui) fn take_held_draft(&mut self) -> PromptDraft {
         let text = self.state.take_composer_raw();
-        let id = self
-            .state
-            .restored_prompt
-            .take()
-            .filter(|prompt| prompt.text == text)
-            .and_then(|prompt| prompt.id);
+        let id = self.state.take_retry_id(&text);
         PromptDraft { text, id }
     }
 

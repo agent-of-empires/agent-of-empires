@@ -471,7 +471,7 @@ export function useAcpSession(
     () => null,
   );
   const visibleState = useMemo(
-    () => (queueClearState ? { ...state, queuedPrompts: [] } : state),
+    () => (queueClearState ? { ...state, queuedPrompts: state.queuedPrompts.filter((q) => q.held) } : state),
     [queueClearState, state],
   );
   const [queueRefresh, refreshQueue] = useReducer((revision: number) => revision + 1, 0);
@@ -794,10 +794,10 @@ export function useAcpSession(
       const write = removeServerQueuedPrompt(sessionId, id).then((removed) => {
         if (!held) return;
         if (removed) {
-          acknowledgeQueued(sessionId, { kind: "dequeue_prompt", id });
+          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
           return;
         }
-        acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not remove the queued prompt." });
+        dispatchQueueAction(sessionId, { kind: "error", message: "The Daemon could not remove the queued prompt." });
         refreshQueue();
       });
       trackQueueWrite(sessionId, write);
@@ -806,7 +806,7 @@ export function useAcpSession(
   );
 
   const editQueuedPrompt = useCallback(
-    (id: string, text: string) => {
+    (id: string, text: string, onAccepted?: () => void) => {
       dispatch({ kind: "edit_queued_prompt", id, text });
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
@@ -825,6 +825,7 @@ export function useAcpSession(
           });
           refreshQueue();
         }
+        if (result === "saved" || result === "gone") onAccepted?.();
       });
       trackQueueWrite(sessionId, write);
     },
