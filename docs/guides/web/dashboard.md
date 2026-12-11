@@ -81,7 +81,7 @@ Individual settings appear under `Settings`: a writable toggle flips inline with
 
 ## First-run onboarding
 
-On a writable dashboard, the first visit to `/` opens the New Session form, and opening it ends first run (`setup_finished` in `state.toml`). Until an agent is installed, `/` shows the dashboard as usual and first run waits. Read-only and CityHall dashboards skip it. Status hooks are asked about at launch: a launch refused for them offers **Allow and launch**, which asks for the passphrase first when one is set.
+On a writable dashboard, the first visit to `/` opens the New Session form, and opening it ends first run (`setup_finished` in `state.toml`). Until an agent is installed, `/` shows the dashboard as usual and first run waits. Read-only and CityHall dashboards skip it. Agent hooks are asked about at launch: a launch refused for them offers **Allow and launch**, which asks for the passphrase first when one is set.
 
 A banner asks whether to share anonymous usage counts until you answer it; **Share** opts in and **×** declines. It never shows when `DO_NOT_TRACK` is set. Change the answer later in Settings > Telemetry.
 

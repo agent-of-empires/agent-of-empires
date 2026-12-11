@@ -2237,7 +2237,7 @@ impl HomeView {
                     data.command_override.clone()
                 };
                 let config = crate::session::config::load_config().ok().flatten();
-                let hooks_enabled = resolved_config.session.agent_status_hooks;
+                let hooks_enabled = resolved_config.session.agent_hooks;
                 let acknowledged = config
                     .as_ref()
                     .map(|c| c.app_state.has_acknowledged_agent_hooks)
