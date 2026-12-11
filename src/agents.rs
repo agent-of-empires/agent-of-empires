@@ -2478,12 +2478,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn help_cooldown_starts_after_the_answer_and_retries_with_the_longer_timeout() {
+    fn help_cooldown_starts_after_the_answer() {
         let help = "--fork fork session";
         let now = std::cell::Cell::new(std::time::Instant::now());
         let mut cache = ProgramHelpCache::default();
-        let mut timeouts = Vec::new();
         let cwd = std::env::temp_dir();
+        let mut slow = std::process::Command::new("opencode");
+        slow.env_clear().env("MODE", "slow").current_dir(&cwd);
         let mut failed = std::process::Command::new("opencode");
         failed.env_clear().env("MODE", "failed").current_dir(&cwd);
         let mut healthy = std::process::Command::new("opencode");
@@ -2503,9 +2504,17 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 )
             };
         }
+        let slow_answer_time = std::time::Duration::from_secs(6);
+        assert_eq!(
+            answer!(&slow, true, |timeout| {
+                now.set(now.get() + timeout.min(slow_answer_time));
+                (timeout >= slow_answer_time).then(|| help.to_owned())
+            }),
+            help,
+            "the first probe gave up before a slow binary answered"
+        );
         assert_eq!(
             answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
                 now.set(now.get() + timeout);
                 None
             }),
@@ -2513,25 +2522,20 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
         let failed_at = now.get();
         now.set(failed_at + HELP_RETRY_COOLDOWN - std::time::Duration::from_millis(1));
-        assert_eq!(
-            answer!(&healthy, false, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
-        );
+        assert_eq!(answer!(&healthy, false, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("same-context cooldown")),
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
+        assert_eq!(answer!(&failed, true, |_| None), "");
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
         assert_eq!(
-            answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
+            answer!(&failed, true, |_| unreachable!("renewed cooldown")),
+            ""
         );
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2);
+        assert_eq!(answer!(&failed, true, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("positive flag cache")),
             help
@@ -2545,10 +2549,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(
             answer!(&failed, false, |_| Some("--auto approvals".into())),
             "--auto approvals"
-        );
-        assert_eq!(
-            timeouts,
-            [HELP_PROBE_TIMEOUT, HELP_RETRY_TIMEOUT, HELP_RETRY_TIMEOUT]
         );
     }
 
