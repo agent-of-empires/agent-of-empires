@@ -401,7 +401,7 @@
         "web/src/components/DashboardSuggestions.tsx",
         "web/src/lib/appMenu.ts"
       ],
-      "notes": "Plugin home panes render above Suggested sessions and plugin cards. With a Session and a home pane or a shown suggestion, Home drops the New session and Docs cards; Docs moves to the ⋯ menu."
+      "notes": "Plugin home panes render above Suggested sessions. With a Session and a home pane or a shown suggestion, Home drops the New session and Docs cards; Docs moves to the ⋯ menu."
     },
     {
       "id": "dashboard.calm-first-screen",

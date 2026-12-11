@@ -77,9 +77,8 @@ export function DashboardSuggestions({
   // emptied list never pulls focus out from under View all or Refresh.
   const qualifies = loadError || (listed && (snapshot.items.length > 0 || focusHeading || failing));
   if (qualifies && !shown) setShown(true);
-  const showsItems = loading
-    ? null
-    : !loadError && listed && (qualifies || shown) && snapshot.items.some((item) => !item.dismissed);
+  // A listed snapshot with an item always qualifies, so the section is rendering it.
+  const showsItems = loading ? null : listed && snapshot.items.some((item) => !item.dismissed);
   useLayoutEffect(() => {
     onShowsItems?.(showsItems);
     return () => onShowsItems?.(false);

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 
 import { Dashboard } from "../Dashboard";
 import type { PluginUiEntry } from "../../lib/api";
@@ -38,7 +38,7 @@ const SESSION = {
   snoozed_until: null,
   trashed_at: null,
 } as SessionResponse;
-const snapshot = (titles: string[]): SuggestionsSnapshot => ({
+const snapshot = (titles: string[], dismissed = false): SuggestionsSnapshot => ({
   items: titles.map((title, i) => ({
     id: `i${i}`,
     provider_id: "github",
@@ -50,7 +50,7 @@ const snapshot = (titles: string[]): SuggestionsSnapshot => ({
     project: "aoe",
     criterion: "assigned",
     draft: { title, prompt: "p" },
-    dismissed: false,
+    dismissed,
   })),
   providers: [{ id: "github", name: "GitHub", status: "ok", enabled: true, sources: [] }],
   prefs: { homepage: true, sidebar: false, refresh_minutes: 15, show_source_ref: true, provider_order: [] },
@@ -101,25 +101,31 @@ describe("Dashboard home", () => {
       sessions: SessionResponse[];
       panes: PluginUiEntry[];
       items: string[];
+      dismissed?: boolean;
       shown: boolean;
     }[] = [
       { name: "sessions and a home pane", sessions: [SESSION], panes: [HOME_PANE], items: [], shown: false },
       { name: "sessions and suggestions", sessions: [SESSION], panes: [], items: ["Fix the build"], shown: false },
       { name: "no sessions", sessions: [], panes: [HOME_PANE], items: ["Fix the build"], shown: true },
       { name: "sessions alone", sessions: [SESSION], panes: [], items: [], shown: true },
+      {
+        name: "sessions and only dismissed suggestions",
+        sessions: [SESSION],
+        panes: [],
+        items: ["Fix the build"],
+        dismissed: true,
+        shown: true,
+      },
     ];
     for (const c of cases) {
       entries.current = c.panes;
-      fetchSuggestions.mockResolvedValue(snapshot(c.items));
+      fetchSuggestions.mockResolvedValue(snapshot(c.items, c.dismissed));
       renderHome(c.sessions);
-      await vi.waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
-      if (c.items.length > 0) await screen.findByText(c.items[0]);
+      // Settle the load first: while it is out, every case holds the panes back.
+      await act(() => fetchSuggestions.mock.results[0].value);
       // With no sessions the empty state's own button stands in for the pane.
-      const newSession = () =>
-        c.sessions.length > 0 ? newSessionPane() : screen.queryByTestId("dashboard-new-session");
-      await vi.waitFor(() =>
-        expect({ name: c.name, newSession: !!newSession() }).toEqual({ name: c.name, newSession: c.shown }),
-      );
+      const newSession = c.sessions.length > 0 ? newSessionPane() : screen.queryByTestId("dashboard-new-session");
+      expect({ name: c.name, newSession: !!newSession }).toEqual({ name: c.name, newSession: c.shown });
       if (c.sessions.length > 0) {
         expect({ name: c.name, docs: !!screen.queryByText("Docs") }).toEqual({ name: c.name, docs: c.shown });
       }
