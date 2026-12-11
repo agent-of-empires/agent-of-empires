@@ -93,7 +93,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: featured-pin
-          # Named individually: the directory could also hold a file a
+          # Globs, not the whole directory: it could also hold a file a
           # dependency's build script left there.
           path: |
             ${{ runner.temp }}/pin/*.toml
@@ -187,7 +187,7 @@ jobs:
               raise SystemExit(0)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write("superseded=true\n")
-          print(f"::notice::{plugin} already has {', '.join(newer)} on {os.environ['BRANCH']}; that pin set stays in place.")
+          print(f"::warning title=Featured pins::{plugin} keeps {', '.join(newer)} from {os.environ['BRANCH']}; newer releases of it wait until that pin set is published.")
           PY
 
       - name: Open or update the pin pull request
