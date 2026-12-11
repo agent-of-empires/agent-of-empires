@@ -182,7 +182,7 @@ export function ExtraReposPicker({
             return (
               <div key={path} className="flex items-center gap-2">
                 <span
-                  className="inline-flex items-center gap-1 pl-2.5 bg-brand-600/15 border border-brand-600/40 rounded-lg text-[13px] text-text-primary shrink-0"
+                  className="inline-flex items-center gap-1 pl-2.5 bg-brand-600/15 border border-brand-600/40 rounded-lg text-[13px] md:text-body text-text-primary shrink-0"
                   title={path}
                 >
                   <span className="font-mono">{label}</span>

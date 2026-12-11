@@ -48,7 +48,8 @@ export function toneClasses(tone: PluginUiTone | undefined): string {
     case "danger":
       return "bg-status-error/15 text-status-error";
     default:
-      return "bg-status-idle/15 text-status-idle";
+      // Text takes the secondary role: the raw idle hue is not contrast-lifted.
+      return "bg-status-idle/15 text-text-secondary";
   }
 }
 
@@ -117,7 +118,7 @@ export function toneTextClass(tone: PluginUiTone | undefined): string {
   return (
     toneClasses(tone)
       .split(" ")
-      .find((c) => c.startsWith("text-")) ?? "text-text-dim"
+      .find((c) => c.startsWith("text-")) ?? "text-text-secondary"
   );
 }
 

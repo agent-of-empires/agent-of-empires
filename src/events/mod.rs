@@ -289,6 +289,27 @@ pub fn count_since(
     Ok(count.max(0) as u64)
 }
 
+pub(crate) fn retention_cutoff(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    max_events: usize,
+) -> Option<i64> {
+    let events = schema.events_table();
+    conn.query_row(
+        &format!(
+            "SELECT seq FROM {events}
+             WHERE session_id = ?1
+             ORDER BY seq DESC
+             LIMIT 1 OFFSET ?2"
+        ),
+        params![topic, max_events as i64],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap_or(None)
+}
+
 pub fn prune_retention(
     conn: &Connection,
     schema: &Schema,
@@ -302,20 +323,7 @@ pub fn prune_retention(
     // Compute the cutoff once so the events and attachments deletes agree.
     let events = schema.events_table();
     let attachments = schema.attachments_table();
-    let cutoff: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT seq FROM {events}
-                 WHERE session_id = ?1
-                 ORDER BY seq DESC
-                 LIMIT 1 OFFSET ?2"
-            ),
-            params![topic, max_events as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    let Some(cutoff) = cutoff else {
+    let Some(cutoff) = retention_cutoff(conn, schema, topic, max_events) else {
         return;
     };
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
