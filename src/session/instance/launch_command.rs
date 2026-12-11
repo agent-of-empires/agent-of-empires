@@ -4235,17 +4235,18 @@ sandbox = "unsupported"
         assert!(command.contains("and then stop"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
 
-        let mut reinterpreted = resumed.clone();
-        reinterpreted.command = "omp --model sonnet".into();
-        reinterpreted.extra_args = "haiku 'Reply with exactly: ok'".into();
-        reinterpreted.extra_args_delivered_turns = Some(Vec::new());
-        let command = reinterpreted
-            .prepare_launch_command(reinterpreted.conversation_state())
+        let mut appended = resumed.clone();
+        appended.extra_args = "--model haiku 'Reply with exactly: ok' 'and then stop'".into();
+        appended.extra_args_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
+        let command = appended
+            .prepare_launch_command(appended.conversation_state())
             .unwrap()
             .command
             .expect("resume command");
-        assert!(command.contains("--model sonnet haiku"), "{command}");
-        assert!(command.contains("Reply with exactly"), "{command}");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(command.contains("and then stop"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
 
         let mut first = tool_instance("omp", project.to_str().unwrap());
         first.command = "omp --model haiku 'Reply with exactly: ok'".into();

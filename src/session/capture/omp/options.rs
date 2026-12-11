@@ -883,7 +883,7 @@ mod tests {
 
     #[test]
     fn a_relaunch_drops_only_the_turns_the_outgoing_launch_delivered() {
-        let rows: [(&str, LaunchText, LaunchText, LaunchText); 14] = [
+        let rows: [(&str, LaunchText, LaunchText, LaunchText); 15] = [
             (
                 "extra args gain a turn, options keep their quoting",
                 ("omp", "--model haiku 'a'"),
@@ -925,6 +925,12 @@ mod tests {
                 ("omp", "'a' 'b'"),
                 ("omp", "'a'"),
                 ("omp", ""),
+            ),
+            (
+                "a removed leading turn",
+                ("omp", "'a' 'b'"),
+                ("omp", "'b'"),
+                ("omp", "'b'"),
             ),
             (
                 "the command gains a turn, extra args unchanged",
@@ -1028,8 +1034,8 @@ mod tests {
             ),
             (
                 "an unreadable candidate keeps a changed half whole",
-                ("omp", "'a'"),
-                ("omp", "'a' $MODEL"),
+                ("omp 'a'", "'x'"),
+                ("omp 'a'", "'x' $MODEL"),
                 (turns(&[]), None),
             ),
             (
