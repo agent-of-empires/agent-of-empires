@@ -248,8 +248,8 @@ export function MobileLiveTerminal({
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
