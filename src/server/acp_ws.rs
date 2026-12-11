@@ -582,11 +582,11 @@ impl ReplayDrain {
                 && floor > started_at
                 && floor.is_some_and(|floor| self.after < floor.saturating_sub(1));
             // Retention pruned events the control seed has not folded, or a clear
-            // deleted the last one it folded; seqs continue after a clear.
+            // deleted every one it folded; seqs continue after a clear.
             let seed_seq = folds.last_applied_seq;
             let seed_passed = pass_start
                 && (crate::acp::event_store::cursor_evicted(seed_seq, floor)
-                    || (seed_seq > 0 && floor.is_none_or(|lo| lo > seed_seq)));
+                    || (seed_seq > 0 && page.lowest_seq.is_none_or(|lo| lo > seed_seq)));
             if passed || seed_passed {
                 if self.restarts >= MAX_DRAIN_RESTARTS {
                     warn!(
@@ -2541,6 +2541,49 @@ mod tests {
             assert_eq!(folds.last_applied_seq, head, "{refill}");
             assert!(folds.reduced.available_commands.is_empty(), "{refill}");
         }
+    }
+
+    /// A replaced workflow progress row leaves only pinned rows with a seq hole, so the
+    /// floor sits above the head; the seed still covers the log and must not restart.
+    #[tokio::test]
+    async fn paged_drain_keeps_a_seed_over_a_replaced_progress_row() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
+        let progress = |completed| Event::WorkflowRunProgress {
+            run_id: "r".into(),
+            progress: crate::acp::state::WorkflowProgress {
+                label: None,
+                completed: Some(completed),
+                total: None,
+            },
+        };
+        let started = Event::WorkflowRunStarted {
+            run_id: "r".into(),
+            started_at: None,
+        };
+        store.record("s-1", 1, &started).unwrap();
+        store.record("s-1", 2, &progress(1)).unwrap();
+        store.record("s-1", 3, &progress(2)).unwrap();
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Default::default(),
+            "s-1",
+            0,
+            true,
+            seed.clone(),
+        );
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        while drain.next_page(&mut folds).await.is_some() {}
+        assert_eq!((drain.restarts, drain.incomplete), (0, false));
+        assert_eq!(folds.last_applied_seq, 3);
     }
 
     #[tokio::test]
