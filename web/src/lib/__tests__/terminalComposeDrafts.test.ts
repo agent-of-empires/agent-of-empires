@@ -55,13 +55,14 @@ describe("terminalComposeDrafts", () => {
     expect(result.current, "cleared in another tab").toBe(false);
   });
 
-  it("clears a draft on this page when storage refuses to clear it", () => {
+  it("clears a draft on this page when storage refuses both the empty record and the removal", () => {
     const key = composeDraftKey("a", "agent", 0);
     setComposeDraft(key, "sent already");
     const { result } = renderHook(() => useComposeDraftSaved(key));
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("denied", "SecurityError");
-    });
+    for (const method of ["setItem", "removeItem"] as const)
+      vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new DOMException("denied", "SecurityError");
+      });
     act(() => expect(setComposeDraft(key, ""), "not cleared in storage").toBe(false));
     expect(storedText(key), "storage still holds it").toBe("sent already");
     expect(getComposeDraft(key), "but this page reads it as cleared").toBe("");
@@ -167,6 +168,32 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
+  it("reads a draft stored before ids whole until its next write, which removes it and writes only the new key", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const old = "terminal:compose-draft:a:agent:0";
+    window.localStorage.setItem(old, "typed\u001fwith a unit separator");
+    expect(getComposeDraft(key), "read whole").toBe("typed\u001fwith a unit separator");
+    expect(setComposeDraft(key, "rewritten"), "stored").toBe(true);
+    expect(window.localStorage.getItem(old), "the old key is gone").toBeNull();
+    expect(getComposeDraft(key)).toBe("rewritten");
+    setComposeDraft(composeDraftKey("b", "agent", 0), "");
+    expect(
+      Object.keys(window.localStorage).filter((k) => k.startsWith("terminal:compose-draft:")),
+      "old prefix",
+    ).toEqual([]);
+  });
+
+  it("clears a draft by removing it when storage is too full for the empty record", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    setComposeDraft(key, "x");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(setComposeDraft(key, ""), "cleared in storage").toBe(true);
+    expect(window.localStorage.getItem(key)).toBeNull();
+    expect(getComposeDraft(key)).toBe("");
+  });
+
   it("sweeps only the drafts of Sessions that are gone, keeping every live and trashed one", () => {
     const keys = {
       live: composeDraftKey("live", "agent", 0),
@@ -177,7 +204,14 @@ describe("terminalComposeDrafts", () => {
     };
     for (const key of Object.values(keys)) setComposeDraft(key, "text");
     window.localStorage.setItem("acp:draft:gone", "not ours");
+    const [oldLive, oldGone] = ["terminal:compose-draft:live:agent:2", "terminal:compose-draft:gone:agent:2"];
+    window.localStorage.setItem(oldLive, "stored before ids");
+    window.localStorage.setItem(oldGone, "stored before ids");
     sweepOrphanComposeDrafts(new Set(["live", "trashed", "id:with:colons"]));
+    expect(
+      [oldLive, oldGone].map((k) => window.localStorage.getItem(k)),
+      "drafts stored before ids",
+    ).toEqual(["stored before ids", null]);
     expect(Object.fromEntries(Object.entries(keys).map(([name, key]) => [name, getComposeDraft(key)]))).toEqual({
       live: "text",
       livePaired: "text",

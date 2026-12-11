@@ -4,7 +4,11 @@
 import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
-const PREFIX = "terminal:compose-draft:";
+const PREFIX = "terminal:compose-draft-v2:";
+// Drafts stored as plain text before ids: read while a draft has no key under PREFIX, removed by its next write. A page
+// still on that code never reads PREFIX's keys, since none starts with this one.
+const OLD_PREFIX = "terminal:compose-draft:";
+const oldKey = (key: string) => OLD_PREFIX + key.slice(PREFIX.length);
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
   return `${PREFIX}${sessionId}:${surface}:${terminalIndex}`;
@@ -23,9 +27,8 @@ function subscribe(cb: () => void): () => void {
 }
 
 // A stored draft is `<id>\u001f<text>` with a fresh id per write, so every later write changes the stored value, even
-// one that puts back the same text or clears it (an empty text). A value without the separator is all text.
+// one that puts back the same text or clears it (an empty text).
 const SEP = "\u001f";
-const textOf = (stored: string | null) => stored?.slice(stored.indexOf(SEP) + 1) ?? null;
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
 // the value storage held at the refusal.
@@ -51,17 +54,26 @@ function bump(key: string): void {
 }
 
 export function getComposeDraft(key: string): string {
-  return unstored.get(key)?.text ?? textOf(safeGetItem(key)) ?? "";
+  const stored = safeGetItem(key);
+  return (
+    unstored.get(key)?.text ??
+    (stored === null ? safeGetItem(oldKey(key)) : stored.slice(stored.indexOf(SEP) + 1)) ??
+    ""
+  );
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
   const kept = text.trim() ? text : "";
-  // A clear storage refuses leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = safeSetItem(key, `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`);
-  if (stored) unstored.delete(key);
-  else unstored.set(key, { text: kept, over: safeGetItem(key) });
+  const record = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`;
+  // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
+  // leaves the old text there, so an empty entry here hides it until a reload.
+  const stored = safeSetItem(key, record) || (!kept && safeRemoveItem(key));
+  if (stored) {
+    unstored.delete(key);
+    safeRemoveItem(oldKey(key));
+  } else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
 }
@@ -110,7 +122,11 @@ export function useComposeDraftSaved(key: string): boolean {
 
 // `<session_id>:<surface>:<index>`, read from the right in case an id holds a colon.
 function sessionOf(key: string): string {
-  return key.slice(PREFIX.length).split(":").slice(0, -2).join(":");
+  return key
+    .slice((key.startsWith(PREFIX) ? PREFIX : OLD_PREFIX).length)
+    .split(":")
+    .slice(0, -2)
+    .join(":");
 }
 
 /** Removes the drafts of Sessions not in `activeSessionIds`. */
@@ -119,7 +135,7 @@ export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>):
   try {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
-      if (!key?.startsWith(PREFIX)) continue;
+      if (!key?.startsWith(PREFIX) && !key?.startsWith(OLD_PREFIX)) continue;
       if (!activeSessionIds.has(sessionOf(key))) stale.push(key);
     }
   } catch {
