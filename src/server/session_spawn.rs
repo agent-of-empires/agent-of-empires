@@ -120,6 +120,25 @@ fn launch_gateway_model_for(
     crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env)
 }
 
+/// A structured session's first prompt, given with its create.
+#[derive(Debug, Clone)]
+pub(crate) struct InitialTurn {
+    pub text: String,
+    pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    pub origin_session: Option<String>,
+}
+
+impl InitialTurn {
+    pub(crate) fn new(text: String, origin: crate::daemon::PromptOrigin) -> Self {
+        Self {
+            text,
+            origin,
+            origin_session: None,
+        }
+    }
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub title: Option<String>,
@@ -169,9 +188,8 @@ pub(crate) struct StructuredSessionSpec {
     pub plugin_create_idempotency: Option<crate::session::PluginCreateIdempotency>,
     /// Suggestion the session was started from, persisted onto the instance.
     pub suggestion: Option<crate::session::SuggestionOrigin>,
-    /// Initial prompt and its origin, persisted with the instance and delivered once
-    /// the ACP worker is live. Stamped by `SessionService::create_structured_session`.
-    pub pending_initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// Persisted with the instance in the same write, and delivered once the ACP worker is live.
+    pub pending_initial_turn: Option<InitialTurn>,
     /// The session this one is a sub-session of, already checked by the caller.
     pub parent_session_id: Option<String>,
     /// The new session's own `mcp.access` level.
@@ -479,7 +497,7 @@ pub(crate) async fn spawn_structured_session(
         // An untitled session is named after its first message, and its worktree branch after that.
         if let Some(title) = pending_initial_turn
             .as_ref()
-            .and_then(|(text, _)| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(text), &title_refs))
+            .and_then(|turn| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(&turn.text), &title_refs))
         {
             params.title = title;
             params.titled_by_prompt = true;
@@ -514,14 +532,15 @@ pub(crate) async fn spawn_structured_session(
         instance.suggestion = suggestion;
         instance.mcp_toggles = mcp_toggles;
         instance.pending_initial_turn =
-            pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
-                text,
+            pending_initial_turn.map(|turn| crate::session::PendingInitialTurn {
+                text: turn.text,
                 attachments: Vec::new(),
                 synthesized: false,
                 error: None,
                 error_code: None,
                 id: crate::session::PendingInitialTurn::fresh_id(),
-                origin,
+                origin: turn.origin,
+                origin_session: turn.origin_session,
             });
         instance.acp_mode_id = acp_mode_id;
         instance.callback_url = callback_url;

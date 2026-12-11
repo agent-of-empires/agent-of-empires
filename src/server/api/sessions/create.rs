@@ -1443,8 +1443,8 @@ pub async fn create_session(
 /// Where a create comes from: what attributes its first prompt and how a suggestion
 /// link it claims is recorded.
 pub(crate) struct CreateOrigin {
-    /// A structured session's first prompt and its origin, delivered once its worker runs.
-    pub(crate) initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// A structured session's first prompt, delivered once its worker runs.
+    pub(crate) initial_turn: Option<crate::server::session_spawn::InitialTurn>,
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
@@ -2231,7 +2231,7 @@ pub(crate) async fn create_session_with(
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()
-        .map(|text| (text, body_prompt_origin)));
+        .map(|text| crate::server::session_spawn::InitialTurn::new(text, body_prompt_origin)));
     let profile = body.profile.unwrap_or(default_profile);
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
@@ -2279,7 +2279,7 @@ pub(crate) async fn create_session_with(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
-        pending_initial_turn: None,
+        pending_initial_turn: initial_turn,
         parent_session_id: body.parent_session_id,
         mcp_access: body.mcp_access,
         cli: body.cli,
@@ -2333,14 +2333,7 @@ pub(crate) async fn create_session_with(
                 panic_hook::fire(key.as_deref()).await;
                 task_state
                     .session_service
-                    .create_structured_session(
-                        spec,
-                        None,
-                        None,
-                        initial_turn
-                            .as_ref()
-                            .map(|(text, origin)| (text.as_str(), *origin)),
-                    )
+                    .create_structured_session(spec, None, None)
                     .await
             },
             &task_state.create_progress,

@@ -2384,13 +2384,15 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    prepare_agent_session(
+    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
+    // thread stack in a debug build.
+    Box::pin(prepare_agent_session(
         state,
         id,
         Ok(None),
         AgentPreparation::Restart,
         Some(Arc::new(body)),
-    )
+    ))
     .await
 }
 

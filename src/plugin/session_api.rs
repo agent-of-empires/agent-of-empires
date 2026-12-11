@@ -568,12 +568,12 @@ async fn admit_and_create(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: None,
-        // Set here (not just inside the service) so the idempotency probe below
-        // hashes the same payload the create will.
-        pending_initial_turn: req
-            .initial_turn
-            .as_ref()
-            .map(|t| (t.text.clone(), crate::daemon::PromptOrigin::Plugin)),
+        pending_initial_turn: req.initial_turn.as_ref().map(|t| {
+            crate::server::session_spawn::InitialTurn::new(
+                t.text.clone(),
+                crate::daemon::PromptOrigin::Plugin,
+            )
+        }),
         parent_session_id: None,
         mcp_access: None,
         acp_mode_id: req.mode_id.clone(),
@@ -629,18 +629,9 @@ async fn admit_and_create(
     // cannot overshoot the cap.
     let _reservation = deps.policy.admit_create(plugin_id, active_sessions)?;
 
-    let initial_turn = req
-        .initial_turn
-        .as_ref()
-        .map(|t| (t.text.as_str(), crate::daemon::PromptOrigin::Plugin));
     let (outcome, created) = deps
         .session_service
-        .create_structured_session(
-            spec,
-            Some(plugin_id),
-            req.idempotency_key.as_deref(),
-            initial_turn,
-        )
+        .create_structured_session(spec, Some(plugin_id), req.idempotency_key.as_deref())
         .await
         .map_err(map_create_error)?;
 
@@ -2162,6 +2153,7 @@ mod tests {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
@@ -3268,6 +3260,7 @@ mod tests {
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, state, _dir) = test_deps_native(vec![row]).await;
