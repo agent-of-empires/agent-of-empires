@@ -148,7 +148,7 @@ function AgentDefaultsCard({
               deprecated
             </span>
           )}
-          {!agent.installed && <span className="font-mono text-[11px] md:text-meta text-text-dim">not installed</span>}
+          {!agent.installed && <span className="text-meta text-text-secondary">not installed</span>}
         </span>
       </div>
       <PanelMessage>{freshness(entry)}</PanelMessage>
@@ -309,7 +309,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
           }
         }}
       >
-        <summary className="min-h-7 max-md:min-h-11 flex items-center cursor-pointer text-[13px] md:text-body text-text-dim hover:text-text-primary">
+        <summary className="min-h-7 max-md:min-h-11 flex items-center cursor-pointer text-[13px] md:text-body text-text-secondary hover:text-text-primary">
           Advanced: edit raw JSON
         </summary>
         <div className="mt-2 space-y-1">

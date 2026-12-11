@@ -61,11 +61,11 @@ export function RecreateContainerDialog({
         </>
       }
     >
-      <p className="text-[13px] md:text-body text-text-subtle">
+      <p className="text-[13px] md:text-body text-text-secondary">
         Recreate this Session&apos;s container from the current image? Files outside the Working directory and the
         Sandbox&apos;s mounted folders are lost, including anything installed inside the container.
       </p>
-      <p className="mt-2 text-[13px] md:text-body text-text-subtle">
+      <p className="mt-2 text-[13px] md:text-body text-text-secondary">
         <span className="font-mono text-text-primary">{sessionTitle}</span> restarts: a running turn stops, and the
         conversation resumes as it does on a restart.
       </p>

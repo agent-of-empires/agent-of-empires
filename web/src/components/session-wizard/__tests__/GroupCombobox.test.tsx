@@ -219,15 +219,14 @@ describe("GroupCombobox", () => {
     }
   });
 
-  // resolved.rs asserts text-subtle and text-primary on surface-900 and surface-800, the popup's
-  // and the highlighted row's backgrounds; the raw secondary and dim slots fail in light themes.
-  it("draws its rows and help only in the asserted readable tokens", () => {
+  // Rows and help are read, so they use the secondary role rather than the decorative dim one.
+  it("draws its rows and help in the readable secondary role", () => {
     render(<Harness />);
     fireEvent.focus(input());
     type("client/");
     const popup = screen.getByTestId("group-combobox-popup");
-    expect(popup.querySelectorAll(".text-text-secondary, .text-text-dim")).toHaveLength(0);
-    expect(popup.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
+    expect(popup.querySelectorAll(".text-text-subtle, .text-text-dim")).toHaveLength(0);
+    expect(popup.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
   });
 
   it("a click picks a group", () => {

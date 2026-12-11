@@ -42,7 +42,7 @@ function Row({ mark, meaning, testId }: { mark: ReactNode; meaning: StatusMeanin
       </span>
       <span className="min-w-0 text-[13px] md:text-body text-text-primary">
         {meaning.label}
-        <span className="text-text-subtle"> · {meaning.description}</span>
+        <span className="text-text-secondary"> · {meaning.description}</span>
       </span>
     </li>
   );

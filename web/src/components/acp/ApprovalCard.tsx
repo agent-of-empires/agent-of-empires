@@ -210,10 +210,12 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         <span className={approval.destructive ? PROMPT_KIND_DESTRUCTIVE : PROMPT_KIND}>
           {approval.destructive ? "Destructive action" : isChoice ? "Question" : "Approval needed"}
         </span>
-        <span className="shrink-0 font-mono text-xs text-text-secondary">
+        <span className="shrink-0 font-mono text-xs md:text-meta text-text-secondary">
           {humanizePermissionTitle(approval.tool_call.name)}
         </span>
-        {preview && <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-dim">{preview}</span>}
+        {preview && (
+          <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-dim">{preview}</span>
+        )}
         {canExpand && (
           <ChevronDown
             className={[
@@ -301,7 +303,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
             type="button"
             className={[
               "relative flex flex-1 items-center justify-center gap-1.5 overflow-hidden",
-              "rounded-md bg-rose-600 text-white text-xs font-medium py-2 px-3 enabled:hover:bg-rose-500",
+              "rounded-md bg-rose-600 text-white text-xs md:text-meta font-medium py-2 px-3 enabled:hover:bg-rose-500",
               blockedClass,
             ].join(" ")}
             disabled={blocked}
@@ -375,7 +377,7 @@ function ArgsView({ raw }: { raw: string }) {
   // a dedicated empty-state instead of an empty <pre>. See #1713.
   if (raw.trim() === "") {
     return (
-      <p className="border-b border-surface-800/60 bg-surface-950 px-3 py-2 font-mono text-[11px] md:text-meta italic text-text-dim">
+      <p className="border-b border-surface-800/60 bg-surface-950 px-3 py-2 text-meta italic text-text-secondary">
         No raw args provided by agent.
       </p>
     );
@@ -393,10 +395,10 @@ function ArgsView({ raw }: { raw: string }) {
   if (entries.length === 0) return null;
 
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 border-b border-surface-800/60 bg-surface-950 px-3 py-2.5 max-h-48 overflow-y-auto text-xs">
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 border-b border-surface-800/60 bg-surface-950 px-3 py-2.5 max-h-48 overflow-y-auto text-xs md:text-meta">
       {entries.map(([k, v]) => (
         <Fragment key={k}>
-          <dt className="font-mono text-[11px] md:text-meta text-text-dim self-start pt-0.5">{k}</dt>
+          <dt className="font-mono text-[11px] md:text-meta text-text-secondary self-start pt-0.5">{k}</dt>
           <dd className="font-mono text-text-secondary break-all whitespace-pre-wrap min-w-0">
             <ArgValue value={v} />
           </dd>

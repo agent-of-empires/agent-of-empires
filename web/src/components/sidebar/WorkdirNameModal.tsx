@@ -42,7 +42,9 @@ export function WorkdirNameModal({
       title={title}
       subtitle={
         currentBranch && (
-          <div className="mt-1 text-[11px] md:text-meta text-text-dim font-mono">Current branch: {currentBranch}</div>
+          <div className="mt-1 text-meta text-text-secondary">
+            Current branch: <span className="font-mono">{currentBranch}</span>
+          </div>
         )
       }
       onCancel={onCancel}

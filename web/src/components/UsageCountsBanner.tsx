@@ -58,7 +58,7 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span>
           <span className="font-semibold">Share anonymous usage counts?</span>{" "}
-          <span className="text-text-subtle">Never prompts or paths.</span>
+          <span className="text-text-secondary">Never prompts or paths.</span>
         </span>
         <button type="button" disabled={saving} onClick={() => void answer(true)} className={BUTTON_INLINE}>
           Share

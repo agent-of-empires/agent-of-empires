@@ -343,7 +343,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               {!compact && phoneStatusLine && (
                 <span
                   data-testid="sidebar-row-status-line"
-                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-dim"
+                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-secondary"
                 >
                   {phoneStatusLine}
                 </span>

@@ -11,7 +11,7 @@ export const PROMPT_CARD_HEADER =
 export const PROMPT_KIND = `shrink-0 ${CAPTION_INLINE}`;
 export const PROMPT_KIND_DESTRUCTIVE = `shrink-0 ${CAPTION_INLINE.replace("text-text-dim", "text-status-error-text")}`;
 
-export const PROMPT_ERROR = "px-3 text-xs text-status-error-text";
+export const PROMPT_ERROR = "px-3 text-xs md:text-meta text-status-error-text";
 
 // Each card dims a blocked action itself, offline and in flight alike.
 const unblocked = (button: string) => button.replace(" disabled:opacity-40 disabled:cursor-not-allowed", "");

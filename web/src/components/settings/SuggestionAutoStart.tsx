@@ -8,9 +8,9 @@ const DEFAULT_CAP = 3;
 const DEFAULT_IN_FLIGHT = 3;
 
 const BUTTON =
-  "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
+  "inline-flex h-8 items-center rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta font-medium text-text-primary hover:bg-surface-700/50 disabled:opacity-50";
 const GHOST =
-  "inline-flex h-8 items-center rounded-md px-3 text-xs font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
+  "inline-flex h-8 items-center rounded-md px-3 text-xs md:text-meta font-medium text-text-secondary hover:bg-surface-800 disabled:opacity-50";
 
 interface Props {
   provider: SuggestionProvider;
@@ -49,7 +49,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
           <div className="text-sm text-text-primary">Auto start</div>
-          <div className="mt-0.5 text-xs text-text-dim">
+          <div className="mt-0.5 text-meta text-text-secondary">
             Start new {source.label.toLowerCase()} suggestions without asking, in every Start project this kind resolves
             to. Off by default.
           </div>
@@ -64,12 +64,12 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
         />
       </div>
       {error && (
-        <p role="alert" className="mt-2 text-xs text-status-error">
+        <p role="alert" className="mt-2 text-xs md:text-meta text-status-error">
           {error}
         </p>
       )}
       {current && !confirming && (
-        <div className="mt-2 text-xs text-text-secondary">
+        <div className="mt-2 text-xs md:text-meta text-text-secondary">
           <label className="flex flex-wrap items-center gap-2">
             At most
             <select
@@ -77,7 +77,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               value={current.cap}
               disabled={off}
               onChange={(e) => void save(true, Number(e.target.value), current.in_flight)}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
                 <option key={n} value={n}>
@@ -91,7 +91,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               value={current.in_flight}
               disabled={off}
               onChange={(e) => void save(true, current.cap, Number(e.target.value))}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
                 <option key={n} value={n}>
@@ -101,7 +101,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
             </select>
             in flight in any one Project.
           </label>
-          <p className="mt-1 text-text-dim">
+          <p className="mt-1 text-meta">
             Only the Sessions auto start started count; ones you start by hand never take a slot. Each suggestion starts
             once, even if you dismiss or stop its Session.
           </p>
@@ -111,7 +111,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
         <div
           role="alertdialog"
           aria-label="Turn on auto start"
-          className="mt-2 rounded-md border border-status-warning/40 bg-status-warning/10 p-3 text-xs text-text-primary"
+          className="mt-2 rounded-md border border-status-warning/40 bg-status-warning/10 p-3 text-xs md:text-meta text-text-primary"
         >
           <p className="font-medium">
             Auto start launches an agent on text written by others (issue and PR content) with no human check.
@@ -129,7 +129,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               value={cap}
               disabled={off}
               onChange={(e) => setCap(Number(e.target.value))}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
                 <option key={n} value={n}>
@@ -146,7 +146,7 @@ export function SuggestionAutoStart({ provider, source, yolo, disabled, onChange
               value={inFlight}
               disabled={off}
               onChange={(e) => setInFlight(Number(e.target.value))}
-              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs text-text-primary disabled:opacity-50"
+              className="h-8 rounded-md border border-surface-700 bg-surface-800 px-2 text-xs md:text-meta text-text-primary disabled:opacity-50"
             >
               {CAPS.map((n) => (
                 <option key={n} value={n}>
