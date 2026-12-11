@@ -239,29 +239,6 @@ pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchT
     }
 }
 
-/// Which halves of `candidate` carry a startup turn `previous` did not, as
-/// `(extra_args, command)`: the fields whose text a relaunch has to keep.
-///
-/// The pair is only read when `replaces_startup_turn` holds, so moving the same turn between
-/// the two halves marks neither. A command edit can make an unchanged argument positional
-/// (`omp --model` + `haiku` to `omp --model sonnet` + `haiku`), which marks the arguments, not
-/// the field that was edited. An unreadable launch falls back to the halves whose text
-/// changed.
-pub(crate) fn changed_startup_fields(
-    previous: LaunchText<'_>,
-    candidate: LaunchText<'_>,
-) -> (bool, bool) {
-    match (
-        launch_startup_turns(previous.0, previous.1),
-        launch_startup_turns(candidate.0, candidate.1),
-    ) {
-        (Some((before_command, before_extra)), Some((after_command, after_extra))) => {
-            (before_extra != after_extra, before_command != after_command)
-        }
-        _ => (previous.1 != candidate.1, previous.0 != candidate.0),
-    }
-}
-
 pub(crate) fn delivered_startup_turns(
     _previous: LaunchText<'_>,
     _candidate: LaunchText<'_>,

@@ -1393,15 +1393,19 @@ impl Instance {
     /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
     /// `extra_args`, and the frozen command would otherwise send that turn again.
     ///
-    /// A restart that replaced the command supplies a turn of its own, so it is kept.
+    /// After a restart replaced the command, only the words in `command_delivered_turns` drop.
     fn launch_base_command(&self, supplied: String) -> String {
-        if self.command_replaced || !self.conversation_state().replays_startup_prompt() {
+        if !self.conversation_state().replays_startup_prompt() {
             return supplied;
         }
         let stripped = self.effective_agent(|agent| {
             super::execution::follows_omp_argv_contract(agent)
                 .then(|| {
-                    crate::session::capture::strip_startup_prompt(&supplied, agent.binary, None)
+                    crate::session::capture::strip_startup_prompt(
+                        &supplied,
+                        agent.binary,
+                        self.command_delivered_turns.as_deref(),
+                    )
                 })
                 .flatten()
         });
@@ -1412,18 +1416,17 @@ impl Instance {
     /// positional startup prompt is dropped only when this launch replays the
     /// conversation that already received it.
     fn launch_extra_args(&self) -> String {
-        if !self.launches_omp_argv()
-            || self.extra_args_replaced
-            || !self.conversation_state().replays_startup_prompt()
-        {
+        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.get_launch_command()) else {
             return self.extra_args.clone();
         };
-        let Some(stripped) =
-            crate::session::capture::strip_startup_messages(&command, &self.extra_args, None)
-        else {
+        let Some(stripped) = crate::session::capture::strip_startup_messages(
+            &command,
+            &self.extra_args,
+            self.extra_args_delivered_turns.as_deref(),
+        ) else {
             return self.extra_args.clone();
         };
         if stripped != self.extra_args {
@@ -4171,25 +4174,13 @@ sandbox = "unsupported"
         planned.command = "omp --plan".into();
         planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
         assert_eq!(planned.launch_extra_args(), "--model haiku");
-        // A restart that replaced the arguments supplies a new turn, which the
-        // conversation has not received yet.
+        // Nothing delivered from the arguments: the whole half is sent.
         let mut replaced = custom.clone();
-        replaced.extra_args_replaced = true;
+        replaced.extra_args_delivered_turns = Some(Vec::new());
         assert_eq!(
             replaced.launch_extra_args(),
             "haiku 'Reply with exactly: ok'"
         );
-        // A restart that edits only the value of a flag is not a replacement: the new
-        // value reaches the relaunch and the turn the conversation already received does
-        // not.
-        let mut retuned = custom.clone();
-        retuned.extra_args = "sonnet 'Reply with exactly: ok'".into();
-        retuned.extra_args_replaced = crate::session::capture::replaces_startup_turn(
-            ("omp --model", "haiku 'Reply with exactly: ok'"),
-            ("omp --model", &retuned.extra_args),
-        );
-        assert!(!retuned.extra_args_replaced);
-        assert_eq!(retuned.launch_extra_args(), "sonnet");
         // An explicit target has not received this prompt yet, so its turn is new.
         for intent in [
             ResumeIntent::Fork { from: sid.into() },
@@ -4231,31 +4222,19 @@ sandbox = "unsupported"
         assert!(command.contains("--model haiku"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
 
-        // A restart that replaced the stored command supplies a turn of its own, which
-        // the resumed conversation has not received.
+        // A restart that added a turn to the stored command drops only the delivered one.
         let mut supplied = stored.clone();
-        supplied.command_replaced = true;
+        supplied.command = "omp --model haiku 'Reply with exactly: ok' 'and then stop'".into();
+        supplied.command_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
         let command = supplied
             .prepare_launch_command(supplied.conversation_state())
             .unwrap()
             .command
             .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
         assert!(command.contains("--model haiku"), "{command}");
-        assert!(command.contains("Reply with exactly"), "{command}");
-
-        // A command edit can make an unchanged argument positional (`omp --model` + `haiku`
-        // to `omp --model sonnet` + `haiku`): the arguments keep their text so the new turn
-        // reaches the resumed conversation.
-        let mut reinterpreted = resumed.clone();
-        reinterpreted.command = "omp --model sonnet".into();
-        reinterpreted.extra_args = "haiku".into();
-        reinterpreted.extra_args_replaced = true;
-        let command = reinterpreted
-            .prepare_launch_command(reinterpreted.conversation_state())
-            .unwrap()
-            .command
-            .expect("resume command");
-        assert!(command.contains("--model sonnet haiku"), "{command}");
+        assert!(command.contains("and then stop"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
 
         let mut first = tool_instance("omp", project.to_str().unwrap());
         first.command = "omp --model haiku 'Reply with exactly: ok'".into();
