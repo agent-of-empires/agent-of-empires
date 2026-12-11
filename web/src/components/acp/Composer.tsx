@@ -92,6 +92,8 @@ interface Props {
   waitingFor?: string | null;
   /** Why nothing may be sent; shown as the placeholder while typing and sending are off. */
   blockedReason?: string | null;
+  /** What Send does instead of sending now, shown under the composer. */
+  sendReason?: string | null;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
@@ -126,6 +128,8 @@ export function Composer(props: Props) {
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const recall = useQueueRecall(queuedPrompts, client, loadText);
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const reasonId = props.sendReason ? `composer-reason-${sessionId}` : undefined;
+  const sendTitle = props.blockedReason ?? (canSend ? props.sendReason : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
@@ -263,6 +267,7 @@ export function Composer(props: Props) {
               // Cancel stays behind the Stop button; a stray Escape must not abort a turn.
               cancelOnEscape={false}
               disabled={!!props.blockedReason}
+              aria-describedby={reasonId}
               placeholder={
                 props.blockedReason ??
                 (turnActive
@@ -404,6 +409,8 @@ export function Composer(props: Props) {
                       connecting={props.connecting}
                       steering={!!promptCapabilities?.steering}
                       disabled={!canSend}
+                      title={sendTitle}
+                      describedBy={reasonId}
                       onSend={submitComposer}
                     />
                   </>
@@ -413,6 +420,8 @@ export function Composer(props: Props) {
                     waitingFor={props.waitingFor}
                     connecting={props.connecting}
                     disabled={!canSend}
+                    title={sendTitle}
+                    describedBy={reasonId}
                     onSend={submitComposer}
                   />
                 )}
@@ -420,6 +429,11 @@ export function Composer(props: Props) {
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
+        {props.sendReason && (
+          <p id={reasonId} data-testid="composer-reason" className="mt-1.5 px-1 text-xs md:text-meta text-text-muted">
+            {props.sendReason}
+          </p>
+        )}
       </div>
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}

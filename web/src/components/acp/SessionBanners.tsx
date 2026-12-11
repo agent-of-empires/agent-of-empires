@@ -432,7 +432,7 @@ function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string;
           )}
           {retryState === "ok" && (
             <div className="mt-2 text-xs md:text-meta text-status-running">
-              Spawn requested. The composer will re-enable when the agent is back online.
+              Spawn requested. Messages send once the agent is back online.
             </div>
           )}
           {retryState === "failed" && retryError && (
@@ -442,7 +442,7 @@ function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string;
       }
     >
       The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown. New prompts are disabled until you reconnect.
+      equivalent external teardown. Sending a message starts it again, or press Reconnect.
     </StoppedPanel>
   );
 }

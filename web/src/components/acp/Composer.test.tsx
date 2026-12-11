@@ -132,9 +132,28 @@ describe("toolbar and send", () => {
     const { textarea } = mount({ blockedReason: "Recreate the container to send messages.", enqueuePrompt });
     fireEvent.change(textarea(), { target: { value: "restored draft" } });
     expect([textarea().disabled, textarea().placeholder]).toEqual([true, "Recreate the container to send messages."]);
-    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect([send.disabled, send.title]).toEqual([true, "Recreate the container to send messages."]);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it("says under the field what Send will do, as Send's tooltip once there is text, and still sends", () => {
+    const enqueuePrompt = vi.fn();
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const { textarea } = mount({ sendReason: reason, enqueuePrompt });
+    const line = screen.getByTestId("composer-reason");
+    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect([
+      line.textContent,
+      textarea().getAttribute("aria-describedby"),
+      send.getAttribute("aria-describedby"),
+    ]).toEqual([reason, line.id, line.id]);
+    expect(send.title).toBe("Type a message to send");
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect([send.disabled, send.title]).toEqual([false, reason]);
+    fireEvent.click(send);
+    expect(enqueuePrompt).toHaveBeenCalledWith("hello", undefined);
   });
 
   it.each([
