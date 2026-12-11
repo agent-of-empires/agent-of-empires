@@ -1,59 +1,65 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import { useSwipeToClose } from "../../hooks/useSwipeToClose";
 import type { ApprovalDecision, ElicitationResolution } from "../../lib/acpTypes";
 import { BACKDROP, BUTTON_GHOST, BUTTON_SECONDARY, SHEET, SHEET_HANDLE } from "../../lib/surfaces";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import type { NeedsYouItem } from "./needsYou";
-import { PROMPT_ERROR } from "./promptCard";
+import { useRequestState, type RequestPhase } from "./requestState";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
 interface Props {
   items: NeedsYouItem[];
   index: number;
   open: boolean;
+  /** Changes with every opening and folding. */
+  visit: number;
   snapshotSeen: boolean;
   onIndex: (index: number) => void;
   onFold: () => void;
   onShowInChat: (nonce: string) => void;
-  onKeepPlanning: () => void;
+  /** After Keep planning, sent during `visit`, declined the plan `nonce`. */
+  onKeepPlanning: (nonce: string, visit: number) => void;
+  /** Takes focus when the sheet goes away while holding it. */
+  onGone: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
 }
 
 /**
- * The phone's sheet over the needs-you bar. It stays mounted while folded, each request's card under its nonce, so a
- * half-answered question keeps its picks until it is answered or goes away.
+ * The phone's sheet over the needs-you bar, showing one request's card. The card shares its request's state with the
+ * transcript's card (`useRequestState`), so both show the same answer and one decision at a time.
  */
 export function NeedsYouSheet(props: Props) {
   const { items, index, open, onIndex, onFold, onShowInChat } = props;
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [refused, setRefused] = useState<string | null>(null);
   const current = items[index];
   useFocusTrap(() => dialogRef.current, { active: open });
   const swipe = useSwipeToClose(dialogRef, open ? onFold : undefined);
 
-  // A swipe that folded the sheet leaves its offset behind, since the sheet stays mounted.
+  // A swipe that folded the sheet leaves its offset behind, since the sheet stays mounted. Focus moves in on opening, and
+  // after a step only if it left the sheet with the card it was on.
   useLayoutEffect(() => {
     const el = dialogRef.current;
     if (!open || !el) return;
     el.style.transform = "";
     el.style.transition = "";
-    el.focus();
+    if (!el.contains(document.activeElement)) el.focus();
   }, [open, current?.nonce]);
 
-  if (!current) return null;
+  // Removing the sheet with focus inside would leave focus on the page.
+  const onGone = useLatestRef(props.onGone);
+  const handOff = useCallback(() => onGone.current(), [onGone]);
+  useLayoutEffect(() => {
+    const el = dialogRef.current;
+    return () => {
+      if (el?.contains(document.activeElement)) handOff();
+    };
+  }, [handOff]);
 
-  const keepPlanning = async (nonce: string) => {
-    setRefused(null);
-    try {
-      await props.resolveApproval(nonce, "Deny");
-    } catch {
-      return setRefused(nonce);
-    }
-    props.onKeepPlanning();
-  };
+  if (!current) return null;
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "Escape") return;
@@ -107,38 +113,57 @@ export function NeedsYouSheet(props: Props) {
             </button>
           </div>
         </div>
-        <div className="min-h-0 overflow-y-auto">
-          {items.map((item, i) => (
-            <div key={item.nonce} hidden={i !== index} className="flex flex-col gap-2">
-              {"approval" in item ? (
-                <ApprovalCard
-                  approval={item.approval}
-                  onResolve={(decision, optionId) => props.resolveApproval(item.nonce, decision, optionId)}
-                />
-              ) : item.elicitation.mode === "url" ? (
-                <UrlElicitationCard
-                  elicitation={item.elicitation}
-                  stale={!props.snapshotSeen}
-                  onResolve={(resolution) => props.resolveElicitation(item.nonce, resolution)}
-                />
-              ) : (
-                <AskUserQuestionCard
-                  elicitation={item.elicitation}
-                  onResolve={(resolution) => props.resolveElicitation(item.nonce, resolution)}
-                />
-              )}
-              {item.kind === "plan" && (
-                <>
-                  <button type="button" onClick={() => void keepPlanning(item.nonce)} className={BUTTON_SECONDARY}>
-                    Keep planning
-                  </button>
-                  {refused === item.nonce && <p className={PROMPT_ERROR}>Could not submit. Try again.</p>}
-                </>
-              )}
-            </div>
-          ))}
+        <div key={current.nonce} className="flex min-h-0 flex-col gap-2 overflow-y-auto">
+          {"approval" in current ? (
+            <ApprovalCard
+              approval={current.approval}
+              onResolve={(decision, optionId) => props.resolveApproval(current.nonce, decision, optionId)}
+            />
+          ) : current.elicitation.mode === "url" ? (
+            <UrlElicitationCard
+              elicitation={current.elicitation}
+              stale={!props.snapshotSeen}
+              onResolve={(resolution) => props.resolveElicitation(current.nonce, resolution)}
+            />
+          ) : (
+            <AskUserQuestionCard
+              elicitation={current.elicitation}
+              onResolve={(resolution) => props.resolveElicitation(current.nonce, resolution)}
+            />
+          )}
+          {current.kind === "plan" && (
+            <KeepPlanning
+              nonce={current.nonce}
+              decline={() => props.resolveApproval(current.nonce, "Deny")}
+              onDeclined={(nonce) => props.onKeepPlanning(nonce, props.visit)}
+            />
+          )}
         </div>
       </div>
     </div>
+  );
+}
+
+/** Declines the plan through the same in-flight state as its card's buttons, so only one decision is ever sent. */
+function KeepPlanning(props: { nonce: string; decline: () => Promise<void>; onDeclined: (nonce: string) => void }) {
+  const [phase, setPhase] = useRequestState<RequestPhase>(props.nonce, "phase", () => "pending");
+  const keepPlanning = async () => {
+    setPhase("submitting");
+    try {
+      await props.decline();
+    } catch {
+      return setPhase("rolled-back");
+    }
+    props.onDeclined(props.nonce);
+  };
+  return (
+    <button
+      type="button"
+      disabled={phase === "submitting"}
+      onClick={() => void keepPlanning()}
+      className={BUTTON_SECONDARY}
+    >
+      Keep planning
+    </button>
   );
 }

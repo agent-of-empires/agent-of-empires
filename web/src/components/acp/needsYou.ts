@@ -1,5 +1,6 @@
 import type { Approval, Elicitation } from "../../lib/acpTypes";
 import { humanizePermissionTitle } from "../../lib/acpArgs";
+import { approvalLabel } from "./approvalLabel";
 
 export type NeedsYouItem =
   | { kind: "approval" | "plan"; nonce: string; label: string; title: string; requestedAt: number; approval: Approval }
@@ -31,12 +32,10 @@ export function needsYouItems(approvals: Approval[], elicitations: Elicitation[]
           requestedAt: at(approval.requested_at),
           approval,
         };
-      const choice = approval.choice === true && (approval.options?.length ?? 0) > 0;
-      const label = approval.destructive ? "Destructive action" : choice ? "Question" : "Approval needed";
       return {
         kind: "approval",
         nonce: approval.nonce,
-        label,
+        label: approvalLabel(approval),
         title,
         requestedAt: at(approval.requested_at),
         approval,

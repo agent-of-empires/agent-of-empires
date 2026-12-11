@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import type { AcpContext } from "./AcpRuntime";
 import { BUTTON_PRIMARY } from "../../lib/surfaces";
 import { needsYouItems } from "./needsYou";
@@ -8,33 +9,47 @@ interface Props {
   ctx: AcpContext;
   /** Puts the caret in the composer after Keep planning declines a plan. */
   onKeepPlanning: () => void;
+  /** Takes focus when the last request goes while the sheet holds it. */
+  onEmptied: () => void;
 }
 
 /**
  * A phone's bar over the composer while the agent waits on you. A new request never opens the sheet on its own;
  * Answer does, on the oldest request.
  */
-export function NeedsYouBar({ ctx, onKeepPlanning }: Props) {
+export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const { pendingApprovals, pendingElicitations } = ctx.state;
   const items = useMemo(
     () => needsYouItems(pendingApprovals, pendingElicitations),
     [pendingApprovals, pendingElicitations],
   );
   const [open, setOpen] = useState(false);
-  const [index, setIndex] = useState(0);
+  // The request shown, by nonce, and where it was, to fall back to that place once it goes.
+  const [selected, setSelected] = useState<{ nonce: string; index: number } | null>(null);
+  // Counts openings and foldings, so a Keep planning that settles late acts only on the visit that sent it.
+  const [visit, setVisit] = useState(0);
   const answerRef = useRef<HTMLButtonElement>(null);
 
   // With nothing left the sheet resets, so the next request lands folded.
-  if (items.length === 0 && (open || index !== 0)) {
+  if (items.length === 0 && (open || selected)) {
     setOpen(false);
-    setIndex(0);
+    setSelected(null);
   }
+  const found = selected ? items.findIndex((item) => item.nonce === selected.nonce) : 0;
+  const current = found < 0 ? Math.min(selected?.index ?? 0, items.length - 1) : found;
+  if (selected && items[current] && (items[current].nonce !== selected.nonce || current !== selected.index))
+    setSelected({ nonce: items[current].nonce, index: current });
+  const latest = useLatestRef({ open, visit, nonce: items[current]?.nonce });
   const first = items[0];
   if (!first) return null;
-  const current = Math.min(index, items.length - 1);
 
+  const select = (index: number) => {
+    const item = items[index];
+    if (item) setSelected({ nonce: item.nonce, index });
+  };
   const fold = () => {
     setOpen(false);
+    setVisit((v) => v + 1);
     answerRef.current?.focus();
   };
   const showInChat = (nonce: string) => {
@@ -62,8 +77,9 @@ export function NeedsYouBar({ ctx, onKeepPlanning }: Props) {
           ref={answerRef}
           type="button"
           onClick={() => {
-            setIndex(0);
+            select(0);
             setOpen(true);
+            setVisit((v) => v + 1);
           }}
           className={BUTTON_PRIMARY}
         >
@@ -75,14 +91,18 @@ export function NeedsYouBar({ ctx, onKeepPlanning }: Props) {
           items={items}
           index={current}
           open={open}
+          visit={visit}
           snapshotSeen={ctx.snapshotSeen}
-          onIndex={setIndex}
+          onIndex={select}
           onFold={fold}
           onShowInChat={showInChat}
-          onKeepPlanning={() => {
+          onKeepPlanning={(nonce, at) => {
+            const now = latest.current;
+            if (!now.open || now.visit !== at || now.nonce !== nonce) return;
             setOpen(false);
             onKeepPlanning();
           }}
+          onGone={onEmptied}
           resolveApproval={ctx.resolveApproval}
           resolveElicitation={ctx.resolveElicitation}
         />

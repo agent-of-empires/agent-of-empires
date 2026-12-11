@@ -23,6 +23,8 @@ import type { Approval, ApprovalDecision, ApprovalOptionKind } from "../../lib/a
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasArgsBody, humanizePermissionTitle, parseJsonObject, previewFromArgs } from "../../lib/acpArgs";
 import { PlanModal } from "./PlanModal";
+import { approvalLabel, isChoiceApproval } from "./approvalLabel";
+import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
   PROMPT_CARD_HEADER,
@@ -43,7 +45,7 @@ const LONG_PRESS_MS = 800;
 
 export function ApprovalCard({ approval, onResolve }: Props) {
   const offline = useServerDown();
-  const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
+  const [phase, setPhase] = useRequestState<RequestPhase>(approval.nonce, "phase", () => "pending");
   const [progress, setProgress] = useState(0);
   const [held, setHeld] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
@@ -53,8 +55,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
 
   const raw = approval.tool_call.args_preview;
   const options = approval.options ?? [];
-  // Without labels there is nothing to render, so fall back to the trio.
-  const isChoice = approval.choice === true && options.length > 0;
+  const isChoice = isChoiceApproval(approval);
   // A destructive tool can still ask its question through an option
   // list, and single-tapping one of those would run it. Every allowing
   // option keeps the hold; a reject-kind option is safe to tap, which
@@ -88,7 +89,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         setPhase("rolled-back");
       }
     },
-    [onResolve],
+    [onResolve, setPhase],
   );
 
   const clearHoldTimers = useCallback(() => {
@@ -208,9 +209,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         ) : (
           <Shield className="h-3.5 w-3.5 shrink-0 text-brand-500" />
         )}
-        <span className={approval.destructive ? PROMPT_KIND_DESTRUCTIVE : PROMPT_KIND}>
-          {approval.destructive ? "Destructive action" : isChoice ? "Question" : "Approval needed"}
-        </span>
+        <span className={approval.destructive ? PROMPT_KIND_DESTRUCTIVE : PROMPT_KIND}>{approvalLabel(approval)}</span>
         <span className="shrink-0 font-mono text-xs md:text-meta text-text-secondary">
           {humanizePermissionTitle(approval.tool_call.name)}
         </span>

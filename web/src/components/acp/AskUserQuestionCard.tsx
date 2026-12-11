@@ -3,6 +3,7 @@
 // Validation mirrors the server's, which re-validates anyway.
 
 import { useCallback, useMemo, useState } from "react";
+import { useRequestState, type RequestPhase } from "./requestState";
 import { HelpCircle } from "lucide-react";
 import type {
   AnswerValue,
@@ -167,23 +168,31 @@ function toResolution(questions: ElicitationQuestion[], answers: AnswerMap): Eli
 
 export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
   const offline = useServerDown();
-  const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
-  const [answers, setAnswers] = useState<AnswerMap>(() => initialAnswers(elicitation.questions));
+  const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
+  const [answers, setAnswers] = useRequestState<AnswerMap>(elicitation.nonce, "answers", () =>
+    initialAnswers(elicitation.questions),
+  );
   const [error, setError] = useState<string | null>(null);
 
-  const setSingle = useCallback((field: string, value: string) => {
-    setAnswers((prev) => ({ ...prev, [field]: { ...entryFor(prev, field), single: value } }));
-  }, []);
+  const setSingle = useCallback(
+    (field: string, value: string) => {
+      setAnswers((prev) => ({ ...prev, [field]: { ...entryFor(prev, field), single: value } }));
+    },
+    [setAnswers],
+  );
 
-  const toggleMulti = useCallback((field: string, value: string) => {
-    setAnswers((prev) => {
-      const prevEntry = entryFor(prev, field);
-      const multi = new Set(prevEntry.multi);
-      if (multi.has(value)) multi.delete(value);
-      else multi.add(value);
-      return { ...prev, [field]: { ...prevEntry, multi } };
-    });
-  }, []);
+  const toggleMulti = useCallback(
+    (field: string, value: string) => {
+      setAnswers((prev) => {
+        const prevEntry = entryFor(prev, field);
+        const multi = new Set(prevEntry.multi);
+        if (multi.has(value)) multi.delete(value);
+        else multi.add(value);
+        return { ...prev, [field]: { ...prevEntry, multi } };
+      });
+    },
+    [setAnswers],
+  );
 
   const run = useCallback(
     async (resolution: ElicitationResolution) => {
@@ -194,7 +203,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         setPhase("rolled-back");
       }
     },
-    [onResolve],
+    [onResolve, setPhase],
   );
 
   const submit = useCallback(() => {

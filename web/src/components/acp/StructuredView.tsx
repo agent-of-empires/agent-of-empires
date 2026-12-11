@@ -586,7 +586,15 @@ function ComposerDock({
         />
       )}
 
-      {collapsible && <NeedsYouBar ctx={ctx} onKeepPlanning={focusComposer} />}
+      {collapsible && (
+        <NeedsYouBar
+          ctx={ctx}
+          onKeepPlanning={focusComposer}
+          onEmptied={() =>
+            document.querySelector<HTMLElement>(`[aria-controls="conversation-composer-${sessionId}"]`)?.focus()
+          }
+        />
+      )}
 
       {collapsible && (
         <ChromeCollapseHandle

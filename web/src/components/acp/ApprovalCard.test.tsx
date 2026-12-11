@@ -315,12 +315,14 @@ describe("ApprovalCard option lists", () => {
 
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
-    const rejectList = () => question({ options: options(["Stop here", "Stop and revert"], "reject_once", "no") });
-    const dismissed = mount(rejectList());
+    // Each card is its own request: one nonce's state carries across a remount.
+    const rejectList = (nonce: string) =>
+      question({ nonce, options: options(["Stop here", "Stop and revert"], "reject_once", "no") });
+    const dismissed = mount(rejectList("n-dismissed"));
     fireEvent.click(screen.getByText("Dismiss"));
     expect(dismissed).toHaveBeenCalledExactlyOnceWith("Cancelled", undefined);
     cleanup();
-    const picked = mount(rejectList());
+    const picked = mount(rejectList("n-picked"));
     fireEvent.click(screen.getByText("Stop and revert"));
     expect(picked).toHaveBeenCalledExactlyOnceWith("Allow", "no-1");
   });
@@ -470,7 +472,7 @@ describe("ApprovalCard plan viewer", () => {
       ["Always", "AllowAlways"],
       ["Deny", "Deny"],
     ] as const) {
-      const onResolve = mount(withPlan());
+      const onResolve = mount({ ...withPlan(), nonce: `n-${label}` });
       fireEvent.click(screen.getByText("View plan"));
       fireEvent.click(within(screen.getByRole("dialog")).getByText(label));
       expect(onResolve).toHaveBeenCalledExactlyOnceWith(decision, undefined);
@@ -614,7 +616,9 @@ describe("ApprovalCard plan viewer", () => {
       ["Plan B", "Allow", "b"],
       ["Dismiss", "Cancelled", undefined],
     ] as const) {
-      const onResolve = mount(makeApproval({ plan: PLAN, choice: true, options }, "{}", "Ready to code?"));
+      const onResolve = mount(
+        makeApproval({ plan: PLAN, choice: true, options, nonce: `n-${label}` }, "{}", "Ready to code?"),
+      );
       fireEvent.click(screen.getByText("View plan"));
       const dialog = screen.getByRole("dialog");
       expect(within(dialog).queryByText("Deny")).toBeNull();
