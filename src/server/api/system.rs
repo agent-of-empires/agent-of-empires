@@ -184,10 +184,14 @@ fn bundled_agent_info(
     })
 }
 
-/// The install command for an ACP adapter, keyed on its binary name since the
-/// registry command may be a data-dir path (`aoe-agent`).
+/// The install command for an ACP adapter the user installs. aoe installs the
+/// ones it pins, so a global copy of those would never run.
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
+    let binary = adapter_binary(acp_command)?;
+    if crate::acp::adapters::is_bundled(binary) {
+        return None;
+    }
+    crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
 }
 
 fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
@@ -4241,13 +4245,11 @@ mod tests {
     fn adapter_install_command_resolves_by_binary_name() {
         for (command, expected) in [
             (
-                Some("codex-acp"),
-                Some("npm install -g @agentclientprotocol/codex-acp@latest"),
+                Some("/usr/bin/gemini"),
+                Some("npm install -g @google/gemini-cli  (then `gemini --acp`)"),
             ),
-            (
-                Some("/data/aoe/bin/aoe-agent"),
-                Some("aoe acp doctor --fix --adapter aoe-agent"),
-            ),
+            (Some("codex-acp"), None),
+            (Some("/data/aoe/bin/aoe-agent"), None),
             (Some("unknown-acp"), None),
             (None, None),
         ] {
