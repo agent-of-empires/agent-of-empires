@@ -428,6 +428,8 @@ struct ReplayDrain {
     report_cursor: bool,
     /// Bounds `(floor, highest)` of the baseline that put `since` outside, until taken.
     cursor_lost: Option<(Option<u64>, u64)>,
+    /// Set once `since` is reported lost; later seeds then fold from 0.
+    since_lost: bool,
     /// Highest seq forwarded to the client; a restart must not forward it again.
     forwarded_through: u64,
     /// Cursor the transcript fold treats as prior history: 0 once the cursor is reported lost,
@@ -470,6 +472,7 @@ impl ReplayDrain {
             pass_floor: None,
             report_cursor: false,
             cursor_lost: None,
+            since_lost: false,
             forwarded_through: 0,
             fold_since: since,
             #[cfg(test)]
@@ -507,6 +510,7 @@ impl ReplayDrain {
         folds.last_applied_seq = start.control_seq;
         *folds.transcript = transcript;
         self.rung_seq = rung_seq;
+        self.fold_since = if self.since_lost { 0 } else { self.since };
         if rung_seq > self.since && start.reset {
             self.fold_since = rung_seq;
         }
@@ -610,6 +614,7 @@ impl ReplayDrain {
             {
                 self.report_cursor = false;
                 self.cursor_lost = Some((started_at, highest));
+                self.since_lost = true;
                 self.fold_since = 0;
             }
             let through = *self.through.get_or_insert(highest);
@@ -2307,6 +2312,85 @@ mod tests {
         })
         .await;
         assert_eq!((reports, restarts), (vec![(Some(5), 8)], 1));
+    }
+
+    /// A restart after the cursor is reported lost keeps folding from 0.
+    #[tokio::test]
+    async fn a_restart_after_a_reported_loss_keeps_the_fold_start() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(4).unwrap());
+        for seq in 1..=4 {
+            store.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+        }
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Default::default(),
+            "s-1",
+            10,
+            true,
+            seed.clone(),
+        );
+        drain.page_rows = 2;
+        drain.report_cursor = true;
+        let writer = Arc::clone(&store);
+        drain.between_reads = Some(Arc::new(move |after| {
+            if after == 0 {
+                for seq in 5..=8 {
+                    writer.record("s-1", seq, &Event::ThinkingStarted).unwrap();
+                }
+            }
+        }));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        let mut reports = 0;
+        while drain.next_page(&mut folds).await.is_some() {
+            reports += usize::from(drain.cursor_lost.take().is_some());
+        }
+        assert_eq!((reports, drain.restarts, drain.fold_since), (1, 1, 0));
+    }
+
+    /// A clear that restarts a connect seeded at a rung leaves no older history to page.
+    #[tokio::test]
+    async fn a_restart_after_a_clear_drops_the_rung_base() {
+        let store = Arc::new(crate::acp::event_store::EventStore::temporary_for_test(0).unwrap());
+        record_varied(&store, 1..=2_500);
+        let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+        let seed = (AgentName(String::new()), None);
+        let mut drain = ReplayDrain::new(
+            Arc::clone(&store),
+            Arc::clone(&cache),
+            "s-1",
+            0,
+            true,
+            seed.clone(),
+        );
+        let writer = Arc::clone(&store);
+        let once = std::sync::atomic::AtomicBool::new(true);
+        drain.before_baseline = Some(Arc::new(move || {
+            if once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                writer.delete_session("s-1");
+                cache.forget("s-1");
+            }
+        }));
+        let mut reduced = AcpState::new(AcpSessionId("s-1".into()), seed.0, seed.1);
+        let mut transcript = TranscriptModel::new();
+        let mut cold = ColdFieldCache::default();
+        let mut folds = ConnectionFolds {
+            reduced: &mut reduced,
+            transcript: &mut transcript,
+            cold: &mut cold,
+            last_applied_seq: 0,
+        };
+        while drain.next_page(&mut folds).await.is_some() {}
+        assert_eq!((drain.restarts, drain.incomplete), (1, false));
+        assert_eq!((drain.base_seq(), drain.has_more_history()), (0, false));
     }
 
     #[tokio::test]
