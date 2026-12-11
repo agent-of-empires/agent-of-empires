@@ -1312,6 +1312,42 @@ describe("sendPrompt outcomes", () => {
     await waitFor(() => expect(result.current.state.lastError).toMatch(/could not remove/i));
   });
 
+  it.each([204, 500])("keeps the held row visible until Clear all settles with %i", async (status) => {
+    const reply = Promise.withResolvers<Response>();
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const rows: ServerQueuedPrompt[] = [
+      { id: "reset", text: "/clear", held: true, seq: 0, created_at: createdAt },
+      { id: "after", text: "follow-up", seq: 1, created_at: createdAt },
+    ];
+    calls = installAcpFakes(({ url, method }) => {
+      if (!url.endsWith("/queue")) return;
+      if (method === "GET") return json(rows);
+      if (method === "DELETE") return reply.promise;
+    });
+    const { result } = await openSession(`sess-held-clear-${status}`);
+    const queue = () => result.current.state.queuedPrompts;
+    const expected = [{ id: "reset", held: true }, { id: "after" }];
+    await waitFor(() => expect(queue()).toMatchObject(expected));
+
+    act(() => result.current.clearQueue());
+    await waitFor(() => expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/queue"))).toBe(true));
+    const pending = queue();
+
+    const listed = vi.mocked(listServerQueue).mock.calls.length;
+    if (status === 204) rows.splice(0);
+    await act(async () => reply.resolve(new Response(null, { status })));
+    expect(pending).toMatchObject([{ id: "reset", held: true }]);
+    if (status === 204) {
+      await waitFor(() => expect(queue()).toEqual([]));
+    } else {
+      await waitFor(() => {
+        expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed);
+        expect(result.current.state.lastError).toMatch(/could not clear/i);
+        expect(queue()).toMatchObject(expected);
+      });
+    }
+  });
+
   it.each(["cleared", "delivery_unknown"])("reuses the ID through retry and a %s queue receipt", async (outcome) => {
     let attempts = 0;
     calls = installAcpFakes(({ url, method, body }) => {
@@ -2272,13 +2308,15 @@ describe("server queue", () => {
       status,
       message: status === 409 ? message : "the queue change could not be saved; try again",
     };
-    act(() => hook.result.current.editQueuedPrompt("reset", "replacement"));
+    const onAccepted = vi.fn();
+    act(() => hook.result.current.editQueuedPrompt("reset", "replacement", onAccepted));
     expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "replacement" }]);
     release.resolve();
     await waitFor(() => {
       expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id: "reset", text: "/clear" }]);
       expect(hook.result.current.state.lastError).toBe(message);
     });
+    expect(onAccepted).not.toHaveBeenCalled();
   });
 
   it.each(["retired", "newer edit"])("reconciles an accepted queue POST with a %s", async (scenario) => {

@@ -17,7 +17,7 @@ const keys = { key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, al
 
 describe("decideEnterAction", () => {
   it.each([
-    // Only desktop mid-turn plain Enter takes the queue path; touch Enter is always a newline.
+    // Plain desktop Enter uses the custom handler when it owns submission.
     [{}, false, true, "send"],
     [{}, false, false, "default"],
     [{}, true, true, "default"],
@@ -27,8 +27,8 @@ describe("decideEnterAction", () => {
     [{ shiftKey: true }, false, true, "default"],
     [{ ctrlKey: true }, false, true, "default"],
     [{ metaKey: true }, false, true, "default"],
-  ])("%o mobile=%s turnActive=%s -> %s", (over, isMobile, turnActive, expected) => {
-    expect(decideEnterAction({ ...keys, ...over }, { isMobile, turnActive })).toBe(expected);
+  ])("%o mobile=%s intercept=%s -> %s", (over, isMobile, intercept, expected) => {
+    expect(decideEnterAction({ ...keys, ...over }, { isMobile, intercept })).toBe(expected);
   });
 });
 

@@ -6053,7 +6053,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+      "notes": "Overlapping queue lists wait for a bulk DELETE to settle and refresh (#6279). Held rows stay visible until Clear all succeeds. A failed clear reports the error and reloads the queue."
     },
     {
       "id": "acp.story.queue-recall-arrow",
@@ -6064,7 +6064,8 @@
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "Keyboard recall skips held rows. A row that becomes held leaves its replacement in the composer. An accepted edit clears only the draft it saved."
     },
     {
       "id": "acp.story.composer-toolbar-insert",

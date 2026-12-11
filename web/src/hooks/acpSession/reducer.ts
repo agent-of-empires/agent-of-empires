@@ -81,7 +81,7 @@ export type Action =
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue" }
+  | { kind: "clear_queue"; keepHeld?: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
   | { kind: "confirm_queued_prompt"; id: string; text?: string }
   | { kind: "dismiss_primer" }
@@ -387,7 +387,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...(q.pending && q.text !== action.text ? { pendingEdit: true } : {}),
       }));
     case "clear_queue":
-      return { ...state, queuedPrompts: [] };
+      return { ...state, queuedPrompts: action.keepHeld ? state.queuedPrompts.filter((q) => q.held) : [] };
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":

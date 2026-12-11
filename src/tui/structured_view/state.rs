@@ -346,13 +346,11 @@ pub struct PluginNotifyState {
     pub pending: VecDeque<Notification>,
 }
 
-/// In-progress shell-history-style browse of the prompt queue. `index` points at
-/// the queued entry loaded into the composer; `stashed_draft` holds the text from
-/// before browsing, restored when ArrowDown walks past the newest entry.
+/// Queue browse cursor and the draft it displaced.
 #[derive(Debug, Clone)]
 pub struct RecallState {
     pub index: usize,
-    pub stashed_draft: String,
+    stashed_draft: PromptDraft,
 }
 
 /// Build a composer textarea with the shared placeholder + cursor styling.
@@ -602,6 +600,13 @@ impl StructuredViewState {
         self.recall.is_some()
     }
 
+    pub(super) fn take_retry_id(&mut self, text: &str) -> Option<String> {
+        self.restored_prompt
+            .take()
+            .filter(|prompt| prompt.text == text)
+            .and_then(|prompt| prompt.id)
+    }
+
     /// Replace the composer contents with `text`, caret at the end.
     pub(crate) fn set_composer_text(&mut self, text: &str) {
         self.composer = new_composer_textarea();
@@ -627,7 +632,8 @@ impl StructuredViewState {
                 if delta >= 0 {
                     return;
                 }
-                let stashed_draft = self.composer.lines().join("\n");
+                let text = self.composer.lines().join("\n");
+                let id = self.take_retry_id(&text);
                 let index = len - 1;
                 // Own the recalled text so the `&self.queue` borrow ends before
                 // the `&mut self` set_composer_text call.
@@ -635,7 +641,7 @@ impl StructuredViewState {
                 self.set_composer_text(&recalled);
                 self.recall = Some(RecallState {
                     index,
-                    stashed_draft,
+                    stashed_draft: PromptDraft { text, id },
                 });
             }
             Some(mut r) => {
@@ -655,9 +661,7 @@ impl StructuredViewState {
                         self.set_composer_text(&recalled);
                         self.recall = Some(r);
                     } else {
-                        let draft = r.stashed_draft.clone();
-                        self.set_composer_text(&draft);
-                        self.recall = None;
+                        self.restore_recalled_draft(r.stashed_draft);
                     }
                 }
             }
@@ -692,9 +696,13 @@ impl StructuredViewState {
     /// composer before browsing began (the `Esc` while browsing).
     pub fn recall_cancel_restore(&mut self) {
         if let Some(r) = self.recall.take() {
-            let draft = r.stashed_draft;
-            self.set_composer_text(&draft);
+            self.restore_recalled_draft(r.stashed_draft);
         }
+    }
+
+    fn restore_recalled_draft(&mut self, draft: PromptDraft) {
+        self.set_composer_text(&draft.text);
+        self.restored_prompt = draft.id.is_some().then_some(draft);
     }
 
     /// The current single-line slash query (without the leading slash),

@@ -404,14 +404,58 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
-  it("edits a recalled prompt in place on Enter", async () => {
-    const editQueuedPrompt = vi.fn();
+  it("clears a recalled edit on acceptance while preserving newer text", async () => {
+    const editQueuedPrompt = vi.fn<ComposerProps["editQueuedPrompt"]>();
     const { textarea, enter } = mountRecall({ editQueuedPrompt });
     await enter();
     fireEvent.change(textarea(), { target: { value: "second queued edited" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited"));
+    expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited", expect.any(Function));
+    await flush();
+    expect(textarea().value).toBe("second queued edited");
+
+    fireEvent.change(textarea(), { target: { value: "newer edit" } });
+    await act(async () => editQueuedPrompt.mock.calls[0]![2]!());
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit", expect.any(Function));
+    await act(async () => editQueuedPrompt.mock.calls[1]![2]!());
+    await waitFor(() => expect(textarea().value).toBe(""));
   });
+
+  it("skips held rows when recalling a queued prompt", async () => {
+    const { key, banner } = mountRecall({ queuedPrompts: [QUEUE[0]!, { ...QUEUE[1]!, held: true }] });
+    await key("ArrowUp", "first queued");
+    expect(banner()).toContain("1 of 1");
+    await key("ArrowDown", "");
+    expect(banner()).toBeNull();
+  });
+
+  it.each([true, false])(
+    "keeps the replacement when the recalled row becomes held (active turn %s)",
+    async (isRunning) => {
+      const editQueuedPrompt = vi.fn();
+      const enqueuePrompt = vi.fn();
+      const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      await enter();
+      fireEvent.change(textarea(), { target: { value: "replacement draft" } });
+      rerender(
+        <Harness
+          isRunning={isRunning}
+          queuedPrompts={[QUEUE[0]!, { ...QUEUE[1]!, held: true }]}
+          editQueuedPrompt={editQueuedPrompt}
+          enqueuePrompt={enqueuePrompt}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await flush();
+      expect(editQueuedPrompt).not.toHaveBeenCalled();
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("replacement draft");
+      expect(banner()).toBeNull();
+    },
+  );
 
   it("sends through enqueue on plain mid-turn Enter", async () => {
     const enqueuePrompt = vi.fn();

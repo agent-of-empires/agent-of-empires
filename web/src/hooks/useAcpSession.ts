@@ -678,7 +678,7 @@ export function useAcpSession(
   );
 
   const editQueuedPrompt = useCallback(
-    (id: string, text: string) => {
+    (id: string, text: string, onAccepted?: () => void) => {
       dispatch({ kind: "edit_queued_prompt", id, text });
       if (!sessionId) return;
       markQueuedEdited(sessionId, id, text);
@@ -697,6 +697,7 @@ export function useAcpSession(
           });
           refreshQueue();
         }
+        if (result === "saved" || result === "gone") onAccepted?.();
       });
       trackQueueWrite(sessionId, write);
     },
@@ -704,14 +705,25 @@ export function useAcpSession(
   );
 
   const clearQueue = useCallback(() => {
-    dispatch({ kind: "clear_queue" });
+    dispatch({ kind: "clear_queue", keepHeld: Boolean(sessionId) });
     if (!sessionId) return;
+    const rows = queuedPromptsRef.current;
     markQueuedRemoved(
       sessionId,
-      queuedPromptsRef.current.map((q) => q.id),
+      rows.map((q) => q.id),
     );
     bumpQueueMutations();
-    trackQueueWrite(sessionId, clearServerQueue(sessionId));
+    const write = clearServerQueue(sessionId).then((cleared) => {
+      if (!cleared) {
+        acknowledgeQueued(sessionId, { kind: "error", message: "The Daemon could not clear the prompt queue." });
+        refreshQueue();
+        return;
+      }
+      for (const q of rows) {
+        if (q.held) acknowledgeQueued(sessionId, { kind: "dequeue_prompt", id: q.id });
+      }
+    });
+    trackQueueWrite(sessionId, write);
   }, [sessionId, queuedPromptsRef]);
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.

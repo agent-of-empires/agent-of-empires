@@ -46,7 +46,7 @@ use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
 use crate::util::open_url::open_url;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::tui) struct PromptDraft {
     pub text: String,
     pub id: Option<String>,
@@ -2154,10 +2154,7 @@ async fn send_prompt_now(
     #[cfg(test)]
     state.submitted_prompts.push(text.to_owned());
     let prompt_id = state
-        .restored_prompt
-        .take()
-        .filter(|prompt| prompt.text == text)
-        .and_then(|prompt| prompt.id)
+        .take_retry_id(text)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     state.in_flight = true;
     match state
@@ -2411,6 +2408,7 @@ mod tests {
     async fn a_restored_prompt_reuses_its_id_when_submitted_again() {
         use axum::response::IntoResponse;
         use axum::{body::Body, http::StatusCode, routing, Json, Router};
+        use crossterm::event::{KeyCode, KeyEvent};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = DaemonEndpoint::new(
@@ -2426,7 +2424,7 @@ mod tests {
             let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             submissions.send(req).unwrap();
             async move {
-                if attempt == 0 {
+                if attempt == 0 || attempt == 2 {
                     (
                         StatusCode::ACCEPTED,
                         Body::from_stream(futures_util::stream::once(async {
@@ -2453,10 +2451,8 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let mut deadline = None;
-        let enter = CrosstermEvent::Key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
-            KeyModifiers::NONE,
-        ));
+        let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let enter = key(KeyCode::Enter);
         state.set_composer_text("retry this");
         handle_terminal_event(&mut state, enter.clone(), &mut deadline)
             .await
@@ -2467,6 +2463,21 @@ mod tests {
             .unwrap()
             .prompt_id
             .expect("a submission carries an id");
+
+        state.queue.push("queued prompt".into());
+        for restore in [KeyCode::Esc, KeyCode::Down] {
+            for (input, expected) in [
+                (KeyCode::Home, "retry this"),
+                (KeyCode::Up, "queued prompt"),
+                (KeyCode::Char('!'), "queued prompt!"),
+                (restore, "retry this"),
+            ] {
+                handle_terminal_event(&mut state, key(input), &mut deadline)
+                    .await
+                    .unwrap();
+                assert_eq!(composer_text(&state), expected);
+            }
+        }
 
         handle_terminal_event(&mut state, enter.clone(), &mut deadline)
             .await
@@ -2479,11 +2490,21 @@ mod tests {
         assert!(composer_text(&state).is_empty());
 
         state.set_composer_text("retry this");
-        handle_terminal_event(&mut state, enter, &mut deadline)
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
             .await
             .unwrap();
         let fresh = observed.try_recv().unwrap().prompt_id.unwrap();
         assert_ne!(fresh, first);
+        assert_eq!(composer_text(&state), "retry this");
+
+        for input in [KeyCode::Char('!'), KeyCode::Backspace, KeyCode::Enter] {
+            handle_terminal_event(&mut state, key(input), &mut deadline)
+                .await
+                .unwrap();
+        }
+        let edited = observed.try_recv().unwrap();
+        assert_eq!(edited.text, "retry this");
+        assert_ne!(edited.prompt_id.unwrap(), fresh);
         server.abort();
     }
 

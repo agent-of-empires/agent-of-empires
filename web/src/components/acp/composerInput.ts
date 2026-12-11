@@ -13,15 +13,13 @@ interface KeyInfo {
   isComposing: boolean;
 }
 
-/** `send` routes Enter through our queue path, which the primitive blocks while
- *  a turn runs; `default` leaves the primitive's keymap alone. Touch-primary
- *  Enter is always a newline (`unstable_insertNewlineOnTouchEnter`). */
+/** Route Enter through our handler during a turn or a recalled edit. Touch Enter inserts a newline. */
 export type EnterAction = "send" | "default";
 
-export function decideEnterAction(event: KeyInfo, ctx: { isMobile: boolean; turnActive: boolean }): EnterAction {
+export function decideEnterAction(event: KeyInfo, ctx: { isMobile: boolean; intercept: boolean }): EnterAction {
   if (event.key !== "Enter" || event.isComposing) return "default";
   if (event.shiftKey || event.ctrlKey || event.metaKey) return "default";
-  return !ctx.isMobile && ctx.turnActive ? "send" : "default";
+  return !ctx.isMobile && ctx.intercept ? "send" : "default";
 }
 
 export type ArrowRecallAction = "older" | "newer" | "default";
