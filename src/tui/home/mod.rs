@@ -445,6 +445,7 @@ pub struct HomeView {
     pub(super) tips_badge_hovered: bool,
     /// The sidebar header's web dashboard link, when drawn.
     pub(super) web_link_rect: Option<Rect>,
+    pub(super) web_link_hover: crate::tui::components::hover::HoverState,
     pub(super) send_message_dialog: Option<super::dialogs::SendMessageDialog>,
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,

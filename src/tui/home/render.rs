@@ -17,6 +17,7 @@ use super::{
 };
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
+use crate::tui::components::hover::paint_hover_bg;
 use crate::tui::components::preview::{self, CachedPreview};
 use crate::tui::components::{
     format_scroll_indicator, prefix_within_width, rendered_width,
@@ -1576,12 +1577,14 @@ impl HomeView {
         let rect = Rect::new(x, area.y, label_width, 1);
         let buf = frame.buffer_mut();
         buf.set_string(x - 1, area.y, " ", Style::default());
-        buf.set_string(
-            x,
-            area.y,
-            LABEL,
-            Style::default().fg(theme.accent).underlined(),
-        );
+        let hovered =
+            self.web_link_clickable() && self.web_link_hover.current_in(&[rect]).is_some();
+        // Hint is too faint on some themes' selection background, so hover lifts it to text.
+        let fg = if hovered { theme.text } else { theme.hint };
+        buf.set_string(x, area.y, LABEL, Style::default().fg(fg));
+        if hovered {
+            paint_hover_bg(frame, rect, theme.selection);
+        }
         self.web_link_rect = Some(rect);
     }
 
