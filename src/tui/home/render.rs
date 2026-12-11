@@ -1060,6 +1060,7 @@ impl HomeView {
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
+        self.web_link_rect = None;
         self.telemetry_ask_targets.clear();
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
@@ -4612,6 +4613,7 @@ impl HomeView {
         // Shortcut groups carry a priority, optional key action, and display spans.
         let mut groups: Vec<(u8, Option<KeyEvent>, Vec<Span<'static>>)> = Vec::new();
         let mut serving_status = None;
+        let mut web_link = None;
         // The focused suggestions pane lists its own keys.
         if self.suggestions_focused {
             groups.push((
@@ -4815,6 +4817,19 @@ impl HomeView {
             groups.push((1, click, mk(&key, "Cmds")));
             let (click, key) = bound(ActionId::Help);
             groups.push((0, click, mk_key(&key)));
+            // Last and lowest priority, so it only takes space nothing else wants. The label
+            // never shows the URL, which can carry the token.
+            if let Some(url) = self.web_dashboard_link() {
+                web_link = Some((groups.len(), url.to_owned()));
+                groups.push((
+                    5,
+                    None,
+                    vec![Span::styled(
+                        "web \u{2197}",
+                        Style::default().fg(theme.accent).underlined(),
+                    )],
+                ));
+            }
         } else {
             let focused = self.retained_reader_focused();
             if focused {
@@ -4926,6 +4941,7 @@ impl HomeView {
         // to record each clickable button's hit rect as it's laid out.
         let mut col = area.x.saturating_add(1);
         let mut badge_line = None;
+        let mut web_link_cells = None;
         for (i, (_, key, mut group)) in groups.into_iter().enumerate() {
             if !keep[i] {
                 continue;
@@ -4963,12 +4979,30 @@ impl HomeView {
                 }
                 None => spans.extend(group),
             }
+            if let Some((_, url)) = web_link.as_ref().filter(|(index, _)| *index == i) {
+                let rect = Rect::new(col, area.y, width, 1).intersection(area);
+                self.web_link_rect = Some(rect);
+                web_link_cells = Some((rect, url.clone()));
+            }
             col = col.saturating_add(width);
             first = false;
         }
 
         let status = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection));
         frame.render_widget(status, area);
+        if let Some((rect, url)) = web_link_cells {
+            // As in the preview: the target lives outside the `Buffer`, so its cells are
+            // redrawn every frame and handed to the backend for OSC 8.
+            let mut cells = self
+                .hyperlink_cells
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let buf = frame.buffer_mut();
+            for x in rect.left()..rect.right() {
+                buf[(x, rect.y)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+                cells.insert(x, rect.y, &url);
+            }
+        }
 
         if let Some(line) = badge_line {
             let rect = Rect {

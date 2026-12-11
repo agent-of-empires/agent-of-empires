@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::tui::home::update_bar::UpdateBar;
+use crate::tui::home::ServeProbe;
 
 #[test]
 #[serial]
@@ -2010,7 +2011,13 @@ fn serve_status_renders_from_the_probe_worker() {
     let idle = render_home_to_string(&mut env.view, 160, 40);
     assert!(idle.contains(&format!("R {what}")), "{idle}");
 
-    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test("serve-probe-test", true);
+    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test(
+        "serve-probe-test",
+        ServeProbe {
+            running: true,
+            url: Some("http://127.0.0.1:8080/?token=t".into()),
+        },
+    );
     env.view.request_serve_probe();
     assert!(
         env.view.tick_serve_probe(false),
@@ -2019,13 +2026,23 @@ fn serve_status_renders_from_the_probe_worker() {
     assert!(!env.view.serve_probe_in_flight);
     let screen = render_home_to_string(&mut env.view, 160, 40);
     assert!(screen.contains(&format!("R \u{25CF} {what}")), "{screen}");
+    assert_eq!(
+        env.view.serve_url.as_deref(),
+        Some("http://127.0.0.1:8080/?token=t")
+    );
 }
 
 #[test]
 #[serial]
 fn due_serve_probe_is_requested_after_a_queued_result_is_applied() {
     let mut env = create_test_env_with_sessions(1);
-    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test("serve-probe-test", true);
+    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test(
+        "serve-probe-test",
+        ServeProbe {
+            running: true,
+            url: None,
+        },
+    );
     env.view.serve_probe_in_flight = true;
 
     assert!(env.view.tick_serve_probe(true));

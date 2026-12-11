@@ -477,3 +477,106 @@ fn new_button_falls_back_only_with_a_selection() {
         );
     }
 }
+
+/// The footer's `web ↗` link shows only while the dashboard is served and the runtime is
+/// connected, never names the URL, records an OSC 8 target, and only fills leftover width:
+/// where it doesn't fit, the footer is what it was without it.
+#[test]
+#[serial]
+fn web_link_shows_only_for_a_served_dashboard_and_never_displaces_the_footer() {
+    use crate::tui::session_feed::SidebarSource;
+    let url = "http://127.0.0.1:8080/?token=secret";
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    // (running, url, connected, shown)
+    for (running, has_url, connected, shown) in [
+        (true, true, true, true),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+    ] {
+        let case = format!("running={running} url={has_url} connected={connected}");
+        env.view.serve_running = running;
+        env.view.serve_url = has_url.then(|| url.to_owned());
+        let source = if connected {
+            SidebarSource::Daemon
+        } else {
+            SidebarSource::Disconnected
+        };
+        env.view.set_sidebar_source(source, None);
+        let screen = render_home_to_string(&mut env.view, 200, 12);
+        assert_eq!(screen.contains("web \u{2197}"), shown, "{case}\n{screen}");
+        assert_eq!(env.view.web_link_rect.is_some(), shown, "{case}");
+        assert!(!screen.contains("secret"), "{case}\n{screen}");
+        let cells = env.view.hyperlink_cells.lock().unwrap();
+        assert_eq!(!cells.is_empty(), shown, "{case}: OSC 8 target");
+    }
+
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    for width in [200, 80, 60] {
+        env.view.serve_url = None;
+        render_at(&mut env, width, 12);
+        let without = env.view.footer_buttons.clone();
+        env.view.serve_url = Some(url.to_owned());
+        render_at(&mut env, width, 12);
+        let with: Vec<_> = env.view.footer_buttons.clone();
+        assert_eq!(with, without, "width={width}: other entries unchanged");
+        assert_eq!(
+            env.view.web_link_rect.is_some(),
+            width == 200,
+            "width={width}"
+        );
+    }
+}
+
+/// Clicking the link, or picking "Open web dashboard" in the palette, opens the probed URL
+/// through `open_url` and flashes without the token. A click elsewhere opens nothing.
+#[test]
+#[serial]
+fn web_link_click_and_palette_entry_open_the_dashboard() {
+    use crate::tui::session_feed::SidebarSource;
+    let url = "http://127.0.0.1:8080/?token=secret";
+    let dir = tempfile::tempdir().unwrap();
+    let opened = dir.path().join("opened.txt");
+    let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", &opened)]);
+    let read = || std::fs::read_to_string(&opened).unwrap_or_default();
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.serve_url = Some(url.to_owned());
+    render_at(&mut env, 200, 12);
+
+    let rect = env.view.web_link_rect.expect("link drawn");
+    assert!(!env
+        .view
+        .handle_web_link_click(rect.x, rect.y.saturating_sub(1)));
+    assert_eq!(read(), "");
+    assert!(env.view.handle_web_link_click(rect.right() - 1, rect.y));
+    assert_eq!(read(), format!("{url}\n"));
+    let flash = env.view.status_flash_text().unwrap_or_default().to_owned();
+    assert_eq!(flash, "opened the web dashboard");
+
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for ch in "open web dashboard".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.command_palette.is_none());
+    assert_eq!(read(), format!("{url}\n{url}\n"));
+
+    // With no dashboard served the palette offers no such entry.
+    env.view.serve_running = false;
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        None,
+    );
+    for ch in "open web dashboard".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    let screen = render_home_to_string(&mut env.view, 200, 30);
+    assert!(!screen.contains("Open web dashboard"), "{screen}");
+}

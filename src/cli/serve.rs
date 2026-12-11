@@ -1254,6 +1254,12 @@ pub(crate) fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
         .map(|u| u.url.clone())
 }
 
+/// The address a browser on this machine can open, for a Client launching one: a wildcard
+/// bind lists LAN addresses first, which refuse plaintext.
+pub(crate) fn local_browser_url(urls: &[ServeUrl]) -> Option<String> {
+    loopback_url(urls).or_else(|| urls.first().map(|u| u.url.clone()))
+}
+
 /// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
 /// empty. The primary URL gets `label: None` for rendering; alternates
 /// carry their label.
