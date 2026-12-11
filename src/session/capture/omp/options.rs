@@ -176,9 +176,9 @@ pub(crate) fn strip_startup_messages(
 /// `delivered` lists the leading messages the conversation already received: `None` drops every
 /// message, `Some` drops only those and keeps the rest, along with everything after `--`.
 ///
-/// `None` for the return means the argv could not be read, or the program word is not `program`: a wrapper
-/// (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps it verbatim rather
-/// than guess which of the wrapper's words are messages.
+/// `None` for the return means the argv could not be read, or the program word is not
+/// `program`: a wrapper (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps
+/// it verbatim rather than guess which of the wrapper's words are messages.
 pub(crate) fn strip_startup_prompt(
     command: &str,
     program: &str,

@@ -1393,7 +1393,7 @@ impl Instance {
     /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
     /// `extra_args`, and the frozen command would otherwise send that turn again.
     ///
-    /// After a restart replaced the command, only the words in `command_delivered_turns` drop.
+    /// With `command_delivered_turns` set, only those leading words drop.
     fn launch_base_command(&self, supplied: String) -> String {
         if !self.conversation_state().replays_startup_prompt() {
             return supplied;
@@ -1414,7 +1414,8 @@ impl Instance {
 
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
     /// positional startup prompt is dropped only when this launch replays the
-    /// conversation that already received it.
+    /// conversation that already received it. With `extra_args_delivered_turns` set, only
+    /// those leading words drop.
     fn launch_extra_args(&self) -> String {
         if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
