@@ -2163,6 +2163,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "late_split_with_edit",
         "atomic_split_with_edit",
         "late_exit_with_edit",
+        "deferred_split_with_edit",
         #[cfg(unix)]
         "sandbox_late_split",
         #[cfg(unix)]
@@ -2171,9 +2172,12 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let sandbox_split = matches!(refusal, "sandbox_late_split" | "sandbox_atomic_split");
         let atomic_split = matches!(refusal, "atomic_split_with_edit" | "sandbox_atomic_split");
         let late_exit = refusal == "late_exit_with_edit";
-        let concurrent_edit =
-            late_exit || matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
+        let deferred_split = refusal == "deferred_split_with_edit";
+        let concurrent_edit = late_exit
+            || deferred_split
+            || matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
         let late_split = late_exit
+            || deferred_split
             || sandbox_split
             || atomic_split
             || matches!(refusal, "late_split" | "late_split_with_edit");
@@ -2335,7 +2339,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 entered.load(Ordering::Acquire),
                 "the atomic teardown command must be reached"
             );
-            response
+            response.into_response()
         } else if late_split {
             let (entered, release) = lifecycle::launch_hook_gate::arm(
                 &id,
@@ -2368,15 +2372,29 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 } else {
                     split_pane(tmux.name())?;
                 }
+                let failed_write = deferred_split.then(|| storage.fail_writes_for_test());
                 release.send(()).expect("restart waits for the pane change");
-                anyhow::Ok(())
+                anyhow::Ok(failed_write)
             });
-            split?;
-            response
+            if let Some(failed_write) = split? {
+                let response = response.into_response();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let still_admitted = storage.load()?.remove(0);
+                assert_eq!(still_admitted.tool, "codex");
+                assert!(still_admitted.lifecycle_reservation.is_some());
+                drop(failed_write);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    state.runtime.work.drain(),
+                )
+                .await?;
+                response
+            } else {
+                response.into_response()
+            }
         } else {
-            Box::pin(request).await
-        }
-        .into_response();
+            Box::pin(request).await.into_response()
+        };
         assert!(!response.status().is_success(), "{refusal}");
         if !late_split {
             assert!(!response
@@ -2392,9 +2410,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         }
         let mut refusal_body = None;
         if let Some(pane) = target {
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-            refusal_body = Some(String::from_utf8(bytes.to_vec())?);
+            if !deferred_split {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+                refusal_body = Some(String::from_utf8(bytes.to_vec())?);
+            }
             let tmux = before.tmux_session()?;
             if late_exit {
                 assert_eq!(
