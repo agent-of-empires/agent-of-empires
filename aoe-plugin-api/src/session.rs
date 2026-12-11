@@ -108,35 +108,34 @@ pub struct LastTurnResponse {
 #[serde(deny_unknown_fields)]
 pub struct TranscriptAppendRequest {
     pub session_id: String,
-    /// The provider's identity for the turn, which also groups its agent text. Appending the
-    /// same id twice adds nothing.
+    /// The provider's identity for the turn. It is recorded with the turn itself, so appending
+    /// the same id twice adds nothing even for a turn of tools alone, and still adds nothing
+    /// after retention drops the turn's own rows.
     pub turn_id: String,
     /// What the agent produced, in the order it happened.
     pub entries: Vec<TranscriptEntry>,
 }
 
-/// One thing a provider observed during a turn.
+/// One thing a provider observed during a turn. A turn is appended once it finished, so every
+/// entry describes something that is already over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TranscriptEntry {
-    /// Assistant prose.
+    /// Assistant prose. One entry becomes one assistant message of the turn.
     Agent { text: String },
-    /// A tool the agent called.
+    /// A tool the agent called and finished.
     Tool {
         id: String,
         name: String,
         /// The call's arguments, as the agent sent them.
         #[serde(default)]
         args_preview: String,
-        /// The call's result text, when the plugin already has it.
+        /// The call's result text, at most 64 KiB; a longer one rejects the whole turn.
         #[serde(default)]
         content: String,
-        /// The call failed; ignored for a call still running.
+        /// The call failed.
         #[serde(default)]
         failed: bool,
-        /// The call has not finished, so no result is recorded yet.
-        #[serde(default)]
-        running: bool,
     },
 }
 

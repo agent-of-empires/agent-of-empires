@@ -72,6 +72,9 @@ pub struct SessionRpcDeps {
     pub profile: String,
     /// Terminal keystroke injection is closed in CityHall mode, so plugins may not reach it either.
     pub cityhall_mode: bool,
+    /// Live ACP frame channel, so a turn this module commits reaches a Client that is already
+    /// streaming the session rather than only one that reconnects.
+    pub acp_events_tx: tokio::sync::broadcast::Sender<crate::acp::protocol::AcpBroadcastFrame>,
 }
 
 async fn clear_revival_pending(session_service: &SessionService, id: &str) {
@@ -1027,20 +1030,41 @@ async fn append_transcript(
     let events = transcript_events(req);
     let store = Arc::clone(&deps.session_service.acp_event_store);
     let (id, turn) = (req.session_id.clone(), req.turn_id.clone());
+    let block = events.clone();
     let appended =
-        tokio::task::spawn_blocking(move || store.append_provider_turn(&id, &turn, &events))
+        tokio::task::spawn_blocking(move || store.append_provider_turn(&id, &turn, &block))
             .await
             .map_err(|e| DispatchError::internal(format!("transcript append failed: {e}")))?
             .map_err(|e| DispatchError::internal(format!("transcript append failed: {e:#}")))?;
-    Ok(match appended {
-        crate::acp::event_store::TurnAppend::Appended { last_seq } => TranscriptAppendResponse {
-            appended: true,
-            last_seq,
-        },
-        crate::acp::event_store::TurnAppend::Duplicate => TranscriptAppendResponse {
+    let crate::acp::event_store::TurnAppend::Appended {
+        first_seq,
+        last_seq,
+    } = appended
+    else {
+        return Ok(TranscriptAppendResponse {
             appended: false,
             last_seq: 0,
-        },
+        });
+    };
+    // The store bump alone only reaches a Client that reconnects; a subscriber already
+    // streaming folds these frames, and a refused duplicate publishes nothing.
+    deps.session_service
+        .acp_supervisor
+        .observe_stored_seq(&req.session_id, last_seq);
+    for (offset, event) in events.into_iter().enumerate() {
+        let _ = deps
+            .acp_events_tx
+            .send(crate::acp::protocol::AcpBroadcastFrame {
+                session_id: req.session_id.clone(),
+                seq: first_seq + u64::try_from(offset).unwrap_or(0),
+                event: std::sync::Arc::new(event),
+                worker_generation: None,
+                sidebar_status: None,
+            });
+    }
+    Ok(TranscriptAppendResponse {
+        appended: true,
+        last_seq,
     })
 }
 
@@ -1107,11 +1131,13 @@ fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(),
 fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     let now = crate::time::Timestamp::now();
     let mut events = Vec::with_capacity(req.entries.len() + 1);
-    for entry in &req.entries {
+    for (index, entry) in req.entries.iter().enumerate() {
         match entry {
+            // One assistant message per entry, so a reader keeps the boundary the provider drew
+            // instead of folding two entries into one run of text.
             TranscriptEntry::Agent { text } => events.push(Event::AgentMessageChunk {
                 text: text.clone(),
-                message_id: Some(req.turn_id.clone()),
+                message_id: Some(format!("{}#{index}", req.turn_id)),
             }),
             TranscriptEntry::Tool {
                 id,
@@ -1119,7 +1145,6 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                 args_preview,
                 content,
                 failed,
-                running,
             } => {
                 events.push(Event::ToolCallStarted {
                     tool_call: ToolCall {
@@ -1136,16 +1161,14 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                         diffs: Vec::new(),
                     },
                 });
-                if !running {
-                    events.push(Event::ToolCallCompleted {
-                        tool_call_id: id.clone(),
-                        is_error: *failed,
-                        content: content.clone(),
-                        output: Vec::new(),
-                        completed_at: now,
-                        async_subagent: false,
-                    });
-                }
+                events.push(Event::ToolCallCompleted {
+                    tool_call_id: id.clone(),
+                    is_error: *failed,
+                    content: content.clone(),
+                    output: Vec::new(),
+                    completed_at: now,
+                    async_subagent: false,
+                });
             }
         }
     }
@@ -1684,6 +1707,7 @@ mod tests {
                 policy,
                 profile: "test".to_string(),
                 cityhall_mode: false,
+                acp_events_tx: state.acp_events_tx.clone(),
             }),
             state,
             dir,
@@ -2386,6 +2410,7 @@ mod tests {
             policy: deps.policy.clone(),
             profile: deps.profile.clone(),
             cityhall_mode: true,
+            acp_events_tx: deps.acp_events_tx.clone(),
         });
         let err = dispatch(
             &cityhall,
@@ -3794,15 +3819,17 @@ mod tests {
 
     #[tokio::test]
     async fn transcript_append_records_a_pane_turn_once() {
-        let (deps, _state, _dir) = test_deps(vec![pane("pane"), structured("worker")]);
+        let (deps, state, _dir) = test_deps(vec![pane("pane"), structured("worker")]);
         let ctx = ctx_with(&["session.transcript.provide"]);
+        // Subscribed before the append, as a Client streaming the session is.
+        let mut frames = state.acp_events_tx.subscribe();
         let params = append_params(
             "pane",
             "turn-1",
             serde_json::json!([
                 {"kind": "agent", "text": "reading the file"},
                 {"kind": "tool", "id": "t1", "name": "Read", "content": "ok"},
-                {"kind": "tool", "id": "t2", "name": "Bash", "running": true},
+                {"kind": "tool", "id": "t2", "name": "Bash", "content": "done"},
                 {"kind": "agent", "text": "done"},
             ]),
         );
@@ -3810,14 +3837,39 @@ mod tests {
             .await
             .expect("first append");
         assert_eq!(first["appended"], true, "{first}");
-        assert!(first["last_seq"].as_u64().unwrap() > 0, "{first}");
+        let last_seq = first["last_seq"].as_u64().unwrap();
+        assert!(last_seq > 0, "{first}");
 
-        // The same turn again adds nothing.
+        let mut published = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            if frame.session_id == "pane" {
+                published.push((frame.seq, frame.event.clone()));
+            }
+        }
+        assert_eq!(
+            published.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            (1..=last_seq).collect::<Vec<_>>(),
+            "the whole committed block reaches a live subscriber"
+        );
+        assert!(
+            matches!(&*published[0].1, Event::AgentMessageChunk { .. }),
+            "the block starts with the turn's first entry"
+        );
+        assert!(
+            matches!(&*published.last().unwrap().1, Event::Stopped { .. }),
+            "the block ends with the turn boundary"
+        );
+
+        // The same turn again adds nothing, and re-publishes nothing.
         let again = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
             .await
             .expect("repeat append");
         assert_eq!(again["appended"], false, "{again}");
         assert_eq!(again["last_seq"], 0, "{again}");
+        assert!(
+            frames.try_recv().is_err(),
+            "a refused duplicate must not reach subscribers"
+        );
 
         // A worker runtime records its own transcript, so the feed refuses it.
         let err = dispatch(
@@ -3844,7 +3896,9 @@ mod tests {
         .await
         .expect("last turn");
         let text = read["text"].as_str().unwrap_or_default();
-        assert!(text.contains("reading the file"), "{read}");
-        assert!(text.contains("done"), "{read}");
+        assert!(
+            text.contains("reading the file\n\ndone"),
+            "each agent entry keeps its own message boundary: {read}"
+        );
     }
 }

@@ -760,19 +760,21 @@ Only a **pane** session accepts an append. A worker's runtime records its own tr
 
 | Field | Meaning |
 |---|---|
-| `turn_id` | The provider's identity for the turn, 1 to 256 bytes. It also groups the turn's agent text, and appending the same id twice writes nothing. |
+| `turn_id` | The provider's identity for the turn, 1 to 256 bytes. The host records the id beside the turn, so appending the same id twice writes nothing: also for a turn of tools alone, and still after retention has dropped that turn's own rows. |
 | `entries` | 1 to 256 entries, in the order they happened. |
+
+Append a turn once it has finished: every entry describes something already over, so the call has no way to say a tool is still running.
 
 An entry is one of:
 
 | Entry | Fields |
 |---|---|
-| `{ "kind": "agent" }` | `text`, 1 to 64 KiB. Recorded as one assistant message of the turn. |
-| `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content`, `failed` and `running`. A call that is not `running` is recorded as finished, with `failed` choosing an error result. |
+| `{ "kind": "agent" }` | `text`, 1 to 64 KiB, recorded as its own assistant message of the turn. Two agent entries therefore read back as two messages, not one run of text. |
+| `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content` (at most 64 KiB) and `failed`. The call is recorded as finished, with `failed` choosing an error result. |
 
 **Result.** `{ appended, last_seq }`. `appended` is false when the turn was already in the log, and `last_seq` is then 0; the call is safe to retry.
 
-A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. The recorded turn is what `sessions.last_turn.get` returns afterwards.
+A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. The recorded turn is what `sessions.last_turn.get` returns afterwards, and its committed events are published to every Client already streaming the session, so cards appear without a reconnect. A refused duplicate publishes nothing.
 
 **Errors.** All carry a stable `data.kind`:
 
@@ -782,6 +784,8 @@ A turn is recorded whole or not at all: one call appends its entries and the tur
 | `worker_runtime` | The session runs a worker, which records its own transcript. |
 | `invalid_turn_id`, `invalid_entries`, `invalid_text`, `invalid_tool` | A field is empty, too large or malformed; nothing was written. |
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |
+
+Every error above carries a `kind`. Two other failures do not: params that do not deserialize into a request, including an unknown entry kind or a field the request does not declare, are refused as `invalid_params` before validation runs, and a store or task failure is an internal error. Dispatch on `kind` only after checking `code`, or treat a missing `kind` as a failure worth retrying.
 
 The feed carries the agent's side of a turn. It does not carry the user's prompt into a pane, which still needs the pane's own input path.
 
