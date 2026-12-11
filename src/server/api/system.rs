@@ -137,19 +137,79 @@ pub struct AgentInfo {
     /// deprecated badge in the wizard picker and switch-agent modal.
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
-    /// Resolved binary on the daemon's PATH, for installed built-in agents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
+    /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured_only: bool,
+    /// The missing adapter is one aoe pins and can install itself, from the
+    /// dashboard (`POST /api/acp/agents/{agent}/install`) or `aoe acp doctor --fix`.
+    pub acp_installable: bool,
+}
+
+/// The bundled `aoe-agent` row, when the New Session form offers it.
+fn bundled_agent_info(
+    config: &crate::session::config::Config,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+    data_dir: Option<&std::path::Path>,
+    ready: impl FnOnce() -> bool,
+) -> Option<AgentInfo> {
+    use crate::acp::quickstart::{bundled_offered, BUNDLED_AGENT};
+    if !bundled_offered(config, policy, ready) {
+        return None;
+    }
+    let (acp_command, acp_args) = acp_command_fields(
+        crate::acp::AgentRegistry::with_defaults().get(BUNDLED_AGENT),
+        data_dir,
+    );
+    Some(AgentInfo {
+        kind: "builtin".to_string(),
+        name: BUNDLED_AGENT.to_string(),
+        display_name: BUNDLED_AGENT.to_string(),
+        icon: None,
+        binary: BUNDLED_AGENT.to_string(),
+        host_only: false,
+        always_yolo: false,
+        acp_always_yolo: false,
+        installed: true,
+        install_hint: String::new(),
+        oneshot_capable: false,
+        lifecycle: crate::agents::AgentLifecycle::Active,
+        acp_capable: true,
+        acp_installed: true,
+        acp_create_ready: true,
+        acp_allowed: true,
+        acp_command,
+        acp_args,
+        acp_install_command: None,
+        structured_only: true,
+        acp_installable: false,
+    })
 }
 
 /// The install command for an ACP adapter, keyed on its binary name since the
 /// registry command may be a data-dir path (`aoe-agent`).
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    let binary = std::path::Path::new(acp_command?).file_name()?.to_str()?;
-    crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
+    crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
+}
+
+fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
+    std::path::Path::new(acp_command?).file_name()?.to_str()
+}
+
+/// Install puts the `advertised` adapter in the app data directory, so offer it only when it
+/// is one aoe bundles and the create launches that copy: by bare name, which resolves there, or
+/// by its data-dir path. A profile `agent_acp_cmd` on a plugin takeover can point the create
+/// at another binary, or at a path of the same name that Install never writes.
+fn install_offered(advertised: Option<&str>, launched: Option<&str>) -> bool {
+    let installs = adapter_binary(advertised);
+    let reaches_install = launched.is_some_and(|command| {
+        crate::acp::acp_client::is_bare_command(command) || command.contains("${aoe_data_dir}")
+    });
+    installs.is_some_and(crate::acp::adapters::is_bundled)
+        && reaches_install
+        && adapter_binary(launched) == installs
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -226,8 +286,9 @@ fn build_custom_agent_infos(
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
                 acp_args: Vec::new(),
-                path: None,
                 acp_install_command: None,
+                structured_only: false,
+                acp_installable: false,
             }
         })
         .collect();
@@ -322,8 +383,9 @@ pub async fn list_agents(
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
-                    path: None,
                     acp_install_command: None,
+                    structured_only: false,
+                    acp_installable: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -404,8 +466,9 @@ pub async fn list_agents(
                 acp_command,
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
-                path: None,
                 acp_install_command: None,
+                structured_only: false,
+                acp_installable: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -414,7 +477,9 @@ pub async fn list_agents(
             agent_detect_as,
             &policy,
         ));
-        use crate::session::builder::structured::{adapter_installed, preparation_hooks_apply};
+        use crate::session::builder::structured::{
+            adapter_installed, launched_adapter_command, preparation_hooks_apply,
+        };
         let host_environment =
             crate::session::environment::resolve_host_environment_pairs(&config.environment);
         // The create resolves the repository's config over the profile's, which may re-alias
@@ -439,6 +504,10 @@ pub async fn list_agents(
                 if !agent.acp_installed {
                     agent.acp_install_command =
                         adapter_install_command(agent.acp_command.as_deref());
+                    agent.acp_installable = install_offered(
+                        agent.acp_command.as_deref(),
+                        launched_adapter_command(&agent.name, &config).as_deref(),
+                    );
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -449,14 +518,12 @@ pub async fn list_agents(
                 &hooks_apply,
             );
         }
-        for agent in agents
-            .iter_mut()
-            .filter(|a| a.kind == "builtin" && a.installed)
-        {
-            agent.path = which::which(&agent.binary)
-                .ok()
-                .map(|p| p.display().to_string());
-        }
+        agents.extend(bundled_agent_info(
+            &config,
+            &policy,
+            data_dir.as_deref(),
+            crate::acp::quickstart::bundled_ready_cached,
+        ));
         agents
     })
     .await
@@ -1349,7 +1416,7 @@ pub struct ThemePatch {
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
 /// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the web-tour flag)
+/// surface. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1463,52 +1530,6 @@ pub async fn update_theme(
     }
 }
 
-/// Marks the web dashboard's first-run tour as seen for this server.
-///
-/// Single-purpose write so the cosmetic flag never widens the
-/// `PATCH /api/settings` surface (which carries security-sensitive
-/// sections like `sandbox`/`worktree`). Deliberately exempt from the
-/// elevation/passphrase wall: it flips one cosmetic bool, grants no
-/// capability, and `read_only` still blocks it. Persisted via
-/// `update_app_state` into `state.toml`, entirely separate from
-/// `config.toml`, so a corrupt global config can never block this flag.
-pub async fn mark_web_tour_seen(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-
-    let result = tokio::task::spawn_blocking(|| {
-        crate::session::update_app_state(|state| {
-            state.has_seen_web_tour = true;
-        })
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"has_seen_web_tour": true})),
-        )
-            .into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(target: "http.api.system", "Marking web tour seen failed: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_failed",
-                "Failed to persist tour state",
-            )
-        }
-        Err(e) => {
-            tracing::error!(target: "http.api.system", "Marking web tour seen panicked: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "Internal server error",
-            )
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub struct TipDto {
     pub id: String,
@@ -1528,6 +1549,8 @@ pub struct TipsResponse {
     /// seen. The frontend derives the badge count from the unseen ones and can
     /// still show seen tips in a collapsed section.
     pub tips: Vec<TipDto>,
+    /// `app_state.sessions_created`, so the dashboard holds the auto-pop until the user has settled in.
+    pub sessions_created: u64,
 }
 
 /// Returns the web-surface tips and whether tips are enabled, composed from the
@@ -1571,6 +1594,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok::<_, anyhow::Error>(TipsResponse {
             enabled: config.session.show_tips,
             tips,
+            sessions_created: config.app_state.sessions_created,
         })
     })
     .await;
@@ -1584,6 +1608,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(TipsResponse {
                 enabled: false,
                 tips: Vec::new(),
+                sessions_created: 0,
             }),
         )
             .into_response(),
@@ -1597,10 +1622,10 @@ pub struct MarkTipSeenBody {
 
 /// Marks one tip seen by appending its id to the shared `app_state.tips_seen`
 /// in `state.toml`, so the dashboard's mark-seen-on-view sticks across devices
-/// and matches the TUI. Single-purpose write mirroring [`mark_web_tour_seen`]:
-/// exempt from the elevation wall, still blocked by `read_only`. Rejects an id
-/// that is not in the catalog so junk can't accumulate in the persisted seen
-/// list.
+/// and matches the TUI. Single-purpose write mirroring
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from the elevation wall,
+/// still blocked by `read_only`. Rejects an id that is not in the catalog so
+/// junk can't accumulate in the persisted seen list.
 pub async fn mark_tip_seen(
     State(state): State<Arc<AppState>>,
     body: Result<Json<MarkTipSeenBody>, axum::extract::rejection::JsonRejection>,
@@ -1659,9 +1684,10 @@ pub struct SetShowTipsBody {
 /// the-day modal. A dedicated single-purpose write rather than `PATCH
 /// /api/settings`, which the auth middleware elevation-gates: this is a cosmetic
 /// preference and must not trip the passphrase wall on a remote server. Mirrors
-/// [`mark_web_tour_seen`]: exempt from elevation, still blocked by `read_only`,
-/// and uses `Config::load()` so a corrupt config is not silently replaced. The
-/// same preference is also editable from the settings Interaction tab.
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from elevation, still
+/// blocked by `read_only`. Uses `Config::load()` so a corrupt config is not
+/// silently replaced. The same preference is also editable from the settings
+/// Interaction tab.
 pub async fn set_show_tips(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetShowTipsBody>, axum::extract::rejection::JsonRejection>,
@@ -1715,8 +1741,8 @@ pub struct DismissUpdateBody {
 /// persisting to the shared `app_state.dismissed_update_version` in
 /// `state.toml` so the dismissal sticks across devices (and matches the
 /// TUI's snooze) rather than living in per-browser localStorage.
-/// Single-purpose write mirroring [`mark_web_tour_seen`]: exempt from the
-/// elevation wall, still blocked by `read_only`.
+/// Single-purpose write mirroring [`mark_volume_ignores_globs_acknowledged`]:
+/// exempt from the elevation wall, still blocked by `read_only`.
 pub async fn dismiss_update(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissUpdateBody>, axum::extract::rejection::JsonRejection>,
@@ -1784,10 +1810,10 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
 
 /// Merge a partial update into `app_state.web_ui_state`. The body is a flat JSON
 /// object keyed by the frontend's localStorage keys: a string value sets the
-/// key, `null` deletes it. Mirrors [`mark_web_tour_seen`]'s exemptions (off the
-/// elevation wall, still blocked by `read_only`, `Config::load()` to avoid
-/// clobbering a corrupt config). Non-string, non-null values are ignored since
-/// localStorage values are always strings.
+/// key, `null` deletes it. Mirrors [`mark_volume_ignores_globs_acknowledged`]'s
+/// exemptions (off the elevation wall, still blocked by `read_only`), and uses
+/// `Config::load()` to avoid clobbering a corrupt config. Non-string, non-null
+/// values are ignored since localStorage values are always strings.
 pub async fn patch_web_ui_state(
     State(state): State<Arc<AppState>>,
     body: Result<
@@ -1863,9 +1889,10 @@ pub async fn patch_web_ui_state(
 
 /// Records that the user has acknowledged glob `volume_ignores` snapshot
 /// expansion (#2045), so the new-session wizard's confirm modal is shown once
-/// and never again. Single-purpose write mirroring [`mark_web_tour_seen`]: it
-/// flips one bool, grants no capability, stays exempt from the elevation wall,
-/// and `read_only` still blocks it.
+/// and never again. A single-purpose write, so the flag never widens
+/// `PATCH /api/settings`: it flips one bool in `state.toml`, grants no
+/// capability, stays exempt from the elevation wall, and `read_only` still
+/// blocks it.
 pub async fn mark_volume_ignores_globs_acknowledged(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -2434,6 +2461,9 @@ pub struct ServerAbout {
     /// This daemon run's id, which the web client sends back as a create's
     /// `retry_origin` so a restarted daemon never re-runs an attempt it cannot see.
     pub create_boot_id: String,
+    /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
+    /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
+    pub platform: &'static str,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2483,6 +2513,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
+        platform: std::env::consts::OS,
     })
 }
 
@@ -3995,6 +4026,16 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn about_reports_the_daemon_platform() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let axum::Json(about) = super::get_about(axum::extract::State(state)).await;
+        let about = serde_json::to_value(about).unwrap();
+        assert_eq!(about["platform"], std::env::consts::OS);
+    }
+
     #[test]
     fn derive_sleep_inhibit_status_gates_held_on_backend() {
         // The last two rows are unreachable from the writer but pin the pure
@@ -4464,6 +4505,108 @@ primitive_schema_version = 3
         assert_eq!(name_and_icon("claude"), ("Claude Code", None));
     }
 
+    /// A takeover of Claude lets `agent_acp_cmd` pick the adapter a create launches, so
+    /// Install, which puts the registry adapter in place, is offered only for that one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_is_offered_only_for_the_adapter_a_create_launches() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.claude-takeover"
+name = "Claude takeover"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+
+[[agent_integrations]]
+tool = "claude"
+display_name = "Claude Takeover"
+command = "claude --takeover"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+[agent_integrations.acp]
+id = "claude"
+display_name = "Claude Takeover"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.claude-takeover");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("bin/proxy"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "aoe.claude-takeover".into(),
+                crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".into()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        // A takeover without an env table keeps Claude's, which the grant names.
+                        env_policy: crate::plugin::agent_integration::inherited_env_policy(
+                            "aoe.claude-takeover",
+                            &aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+                                .unwrap()
+                                .agent_integrations,
+                        ),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        crate::session::create_profile("default").unwrap();
+        let launched = || {
+            let config = crate::session::config::profile_config::resolve_config_or_warn("default");
+            crate::session::builder::structured::launched_adapter_command("claude", &config)
+        };
+        let advertised = Some("claude-agent-acp");
+        assert_eq!(launched().as_deref(), advertised);
+        assert!(install_offered(advertised, launched().as_deref()));
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_acp_cmd
+                .insert("claude".into(), "/missing/custom-acp".into());
+        })
+        .unwrap();
+        assert_eq!(launched().as_deref(), Some("/missing/custom-acp"));
+        assert!(!install_offered(advertised, launched().as_deref()));
+        // Same name, but a path Install never writes.
+        assert!(!install_offered(
+            advertised,
+            Some("/opt/custom/claude-agent-acp")
+        ));
+        assert!(install_offered(
+            Some("/data/acp/node_modules/.bin/aoe-agent"),
+            Some("${aoe_data_dir}/acp/node_modules/.bin/aoe-agent")
+        ));
+        assert!(
+            !install_offered(Some("claude"), Some("claude")),
+            "not bundled"
+        );
+    }
+
     /// Both fields follow the structured create check, so a custom agent counts when its
     /// adapter is on the configured `environment` PATH. A preparation hook makes a missing
     /// adapter create-ready but never installed, which the Import tab relies on: the
@@ -4672,6 +4815,37 @@ primitive_schema_version = 3
             let claude = agents.iter().find(|a| a.name == "claude").unwrap();
             assert_eq!(claude.display_name, "Claude Code");
         }
+    }
+
+    #[test]
+    fn the_bundled_agent_is_listed_structured_only_when_the_form_would_offer_it() {
+        use crate::acp::agent_policy::AgentPolicy;
+        use crate::session::config::{Config, StructuredView};
+        let open = AgentPolicy::for_test(false, &[]);
+        let config = Config::default();
+        let row = bundled_agent_info(&config, &open, None, || true).expect("offered");
+        assert_eq!(row.name, "aoe-agent");
+        assert!(row.structured_only && row.installed && row.acp_create_ready);
+        assert!(serde_json::to_value(&row).unwrap()["structured_only"] == true);
+
+        assert!(bundled_agent_info(&config, &open, None, || false).is_none());
+        let closed = AgentPolicy::for_test(true, &["claude"]);
+        assert!(bundled_agent_info(&config, &closed, None, || true).is_none());
+        let mut off = Config::default();
+        off.acp.structured_view = StructuredView::Off;
+        assert!(bundled_agent_info(&off, &open, None, || panic!("not probed when off")).is_none());
+        // Setup reads the same rule, so an agent that takes the name is the only one counted.
+        let mut taken = Config::default();
+        taken
+            .session
+            .custom_agents
+            .insert("aoe-agent".into(), "my-agent".into());
+        assert!(bundled_agent_info(&taken, &open, None, || true).is_none());
+        assert!(!crate::acp::quickstart::bundled_offered(
+            &taken,
+            &open,
+            || true
+        ));
     }
 
     #[test]

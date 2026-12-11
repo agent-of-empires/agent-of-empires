@@ -36,26 +36,35 @@ function cursorSpan(key: string | number, text: string, base: CSSProperties | un
   );
 }
 
-function LinkedRow({ segs }: { segs: AnsiSegment[] }) {
+/** `nodes` inside an anchor when `seg` links an http(s) target. */
+function linked(seg: AnsiSegment, key: string | number, nodes: ReactNode[]) {
+  if (!seg.url || !isHttpUrl(seg.url)) return <Fragment key={key}>{nodes}</Fragment>;
+  return (
+    <a key={key} href={seg.url} target="_blank" rel="noopener noreferrer" className="underline cursor-pointer">
+      {nodes}
+    </a>
+  );
+}
+
+/** A row with no cursor. Plain JSX, not a component, so the cursor arriving keeps the row's <div> and its links mounted. */
+function linkedRow(segs: AnsiSegment[]) {
   if (segs.length === 0) return <div> </div>; // keep empty rows at full height
   return (
     <div>
-      {segs.map((seg, i) => {
-        const runs = splitCellRuns(seg.text).map((run, k) =>
-          runSpan(`${i}-${k}`, run.text, run.fixed, run.cells, segStyle(seg.style)),
-        );
-        if (!seg.url || !isHttpUrl(seg.url)) return <Fragment key={i}>{runs}</Fragment>;
-        return (
-          <a key={i} href={seg.url} target="_blank" rel="noopener noreferrer" className="underline cursor-pointer">
-            {runs}
-          </a>
-        );
-      })}
+      {segs.map((seg, i) =>
+        linked(
+          seg,
+          `s${i}`,
+          splitCellRuns(seg.text).map((run, k) =>
+            runSpan(`${i}-${k}`, run.text, run.fixed, run.cells, segStyle(seg.style)),
+          ),
+        ),
+      )}
     </div>
   );
 }
 
-/** One visual row. The cursor row walks terminal cells (wide glyphs take two) and is not linkified. */
+/** One visual row. The cursor row walks terminal cells, wide glyphs taking two. */
 export const Row = memo(function Row({
   segs,
   cursorCol,
@@ -65,12 +74,13 @@ export const Row = memo(function Row({
   cursorCol: number | null;
   focused?: boolean;
 }) {
-  if (cursorCol == null) return <LinkedRow segs={segs} />;
-  const out: ReactNode[] = [];
+  if (cursorCol == null) return linkedRow(segs);
+  const row: ReactNode[] = [];
   let col = 0;
   let placed = false;
   let key = 0;
-  for (const seg of segs) {
+  for (const [i, seg] of segs.entries()) {
+    const out: ReactNode[] = [];
     for (const run of splitCellRuns(seg.text)) {
       const end = col + run.cells;
       const base = segStyle(seg.style);
@@ -91,11 +101,12 @@ export const Row = memo(function Row({
       }
       col = end;
     }
+    row.push(linked(seg, `s${i}`, out));
   }
   if (!placed) {
     // Past the row's text: pad with a boxed run of spaces, then a boxed blank cursor cell.
-    if (cursorCol > col) out.push(runSpan("pad", " ".repeat(cursorCol - col), true, cursorCol - col, undefined));
-    out.push(cursorSpan("cursor", " ", undefined, focused));
+    if (cursorCol > col) row.push(runSpan("pad", " ".repeat(cursorCol - col), true, cursorCol - col, undefined));
+    row.push(cursorSpan("cursor", " ", undefined, focused));
   }
-  return <div>{out}</div>;
+  return <div>{row}</div>;
 });

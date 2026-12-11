@@ -95,7 +95,7 @@ export function UsageLimitBanner({
           <p role="status" className="text-sm font-semibold">
             {name ?? "Agent"} usage limit {lifted ? "lifted" : "reached"}
           </p>
-          <p className="mt-0.5 text-xs text-text-secondary" data-testid="usage-limit-reset">
+          <p className="mt-0.5 text-xs md:text-meta text-text-secondary" data-testid="usage-limit-reset">
             {reset
               ? lifted
                 ? `The limit reset at ${time}.`
@@ -107,14 +107,16 @@ export function UsageLimitBanner({
                 : "No reset time was reported."}
           </p>
           {retriesExhausted ? (
-            <p className="mt-1 text-xs text-text-secondary">
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
               Auto-resume stopped: the same prompt was re-sent too many times without getting through. Try again or send
               a new prompt.
             </p>
           ) : autoResume === true ? (
-            <p className="mt-1 text-xs text-text-secondary">Picks up automatically when the limit resets.</p>
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
+              Picks up automatically when the limit resets.
+            </p>
           ) : autoResume === false ? (
-            <p className="mt-1 text-xs text-text-secondary">
+            <p className="mt-1 text-xs md:text-meta text-text-secondary">
               Auto-resume is off.
               {settingsHref && (
                 <>
@@ -127,12 +129,16 @@ export function UsageLimitBanner({
             </p>
           ) : null}
           {failoverTo && (
-            <p role="status" className="mt-1 text-xs text-text-secondary" data-testid="usage-limit-failover">
+            <p
+              role="status"
+              className="mt-1 text-xs md:text-meta text-text-secondary"
+              data-testid="usage-limit-failover"
+            >
               Switching to {failoverTo}…
             </p>
           )}
           {!resumeNow && !busy && !failoverTo && (
-            <p className="mt-1 text-xs text-text-dim">
+            <p className="mt-1 text-meta text-text-secondary">
               Added more usage? Try again now.{reset && !lifted ? ` Otherwise the limit lifts at ${time}.` : ""}
             </p>
           )}
@@ -173,18 +179,20 @@ export function UsageLimitBanner({
         </div>
       </div>
       {switchListFailed && (
-        <p className="mt-2 text-xs text-status-error-text">
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">
           Couldn't list the other Agents, so Switch Agent isn't offered. Reload to try again.
         </p>
       )}
       {accountListFailed && (
-        <p className="mt-2 text-xs text-status-error-text">
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">
           Couldn't list the other accounts, so Switch account isn't offered. Reload to try again.
         </p>
       )}
-      {resumeState === "ok" && <p className="mt-2 text-xs text-text-dim">New events should start streaming shortly.</p>}
+      {resumeState === "ok" && (
+        <p className="mt-2 text-meta text-text-secondary">New events should start streaming shortly.</p>
+      )}
       {resumeState === "failed" && resumeError && (
-        <p className="mt-2 text-xs text-status-error-text">Resume failed: {resumeError}</p>
+        <p className="mt-2 text-xs md:text-meta text-status-error-text">Resume failed: {resumeError}</p>
       )}
     </div>
   );
@@ -310,7 +318,7 @@ export function UsageLimitSection({
         <p
           role="status"
           data-testid="switch-account-status"
-          className="border-t border-surface-700/60 px-4 py-2 text-xs text-text-muted"
+          className="border-t border-surface-700/60 px-4 py-2 text-xs md:text-meta text-text-muted"
         >
           Switching to {switching}…
         </p>

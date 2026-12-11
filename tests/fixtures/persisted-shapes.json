@@ -1,5 +1,5 @@
 {
-  "current_version": 75,
+  "current_version": 79,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -12,7 +12,6 @@
       "has_responded_to_telemetry": "boolean",
       "has_seen_custom_instruction_warning": "boolean",
       "has_seen_non_git_project_warning": "boolean",
-      "has_seen_web_tour": "boolean",
       "has_seen_welcome": "boolean",
       "home_list_height": "number",
       "home_list_width": "number",
@@ -20,22 +19,19 @@
       "home_split_terminal": "boolean",
       "last_browse_dir": "string",
       "last_seen_version": "string",
+      "new_session_last_path": "string",
+      "new_session_last_tool": "string",
+      "new_session_more_options": "boolean",
       "new_session_with_selection_count": "number",
       "project_group_collapsed": [
         "string"
       ],
+      "projects_more_options_open": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
-      "setup_banner_dismissed": "boolean",
-      "setup_confirmed_steps": [
-        "string"
-      ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
       "setup_project_path": "string",
-      "setup_skipped_steps": [
-        "string"
-      ],
       "show_preview_info": "boolean",
       "sidebar_view_changed_by": "string",
       "sort_order": "string",
@@ -246,7 +242,7 @@
         "agent_extra_args": {
           "claude": "string"
         },
-        "agent_status_hooks": "boolean",
+        "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
         "click_action": "string",

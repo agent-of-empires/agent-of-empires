@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::tui::home::update_bar::UpdateBar;
+use crate::tui::home::ServeProbe;
 
 #[test]
 #[serial]
@@ -1484,13 +1485,12 @@ fn restart_on_deleting_trashed_row_stays_silent() {
     );
 }
 
-/// In compact layouts (< 80 cols) the preview hoists the session's status
-/// icon into the block title. A trashed row must mask a stale persisted
-/// Running status there (no spinner above the "Trash" placeholder body),
-/// matching the archived treatment.
+/// The preview's title names the selected session with its status icon at every width,
+/// plus the view outside Agent view. A trashed row masks a stale persisted Running status
+/// there (no spinner above the "Trash" placeholder body), matching the archived treatment.
 #[test]
 #[serial]
-fn compact_title_masks_stale_spinner_on_trashed_row() {
+fn preview_title_names_the_session_and_masks_a_stale_spinner_on_a_trashed_row() {
     use crate::session::Status;
     let mut env = create_test_env_with_sessions(2);
     env.view.trashed_section_collapsed = false;
@@ -1502,19 +1502,35 @@ fn compact_title_masks_stale_spinner_on_trashed_row() {
         inst.status = Status::Running;
     });
 
-    let screen = render_home_to_string(&mut env.view, 70, 40);
-    assert!(
-        screen.contains("Trash"),
-        "trashed placeholder should render.\n{screen}"
-    );
-    // The hoisted title starts at the block's top-left corner and carries ICON_STOPPED with
-    // the mask; unmasked, Running would paint a time-varying `dots()` frame there, and that
+    // The title starts at the block's top-left corner and carries ICON_STOPPED with the
+    // mask; unmasked, Running would paint a time-varying `dots()` frame there, and that
     // frame set never includes ICON_STOPPED, so this cannot pass by accident.
     let masked_title = format!("\u{256d} {} session0", crate::tui::home::ICON_STOPPED);
-    assert!(
-        screen.contains(&masked_title),
-        "a trashed row's compact title must show the stopped icon, not a stale spinner.\n{screen}"
-    );
+    for (view, width, suffix) in [
+        (ViewMode::Structured, 70, " "),
+        (ViewMode::Structured, 160, " "),
+        (ViewMode::Terminal, 160, " \u{00b7} terminal "),
+    ] {
+        env.view.view_mode = view;
+        let screen = render_home_to_string(&mut env.view, width, 40);
+        assert!(screen.contains("Trash"), "width={width}\n{screen}");
+        assert!(
+            screen.contains(&format!("{masked_title}{suffix}")),
+            "width={width} suffix={suffix:?}\n{screen}"
+        );
+        assert!(!screen.contains("Preview"), "width={width}\n{screen}");
+    }
+
+    // A title long enough to meet the info hint keeps its text; the hint gives way.
+    let long = "a-session-title-long-enough-to-reach-the-info-hint-on-the-right";
+    env.view
+        .mutate_instance(&id, |inst| inst.title = long.to_owned());
+    for (width, hint) in [(200, true), (120, false)] {
+        let screen = render_home_to_string(&mut env.view, width, 40);
+        let top = screen.lines().next().unwrap_or_default();
+        assert!(top.contains(&format!("{long} \u{00b7} terminal ")), "{top}");
+        assert_eq!(top.contains("info with"), hint, "width={width}: {top}");
+    }
 }
 
 /// Regression for #2489: `w` (jump to next needing-attention) must skip
@@ -2010,7 +2026,13 @@ fn serve_status_renders_from_the_probe_worker() {
     let idle = render_home_to_string(&mut env.view, 160, 40);
     assert!(idle.contains(&format!("R {what}")), "{idle}");
 
-    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test("serve-probe-test", true);
+    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test(
+        "serve-probe-test",
+        ServeProbe {
+            running: true,
+            url: Some("http://127.0.0.1:8080/?token=t".into()),
+        },
+    );
     env.view.request_serve_probe();
     assert!(
         env.view.tick_serve_probe(false),
@@ -2019,13 +2041,23 @@ fn serve_status_renders_from_the_probe_worker() {
     assert!(!env.view.serve_probe_in_flight);
     let screen = render_home_to_string(&mut env.view, 160, 40);
     assert!(screen.contains(&format!("R \u{25CF} {what}")), "{screen}");
+    assert_eq!(
+        env.view.serve_url.as_deref(),
+        Some("http://127.0.0.1:8080/?token=t")
+    );
 }
 
 #[test]
 #[serial]
 fn due_serve_probe_is_requested_after_a_queued_result_is_applied() {
     let mut env = create_test_env_with_sessions(1);
-    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test("serve-probe-test", true);
+    env.view.serve_probe = crate::tui::worker::Worker::seeded_for_test(
+        "serve-probe-test",
+        ServeProbe {
+            running: true,
+            url: None,
+        },
+    );
     env.view.serve_probe_in_flight = true;
 
     assert!(env.view.tick_serve_probe(true));
@@ -2065,4 +2097,106 @@ fn update_bar_live_line_shows_no_dismiss_hint() {
         .collect();
     assert!(out.contains("moving the sandbox store"), "{out}");
     assert!(!out.contains("dismiss"), "{out}");
+}
+
+/// The sidebar header's `web ↗` link shows only while the dashboard is served and the runtime
+/// is connected, and never names the URL: not in the text, nor as an OSC 8 target a terminal
+/// shows on hover. A title too long to share the row keeps the row; the link drops.
+#[test]
+#[serial]
+fn web_link_shows_only_for_a_served_dashboard_and_yields_to_the_title() {
+    use crate::session::config::GroupByMode;
+    use crate::tui::session_feed::SidebarSource;
+    let url = "http://127.0.0.1:8080/?token=secret";
+    let link = "web \u{2197}";
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    // (running, url, connected, shown)
+    for (running, has_url, connected, shown) in [
+        (true, true, true, true),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+    ] {
+        let case = format!("running={running} url={has_url} connected={connected}");
+        env.view.serve_running = running;
+        env.view.serve_url = has_url.then(|| url.to_owned());
+        let source = if connected {
+            SidebarSource::Daemon
+        } else {
+            SidebarSource::Disconnected
+        };
+        env.view.set_sidebar_source(source, None);
+        let screen = render_home_to_string(&mut env.view, 160, 12);
+        let top = screen.lines().next().unwrap_or_default();
+        assert_eq!(top.contains(link), shown, "{case}\n{screen}");
+        assert_eq!(env.view.web_link_rect.is_some(), shown, "{case}");
+        assert!(!screen.contains("secret"), "{case}\n{screen}");
+        assert!(
+            env.view.hyperlink_cells.lock().unwrap().is_empty(),
+            "{case}: no OSC 8 target"
+        );
+    }
+
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.group_by = GroupByMode::Group;
+    env.view.list_width = 18;
+    let top = |env: &mut TestEnv, url: Option<&str>| {
+        env.view.serve_url = url.map(str::to_owned);
+        let screen = render_home_to_string(&mut env.view, 160, 12);
+        screen.lines().next().unwrap_or_default().to_owned()
+    };
+    let without = top(&mut env, None);
+    assert_eq!(top(&mut env, Some(url)), without, "the title keeps its row");
+    assert!(env.view.web_link_rect.is_none());
+}
+
+/// Clicking the link, or picking "Open web dashboard" in the palette, opens the probed URL
+/// through `open_url` and flashes without the token. A click beside it opens nothing.
+#[test]
+#[serial]
+fn web_link_click_and_palette_entry_open_the_dashboard() {
+    use crate::tui::session_feed::SidebarSource;
+    let url = "http://127.0.0.1:8080/?token=secret";
+    let dir = tempfile::tempdir().unwrap();
+    let opened = dir.path().join("opened.txt");
+    let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", &opened)]);
+    let read = || std::fs::read_to_string(&opened).unwrap_or_default();
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.serve_url = Some(url.to_owned());
+    render_home_to_string(&mut env.view, 160, 12);
+
+    let rect = env.view.web_link_rect.expect("link drawn");
+    assert!(!env.view.handle_web_link_click(rect.x - 1, rect.y));
+    assert_eq!(read(), "");
+    assert!(env.view.handle_web_link_click(rect.right() - 1, rect.y));
+    assert_eq!(read(), format!("{url}\n"));
+    assert_eq!(
+        env.view.status_flash_text(),
+        Some("opened the web dashboard")
+    );
+
+    let open_palette = |env: &mut TestEnv| {
+        env.view.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            None,
+        );
+        for ch in "open web dashboard".chars() {
+            env.view.handle_key(key(KeyCode::Char(ch)), None);
+        }
+    };
+    open_palette(&mut env);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.command_palette.is_none());
+    assert_eq!(read(), format!("{url}\n{url}\n"));
+
+    // With no dashboard served the palette offers no such entry.
+    env.view.serve_running = false;
+    open_palette(&mut env);
+    let screen = render_home_to_string(&mut env.view, 160, 30);
+    assert!(!screen.contains("Open web dashboard"), "{screen}");
 }

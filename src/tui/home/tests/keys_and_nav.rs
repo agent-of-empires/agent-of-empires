@@ -1198,6 +1198,21 @@ fn test_b_empty_project_add_flow_escape_closes_dialog() {
     assert!(env.view.info_dialog.is_none());
 }
 
+/// The dialog's Path picker offers the repos the sidebar already knows, so a
+/// new session does not start from a blank path prompt.
+#[test]
+#[serial]
+fn test_new_session_dialog_offers_the_sidebar_repo_paths() {
+    let mut env = create_test_env_with_sessions(2);
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+    let dialog = env.view.new_dialog.as_mut().expect("new session dialog");
+    dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+
+    let mut items = dialog.recent_picker_items();
+    items.sort();
+    assert_eq!(items, vec!["/tmp/0".to_string(), "/tmp/1".to_string()]);
+}
+
 #[test]
 #[serial]
 fn test_b_submit_opens_new_dialog_with_prefilled_path() {

@@ -1060,6 +1060,7 @@ impl HomeView {
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
+        self.web_link_rect = None;
         self.telemetry_ask_targets.clear();
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
@@ -1545,6 +1546,45 @@ impl HomeView {
         frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
     }
 
+    /// The `web ↗` link on the list's top border, right-aligned before the collapse button,
+    /// drawn only where it clears the title. aoe's click handler opens it, so the token-bearing
+    /// URL stays out of the cells, unlike an OSC 8 target a terminal would show on hover.
+    fn render_web_link(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        borders: Borders,
+        title_end: u16,
+        theme: &Theme,
+    ) {
+        const LABEL: &str = "web \u{2197}";
+        if self.web_dashboard_link().is_none() {
+            return;
+        }
+        let label_width = unicode_width::UnicodeWidthStr::width(LABEL) as u16;
+        // One blank column each side, the right one shared with the collapse button's.
+        let end = if self.collapse_button_area.is_empty() {
+            area.right()
+                .saturating_sub(u16::from(borders.contains(Borders::RIGHT)) + 1)
+        } else {
+            self.collapse_button_area.x
+        };
+        let x = end.saturating_sub(label_width);
+        if x <= title_end || area.height == 0 {
+            return;
+        }
+        let rect = Rect::new(x, area.y, label_width, 1);
+        let buf = frame.buffer_mut();
+        buf.set_string(x - 1, area.y, " ", Style::default());
+        buf.set_string(
+            x,
+            area.y,
+            LABEL,
+            Style::default().fg(theme.accent).underlined(),
+        );
+        self.web_link_rect = Some(rect);
+    }
+
     /// Paint list rows and record hit regions, leaving the shared border to the preview.
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: ListLayout) {
         self.list_area = area;
@@ -1588,6 +1628,9 @@ impl HomeView {
         // Sort indicator rides `title_bottom`; ratatui only renders it when the
         // BOTTOM border exists, so it yields in stacked mode (still reachable via `s`).
         let sort_indicator = format!(" sort: {} ", self.sort_order.label());
+        let title_end = area.x
+            + u16::from(borders.contains(Borders::LEFT))
+            + unicode_width::UnicodeWidthStr::width(title.as_str()) as u16;
         let mut block = Block::default()
             .borders(borders)
             .border_type(BorderType::Rounded)
@@ -1645,6 +1688,7 @@ impl HomeView {
                 btn_rect,
             );
         }
+        self.render_web_link(frame, area, borders, title_end, theme);
 
         if !self.has_instances() && !self.has_any_groups() && self.flat_items.is_empty() {
             let empty_text = vec![
@@ -3373,75 +3417,79 @@ impl HomeView {
         // couple of output rows, and the passive fleet would size every pane to match.
         let show_info = self.show_preview_info && split.is_none();
 
-        // In compact mode, hoist session name + status icon into the
-        // outer title so the (now omitted) info header isn't missed.
-        let compact_title: Option<Line> = if compact {
-            self.selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id))
-                .map(|inst| {
-                    let idle_age = inst.idle_age();
-                    let is_fresh_idle =
-                        matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                    // An archived/trashed row is parked and its body renders the
-                    // placeholder, so force the compact title icon to the stopped glyph:
-                    // a stale pre-poll status could otherwise show a live spinner.
-                    // Error/Deleting are live delete-op states and keep their icon.
-                    let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                        && !matches!(inst.status, Status::Error | Status::Deleting)
-                    {
-                        (ICON_STOPPED, theme.dimmed)
-                    } else if inst.is_shown_dormant() {
-                        // Dormant (idle-reaped, resumable) structured worker;
-                        // distinct glyph + dim amber. See #2250.
-                        (ICON_DORMANT, theme.dormant())
-                    } else {
-                        match inst.status {
-                            Status::Running => (spinner_running(&inst.created_at), theme.running),
-                            Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                            Status::Idle if is_fresh_idle => (
-                                spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Idle => (
-                                ICON_IDLE,
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                            Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                            Status::Error => (ICON_ERROR, theme.error),
-                            Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                            Status::Deleting => (ICON_DELETING, theme.waiting),
-                            Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                        }
-                    };
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(icon, Style::default().fg(icon_color)),
-                        Span::raw(" "),
-                        Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                        Span::raw(" "),
-                    ])
-                })
-        } else {
-            None
+        // The title names the selected session with its status icon, plus the view when it
+        // isn't the agent's; with no session selected, just the view.
+        let view_label = match &self.view_mode {
+            ViewMode::Structured => None,
+            ViewMode::Terminal => Some("terminal".to_owned()),
+            ViewMode::Tool(name) => Some(name.clone()),
         };
-
-        if let Some(line) = compact_title {
+        let session_title: Option<Line> = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.get_instance(id))
+            .map(|inst| {
+                let idle_age = inst.idle_age();
+                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+                // An archived/trashed row is parked and its body renders the
+                // placeholder, so force the title icon to the stopped glyph:
+                // a stale pre-poll status could otherwise show a live spinner.
+                // Error/Deleting are live delete-op states and keep their icon.
+                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+                    && !matches!(inst.status, Status::Error | Status::Deleting)
+                {
+                    (ICON_STOPPED, theme.dimmed)
+                } else if inst.is_shown_dormant() {
+                    // Dormant (idle-reaped, resumable) structured worker;
+                    // distinct glyph + dim amber. See #2250.
+                    (ICON_DORMANT, theme.dormant())
+                } else {
+                    match inst.status {
+                        Status::Running => (spinner_running(&inst.created_at), theme.running),
+                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
+                        Status::Idle if is_fresh_idle => (
+                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Idle => (
+                            ICON_IDLE,
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
+                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
+                        Status::Error => (ICON_ERROR, theme.error),
+                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
+                        Status::Deleting => (ICON_DELETING, theme.waiting),
+                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
+                    }
+                };
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(icon, Style::default().fg(icon_color)),
+                    Span::raw(" "),
+                    Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
+                ];
+                if let Some(view) = &view_label {
+                    spans.push(Span::styled(
+                        format!(" \u{00b7} {view}"),
+                        Style::default().fg(title_color),
+                    ));
+                }
+                spans.push(Span::raw(" "));
+                Line::from(spans)
+            })
+            .or_else(|| {
+                view_label
+                    .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
+            });
+        let title_width = session_title.as_ref().map_or(0, Line::width);
+        if let Some(line) = session_title {
             block = block.title(line);
-        } else {
-            let title = match &self.view_mode {
-                ViewMode::Structured => " Preview ".to_string(),
-                ViewMode::Terminal => " Terminal Preview ".to_string(),
-                ViewMode::Tool(name) => format!(" {} Preview ", name),
-            };
-            block = block
-                .title(title)
-                .title_style(Style::default().fg(title_color));
+        }
 
-            // Advertise the info-header toggle: `i` gates the header in every view mode
-            // (Agent's worktree-flavored one, Terminal/Tool's minimal one), so the hint
-            // applies everywhere except the compact branch, whose title is taken.
+        if !compact {
+            // Advertise the info-header toggle, which applies in every view mode. A compact
+            // layout has no room beside the session title.
             let key = self.key_label(ActionId::TogglePreviewInfo);
             let hint_text = if split.is_some() || key.is_empty() {
                 String::new()
@@ -3467,9 +3515,15 @@ impl HomeView {
                 None
             };
 
+            // The session title comes first: the hint drops before it would draw over it,
+            // then the indicator. Two corners and a one-column gap stay clear.
+            let room = (area.width as usize).saturating_sub(title_width + 3);
             let mut hint_spans = vec![Span::styled(hint_text, hint_style)];
             if let Some(ind) = scroll_indicator {
                 hint_spans.push(Span::styled(ind, hint_style));
+            }
+            while hint_spans.iter().map(Span::width).sum::<usize>() > room {
+                hint_spans.remove(0);
             }
             block = block.title_top(Line::from(hint_spans).right_aligned());
         }

@@ -36,7 +36,7 @@ export function RecoveryScreen({ children, ...props }: ComponentProps<"div">) {
 }
 
 export function InlineCode({ children }: { children: ReactNode }) {
-  return <code className="rounded bg-surface-950 px-1 font-mono text-[12px]">{children}</code>;
+  return <code className="rounded bg-surface-950 px-1 font-mono text-[12px] md:text-meta">{children}</code>;
 }
 
 /** The recovery buttons both startup error surfaces show, primary first, and the
@@ -71,12 +71,12 @@ export function RecoveryActionRow({
         ))}
       </div>
       {install.error && (
-        <div className="mt-2 text-xs text-status-error-text" data-testid="adapter-install-error">
+        <div className="mt-2 text-xs md:text-meta text-status-error-text" data-testid="adapter-install-error">
           {install.error}
         </div>
       )}
       {install.output && (
-        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] text-text-subtle">
+        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary">
           {install.output}
         </pre>
       )}
@@ -100,7 +100,7 @@ export function CommandBlock({
       <div className="mt-1 flex items-start gap-2 rounded-md border border-surface-700 bg-surface-950 p-2">
         <code
           data-testid={testId}
-          className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-[12px] text-text-primary"
+          className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-[12px] md:text-meta text-text-primary"
         >
           {command}
         </code>
@@ -112,7 +112,7 @@ export function CommandBlock({
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      {note && <p className="mt-1 text-text-subtle">{note}</p>}
+      {note && <p className="mt-1 text-text-secondary">{note}</p>}
     </>
   );
 }

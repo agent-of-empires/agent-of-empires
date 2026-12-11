@@ -7,7 +7,7 @@ import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 const RECONNECTING_GRACE_MS = 2000;
 
 const ACTION_BUTTON =
-  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
+  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] md:text-meta font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
 
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:
@@ -70,7 +70,7 @@ export function SystemNotices({
   const showStopped = exhausted && !daemonDown;
   if (lines.length === 0 && !showStopped) return null;
   return (
-    <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs text-status-waiting">
+    <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}

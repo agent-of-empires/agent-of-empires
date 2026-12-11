@@ -49,7 +49,7 @@ export function LiveUpdatesStatus({ onReconnect, onDismiss }: LiveUpdatesStatusP
         ref={rootRef}
         role="status"
         data-testid="live-updates-status"
-        className="flex shrink-0 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-800 pl-3 pr-px text-[12px] text-text-primary"
+        className="flex shrink-0 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-800 pl-3 pr-px text-[12px] md:text-meta text-text-primary"
       >
         <span aria-hidden="true" className={DOT} />
         <span className="whitespace-nowrap">{TEXT}</span>
@@ -104,7 +104,7 @@ function PhoneStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusProps
           aria-label={TEXT}
           data-owns-escape="open"
           // The floating phone header passes taps through everything but its buttons and menus; this is neither.
-          className={`${MENU} ${MENU_PHONE} pointer-events-auto absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] text-text-primary`}
+          className={`${MENU} ${MENU_PHONE} pointer-events-auto absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] md:text-body text-text-primary`}
         >
           <span className="whitespace-nowrap">{TEXT}</span>
           <button type="button" onClick={act(onReconnect)} className={BUTTON_INLINE}>
