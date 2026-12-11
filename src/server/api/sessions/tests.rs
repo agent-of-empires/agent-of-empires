@@ -2162,6 +2162,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "late_split",
         "late_split_with_edit",
         "atomic_split_with_edit",
+        "late_exit_with_edit",
         #[cfg(unix)]
         "sandbox_late_split",
         #[cfg(unix)]
@@ -2169,8 +2170,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
     ] {
         let sandbox_split = matches!(refusal, "sandbox_late_split" | "sandbox_atomic_split");
         let atomic_split = matches!(refusal, "atomic_split_with_edit" | "sandbox_atomic_split");
-        let concurrent_edit = matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
-        let late_split = sandbox_split
+        let late_exit = refusal == "late_exit_with_edit";
+        let concurrent_edit =
+            late_exit || matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
+        let late_split = late_exit
+            || sandbox_split
             || atomic_split
             || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
@@ -2230,6 +2234,14 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
             )?;
             if refusal == "non_exclusive_pane" {
                 split_pane(tmux.name())?;
+            }
+            if late_exit {
+                let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                let output = crate::tmux::tmux_command()
+                    .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "{output:?}");
+                crate::tmux::test_helpers::wait_for_pane_command(&pane, "sleep");
             }
             Some(crate::tmux::test_helpers::TmuxTestSession::from_name(
                 tmux.name(),
@@ -2345,8 +2357,18 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                         Ok(())
                     })?;
                 }
-                split_pane(before.tmux_session()?.name())?;
-                release.send(()).expect("restart waits for the split");
+                let tmux = before.tmux_session()?;
+                if late_exit {
+                    let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                    let output = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &pane, "C-c"])
+                        .output()?;
+                    anyhow::ensure!(output.status.success(), "{output:?}");
+                    crate::tmux::test_helpers::wait_for_pane_dead(&pane);
+                } else {
+                    split_pane(tmux.name())?;
+                }
+                release.send(()).expect("restart waits for the pane change");
                 anyhow::Ok(())
             });
             split?;
@@ -2374,14 +2396,25 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
             refusal_body = Some(String::from_utf8(bytes.to_vec())?);
             let tmux = before.tmux_session()?;
-            assert_eq!(
-                crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
-                pane
-            );
-            assert_eq!(
-                crate::tmux::test_helpers::pane_field(tmux.name(), "#{window_panes}"),
-                "2"
-            );
+            if late_exit {
+                assert_eq!(
+                    crate::tmux::test_helpers::only_pane_id(tmux.name()),
+                    pane.split_once(':').unwrap().0
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_dead}"),
+                    "1"
+                );
+            } else {
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
+                    pane
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{window_panes}"),
+                    "2"
+                );
+            }
         }
         #[cfg(unix)]
         if let Some((_runtime, calls)) = runtime.as_ref() {
@@ -2424,7 +2457,12 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
             assert_eq!(row.status, Status::Running, "{refusal}");
         }
         if let Some(body) = refusal_body {
-            assert!(body.contains("non_exclusive_pane"), "{refusal}: {body}");
+            let cause = if late_exit {
+                "ownership_unproven"
+            } else {
+                "non_exclusive_pane"
+            };
+            assert!(body.contains(cause), "{refusal}: {body}");
         }
     }
     Ok(())

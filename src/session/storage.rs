@@ -1313,7 +1313,7 @@ impl LifecycleRelease {
 
 const LOCAL_DEFERRED_RELEASE_ATTEMPTS: usize = 7;
 
-fn retry_deferred_lifecycle_release(
+pub(super) fn retry_deferred_lifecycle_release(
     retry: bool,
     mut attempt: impl FnMut() -> Result<()>,
     mut wait: impl FnMut(std::time::Duration),
@@ -1365,6 +1365,17 @@ pub(crate) trait SessionStore: Send + Sync {
         lifecycle: Option<StorageFlock>,
     ) -> Result<()> {
         self.check_available()?;
+        if matches!(release, LifecycleRelease::IndeterminateLaunch(_))
+            && !self.load()?.iter().any(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(
+                        super::LifecycleOperation::Launch,
+                        generation,
+                    )
+            })
+        {
+            return Ok(());
+        }
         let birth_proven = release.probe_birth()?;
         let _lifecycle = match lifecycle {
             Some(lifecycle) => lifecycle,

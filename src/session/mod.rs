@@ -123,7 +123,8 @@ pub(crate) use instance::{
 pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
     ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
-    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,
+    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
+    RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
 pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};

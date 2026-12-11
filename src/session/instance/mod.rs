@@ -95,6 +95,7 @@ pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservati
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;
+pub(crate) use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;

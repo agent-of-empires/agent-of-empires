@@ -4485,7 +4485,10 @@ async fn prepare_agent_session_inner(
                 reservation,
                 hooks,
             );
-                if outcome.is_err() && !started.launch_created_pane {
+                let refused_before_removal = outcome.as_ref().is_err_and(|error| {
+                    error.is::<crate::session::RevivalStateChangedBeforeRemoval>()
+                });
+                if outcome.is_err() && !refused_before_removal && !started.launch_created_pane {
                     let replaced_extra_args = started
                         .replaced_extra_args
                         .take()
@@ -4513,8 +4516,7 @@ async fn prepare_agent_session_inner(
                 }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
-                // NonExclusivePane is emitted before the guarded removal, never by cleanup.
-                if matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
+                if refused_before_removal || matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
                     cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
                 })) {
                     if let Some((before, admitted)) = conversation_carry.3 {

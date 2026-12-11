@@ -5,6 +5,10 @@ use super::*;
 #[error("Owned pane was removed, but runtime cleanup failed")]
 pub(super) struct RuntimeRemovedCleanupFailed;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The captured pane changed state before removal was attempted")]
+pub(crate) struct RevivalStateChangedBeforeRemoval;
+
 pub(crate) struct PiSidecarUpdate {
     session_id: Option<String>,
     path: Option<String>,
@@ -209,13 +213,13 @@ impl Instance {
         let (processes, removed_pane) = match removed {
             Ok(removed) => removed,
             Err(error) => {
-                let cause = error
-                    .downcast_ref::<LaunchIndeterminateCause>()
-                    .copied()
-                    .unwrap_or(LaunchIndeterminateCause::OwnershipUnproven);
                 tracing::warn!(target: "session.store", session = %self.id, %error,
                     "revival ownership, state or exclusivity unproven; runtime retained");
-                return Err(cause.into());
+                return Err(if error.is::<LaunchIndeterminateCause>() {
+                    error
+                } else {
+                    LaunchIndeterminateCause::OwnershipUnproven.into()
+                });
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
@@ -244,9 +248,16 @@ impl Instance {
             observation.exclusive,
             LaunchIndeterminateCause::NonExclusivePane
         );
+        if let Some(state) = state {
+            if state != observation.state {
+                return Err(
+                    anyhow::Error::from(LaunchIndeterminateCause::OwnershipUnproven)
+                        .context(RevivalStateChangedBeforeRemoval),
+                );
+            }
+        }
         anyhow::ensure!(
-            state.is_none_or(|state| state == observation.state)
-                && matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
+            matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
             LaunchIndeterminateCause::OwnershipUnproven
         );
         let processes = if observation.state == PaneProbe::Alive {

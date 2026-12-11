@@ -470,7 +470,33 @@ impl Instance {
         let profile = self.effective_profile();
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
             .context("failed to open lifecycle lock storage")?;
-        self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options)
+        let outcome = self.orchestrate_resume_launch_in(&storage, size, skip_on_launch, options);
+        let Some(pending) = outcome
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<LaunchFinalizationPending>())
+        else {
+            return outcome;
+        };
+        // One-shot callers must not exit while a detached thread owns settlement.
+        let release = crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone());
+        crate::session::storage::retry_deferred_lifecycle_release(
+            true,
+            || {
+                crate::session::SessionStore::release_lifecycle_reservation(
+                    &storage,
+                    &self.id,
+                    release.clone(),
+                    pending.generation,
+                    None,
+                )
+            },
+            std::thread::sleep,
+        )
+        .with_context(|| pending.clone())?;
+        Ok(StartOutcome::Indeterminate {
+            cause: pending.cause,
+        })
     }
 
     pub(crate) fn orchestrate_resume_launch_in(
@@ -871,13 +897,17 @@ impl Instance {
                         pane: None,
                         expected: self.conversation_state(),
                     };
-                    return self.preserve_indeterminate_launch(
+                    let outcome = self.preserve_indeterminate_launch(
                         storage,
                         generation,
                         &probe,
                         sandbox_prior.as_ref(),
                         cause,
-                    );
+                    )?;
+                    if error.is::<super::kill::RevivalStateChangedBeforeRemoval>() {
+                        return Err(error);
+                    }
+                    return Ok(outcome);
                 }
                 let (probe, prior) = born
                     .as_ref()
@@ -2708,6 +2738,18 @@ mod tests {
                     );
                     instance = *result.instance;
                     result.outcome.map_err(anyhow::Error::msg)
+                } else if expects_probe_debt {
+                    instance.orchestrate_resume_launch_in(
+                        &storage,
+                        None,
+                        true,
+                        ResumeLaunchOptions {
+                            resume_policy: ResumeAttemptPolicy::Allow,
+                            restart: false,
+                            discard_sandbox_container: false,
+                            conversation_carry: None,
+                        },
+                    )
                 } else {
                     instance.start_with_resume_fallback(None, true, ResumeAttemptPolicy::Allow)
                 };
