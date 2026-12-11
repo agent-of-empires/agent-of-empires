@@ -7,8 +7,11 @@ import { DashboardSuggestions } from "./DashboardSuggestions";
 import { SuggestionsSetupHint } from "./SuggestionsSetupHint";
 import type { WizardPrefill } from "./session-wizard/SessionWizard";
 import { PluginCards, PluginHomePanes } from "./plugin/PluginSlots";
+import { usePluginUiEntries } from "../lib/pluginUiContext";
+import { globalEntries } from "../lib/pluginUi";
 import { StrokeIcon } from "./icons";
 import { BUTTON_PRIMARY, CARD } from "../lib/surfaces";
+import { DOCS_URL } from "../lib/appMenu";
 
 interface Props {
   sessions: SessionResponse[];
@@ -48,6 +51,11 @@ export function Dashboard({
 }: Props) {
   // Bumped when the setup sheet finishes so the Suggested section refetches.
   const [suggestionsEpoch, setSuggestionsEpoch] = useState(0);
+  // Null while the Suggested section's first load is out, so the action panes never flash in ahead of it.
+  const [suggestionsShowItems, setSuggestionsShowItems] = useState<boolean | null>(
+    onPrepareSuggestion && onViewAllSuggestions ? null : false,
+  );
+  const hasHomePanes = globalEntries(usePluginUiEntries(), "home-pane").length > 0;
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const stats = useMemo(() => {
     const projects = new Set<string>();
@@ -148,6 +156,9 @@ export function Dashboard({
         </div>
       )}
 
+      {/* Panes the user installed outrank suggestions. Renders nothing until a plugin pushes one. */}
+      <PluginHomePanes />
+
       {onPrepareSuggestion && onViewAllSuggestions && (
         <DashboardSuggestions
           key={suggestionsEpoch}
@@ -160,21 +171,18 @@ export function Dashboard({
           onViewAll={onViewAllSuggestions}
           onOpenSession={onSelectSession}
           sessions={sessions}
+          onShowsItems={setSuggestionsShowItems}
         />
       )}
 
-      {/* Action panes; nothing until the session list answers, so neither state flashes for the other. */}
+      {/* Action panes; nothing until the session list answers, so neither state flashes for the other. Once the
+          page has content, they step aside: New session stays in the sidebar and on n, Docs in the ⋯ menu. */}
       {readOnly ? (
         <div className="max-w-sm w-full">
           <p className="text-[13px] md:text-body text-text-secondary text-center mb-3">
             This dashboard is in read-only mode.
           </p>
-          <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
-            href="https://www.agent-of-empires.com/docs"
-            icon="book"
-          />
+          <ActionPane title="Docs" subtitle="Guides and reference" href={DOCS_URL} icon="book" />
         </div>
       ) : !sessionsLoaded ? null : stats.total === 0 ? (
         <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-[13px] md:text-body text-text-secondary">
@@ -186,7 +194,7 @@ export function Dashboard({
             or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
           </span>
         </div>
-      ) : (
+      ) : hasHomePanes || suggestionsShowItems !== false ? null : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full">
           <ActionPane
             title="New session"
@@ -195,12 +203,7 @@ export function Dashboard({
             icon="folder"
             featured
           />
-          <ActionPane
-            title="Docs"
-            subtitle="Guides and reference"
-            href="https://www.agent-of-empires.com/docs"
-            icon="book"
-          />
+          <ActionPane title="Docs" subtitle="Guides and reference" href={DOCS_URL} icon="book" />
         </div>
       )}
 
@@ -214,10 +217,6 @@ export function Dashboard({
       {/* Plugin-contributed dashboard cards (#2366). Renders nothing (and adds
           no spacing) until a plugin pushes a card. */}
       <PluginCards />
-
-      {/* Host-wide plugin panes (the home-pane slot). Renders nothing until a
-          plugin pushes one. */}
-      <PluginHomePanes />
 
       {/* Keyboard hint (desktop only); the empty state carries its own. */}
       {!readOnly && sessionsLoaded && stats.total > 0 && (

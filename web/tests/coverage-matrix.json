@@ -392,6 +392,18 @@
       "components": ["web/src/components/Dashboard.tsx"]
     },
     {
+      "id": "dashboard.home-panes-first",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/__tests__/DashboardHomeOrder.test.tsx", "src/lib/appMenu.test.ts"],
+      "components": [
+        "web/src/components/Dashboard.tsx",
+        "web/src/components/DashboardSuggestions.tsx",
+        "web/src/lib/appMenu.ts"
+      ],
+      "notes": "Plugin home panes render above Suggested sessions. With a Session and a home pane or a shown suggestion, Home drops the New session and Docs cards; Docs moves to the ⋯ menu."
+    },
+    {
       "id": "dashboard.calm-first-screen",
       "kind": "vitest",
       "risk": "medium",
