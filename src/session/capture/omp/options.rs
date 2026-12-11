@@ -98,16 +98,17 @@ impl OmpCliCaptureOptions {
 /// and the option does not accept one (`omp --plan` + `--model haiku 'hi'`, where
 /// `--model` keeps its own value).
 ///
-/// `None` means the argv could not be read, so the caller keeps it verbatim.
-/// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`.
+/// `delivered` lists the leading appended messages the conversation already received:
+/// `None` drops every message, `Some` drops only those and keeps the rest.
+///
+/// `None` for the return means the argv could not be read, so the caller keeps it verbatim.
+/// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`; with `delivered`
+/// it is kept, as is every appended word after a `--` in `command`.
 pub(crate) fn strip_startup_messages(
     command: &[String],
     extra_args: &str,
     delivered: Option<&[String]>,
 ) -> Option<String> {
-    if delivered.is_some() {
-        return Some(extra_args.to_string());
-    }
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
     if words.len() != argv.len() {
@@ -116,6 +117,7 @@ pub(crate) fn strip_startup_messages(
     let boundary = command.len();
     let mut kept: Vec<&str> = Vec::new();
     let mut pending: Option<&str> = None;
+    let mut position = 0;
     let mut index = 0;
     while index < boundary + argv.len() {
         let (word, raw) = boundary_word(command, extra_args, &argv, &words, index);
@@ -130,9 +132,23 @@ pub(crate) fn strip_startup_messages(
             }
         }
         if word == "--" {
+            if delivered.is_none() {
+                break;
+            }
+            kept.extend(
+                words[index.saturating_sub(boundary)..]
+                    .iter()
+                    .map(|word| &extra_args[word.start..word.end]),
+            );
             break;
         }
         if !word.starts_with('-') || word == "-" {
+            if index >= boundary {
+                if !is_delivered(delivered, position, word) {
+                    kept.push(raw);
+                }
+                position += 1;
+            }
             index += 1;
             continue;
         }
@@ -157,7 +173,10 @@ pub(crate) fn strip_startup_messages(
 /// The program word matches by file name, so a declaration with a path-valued command
 /// (`/opt/bin/omp`) is the same agent as `omp`.
 ///
-/// `None` means the argv could not be read, or the program word is not `program`: a wrapper
+/// `delivered` lists the leading messages the conversation already received: `None` drops every
+/// message, `Some` drops only those and keeps the rest, along with everything after `--`.
+///
+/// `None` for the return means the argv could not be read, or the program word is not `program`: a wrapper
 /// (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps it verbatim rather
 /// than guess which of the wrapper's words are messages.
 pub(crate) fn strip_startup_prompt(
@@ -165,9 +184,6 @@ pub(crate) fn strip_startup_prompt(
     program: &str,
     delivered: Option<&[String]>,
 ) -> Option<String> {
-    if delivered.is_some() {
-        return Some(command.to_string());
-    }
     let words = inspect_shell_syntax(command).ok()?;
     let argv = shell_words::split(command).ok()?;
     if words.len() != argv.len() || argv.is_empty() {
@@ -187,6 +203,7 @@ pub(crate) fn strip_startup_prompt(
     }
     let mut kept: Vec<&str> = (0..=program_word).map(raw).collect();
     let mut pending: Option<&str> = None;
+    let mut position = 0;
     let mut index = program_word + 1;
     while index < argv.len() {
         let word = argv[index].as_str();
@@ -199,13 +216,19 @@ pub(crate) fn strip_startup_prompt(
             }
         }
         if word == "--" {
+            if delivered.is_some() {
+                kept.extend((index..argv.len()).map(raw));
+            }
             break;
         }
-        // Positional words are turns this relaunch must not send again; only the
-        // option that owns them keeps them.
         if word.starts_with('-') && word != "-" {
             kept.push(raw(index));
             pending = Some(word);
+        } else {
+            if !is_delivered(delivered, position, word) {
+                kept.push(raw(index));
+            }
+            position += 1;
         }
         index += 1;
     }
@@ -216,6 +239,18 @@ pub(crate) fn strip_startup_prompt(
 /// to it.
 pub(crate) type LaunchText<'a> = (&'a str, &'a str);
 
+type LaunchTurns = (Vec<String>, Vec<String>);
+
+fn joined_turns(
+    previous: LaunchText<'_>,
+    candidate: LaunchText<'_>,
+) -> Option<(LaunchTurns, LaunchTurns)> {
+    Some((
+        launch_startup_turns(previous.0, previous.1)?,
+        launch_startup_turns(candidate.0, candidate.1)?,
+    ))
+}
+
 /// Whether `candidate` supplies a startup turn `previous` did not, which only the new launch
 /// can deliver.
 ///
@@ -225,25 +260,57 @@ pub(crate) type LaunchText<'a> = (&'a str, &'a str);
 /// relaunch still drops the one the conversation already received. An unreadable launch falls
 /// back to comparing the text, which keeps the turn.
 pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>) -> bool {
-    match (
-        launch_startup_turns(previous.0, previous.1),
-        launch_startup_turns(candidate.0, candidate.1),
-    ) {
-        (Some((before_command, before_extra)), Some((after_command, after_extra))) => {
-            !before_command
-                .iter()
-                .chain(&before_extra)
-                .eq(after_command.iter().chain(&after_extra))
-        }
-        _ => previous != candidate,
+    match joined_turns(previous, candidate) {
+        Some(((before_command, before_extra), (after_command, after_extra))) => !before_command
+            .iter()
+            .chain(&before_extra)
+            .eq(after_command.iter().chain(&after_extra)),
+        None => previous != candidate,
     }
 }
 
+/// The leading turns of each half of `candidate` the conversation already received from
+/// `previous`, as `(extra_args, command)`.
+///
+/// The turns of each launch are joined command first, and the common leading run of the two
+/// lists is delivered; every turn from the first new one onward is sent. `None` means the half's
+/// own turns did not change, so every turn it holds is dropped. `Some(vec![])` drops none, which
+/// is also what a half whose text changed gets when either launch can't be read.
 pub(crate) fn delivered_startup_turns(
-    _previous: LaunchText<'_>,
-    _candidate: LaunchText<'_>,
+    previous: LaunchText<'_>,
+    candidate: LaunchText<'_>,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-    (Some(Vec::new()), Some(Vec::new()))
+    let Some(((before_command, before_extra), (after_command, after_extra))) =
+        joined_turns(previous, candidate)
+    else {
+        return (
+            (previous.1 != candidate.1).then(Vec::new),
+            (previous.0 != candidate.0).then(Vec::new),
+        );
+    };
+    let shared = before_command
+        .iter()
+        .chain(&before_extra)
+        .zip(after_command.iter().chain(&after_extra))
+        .take_while(|(before, after)| before == after)
+        .count();
+    let command_share = after_command[..shared.min(after_command.len())].to_vec();
+    let extra_share = after_extra[..shared.saturating_sub(after_command.len())].to_vec();
+    (
+        (before_extra != after_extra).then_some(extra_share),
+        (before_command != after_command).then_some(command_share),
+    )
+}
+
+/// Whether the positional `word`, the `position`th of its half, is a turn the conversation
+/// already received. A word that does not match what was delivered there is kept, so a turn the
+/// user supplied is never dropped.
+fn is_delivered(delivered: Option<&[String]>, position: usize, word: &str) -> bool {
+    delivered.is_none_or(|words| {
+        words
+            .get(position)
+            .is_some_and(|delivered| delivered == word)
+    })
 }
 
 /// The startup turns each half of a launch contributes, as `(command, extra_args)`.
