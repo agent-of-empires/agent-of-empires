@@ -6706,6 +6706,9 @@ mod tests {
                 // So does the daemon's own recovery, which has no request to answer.
                 recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
             }
+            // The switch's handoff guard defers its lifecycle release. Let that commit land so
+            // the acceptance below samples an epoch its disk snapshot still matches.
+            crate::server::test_support::drain_runtime_work_for_test(&state).await;
             let ended = stored(&held.id)?;
             assert!(ended.terminal_handoff.is_none(), "the handoff ended");
             assert!(ended.lifecycle_reservation.is_none());

@@ -377,6 +377,12 @@ pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
     .await;
 }
 
+/// Wait for work the daemon deferred, such as a dropped handoff's lifecycle release, so a
+/// following disk read and its epoch describe settled state.
+pub async fn drain_runtime_work_for_test(state: &Arc<AppState>) {
+    state.runtime.work.drain().await;
+}
+
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {
     super::session_identity::drain_session_id_updates_in_state(state).await;
 }
