@@ -1529,7 +1529,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/__tests__/sw.test.ts"],
-      "components": ["web/public/sw.js"]
+      "components": ["web/public/sw.js"],
+      "notes": "Tags are per request, so a clear for one resolved approval or question must not suppress a still-pending request's delayed notify under its own tag."
     },
     {
       "id": "notifications.push-subscription",
