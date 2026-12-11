@@ -6293,6 +6293,135 @@ mod tests {
             }
         }
 
+        #[test]
+        #[serial_test::serial]
+        fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for parent_first in [true, false] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let workspace = tmp.path().join("workspace");
+                std::fs::create_dir(&workspace).unwrap();
+                let mut repos = Vec::new();
+                for name in ["api", "web"] {
+                    let main = tmp.path().join(format!("main-{name}"));
+                    let worktree = workspace.join(name);
+                    init_repo(&main);
+                    git_in(
+                        &main,
+                        &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
+                    );
+                    repos.push(crate::session::WorkspaceRepo {
+                        name: name.into(),
+                        source_path: main.to_string_lossy().into_owned(),
+                        branch: "work".into(),
+                        worktree_path: worktree.to_string_lossy().into_owned(),
+                        main_repo_path: main.to_string_lossy().into_owned(),
+                        managed_by_aoe: true,
+                        branch_preexisting: false,
+                        base_branch: None,
+                        base_branch_override: None,
+                        diff_base_generation: 0,
+                    });
+                }
+                let row = |title: &str, profile: &str| {
+                    let mut row = Instance::new(title, workspace.to_str().unwrap());
+                    row.source_profile = profile.into();
+                    row.workspace_info = Some(crate::session::WorkspaceInfo {
+                        branch: "work".into(),
+                        workspace_dir: workspace.to_string_lossy().into_owned(),
+                        repos: repos.clone(),
+                        created_at: Timestamp::now(),
+                        cleanup_on_delete: true,
+                    });
+                    row
+                };
+                let parent = row("parent", "workspace-parent");
+                let fork = row("fork", "workspace-fork");
+                for (profile, instance) in
+                    [("workspace-parent", &parent), ("workspace-fork", &fork)]
+                {
+                    let store = Storage::new_unwatched(profile).unwrap();
+                    store
+                        .update(|rows, _| {
+                            rows.clear();
+                            rows.push(instance.clone());
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                let (first, second) = if parent_first {
+                    (("workspace-parent", parent), ("workspace-fork", fork))
+                } else {
+                    (("workspace-fork", fork), ("workspace-parent", parent))
+                };
+                let delete = |(profile, instance): (&str, Instance)| {
+                    let request = DeletionRequest {
+                        session_id: instance.id.clone(),
+                        instance,
+                        delete_worktree: true,
+                        delete_branch: true,
+                        delete_sandbox: false,
+                        force_delete: false,
+                        detach_hooks: true,
+                        keep_scratch: false,
+                    };
+                    let source = Storage::new_unwatched(profile).unwrap();
+                    let transaction =
+                        match PurgeTransaction::reserve(source, request, None).unwrap() {
+                            Ok(transaction) => transaction,
+                            Err(_) => panic!("purge rejected"),
+                        };
+                    let result = transaction.complete();
+                    assert_eq!(
+                        result.disposition,
+                        DeletionDisposition::Removed,
+                        "parent_first={parent_first}: {:?}",
+                        result.errors
+                    );
+                };
+                let branch_exists = |repo: &crate::session::WorkspaceRepo| {
+                    git2::Repository::open(&repo.main_repo_path)
+                        .unwrap()
+                        .find_branch("work", git2::BranchType::Local)
+                        .is_ok()
+                };
+
+                delete(first);
+                for repo in &repos {
+                    assert!(
+                        Path::new(&repo.worktree_path).is_dir(),
+                        "parent_first={parent_first}: {} worktree kept",
+                        repo.name
+                    );
+                    assert!(
+                        branch_exists(repo),
+                        "parent_first={parent_first}: {} branch kept",
+                        repo.name
+                    );
+                }
+                assert!(workspace.is_dir(), "parent_first={parent_first}");
+
+                delete(second);
+                for repo in &repos {
+                    assert!(
+                        !Path::new(&repo.worktree_path).exists(),
+                        "parent_first={parent_first}: {} worktree removed",
+                        repo.name
+                    );
+                    assert!(
+                        !branch_exists(repo),
+                        "parent_first={parent_first}: {} branch removed",
+                        repo.name
+                    );
+                }
+                assert!(!workspace.exists(), "parent_first={parent_first}");
+            }
+        }
+
         /// Proves the ownership guard is actually consulted at the call site,
         /// not merely written: a `workspace_dir` pointing at a real checkout
         /// that is itself the repo worktree must survive, with the refusal
