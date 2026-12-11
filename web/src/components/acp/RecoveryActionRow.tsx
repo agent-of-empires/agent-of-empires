@@ -71,12 +71,12 @@ export function RecoveryActionRow({
         ))}
       </div>
       {install.error && (
-        <div className="mt-2 text-xs text-status-error-text" data-testid="adapter-install-error">
+        <div className="mt-2 text-xs md:text-meta text-status-error-text" data-testid="adapter-install-error">
           {install.error}
         </div>
       )}
       {install.output && (
-        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-subtle">
+        <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-[11px] md:text-meta text-text-secondary">
           {install.output}
         </pre>
       )}
@@ -112,7 +112,7 @@ export function CommandBlock({
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      {note && <p className="mt-1 text-text-subtle">{note}</p>}
+      {note && <p className="mt-1 text-text-secondary">{note}</p>}
     </>
   );
 }

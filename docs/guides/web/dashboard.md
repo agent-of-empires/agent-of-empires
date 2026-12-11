@@ -9,7 +9,7 @@ The dashboard is the home screen of the web app: a workspace sidebar on the left
 - **Workspace sidebar** (left) starts with **New session** and **Search** (the command palette, also **Ctrl+K**, **⌘K** on a Mac), then lists every session grouped by repo, with a live status glyph per row; the open session's row is a filled pill. On a phone it is a drawer (see [On mobile](#on-mobile)). On wider screens, drag its right edge to resize it: below the minimum width it snaps to a compact rail of glyphs and short titles, and further still it closes, until the top-bar toggle reopens it as it was. Focus the edge to resize it with the arrow keys, **Home** for the rail and **Enter** to collapse to or restore from the rail; double-click it to reset the width. With no sessions, it shows a hint and a **New session** button.
 - **Main pane** shows the selected session: the agent terminal (or structured view), with the review panel (right dock, the paired terminal stacked below its review panes) reachable from the top bar.
 - **Top bar** names the open session as `project / title` on desktop (elsewhere it carries the command-palette trigger), then the terminal and review panel buttons and the overflow (three-dot) **More options** menu.
-- **Home screen** (no session selected) shows the AoE logo and a count of running, waiting, and error sessions. With no sessions yet, it is one line with a **New session** button.
+- **Home screen** (no session selected) shows the AoE logo and a count of running, waiting, and error sessions. With no sessions yet, it is one line with a **New session** button. Plugin home panes come first, then Suggested sessions. Outside read-only mode, the **New session** and **Docs** cards show only until a home pane or a suggestion fills the page; New session stays in the sidebar and on `n`, and Docs in the **⋯** menu.
 
 ### Side panels
 
@@ -81,7 +81,7 @@ Individual settings appear under `Settings`: a writable toggle flips inline with
 
 ## First-run onboarding
 
-On a writable dashboard, the first visit to `/` opens the New Session form, and opening it ends first run (`setup_finished` in `state.toml`). Until an agent is installed, `/` shows the dashboard as usual and first run waits. Read-only and CityHall dashboards skip it. Status hooks are asked about at launch: a launch refused for them offers **Allow and launch**, which asks for the passphrase first when one is set.
+On a writable dashboard, the first visit to `/` opens the New Session form, and opening it ends first run (`setup_finished` in `state.toml`). Until an agent is installed, `/` shows the dashboard as usual and first run waits. Read-only and CityHall dashboards skip it. Agent hooks are asked about at launch: a launch refused for them offers **Allow and launch**, which asks for the passphrase first when one is set.
 
 A banner asks whether to share anonymous usage counts until you answer it; **Share** opts in and **×** declines. It never shows when `DO_NOT_TRACK` is set. Change the answer later in Settings > Telemetry.
 
@@ -89,7 +89,7 @@ The TUI's first-run welcome writes the same record. Picking the browser there st
 
 The tip of the day opens on its own only once you have created five sessions, so a new user's first visits stay uninterrupted. **Tips** in the top bar menu opens it any time.
 
-Once a session exists, while no plugin that provides suggestions is installed and a featured one exists, the homepage shows a one-line hint under its **New session** controls. **Set up suggestions** opens a sheet that installs the featured providers you pick, then shows each plugin's setup checks (with its fix text and **Check again**). **More sources in the Marketplace** opens Settings > Plugins > Marketplace with the Suggestions filter on (`/settings/plugins?marketplace=suggestions`). The hint is skipped on read-only and CityHall dashboards, and when the homepage section is off in Settings > Suggestions. Dismissing it stores `aoe-suggestions-hint-dismissed` in the synced web UI state, so it stays hidden on your other devices.
+Once a session exists, while no plugin that provides suggestions is installed and a featured one exists, the homepage shows a one-line hint. **Set up suggestions** opens a sheet that installs the featured providers you pick, then shows each plugin's setup checks (with its fix text and **Check again**). **More sources in the Marketplace** opens Settings > Plugins > Marketplace with the Suggestions filter on (`/settings/plugins?marketplace=suggestions`). The hint is skipped on read-only and CityHall dashboards, and when the homepage section is off in Settings > Suggestions. Dismissing it stores `aoe-suggestions-hint-dismissed` in the synced web UI state, so it stays hidden on your other devices.
 
 ## Sidebar grouping and sort
 

@@ -80,8 +80,8 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
           />
           <div>
             <h2 className="text-[16px] md:text-[15px] font-semibold text-text-primary">{title}</h2>
-            {version && <p className="text-xs text-text-dim">v{version}</p>}
-            <p className="text-[11px] md:text-meta text-text-dim">{source}</p>
+            {version && <p className="text-xs md:text-meta text-text-dim">v{version}</p>}
+            <p className="text-[11px] md:text-meta text-text-secondary">{source}</p>
           </div>
         </div>
       }
@@ -104,9 +104,9 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
         )
       }
     >
-      {loading && <p className="text-xs text-text-dim">Loading details…</p>}
+      {loading && <p className="text-meta text-text-secondary">Loading details…</p>}
       {error && (
-        <p className="text-xs text-status-error" data-testid="plugin-detail-error">
+        <p className="text-xs md:text-meta text-status-error" data-testid="plugin-detail-error">
           {error}
         </p>
       )}
@@ -133,19 +133,19 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
                 />
               </button>
               {shot.caption && (
-                <figcaption className="px-2 py-1 text-[11px] md:text-meta text-text-dim">{shot.caption}</figcaption>
+                <figcaption className="px-2 py-1 text-meta text-text-secondary">{shot.caption}</figcaption>
               )}
             </figure>
           ))}
         </div>
       )}
 
-      {description && <p className="mb-3 text-text-dim">{description}</p>}
+      {description && <p className="mb-3 text-text-secondary">{description}</p>}
       {capabilities.length > 0 && <ModalSection label="Capabilities">{capabilities.join(", ")}</ModalSection>}
       {ui.length > 0 && <ModalSection label="UI slots">{uniqueSlots(ui)}</ModalSection>}
 
       {manifest?.api_version != null && (
-        <p className="mb-3 text-[11px] md:text-meta text-text-dim">Manifest api_version: {manifest.api_version}</p>
+        <p className="mb-3 text-meta text-text-secondary">Manifest api_version: {manifest.api_version}</p>
       )}
       {detail?.manifest_error && (
         <p className="mb-3 text-[11px] md:text-meta text-status-warning">Manifest: {detail.manifest_error}</p>
@@ -163,13 +163,13 @@ export function PluginDetailModal({ source, title, fallback, installCommand, onC
             </ul>
           ) : (
             // A failed fetch must not read as zero releases.
-            !loading && !error && <p className="text-xs text-text-dim">No published releases.</p>
+            !loading && !error && <p className="text-meta text-text-secondary">No published releases.</p>
           )}
         </ModalSection>
       )}
 
       {installCommand && (
-        <p className="text-[11px] md:text-meta text-text-dim">
+        <p className="text-meta text-text-secondary">
           Install in a terminal: <code>{installCommand}</code>
         </p>
       )}

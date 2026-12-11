@@ -44,10 +44,10 @@ export function CreateProgressView({
         </span>
       </div>
       {progress?.stage === "pulling_image" && (
-        <p className="text-xs text-text-secondary">A large image can take a few minutes to download.</p>
+        <p className="text-meta text-text-secondary">A large image can take a few minutes to download.</p>
       )}
       {progress?.hook && (
-        <p className="text-xs font-mono text-text-secondary break-all" data-testid="create-progress-hook">
+        <p className="text-xs md:text-meta font-mono text-text-secondary break-all" data-testid="create-progress-hook">
           $ {progress.hook}
         </p>
       )}
@@ -59,7 +59,7 @@ export function CreateProgressView({
             followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
           }}
           data-testid="create-progress-output"
-          className="flex-1 min-h-[8rem] max-h-[50vh] overflow-auto bg-surface-950 border border-surface-700/40 rounded-md p-2 text-[11px] md:text-meta leading-snug font-mono text-text-dim whitespace-pre-wrap break-all"
+          className="flex-1 min-h-[8rem] max-h-[50vh] overflow-auto bg-surface-950 border border-surface-700/40 rounded-md p-2 text-[11px] md:text-meta leading-snug font-mono text-text-secondary whitespace-pre-wrap break-all"
         >
           {lines.join("\n")}
         </pre>

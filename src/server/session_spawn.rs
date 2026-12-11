@@ -1621,7 +1621,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn pre_launch_hook_failure_rolls_back_resources_and_owner() {
-        // Unapproved status hooks refuse before the row exists, so a Client never sees its id;
+        // Unapproved agent hooks refuse before the row exists, so a Client never sees its id;
         // a launch step that fails after it rolls the row back.
         for (approved, tool, extra_args) in [(false, "claude", ""), (true, "omp", "--api-key=x")] {
             let temp = tempfile::tempdir().unwrap();
@@ -2540,7 +2540,7 @@ mod tests {
         .unwrap();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -2667,7 +2667,7 @@ mod tests {
         .unwrap();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();

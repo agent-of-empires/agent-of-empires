@@ -2237,7 +2237,7 @@ impl HomeView {
                     data.command_override.clone()
                 };
                 let config = crate::session::config::load_config().ok().flatten();
-                let hooks_enabled = resolved_config.session.agent_status_hooks;
+                let hooks_enabled = resolved_config.session.agent_hooks;
                 let acknowledged = config
                     .as_ref()
                     .map(|c| c.app_state.has_acknowledged_agent_hooks)
@@ -3468,8 +3468,10 @@ impl HomeView {
                 SidebarPosition::Right => self.shrink_list(),
             },
             KeyCode::Left | KeyCode::Char('h') => self.collapse_group_at_cursor(),
+            // Only Right enters the suggestions pane: with `l` too, `h` looked like the
+            // way back out but toggles the row instead. Tab and Enter also enter.
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.focus_suggestions_pane() {
+                if key.code == KeyCode::Right && self.focus_suggestions_pane() {
                     return None;
                 }
                 if let Some(Item::Group {

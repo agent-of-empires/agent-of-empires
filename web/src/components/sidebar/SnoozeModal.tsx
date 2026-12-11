@@ -67,9 +67,7 @@ export function SnoozeModal({
       label="Snooze session"
       heading="Snooze"
       title={title}
-      subtitle={
-        <div className="mt-1 text-[11px] md:text-meta text-text-dim">How long should this session sit out?</div>
-      }
+      subtitle={<div className="mt-1 text-meta text-text-secondary">How long should this session sit out?</div>}
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">
@@ -136,7 +134,7 @@ export function SnoozeModal({
         <button
           onClick={onCancel}
           data-testid="snooze-modal-cancel"
-          className="text-sm text-text-dim hover:text-text-primary cursor-pointer transition-colors"
+          className="text-sm text-text-secondary hover:text-text-primary cursor-pointer transition-colors"
         >
           Cancel
         </button>

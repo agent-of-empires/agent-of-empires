@@ -3018,7 +3018,7 @@ mod tests {
             ));
             crate::session::config::update_config(|config| {
                 config.systemd.enabled = false;
-                config.session.agent_status_hooks = false;
+                config.session.agent_hooks = false;
                 config.session.smart_rename = false;
             })
             .unwrap();
@@ -3815,7 +3815,7 @@ mod tests {
         let (_hooks, _base, _hook_temp) = crate::hooks::test_support::BaseGuard::ready();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = true;
+            config.session.agent_hooks = true;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -4086,7 +4086,7 @@ exec sleep 60
             let _env = isolate_resume_environment(root.path());
             crate::session::config::update_config(|config| {
                 config.systemd.enabled = false;
-                config.session.agent_status_hooks = false;
+                config.session.agent_hooks = false;
                 config.session.smart_rename = false;
             })
             .unwrap();
@@ -4347,7 +4347,7 @@ exec sleep 60
         let _env = isolate_resume_environment(root.path());
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -4839,7 +4839,7 @@ exec sleep 60
         let _env = isolate_resume_environment(root.path());
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();
@@ -4968,7 +4968,7 @@ exec sleep 60
             let _env = isolate_resume_environment(root.path());
             crate::session::config::update_config(|config| {
                 config.systemd.enabled = false;
-                config.session.agent_status_hooks = false;
+                config.session.agent_hooks = false;
                 config.session.smart_rename = false;
             })
             .unwrap();

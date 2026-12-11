@@ -108,7 +108,7 @@ export function ReadFileResult({
 }
 
 function Note({ children }: { children: ReactNode }) {
-  return <div className="mt-1 text-[11px] md:text-meta italic text-text-dim">{children}</div>;
+  return <div className="mt-1 text-meta italic text-text-secondary">{children}</div>;
 }
 
 function basename(path: string): string {

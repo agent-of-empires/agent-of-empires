@@ -193,7 +193,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                 role="tab"
                 aria-selected={activeTab === tab}
                 onClick={() => setActiveTab(tab)}
-                className={`shrink-0 px-2.5 py-1 max-md:py-2 rounded-md text-xs max-md:text-[13px] font-medium transition-colors ${
+                className={`shrink-0 px-2.5 py-1 max-md:py-2 rounded-md text-meta font-medium transition-colors ${
                   activeTab === tab
                     ? "bg-surface-700 text-text-bright"
                     : "text-text-muted hover:text-text-primary hover:bg-surface-700/50"
@@ -241,7 +241,9 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     )}
                     {action.icon && <span className="shrink-0 text-text-muted">{action.icon}</span>}
                     <span className="truncate">{action.title}</span>
-                    {action.subtitle && <span className="truncate text-text-muted text-xs">{action.subtitle}</span>}
+                    {action.subtitle && (
+                      <span className="truncate text-meta text-text-secondary">{action.subtitle}</span>
+                    )}
                     <span className="flex-1" />
                     {action.shortcut && <kbd className={`${KBD} max-md:hidden`}>{action.shortcut}</kbd>}
                   </Command.Item>

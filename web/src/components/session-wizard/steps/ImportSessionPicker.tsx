@@ -142,24 +142,24 @@ function SessionList({
   onChoose: (s: ImportableSession) => void;
 }) {
   if (result === null) {
-    return <div className="p-4 text-sm text-content-subtle">Listing {agent} sessions…</div>;
+    return <div className="p-4 text-sm text-text-secondary">Listing {agent} sessions…</div>;
   }
   if (!result.ok) {
     return (
-      <div className="p-4 text-sm text-content-subtle">
+      <div className="p-4 text-sm text-text-secondary">
         {result.error === "list_unsupported" ? "This agent can't list sessions." : result.message}
       </div>
     );
   }
   const partialNotice = result.truncated ? (
-    <p role="status" className="text-xs text-content-subtle">
+    <p role="status" className="text-meta text-text-secondary">
       Partial list: {result.sessions.length} loaded. More sessions may exist.
     </p>
   ) : null;
   if (result.sessions.length === 0) {
     return (
       partialNotice ?? (
-        <div className="p-4 text-sm text-content-subtle">
+        <div className="p-4 text-sm text-text-secondary">
           No existing {agent} sessions found. Run <code>{agent}</code> in a project first, then import it here.
         </div>
       )
@@ -177,7 +177,7 @@ function SessionList({
         className={INPUT}
       />
       {hasMissing && (
-        <label className="flex items-center gap-2 text-xs text-content-subtle">
+        <label className="flex items-center gap-2 text-meta text-text-secondary">
           <input
             type="checkbox"
             checked={showMissing}
@@ -205,10 +205,10 @@ function SessionList({
                 }`}
               >
                 <span className="line-clamp-1 text-[15px] md:text-sm font-medium">
-                  {s.title || <span className="italic text-content-subtle">(no prompt yet)</span>}
+                  {s.title || <span className="italic text-text-secondary">(no prompt yet)</span>}
                 </span>
-                <span className="line-clamp-1 text-xs text-content-subtle">{s.cwd}</span>
-                <span className="text-xs text-content-subtle">
+                <span className="line-clamp-1 text-meta text-text-secondary">{s.cwd}</span>
+                <span className="text-meta text-text-secondary">
                   {s.updated_at ? formatRelative(s.updated_at) : "last activity unknown"}
                   {s.updated_at && warning && ` · ${warning}`}
                   {!s.cwd_exists && " · directory missing"}
@@ -218,7 +218,7 @@ function SessionList({
           );
         })}
         {filtered.length === 0 && (
-          <li className="px-3 py-2 text-sm text-content-subtle">No sessions match "{filter}".</li>
+          <li className="px-3 py-2 text-sm text-text-secondary">No sessions match "{filter}".</li>
         )}
       </ul>
     </>

@@ -533,7 +533,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();

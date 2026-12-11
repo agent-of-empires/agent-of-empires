@@ -122,7 +122,10 @@ export const FIELD_LABEL = "block text-[15px] md:text-sm text-text-primary mb-1"
 export const FIELD_DESCRIPTION = "text-[13px] md:text-body leading-normal text-text-secondary mb-2";
 
 /** A shorter note beside or under a field. */
-export const FIELD_HINT = "text-[13px] md:text-xs leading-normal text-text-dim";
+export const FIELD_HINT = "text-meta leading-normal text-text-secondary";
+
+/** Secondary prose: a summary, a row's second line, a "N more" link, a kind label. Sans even inside mono rows. */
+export const NOTE_TEXT = "font-sans text-meta text-text-secondary";
 
 /** A dialog's body: scrolls once the panel reaches its height cap. */
 export const DIALOG_BODY = "min-h-0 flex-1 overflow-y-auto px-5 max-md:px-4 py-4";
