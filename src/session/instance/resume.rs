@@ -474,6 +474,7 @@ impl Instance {
         let Some(pending) = outcome
             .as_ref()
             .err()
+            .filter(|error| !error.is::<LifecycleReservationError>())
             .and_then(|error| error.downcast_ref::<LaunchFinalizationPending>())
         else {
             return outcome;
