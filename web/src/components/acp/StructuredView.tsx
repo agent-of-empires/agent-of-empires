@@ -330,6 +330,7 @@ function AcpChrome({
             autoScroll={false}
             ref={viewportRef}
             data-testid="acp-viewport"
+            {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >

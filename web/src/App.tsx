@@ -75,6 +75,7 @@ import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDeviceSurface } from "./hooks/useSessionSurfaces";
+import { structuredCandidates } from "./lib/sessionSurface";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -1024,13 +1025,12 @@ function AppContent({
   // terminal and, where its plugin feeds one, a structured surface.
   const deviceSurface = useDeviceSurface(activeSession ?? null);
   const surface = deviceSurface.surface;
-  // The views the panel keeps mounted: every worker's, plus the active Session when this device
-  // reads its cards on a pane runtime.
-  const structuredSessions = useMemo(() => {
-    const structured = new Set(sessions.filter((s) => s.view === "structured").map((s) => s.id));
-    if (activeSessionId && surface === "structured") structured.add(activeSessionId);
-    return sessions.filter((s) => structured.has(s.id));
-  }, [sessions, activeSessionId, surface]);
+  // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
+  // drawn as cards, so another Session becoming active does not unmount their feeds.
+  const structuredSessions = useMemo(
+    () => structuredCandidates(sessions, deviceSurface.cardSessions),
+    [sessions, deviceSurface.cardSessions],
+  );
   // Offered only where the runtime serves both, so the choice has something to change.
   const surfaceChoice = useMemo(
     () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
@@ -2949,6 +2949,7 @@ function AppContent({
           }
           pairedMounted={pairedMounted}
           surface={surface}
+          cardSessions={deviceSurface.cardSessions}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
           sessions={sessions}

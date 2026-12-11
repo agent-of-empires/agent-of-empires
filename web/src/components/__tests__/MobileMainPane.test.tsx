@@ -82,6 +82,7 @@ function setup(overrides: Partial<Parameters<typeof MobileMainPane>[0]> = {}) {
     shellMode: "host",
     onShellModeChange: vi.fn(),
     surface: "terminal",
+    cardSessions: new Set<string>(),
     activeSession: session(),
     activeSessionId: "s1",
     sessions: [session()],
@@ -129,7 +130,13 @@ describe("MobileMainPane", () => {
 
   it("draws this device's cards for a pane runtime whose plugin feeds them, without a composer", async () => {
     const pane = session();
-    setup({ view: "agent", surface: "structured", activeSession: pane, sessions: [pane] });
+    setup({
+      view: "agent",
+      surface: "structured",
+      cardSessions: new Set([pane.id]),
+      activeSession: pane,
+      sessions: [pane],
+    });
     const view = await screen.findByTestId("acp-view");
     expect(view.getAttribute("data-feed-only")).toBe("true");
     expect(screen.queryByTestId("agent-terminal")).toBeNull();

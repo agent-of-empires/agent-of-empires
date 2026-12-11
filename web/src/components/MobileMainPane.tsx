@@ -15,6 +15,7 @@ import { PluginPaneBody } from "./plugin/PluginPane";
 import type { RightPanelView } from "../lib/rightPanelView";
 import { isPluginPaneId, type PluginPane } from "../lib/pluginPanes";
 import type { RepoBase, RichDiffFile, SessionResponse } from "../lib/types";
+import { structuredCandidates } from "../lib/sessionSurface";
 import type { useDiffComments } from "../hooks/useDiffComments";
 import type { WebSettings } from "../hooks/useWebSettings";
 import type { FileRef } from "../lib/fileRef";
@@ -63,6 +64,8 @@ interface Props {
   pairedMounted: boolean;
   /** The surface this device draws for `activeSession`, which is not always its runtime's own. */
   surface: Surface;
+  /** The pane Sessions this device has drawn as cards, so the stack keeps their feeds mounted. */
+  cardSessions: ReadonlySet<string>;
   activeSession: SessionResponse | null;
   activeSessionId: string | null;
   sessions: SessionResponse[];
@@ -124,6 +127,7 @@ export function MobileMainPane({
   onShellModeChange,
   pairedMounted,
   surface,
+  cardSessions,
   activeSession,
   activeSessionId,
   sessions,
@@ -184,7 +188,7 @@ export function MobileMainPane({
               onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
-              sessions={sessions.filter((session) => session.view === "structured" || session.id === activeSessionId)}
+              sessions={structuredCandidates(sessions, cardSessions)}
               persistent={webSettings.persistentStructuredViews}
               maxPersistentViews={webSettings.maxPersistentStructuredViews}
               renderSession={(session, active, selected) => (

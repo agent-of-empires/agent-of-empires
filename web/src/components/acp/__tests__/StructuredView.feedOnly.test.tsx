@@ -62,10 +62,21 @@ const baseProps = {
 };
 
 describe("StructuredView feed-only surface", () => {
-  it("draws a pane's fed transcript without a composer", () => {
-    render(<StructuredView {...baseProps} feedOnly />);
-    expect(screen.getByTestId("acp-viewport")).toBeDefined();
+  it("draws a pane's fed transcript without a composer or worker chrome", () => {
+    render(<StructuredView {...baseProps} feedOnly startedBefore="2026-01-01T00:00:00Z" />);
+    const viewport = screen.getByTestId("acp-viewport");
+    expect(viewport).toBeDefined();
     expect(screen.queryByTestId("composer-footer")).toBeNull();
+    // The feed copy, not the worker's "start the agent" or "not running" panels.
+    expect(screen.getByTestId("acp-empty-fed")).toBeDefined();
+    expect(screen.queryByTestId("acp-empty-not-running")).toBeNull();
+    // No composer means the transcript is where the palette hands focus back.
+    expect(viewport.getAttribute("data-focus-fallback")).toBe("transcript");
+  });
+
+  it("leaves the worker's own surface as the focus destination", () => {
+    render(<StructuredView {...baseProps} />);
+    expect(screen.getByTestId("acp-viewport").getAttribute("data-focus-fallback")).toBeNull();
   });
 
   it("keeps the composer on the worker's own surface", () => {
