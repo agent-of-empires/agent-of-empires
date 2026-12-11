@@ -937,6 +937,46 @@ impl HomeView {
         hit
     }
 
+    /// The running web dashboard's URL, for the header link and the palette. None during a
+    /// runtime takeover, where the Serve key does nothing either.
+    pub(super) fn web_dashboard_link(&self) -> Option<&str> {
+        let connected = self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon;
+        if !self.serve_running || !connected || web_plugin_disabled() {
+            return None;
+        }
+        self.serve_url.as_deref()
+    }
+
+    /// Open the web dashboard in the browser. The flash never names the URL, which can
+    /// carry the token.
+    pub(super) fn open_web_dashboard(&mut self) {
+        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
+            return;
+        };
+        let status = match crate::util::open_url::open_url(&url) {
+            Ok(()) => "opened the web dashboard".to_owned(),
+            Err(e) => {
+                crate::tui::clipboard::copy_to_clipboard(&url);
+                format!("{e}; copied the web dashboard link")
+            }
+        };
+        self.flash_status(status);
+    }
+
+    /// Click on the sidebar header's web link. Gated like the tips badge.
+    pub fn handle_web_link_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() || self.diff_view.is_some() {
+            return false;
+        }
+        let hit = self
+            .web_link_rect
+            .is_some_and(|r| r.contains(Position::from((col, row))));
+        if hit {
+            self.open_web_dashboard();
+        }
+        hit
+    }
+
     /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
     /// offer it as an answer.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
@@ -4804,6 +4844,17 @@ impl HomeView {
             });
         }
 
+        if self.web_dashboard_link().is_some() {
+            entries.push(PaletteCommand {
+                id: "open-web-dashboard",
+                title: "Open web dashboard".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["web", "dashboard", "browser", "serve"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenWebDashboard,
+            });
+        }
+
         self.command_palette = Some(CommandPaletteDialog::new(entries));
     }
 
@@ -4861,6 +4912,10 @@ impl HomeView {
             PaletteAction::ToolSession(tool_name) => self.activate_tool(tool_name, false),
             PaletteAction::OpenLink(url) => {
                 self.open_link(&url);
+                None
+            }
+            PaletteAction::OpenWebDashboard => {
+                self.open_web_dashboard();
                 None
             }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),

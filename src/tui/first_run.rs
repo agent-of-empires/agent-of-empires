@@ -122,8 +122,7 @@ impl HandoffHost for Terminal {
     /// The address a browser on this machine can open, as `aoe serve` picks it: a
     /// wildcard bind lists LAN addresses first, which refuse plaintext.
     fn served_url(&mut self) -> Option<String> {
-        let urls = crate::cli::serve::read_serve_urls();
-        crate::cli::serve::loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
+        crate::cli::serve::local_browser_url(&crate::cli::serve::read_serve_urls())
     }
 
     fn open(&mut self, url: &str) -> bool {
