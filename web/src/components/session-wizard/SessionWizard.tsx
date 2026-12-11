@@ -98,6 +98,13 @@ import { DIALOG_BODY } from "../../lib/surfaces";
 const LAST_USED_TOOL_KEY = "aoe-acp-last-tool";
 const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 
+const MCP_ACCESS_LABEL: Record<WizardData["mcpAccess"], string> = {
+  inherit: "Default",
+  tree: "Tree",
+  profile: "Profile wide",
+  full: "Full",
+};
+
 // Path of the last launched session, seeded into a plain open: an absolute path, or
 // LAST_PROJECT_SCRATCH so a user who works in Scratch isn't sent back to a project each time.
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
@@ -1555,8 +1562,10 @@ export function SessionWizard({
   const foldedSummary = [
     profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
+    d.title.trim() && `title ${d.title.trim()}`,
     d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
+    d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
     d.sandboxEnabled && "sandbox",
     d.group && `group ${d.group}`,
@@ -1799,10 +1808,14 @@ export function SessionWizard({
               value={d.mcpAccess}
               onChange={(v) => handleChange("mcpAccess", v)}
               options={[
-                { value: "inherit", label: "Default", name: "Use the project, profile or global setting" },
-                { value: "tree", label: "Tree", name: "Own tree" },
-                { value: "profile", label: "Profile wide", name: "Whole profile" },
-                { value: "full", label: "Full", name: "Everything" },
+                {
+                  value: "inherit",
+                  label: MCP_ACCESS_LABEL.inherit,
+                  name: "Use the project, profile or global setting",
+                },
+                { value: "tree", label: MCP_ACCESS_LABEL.tree, name: "Own tree" },
+                { value: "profile", label: MCP_ACCESS_LABEL.profile, name: "Whole profile" },
+                { value: "full", label: MCP_ACCESS_LABEL.full, name: "Everything" },
               ]}
               summary={MCP_ACCESS_SUMMARY[d.mcpAccess]}
               note={

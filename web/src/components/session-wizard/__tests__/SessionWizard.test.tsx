@@ -581,7 +581,7 @@ describe("SessionWizard rows", () => {
         }),
       ])
       .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
-    // Folded, as on a first visit: the offer unfolds More options by itself.
+    // Folded: the offer unfolds More options by itself.
     keepFolded();
     // Terminal remembered: only the install itself turns Structured on.
     renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: false }, "default", true);
@@ -593,7 +593,7 @@ describe("SessionWizard rows", () => {
     expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
     // Install it is gone, so keyboard focus lands on the View it changed.
-    expect(document.activeElement).toBe(viewSwitch());
+    await waitFor(() => expect(document.activeElement).toBe(viewSwitch()));
   });
 
   const pickAgent = (name: RegExp) => {
@@ -3817,13 +3817,15 @@ describe("SessionWizard More options", () => {
     renderWizard();
     fireEvent.click(toggle());
     fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "night shift" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Own tree" }));
     fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
     fireEvent.click(toggle());
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
-    expect(toggle().textContent).toContain("yolo, group work");
+    expect(toggle().textContent).toContain("title night shift, yolo, aoe tools tree, group work");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
+    expect(payload()).toMatchObject({ title: "night shift", yolo_mode: true, mcp_access: "tree", group: "work" });
   });
 
   it("folded, the bundled agent chosen after Terminal view reads and launches as Structured", async () => {
