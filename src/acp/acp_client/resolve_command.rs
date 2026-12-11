@@ -58,45 +58,65 @@ pub fn resolve_agent_command(
     })
 }
 
-/// Install aoe's pinned copy of a host Session's adapter when it is missing or
-/// stale, and point it at the user's agent CLI. A sandbox runs its image's copy.
-pub async fn prepare_pinned_adapter(
-    config: &mut super::SpawnConfig,
-) -> Result<(), super::AcpError> {
-    const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// The pinned adapter a host Session runs from aoe's own install. A sandbox
+/// runs its image's copy, and a prebuilt dir replaces the install.
+fn host_pinned_adapter(config: &super::SpawnConfig) -> Option<&'static str> {
     let sandboxed = config
         .sandbox_info
         .as_ref()
         .is_some_and(|info| info.enabled);
-    let prebuilt = crate::acp::adapters::prebuilt_dir().is_some();
-    let Some(adapter) =
-        crate::acp::adapters::lookup(&config.spec.command).filter(|_| !sandboxed && !prebuilt)
-    else {
+    if sandboxed || crate::acp::adapters::prebuilt_dir().is_some() {
+        return None;
+    }
+    crate::acp::adapters::lookup(&config.spec.command).map(|adapter| adapter.binary)
+}
+
+fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError {
+    super::AcpError::AdapterSetup {
+        adapter: adapter.to_string(),
+        message: error.to_string(),
+    }
+}
+
+/// Point a pinned adapter at the user's agent CLI: aoe's install omits the
+/// copy the adapter would bundle.
+pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super::AcpError> {
+    let Some(binary) = host_pinned_adapter(config) else {
         return Ok(());
     };
-    let fail = |error: crate::acp::adapters::AdapterError| super::AcpError::AdapterSetup {
-        adapter: adapter.binary.to_string(),
-        message: error.to_string(),
-    };
-    if let Some((key, path)) = crate::acp::adapters::agent_cli_env(adapter.binary).map_err(fail)? {
+    let cli = crate::acp::adapters::agent_cli_env(binary).map_err(|e| setup_error(binary, e))?;
+    if let Some((key, path)) = cli {
         if !config.host_environment.iter().any(|(k, _)| k == key) {
             let value = path.to_string_lossy().into_owned();
             config.host_environment.push((key.to_string(), value));
         }
     }
-    let Ok(app_dir) = crate::session::get_app_dir() else {
-        return Ok(());
-    };
-    if crate::acp::adapters::runtime_is_ready(&app_dir, adapter.binary)
-        || !crate::session::Config::load_or_warn()
-            .acp
-            .auto_install_adapters
-    {
-        return Ok(());
-    }
-    crate::acp::adapters::ensure(&app_dir, adapter.binary, Some(SETUP_TIMEOUT))
+    Ok(())
+}
+
+/// The pinned adapter to install before this Session starts: missing or
+/// predating this build, with `acp.auto_install_adapters` on.
+pub async fn adapter_needing_setup(config: &super::SpawnConfig) -> Option<&'static str> {
+    let binary = host_pinned_adapter(config)?;
+    tokio::task::spawn_blocking(move || {
+        let app_dir = crate::session::get_app_dir().ok()?;
+        let wanted = !crate::acp::adapters::runtime_is_ready(&app_dir, binary)
+            && crate::session::Config::load_or_warn()
+                .acp
+                .auto_install_adapters;
+        wanted.then_some(binary)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub async fn install_pinned_adapter(binary: &'static str) -> Result<(), super::AcpError> {
+    const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let app_dir = crate::session::get_app_dir().map_err(|e| setup_error(binary, e))?;
+    crate::acp::adapters::ensure(&app_dir, binary, Some(SETUP_TIMEOUT))
         .await
-        .map_err(fail)
+        .map_err(|e| setup_error(binary, e))
 }
 
 /// A bare binary on PATH, else in a node-version-manager or user bin dir the

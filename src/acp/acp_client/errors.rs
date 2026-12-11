@@ -113,10 +113,16 @@ impl AcpError {
             Unresolved::NotBare | Unresolved::NotFound => {
                 Self::missing_binary_spawn_error(err, command, configured_path_source(config))
             }
-            Unresolved::NotInstalled => AcpError::Spawn(format!(
-                "aoe's copy of `{command}` isn't installed, and acp.auto_install_adapters \
-                 is off. Install it with: aoe acp doctor --fix --adapter {command}"
-            )),
+            Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
+                Some(dir) => AcpError::Spawn(format!(
+                    "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
+                    dir.display()
+                )),
+                None => AcpError::Spawn(format!(
+                    "aoe's copy of `{command}` isn't installed, and acp.auto_install_adapters \
+                     is off. Install it with: aoe acp doctor --fix --adapter {command}"
+                )),
+            },
         }
     }
 

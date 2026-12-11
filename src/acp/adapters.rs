@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -109,6 +109,9 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
 pub const DEFAULT_ADAPTER: &str = "claude-agent-acp";
 
 const DIGEST_FILE: &str = ".aoe-lock-digest";
+/// Locked shared by each runner using a version dir, so an install removes
+/// only versions nothing runs from.
+const LEASE_FILE: &str = ".aoe-lease";
 
 /// Staging and backup dirs older than this are assumed to be crash
 /// leftovers and swept.
@@ -177,9 +180,13 @@ pub fn bundled_adapters_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("acp-worker").join("adapters")
 }
 
-/// This adapter's own npm prefix.
+/// The npm prefix of this build's version of the adapter. Each version gets
+/// its own dir, so a reinstall never pulls files from under a running worker.
 fn adapter_dir(app_dir: &Path, binary: &str) -> PathBuf {
-    bundled_adapters_dir(app_dir).join(binary)
+    let version = lookup(binary).map(install_digest).unwrap_or_default();
+    bundled_adapters_dir(app_dir)
+        .join(binary)
+        .join(&version[..version.len().min(16)])
 }
 
 fn bin_dir(app_dir: &Path, binary: &str) -> PathBuf {
@@ -290,13 +297,13 @@ pub fn install(
         });
     }
 
-    let parent = bundled_adapters_dir(app_dir);
+    let parent = bundled_adapters_dir(app_dir).join(binary);
     std::fs::create_dir_all(&parent)?;
     sweep_stale(&parent);
 
     // Build in a sibling temp dir, then publish by rename so readers never
     // see a half-built node_modules.
-    let tmp = parent.join(format!("{binary}.tmp.{}", std::process::id()));
+    let tmp = parent.join(format!(".tmp.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
@@ -368,8 +375,14 @@ pub fn install(
         format!("{}\n", install_digest(adapter)),
     )?;
 
-    publish(&tmp, &adapter_dir(app_dir, binary))?;
+    let final_dir = adapter_dir(app_dir, binary);
+    // Anything here failed the digest check, so it is an incomplete install.
+    let _ = std::fs::remove_dir_all(&final_dir);
+    std::fs::rename(&tmp, &final_dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp);
+    })?;
     info!(target: "acp.adapters", adapter = binary, "installed");
+    remove_unused_versions(&parent, &final_dir, binary);
     Ok(())
 }
 
@@ -496,25 +509,65 @@ fn npm_ci_argv(node: &ResolvedNode, omit_optional: bool) -> Option<(PathBuf, Vec
     Some((npm, ci_flags()))
 }
 
-/// Move a completed staging dir into place.
-fn publish(tmp: &Path, final_dir: &Path) -> std::io::Result<()> {
-    if !final_dir.exists() {
-        return std::fs::rename(tmp, final_dir);
-    }
-    let backup = final_dir.with_extension(format!("old.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&backup);
-    std::fs::rename(final_dir, &backup)?;
-    match std::fs::rename(tmp, final_dir) {
-        Ok(()) => {
-            let _ = std::fs::remove_dir_all(&backup);
-            Ok(())
+/// Hold a shared lease on the version dir `argv` runs from, for as long as the
+/// returned file lives. `None` for anything outside aoe's installs.
+pub fn hold_version_lease(app_dir: &Path, argv: &[String]) -> Option<std::fs::File> {
+    let root = bundled_adapters_dir(app_dir);
+    let version_dir = argv.iter().find_map(|arg| {
+        let rest = Path::new(arg).strip_prefix(&root).ok()?;
+        let mut parts = rest.components();
+        let (binary, version) = (parts.next()?, parts.next()?);
+        Some(root.join(binary).join(version))
+    })?;
+    let lease = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(version_dir.join(LEASE_FILE))
+        .ok()?;
+    lease.lock_shared().ok()?;
+    Some(lease)
+}
+
+/// Remove `binary`'s other versions that no runner holds, and the flat layout
+/// aoe used before versions, once no worker runs that adapter.
+fn remove_unused_versions(parent: &Path, current: &Path, binary: &str) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let legacy_in_use = || {
+        crate::process::worker_registry::list()
+            .map(|workers| workers.iter().any(|w| w.agent_name == binary))
+            .unwrap_or(true)
+    };
+    let mut legacy_checked = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path == current || name.to_string_lossy().starts_with(".tmp.") {
+            continue;
         }
-        Err(e) => {
-            if let Err(error) = std::fs::rename(&backup, final_dir) {
-                error!(target: "acp.adapters", %error, backup = %backup.display(), "failed to restore adapter backup");
-            }
-            let _ = std::fs::remove_dir_all(tmp);
-            Err(e)
+        let is_version = path.join(DIGEST_FILE).is_file() || path.join(LEASE_FILE).is_file();
+        let removable = if is_version {
+            let unleased = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path.join(LEASE_FILE))
+                .map(|lease| lease.try_lock().is_ok())
+                .unwrap_or(true);
+            unleased
+        } else {
+            !*legacy_checked.get_or_insert_with(legacy_in_use)
+        };
+        if !removable {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            warn!(target: "acp.adapters", path = %path.display(), %error, "failed to remove an old adapter version");
         }
     }
 }
@@ -527,7 +580,7 @@ fn sweep_stale(parent: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.contains(".tmp.") && !name.contains(".old.") {
+        if !name.starts_with(".tmp.") {
             continue;
         }
         let old_enough = entry
@@ -733,57 +786,48 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir))
+        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir).join("codex-acp"))
             .unwrap()
             .collect();
         assert!(staged.is_empty(), "{staged:?}");
     }
 
+    /// An install removes an old version only once no runner holds its lease,
+    /// and never a concurrent install's staging dir.
     #[test]
-    fn publish_and_sweep_keep_the_live_install() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-
-        // Fresh: rename into a path that does not exist yet.
-        let staging = root.join("a.tmp.1");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("marker"), b"new").unwrap();
-        let final_dir = root.join("a");
-        publish(&staging, &final_dir).unwrap();
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"new");
-        assert!(!staging.exists());
-
-        let staging2 = root.join("a.tmp.2");
-        std::fs::create_dir_all(&staging2).unwrap();
-        std::fs::write(staging2.join("marker"), b"newer").unwrap();
-        publish(&staging2, &final_dir).unwrap();
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"newer");
-        assert!(!staging2.exists());
-        // No backup dir left behind.
-        assert!(!std::fs::read_dir(root)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".old.")));
-
-        let missing = root.join("a.tmp.absent");
-        assert!(publish(&missing, &final_dir).is_err());
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"newer");
-
-        // The stale sweep spares fresh dirs and the real install.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let fresh_tmp = root.join("claude-agent-acp.tmp.999");
-        let fresh_old = root.join("claude-agent-acp.old.999");
-        let installed = root.join("claude-agent-acp");
-        for d in [&fresh_tmp, &fresh_old, &installed] {
-            std::fs::create_dir_all(d).unwrap();
+    #[serial_test::serial]
+    fn old_versions_go_once_no_runner_leases_them() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let binary = "claude-agent-acp";
+        let parent = bundled_adapters_dir(&app_dir).join(binary);
+        let version = |name: &str| {
+            let dir = parent.join(name);
+            std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+            std::fs::write(dir.join(DIGEST_FILE), name).unwrap();
+            dir
+        };
+        let (current, leased, unused) = (version("current"), version("leased"), version("unused"));
+        let legacy = parent.join("node_modules");
+        let staging = parent.join(".tmp.999");
+        for dir in [&legacy, &staging] {
+            std::fs::create_dir_all(dir).unwrap();
         }
+        let argv = [leased
+            .join("node_modules/.bin")
+            .join(binary)
+            .to_string_lossy()
+            .into_owned()];
+        let lease = hold_version_lease(&app_dir, &argv).expect("a runner leases its version");
 
-        sweep_stale(root);
+        remove_unused_versions(&parent, &current, binary);
+        sweep_stale(&parent);
+        assert!(current.exists() && leased.exists() && staging.exists());
+        assert!(!unused.exists() && !legacy.exists());
 
-        assert!(fresh_tmp.exists(), "a concurrent install's staging dir");
-        assert!(fresh_old.exists(), "a concurrent install's backup dir");
-        assert!(installed.exists(), "the real install must never be swept");
+        drop(lease);
+        remove_unused_versions(&parent, &current, binary);
+        assert!(!leased.exists());
     }
 
     /// Every relative import reachable from an in-tree adapter's entry must be

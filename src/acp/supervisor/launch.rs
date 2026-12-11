@@ -252,6 +252,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
+    async fn adapter_to_install(&self, config: &SpawnConfig) -> Option<&'static str> {
+        if !self.installs_adapters {
+            return None;
+        }
+        crate::acp::acp_client::adapter_needing_setup(config).await
+    }
+
     /// Spawn body, run under the reservation from `begin_resume`.
     pub(crate) async fn spawn_inner(
         &self,
@@ -313,6 +320,34 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         };
+        if let Some(adapter) = self.adapter_to_install(&config).await {
+            let notice = |title: String| Event::SessionNotice {
+                severity: "info".into(),
+                title,
+                description: None,
+                key: Some("adapter-setup".into()),
+            };
+            self.publish_next(
+                session_id,
+                &notice(format!("Installing {adapter} for its first Session…")),
+            );
+            let install = crate::acp::acp_client::install_pinned_adapter(adapter);
+            match await_resume_to_completion(reservation.cancellation(), install).await {
+                Ok(Ok(())) => {
+                    self.publish_next(session_id, &notice(format!("Installed {adapter}.")));
+                }
+                Ok(Err(error)) => {
+                    publish_rejection(&error, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                    return Err(SupervisorError::Acp(error));
+                }
+                Err(()) => {
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            }
+        }
         if !config.uses_native_prime() {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         }
