@@ -995,6 +995,33 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn deferred_indeterminate_release_caps_retry_delays() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut previous = Instant::now();
+        let mut elapsed_secs = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(300),
+            settle_deferred_release(true, &shutdown, || {
+                let now = Instant::now();
+                elapsed_secs.push((now - previous).as_secs());
+                previous = now;
+                let result = if elapsed_secs.len() == 9 {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("release not settled"))
+                };
+                std::future::ready(Ok(result))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(elapsed_secs, [0, 1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn runtime_adoption_retains_pi_capture_after_probe_path_changes() {
