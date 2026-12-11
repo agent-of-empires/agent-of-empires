@@ -304,7 +304,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                 <span className="shrink-0 text-[15px] md:text-sm text-text-primary">More options</span>
                 <span
                   id={MORE_OPTIONS_SUMMARY_ID}
-                  className="min-w-0 flex-1 truncate text-right text-[13px] md:text-xs text-text-dim"
+                  className="min-w-0 flex-1 truncate text-right text-meta text-text-secondary"
                 >
                   {moreOptionsSummary({
                     baseBranch,
