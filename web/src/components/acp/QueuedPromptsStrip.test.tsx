@@ -23,6 +23,7 @@ function renderWithProfile(
   queued: QueuedPrompt[],
   opts: {
     onRemove?: (id: string) => void;
+    onEdit?: (id: string, text: string) => Promise<boolean>;
     onSendNow?: (prompt: QueuedPrompt) => void;
     canSendNow?: boolean;
     onStartAndSend?: () => void;
@@ -33,12 +34,12 @@ function renderWithProfile(
   } = {},
 ) {
   const profile = profileFor(toolKey);
-  return render(
+  const view = (rows: QueuedPrompt[]) => (
     <AgentProfileProvider profile={profile}>
       <QueuedPromptsStrip
-        queued={queued}
+        queued={rows}
         onRemove={opts.onRemove ?? (() => {})}
-        onEdit={() => {}}
+        onEdit={opts.onEdit ?? (() => Promise.resolve(true))}
         onClear={() => {}}
         onSendNow={opts.onSendNow ?? (() => {})}
         canSendNow={opts.canSendNow ?? true}
@@ -49,11 +50,45 @@ function renderWithProfile(
         agent={opts.agent ?? "Claude Code"}
         blockedReason={opts.blockedReason}
       />
-    </AgentProfileProvider>,
+    </AgentProfileProvider>
   );
+  const mounted = render(view(queued));
+  return { ...mounted, setRows: (rows: QueuedPrompt[]) => mounted.rerender(view(rows)) };
 }
 
 describe("QueuedPromptsStrip", () => {
+  it.each(["saved", "held before saving", "held during save"] as const)(
+    "keeps the inline draft until the edit is settled (%s)",
+    async (outcome) => {
+      const reply = Promise.withResolvers<boolean>();
+      const onEdit = vi.fn(() => reply.promise);
+      const row = mk("reset", "/clear");
+      const { setRows } = renderWithProfile("claude", [row], { onEdit });
+      fireEvent.click(screen.getByRole("button", { name: row.text }));
+      const editor = screen.getByRole<HTMLTextAreaElement>("textbox");
+      fireEvent.change(editor, { target: { value: "replacement draft" } });
+
+      if (outcome === "held before saving") setRows([{ ...row, held: true }]);
+      fireEvent.keyDown(editor, { key: "Enter" });
+      if (outcome === "held before saving") {
+        fireEvent.blur(editor);
+        expect(onEdit).not.toHaveBeenCalled();
+      } else {
+        expect(onEdit).toHaveBeenCalledExactlyOnceWith(row.id, "replacement draft");
+        expect(screen.getByRole("textbox")).toBe(editor);
+      }
+      if (outcome === "held during save") setRows([{ ...row, held: true }]);
+      await act(async () => reply.resolve(outcome === "saved"));
+      if (outcome === "saved") {
+        expect(screen.queryByRole("textbox")).toBeNull();
+      } else {
+        expect(screen.getByRole("textbox")).toBe(editor);
+        expect(editor.value).toBe("replacement draft");
+        expect(editor.readOnly).toBe(true);
+      }
+    },
+  );
+
   it("explains why a held prompt blocks the queue and offers to remove that row", () => {
     const onRemove = vi.fn();
     renderWithProfile("claude", [{ ...mk("held", "/clear"), held: true }, mk("after", "follow-up")], { onRemove });

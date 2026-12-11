@@ -4918,7 +4918,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. Reopening preserves a pending edit, reconciliation keeps the latest text, and an accepted row that has since drained clears from the composer. When a queued edit is refused or a save fails, the row returns to the server's text and the user sees the reason. An intentional repeat gets a new ID."
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. An accepted submission clears its draft even if its queue row has since drained. Reopening preserves a pending edit and reconciliation keeps the latest text. If reconciliation fails after the server accepts the POST, the client reports the error and follows the server's row through drain. An intentional repeat gets a new ID."
     },
     {
       "id": "acp.prompt-idempotency",
@@ -6065,7 +6065,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx"
       ],
-      "notes": "Keyboard recall skips held rows. A row that becomes held leaves its replacement in the composer. An accepted edit clears only the draft it saved."
+      "notes": "Keyboard recall skips held rows. The editor keeps its draft if the row becomes held or the save is refused. Only one explicit save per row can be in flight, and an accepted edit clears only the draft it saved."
     },
     {
       "id": "acp.story.composer-toolbar-insert",
@@ -7126,7 +7126,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
-      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
     },
     {
       "id": "sidebar.list-options-name",

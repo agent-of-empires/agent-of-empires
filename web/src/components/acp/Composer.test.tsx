@@ -60,7 +60,7 @@ function Harness({
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
         queuedPrompts={[]}
-        editQueuedPrompt={() => {}}
+        editQueuedPrompt={() => Promise.resolve(true)}
         {...overrides}
       />
     </AssistantRuntimeProvider>
@@ -405,22 +405,33 @@ describe("queue recall", () => {
   });
 
   it("clears a recalled edit on acceptance while preserving newer text", async () => {
-    const editQueuedPrompt = vi.fn<ComposerProps["editQueuedPrompt"]>();
+    const first = Promise.withResolvers<boolean>();
+    const rejected = Promise.withResolvers<boolean>();
+    const saved = Promise.withResolvers<boolean>();
+    const editQueuedPrompt = vi
+      .fn<ComposerProps["editQueuedPrompt"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(rejected.promise)
+      .mockReturnValueOnce(saved.promise);
     const { textarea, enter } = mountRecall({ editQueuedPrompt });
     await enter();
     fireEvent.change(textarea(), { target: { value: "second queued edited" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited", expect.any(Function));
+    expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited");
     await flush();
     expect(textarea().value).toBe("second queued edited");
 
     fireEvent.change(textarea(), { target: { value: "newer edit" } });
-    await act(async () => editQueuedPrompt.mock.calls[0]![2]!());
+    await act(async () => first.resolve(true));
     expect(textarea().value).toBe("newer edit");
 
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit", expect.any(Function));
-    await act(async () => editQueuedPrompt.mock.calls[1]![2]!());
+    expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit");
+    await act(async () => rejected.resolve(false));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await act(async () => saved.resolve(true));
     await waitFor(() => expect(textarea().value).toBe(""));
   });
 

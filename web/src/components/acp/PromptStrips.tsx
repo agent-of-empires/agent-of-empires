@@ -271,7 +271,7 @@ export function ModeSwitchFailedNotice({
 interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
-  onEdit: (id: string, text: string) => void;
+  onEdit: (id: string, text: string) => Promise<boolean>;
   onClear: () => void;
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
@@ -445,7 +445,7 @@ function QueuedPromptRow({
 }: {
   prompt: QueuedPrompt;
   onRemove: () => void;
-  onEdit: (text: string) => void;
+  onEdit: (text: string) => Promise<boolean>;
   onSendNow: () => void;
   onStartAndSend?: () => void;
   onStopTurn?: () => void;
@@ -466,11 +466,11 @@ function QueuedPromptRow({
         <QueuedPromptEditor
           key={prompt.id}
           initial={prompt.text}
+          held={Boolean(prompt.held)}
           onCancel={() => setEditing(false)}
-          onSave={(text) => {
+          onSave={async (text) => {
             const trimmed = text.trim();
-            if (trimmed && trimmed !== prompt.text) onEdit(trimmed);
-            setEditing(false);
+            return trimmed && trimmed !== prompt.text ? onEdit(trimmed) : true;
           }}
         />
       ) : (
@@ -617,25 +617,39 @@ function QueuedRowAction({
 
 function QueuedPromptEditor({
   initial,
+  held,
   onCancel,
   onSave,
 }: {
   initial: string;
+  held: boolean;
   onCancel: () => void;
-  onSave: (text: string) => void;
+  onSave: (text: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState(initial);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const saving = useRef(false);
+  const save = () => {
+    if (held || saving.current) return;
+    saving.current = true;
+    void onSave(draft).then((saved) => {
+      saving.current = false;
+      if (saved && textarea.current?.value === draft) onCancel();
+    });
+  };
   return (
     <>
       <textarea
+        ref={textarea}
         autoFocus
         value={draft}
+        readOnly={held}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => onSave(draft)}
+        onBlur={save}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
-            onSave(draft);
+            save();
           } else if (e.key === "Escape") {
             e.preventDefault();
             onCancel();
@@ -646,9 +660,10 @@ function QueuedPromptEditor({
       />
       <button
         type="button"
+        disabled={held}
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => onSave(draft)}
-        title="Save (Enter)"
+        onClick={save}
+        title={held ? "Delivery unconfirmed" : "Save (Enter)"}
         className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
         <Check className="h-3.5 w-3.5" />

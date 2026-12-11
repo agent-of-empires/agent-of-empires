@@ -1840,7 +1840,7 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => void acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
     ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
   ])("keeps a local queue %s when a list issued before it resolves after it", async (_name, mutate, expected) => {
@@ -1875,7 +1875,7 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => void acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
     ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
   ])("re-lists after a pending %s commits when a list resolved before it", async (_name, mutate, expected) => {
@@ -1920,7 +1920,7 @@ describe("server queue", () => {
 
     const commit = Promise.withResolvers<void>();
     queuePatchHeld = commit.promise;
-    act(() => a.result.current.editQueuedPrompt("q1", "edited"));
+    act(() => void a.result.current.editQueuedPrompt("q1", "edited"));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
 
     const b = renderHook(() => useAcpSession("sess-write-b", "running", null, null, 0), { wrapper: profileWrapper });
@@ -2246,7 +2246,7 @@ describe("server queue", () => {
     queuePostHeld = null;
     queuePostStarted = null;
     queuePostUncommitted = null;
-    act(() => hook.result.current.editQueuedPrompt("B", "B edited"));
+    act(() => void hook.result.current.editQueuedPrompt("B", "B edited"));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
     const listed = lists();
     release.resolve();
@@ -2273,7 +2273,7 @@ describe("server queue", () => {
     queuePostUncommitted = null;
     queuePostStarted = null;
     const id = hook.result.current.state.queuedPrompts[0]!.id;
-    act(() => hook.result.current.editQueuedPrompt(id, "edited"));
+    act(() => void hook.result.current.editQueuedPrompt(id, "edited"));
     await flushAsync();
     expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
     expect(serverQueue.has(id)).toBe(false);
@@ -2295,10 +2295,78 @@ describe("server queue", () => {
     });
   });
 
+  it("allows only one explicit save at a time for a queued row", async () => {
+    const id = "first";
+    serverQueue.set(id, row(id, "original"));
+    const { result } = await openSession("sess-edit-one-save");
+    await waitFor(() => expect(result.current.state.queuedPrompts).toMatchObject([{ text: "original" }]));
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    const patches = () => calls.filter((call) => call.method === "PATCH").map((call) => JSON.parse(call.body!).text);
+    let first = Promise.resolve(false);
+    try {
+      act(() => {
+        first = result.current.editQueuedPrompt(id, "first edit");
+      });
+      await waitFor(() => expect(patches()).toEqual(["first edit"]));
+      queuePatchHeld = null;
+      act(() => {
+        void result.current.editQueuedPrompt(id, "later edit");
+      });
+      expect(patches()).toEqual(["first edit"]);
+      expect(serverQueue.get(id)?.text).toBe("original");
+    } finally {
+      await act(async () => {
+        release.resolve();
+        await first;
+      });
+    }
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("first edit"));
+    await act(async () => {
+      expect(await result.current.editQueuedPrompt(id, "later edit")).toBe(true);
+    });
+    expect(patches()).toEqual(["first edit", "later edit"]);
+    expect(serverQueue.get(id)?.text).toBe("later edit");
+  });
+
+  it("releases a pending edit after the POST succeeds but its reconciliation fails", async () => {
+    const sessionId = "sess-edit-reconcile-refused";
+    const { result } = await openSession(sessionId);
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    workerDown = true;
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    queuePatchRefusal = { status: 500, message: "queue change could not be saved" };
+    await act(() => result.current.sendPrompt("original"));
+    await started.promise;
+    const id = result.current.state.queuedPrompts[0]!.id;
+    try {
+      act(() => {
+        void result.current.editQueuedPrompt(id, "replacement");
+      });
+      await waitFor(() => expect(result.current.state.lastError).toMatch(/could not save/i));
+      expect(result.current.state.queuedPrompts[0]).toMatchObject({ text: "replacement", pendingEdit: true });
+    } finally {
+      post.resolve();
+    }
+    await waitFor(() => expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(2));
+    await waitFor(() => {
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id, text: "original" }]);
+      expect(result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+    });
+    serverQueue.delete(id);
+    act(() => {
+      lastSocket().message({ session_id: sessionId, seq: 1, event: { UserPromptSent: { text: "original" } } });
+    });
+    await waitFor(() => expect(result.current.state.queuedPrompts).toEqual([]));
+  });
+
   it.each([
     ["a held row", 409, "Remove the original row and submit the edit as a new prompt."],
     ["a storage failure", 500, "The Daemon could not save the queued prompt edit."],
-  ])("restores the server's text after an edit is rejected due to %s", async (_, status, message) => {
+    ["a drained row", 404, "The queued prompt has left the queue."],
+  ])("keeps the server's queue after an edit is rejected due to %s", async (_, status, message) => {
     serverQueue.set("reset", row("reset", "/clear"));
     const hook = await openSession("sess-held-edit");
     await waitFor(() => expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "/clear" }]));
@@ -2308,15 +2376,22 @@ describe("server queue", () => {
       status,
       message: status === 409 ? message : "the queue change could not be saved; try again",
     };
-    const onAccepted = vi.fn();
-    act(() => hook.result.current.editQueuedPrompt("reset", "replacement", onAccepted));
+    let editing = Promise.resolve(false);
+    act(() => {
+      editing = hook.result.current.editQueuedPrompt("reset", "replacement");
+    });
     expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "replacement" }]);
-    release.resolve();
+    if (status === 404) serverQueue.delete("reset");
+    await act(async () => {
+      release.resolve();
+      expect(await editing).toBe(false);
+    });
     await waitFor(() => {
-      expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id: "reset", text: "/clear" }]);
+      expect(hook.result.current.state.queuedPrompts).toMatchObject(
+        status === 404 ? [] : [{ id: "reset", text: "/clear" }],
+      );
       expect(hook.result.current.state.lastError).toBe(message);
     });
-    expect(onAccepted).not.toHaveBeenCalled();
   });
 
   it.each(["retired", "newer edit"])("reconciles an accepted queue POST with a %s", async (scenario) => {
@@ -2351,7 +2426,7 @@ describe("server queue", () => {
     try {
       await waitFor(() => expect(patchTexts()).toEqual(["first edit"]));
       queuePatchHeld = null;
-      act(() => hook.result.current.editQueuedPrompt(saved.id, "latest edit"));
+      act(() => void hook.result.current.editQueuedPrompt(saved.id, "latest edit"));
       await waitFor(() => expect(serverQueue.get(saved.id)?.text).toBe("latest edit"));
       const listed = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
       const before = listed();
@@ -2444,7 +2519,7 @@ describe("server queue", () => {
   it("mirrors edit, remove, and clear to the server", async () => {
     const { result } = await openBusy("sess-mut");
     const id = result.current.state.queuedPrompts[0]!.id;
-    act(() => result.current.editQueuedPrompt(id, "row edited"));
+    act(() => void result.current.editQueuedPrompt(id, "row edited"));
     act(() => result.current.removeQueuedPrompt(id));
     await flushAsync();
     expect(calls.filter((c) => c.url.includes(`/queue/${encodeURIComponent(id)}`)).map((c) => c.method)).toEqual([

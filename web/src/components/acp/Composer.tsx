@@ -106,7 +106,7 @@ interface Props {
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
-  editQueuedPrompt: (id: string, text: string, onAccepted?: () => void) => void;
+  editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -136,8 +136,8 @@ export function Composer(props: Props) {
       const draft = client.getState().text;
       const text = draft.trim();
       if (text && prompt && !prompt.held) {
-        props.editQueuedPrompt(cur.id, text, () => {
-          if (recall.recallRef.current !== cur || client.getState().text !== draft) return;
+        void props.editQueuedPrompt(cur.id, text).then((saved) => {
+          if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
           recall.applyRecall(null);
           client.setText("");
           if (taRef.current) taRef.current.style.height = "auto";
