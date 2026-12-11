@@ -307,7 +307,7 @@ pub async fn queue_list(
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
     }
-    Json(state.session_service.queued_prompts_snapshot(&id).await).into_response()
+    Json(state.session_service.queued_prompt_views(&id).await).into_response()
 }
 
 /// `PATCH /api/sessions/{id}/queue/{promptId}`: replace a queued prompt's text.

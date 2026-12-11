@@ -49,7 +49,7 @@ function driver(serve: ServeHandle, sessionId: string) {
     queue: async () => {
       const response = await fetch(url);
       expect(response.ok).toBe(true);
-      return (await response.json()) as { id: string; text: string }[];
+      return (await response.json()) as { id: string; text: string; held?: boolean }[];
     },
     enqueue: (id: string, text: string) =>
       fetch(url, {
@@ -286,7 +286,9 @@ for (const fault of ["malformed", "conflicting", "exit"]) {
       disposition: "replayed",
       outcome: "delivery_unknown",
     });
-    expect(await api.queue()).toMatchObject([{ id: "reset" }, { id: "after" }]);
+    const reopened = await api.queue();
+    expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
+    expect(reopened[1]).not.toHaveProperty("held");
     expect(agentPrompts(serve)).toEqual(expectedPrompts);
 
     expect((await api.remove("reset")).status).toBe(204);
