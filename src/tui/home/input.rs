@@ -3978,8 +3978,10 @@ impl HomeView {
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
             dialog.set_recent_sessions(self.instances());
+            // With the path known, the user lands on naming the session.
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
+                dialog.focus_title();
             }
             if let Some(group) = prefill_group {
                 dialog.set_group(group);
@@ -4274,6 +4276,7 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        dialog.focus_title();
         self.new_dialog = Some(dialog);
     }
 

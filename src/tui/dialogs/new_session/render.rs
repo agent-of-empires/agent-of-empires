@@ -207,12 +207,11 @@ impl NewSessionDialog {
             // From and attribution lines, then the Prompt row.
             constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
-        // Path and Agent; the Agent row shows even when there is nothing to pick.
-        constraints.extend([Constraint::Length(1); 2]);
+        // Path, Agent and Title; the Agent row shows even when there is nothing to pick.
+        constraints.extend([Constraint::Length(1); 3]);
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
-            (fields.title, 1),
             (fields.profile, profile_field_height),
             (fields.structured, 1),
             (fields.yolo, 1),
@@ -347,6 +346,26 @@ impl NewSessionDialog {
         }
         ci += 1;
 
+        let area = chunks[ci];
+        let title_focused = self.focused_field == fields.title;
+        // A long prefilled title reads from its start until the field is focused.
+        let title = if title_focused {
+            self.title.clone()
+        } else {
+            self.title.clone().with_cursor(0)
+        };
+        render_text_field(
+            frame,
+            area,
+            "Title:",
+            &title,
+            title_focused,
+            Some("(random civ)"),
+            theme,
+        );
+        self.focusable_rects.push((fields.title, area));
+        ci += 1;
+
         if fields.issue_text != super::FieldIndices::ABSENT {
             let line = checkbox_line(
                 "Issue text:",
@@ -360,28 +379,6 @@ impl NewSessionDialog {
 
         let line = self.more_options_line(self.focused_field == fields.more, theme);
         ci = self.push_row(frame, &chunks, ci, fields.more, line);
-
-        if fields.title != super::FieldIndices::ABSENT {
-            let area = chunks[ci];
-            let title_focused = self.focused_field == fields.title;
-            // A long prefilled title reads from its start until the field is focused.
-            let title = if title_focused {
-                self.title.clone()
-            } else {
-                self.title.clone().with_cursor(0)
-            };
-            render_text_field(
-                frame,
-                area,
-                "Title:",
-                &title,
-                title_focused,
-                Some("(random civ)"),
-                theme,
-            );
-            self.focusable_rects.push((fields.title, area));
-            ci += 1;
-        }
 
         if fields.profile != super::FieldIndices::ABSENT {
             let area = chunks[ci];
@@ -1456,7 +1453,7 @@ impl NewSessionDialog {
 
         let dialog_width: u16 = HELP_DIALOG_WIDTH;
         let has_profile_selection = self.has_profile_selection();
-        // Base fields: Scratch, Title, Path, More options, YOLO, AoE tools, Worktree, Group + close hint
+        // Base fields: Scratch, Path, Title, More options, YOLO, AoE tools, Worktree, Group + close hint
         let base_height: u16 = 24;
         let dialog_height: u16 = base_height
             + if self.has_prompt() { 3 } else { 0 }
