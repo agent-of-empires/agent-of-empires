@@ -16,11 +16,13 @@ pub struct DeclaredRule {
 }
 
 /// Declarations live for the process, like the compile-time manifests, so each
-/// agent's detector is leaked once. Installing the same rules again keeps the
-/// previous detector, so a registry reload leaks nothing.
+/// set of rules is compiled and leaked once. `compiled` outlives withdrawal, so
+/// a plugin that drops out of one reload and comes back reuses its detector
+/// instead of leaking a second one.
 #[derive(Default)]
 struct Registry {
     agents: HashMap<String, (Vec<DeclaredRule>, &'static Detector)>,
+    compiled: Vec<((String, Vec<DeclaredRule>), &'static Detector)>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -34,14 +36,23 @@ pub fn install(declarations: Vec<(String, Vec<DeclaredRule>)>) {
         if rules.is_empty() {
             continue;
         }
-        let reused = match registry.agents.remove(&agent) {
-            Some((previous, detector)) if previous == rules => Some(detector),
-            _ => None,
-        };
-        let detector = match reused {
+        let detector = match registry
+            .compiled
+            .iter()
+            .find(|((compiled_agent, compiled_rules), _)| {
+                compiled_agent == &agent && compiled_rules == &rules
+            })
+            .map(|(_, detector)| *detector)
+        {
             Some(detector) => detector,
             None => match compile(&agent, &rules) {
-                Ok(detector) => Box::leak(Box::new(detector)),
+                Ok(detector) => {
+                    let detector: &'static Detector = Box::leak(Box::new(detector));
+                    registry
+                        .compiled
+                        .push(((agent.clone(), rules.clone()), detector));
+                    detector
+                }
                 Err(error) => {
                     tracing::warn!(target: "tmux.status",
                         "declared pane rules for {agent} were ignored: {error}");
@@ -109,6 +120,29 @@ mod tests {
         assert!(detector("declared-agent").is_none());
     }
 
+    /// A declared rule reads the whole capture, unlike a built-in manifest rule's
+    /// recent window, so text high in the scrollback still matches.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_declared_rule_reads_beyond_the_recent_window() {
+        install(vec![(
+            "declared-window".to_string(),
+            vec![contains(Status::Waiting, "proceed?")],
+        )]);
+        let declared = detector("declared-window").expect("detector");
+        let mut screen = String::from("proceed?\n");
+        for line in 0..40 {
+            screen.push_str(&format!("log line {line}\n"));
+        }
+        assert_eq!(
+            declared
+                .detect(&screen, &super::super::Observation::new("", None, true))
+                .status,
+            Some(Status::Waiting)
+        );
+        install(Vec::new());
+    }
+
     #[test]
     #[serial_test::serial(hook_base)]
     fn reinstalling_unchanged_rules_keeps_the_compiled_detector() {
@@ -117,6 +151,25 @@ mod tests {
         let first = detector("declared-reinstall").expect("detector");
         install(vec![("declared-reinstall".to_string(), rules)]);
         let second = detector("declared-reinstall").expect("detector");
+        assert!(std::ptr::eq(first, second), "unchanged rules are reused");
+        install(Vec::new());
+    }
+
+    /// A plugin disabled and then enabled again must not compile its unchanged
+    /// rules a second time.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_withdrawn_detector_is_reused_when_its_agent_returns() {
+        let rules = vec![contains(Status::Running, "working")];
+        install(vec![("declared-return".to_string(), rules.clone())]);
+        let first = detector("declared-return").expect("detector");
+        install(Vec::new());
+        assert!(
+            detector("declared-return").is_none(),
+            "withdrawal stops the read"
+        );
+        install(vec![("declared-return".to_string(), rules)]);
+        let second = detector("declared-return").expect("detector");
         assert!(std::ptr::eq(first, second), "unchanged rules are reused");
         install(Vec::new());
     }
