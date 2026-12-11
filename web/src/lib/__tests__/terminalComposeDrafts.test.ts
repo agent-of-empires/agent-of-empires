@@ -183,6 +183,35 @@ describe("terminalComposeDrafts", () => {
     ).toEqual([]);
   });
 
+  it("keeps a draft an older page saves under the old key after this page holds one, when this page sends its own", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const old = "terminal:compose-draft:a:agent:0";
+    setComposeDraft(key, "A");
+    window.localStorage.setItem(old, "B");
+    expect(clearComposeDraftIfHeld(key, "A"), "sent").toBe(true);
+    expect(window.localStorage.getItem(old), "the older page's draft").toBe("B");
+    expect(getComposeDraft(key), "which this page now reads").toBe("B");
+  });
+
+  it("removes an old-key draft this page reads behind a clear, by a clear or an edit, and keeps one it can't see", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const old = "terminal:compose-draft:a:agent:0";
+    for (const [held, write, after] of [
+      ["", "", ""],
+      ["", "edited", "edited"],
+    ]) {
+      setComposeDraft(key, held);
+      window.localStorage.setItem(old, "B");
+      expect(getComposeDraft(key), `read behind a clear, then "${write}"`).toBe("B");
+      setComposeDraft(key, write);
+      expect([window.localStorage.getItem(old), getComposeDraft(key)], `"${write}"`).toEqual([null, after]);
+    }
+    setComposeDraft(key, "A");
+    window.localStorage.setItem(old, "B");
+    setComposeDraft(key, "A2");
+    expect([window.localStorage.getItem(old), getComposeDraft(key)], "behind text").toEqual(["B", "A2"]);
+  });
+
   it("clears a draft by removing it when storage is too full for the empty record", () => {
     const key = composeDraftKey("a", "agent", 0);
     setComposeDraft(key, "x");

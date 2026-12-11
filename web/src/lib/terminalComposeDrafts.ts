@@ -5,8 +5,9 @@ import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const PREFIX = "terminal:compose-draft-v2:";
-// Drafts stored as plain text before ids: read while a draft has no key under PREFIX, removed by its next write. A page
-// still on that code never reads PREFIX's keys, since none starts with this one.
+// Drafts stored as plain text before ids, which a page still on that code goes on writing: read while the draft under
+// PREFIX is absent or a clear, and removed only by a write made while read so. That page never reads PREFIX's keys,
+// since none starts with this one.
 const OLD_PREFIX = "terminal:compose-draft:";
 const oldKey = (key: string) => OLD_PREFIX + key.slice(PREFIX.length);
 
@@ -53,26 +54,28 @@ function bump(key: string): void {
   dismiss?.();
 }
 
-export function getComposeDraft(key: string): string {
+// The text stored under PREFIX; "" when there is none or it is a clear.
+function storedText(key: string): string {
   const stored = safeGetItem(key);
-  return (
-    unstored.get(key)?.text ??
-    (stored === null ? safeGetItem(oldKey(key)) : stored.slice(stored.indexOf(SEP) + 1)) ??
-    ""
-  );
+  return stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
+}
+
+export function getComposeDraft(key: string): string {
+  return unstored.get(key)?.text ?? (storedText(key) || (safeGetItem(oldKey(key)) ?? ""));
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
   const kept = text.trim() ? text : "";
+  const oldShown = !storedText(key);
   const record = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`;
   // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
   // leaves the old text there, so an empty entry here hides it until a reload.
   const stored = safeSetItem(key, record) || (!kept && safeRemoveItem(key));
   if (stored) {
     unstored.delete(key);
-    safeRemoveItem(oldKey(key));
+    if (oldShown) safeRemoveItem(oldKey(key));
   } else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
