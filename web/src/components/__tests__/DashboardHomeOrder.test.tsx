@@ -85,6 +85,16 @@ describe("Dashboard home", () => {
     expect(pane.compareDocumentPosition(suggestions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("holds the action panes until suggestions answer, so they never flash in and out", async () => {
+    let answer: (s: SuggestionsSnapshot) => void = () => {};
+    fetchSuggestions.mockReturnValue(new Promise<SuggestionsSnapshot>((resolve) => (answer = resolve)));
+    renderHome([SESSION]);
+    await vi.waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
+    expect(newSessionPane()).toBeNull();
+    answer(snapshot([]));
+    await vi.waitFor(() => expect(newSessionPane()).not.toBeNull());
+  });
+
   it("shows the action panes only until the page has sessions and other content", async () => {
     const cases: {
       name: string;
@@ -105,8 +115,11 @@ describe("Dashboard home", () => {
       await vi.waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
       if (c.items.length > 0) await screen.findByText(c.items[0]);
       // With no sessions the empty state's own button stands in for the pane.
-      const newSession = c.sessions.length > 0 ? newSessionPane() : screen.queryByTestId("dashboard-new-session");
-      expect({ name: c.name, newSession: !!newSession }).toEqual({ name: c.name, newSession: c.shown });
+      const newSession = () =>
+        c.sessions.length > 0 ? newSessionPane() : screen.queryByTestId("dashboard-new-session");
+      await vi.waitFor(() =>
+        expect({ name: c.name, newSession: !!newSession() }).toEqual({ name: c.name, newSession: c.shown }),
+      );
       if (c.sessions.length > 0) {
         expect({ name: c.name, docs: !!screen.queryByText("Docs") }).toEqual({ name: c.name, docs: c.shown });
       }

@@ -51,7 +51,10 @@ export function Dashboard({
 }: Props) {
   // Bumped when the setup sheet finishes so the Suggested section refetches.
   const [suggestionsEpoch, setSuggestionsEpoch] = useState(0);
-  const [suggestionsShowItems, setSuggestionsShowItems] = useState(false);
+  // Null while the Suggested section's first load is out, so the action panes never flash in ahead of it.
+  const [suggestionsShowItems, setSuggestionsShowItems] = useState<boolean | null>(
+    onPrepareSuggestion && onViewAllSuggestions ? null : false,
+  );
   const hasHomePanes = globalEntries(usePluginUiEntries(), "home-pane").length > 0;
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const stats = useMemo(() => {
@@ -191,7 +194,7 @@ export function Dashboard({
             or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
           </span>
         </div>
-      ) : hasHomePanes || suggestionsShowItems ? null : (
+      ) : hasHomePanes || suggestionsShowItems !== false ? null : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full">
           <ActionPane
             title="New session"

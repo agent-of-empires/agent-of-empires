@@ -34,8 +34,8 @@ interface Props {
   sessions?: SessionResponse[];
   /** The setup sheet just finished and removed the control that had focus; the heading takes it. */
   focusHeading?: boolean;
-  /** Told whether the section shows at least one suggestion. */
-  onShowsItems?: (showsItems: boolean) => void;
+  /** Told whether the section shows at least one suggestion; null until the first load answers. */
+  onShowsItems?: (showsItems: boolean | null) => void;
 }
 
 const focusOnMount = (el: HTMLElement | null) => el?.focus();
@@ -57,7 +57,8 @@ export function DashboardSuggestions({
   // Nothing to show: no provider installed, or the homepage section is off, so a
   // hidden dashboard tab has no reason to keep re-reading the snapshot.
   const ctrl = useSuggestions(onPrepare, onOpenSession, (s) => s.providers.length === 0 || !s.prefs.homepage);
-  const { snapshot, loadFailed, busy, refreshing, notice, refreshFailed, failures, offline, act, refresh } = ctrl;
+  const { snapshot, loading, loadFailed, busy, refreshing, notice, refreshFailed, failures, offline, act, refresh } =
+    ctrl;
   const agentName = useAgentNames();
   const presetOf = useSuggestionPresets();
   const { undo, dismiss, dismissForever, stop } = useDismissUndo(act);
@@ -76,7 +77,9 @@ export function DashboardSuggestions({
   // emptied list never pulls focus out from under View all or Refresh.
   const qualifies = loadError || (listed && (snapshot.items.length > 0 || focusHeading || failing));
   if (qualifies && !shown) setShown(true);
-  const showsItems = !loadError && listed && (qualifies || shown) && snapshot.items.some((item) => !item.dismissed);
+  const showsItems = loading
+    ? null
+    : !loadError && listed && (qualifies || shown) && snapshot.items.some((item) => !item.dismissed);
   useLayoutEffect(() => {
     onShowsItems?.(showsItems);
     return () => onShowsItems?.(false);
