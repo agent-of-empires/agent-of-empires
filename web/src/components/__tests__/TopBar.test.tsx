@@ -33,6 +33,7 @@ type TopBarOverrides = {
   onToggleSidebar?: () => void;
   needsYouCount?: number;
   sidebarColumnVisible?: boolean;
+  phoneFloating?: boolean;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
@@ -51,6 +52,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
     onGoDashboard: vi.fn(),
     sidebarColumnVisible: overrides.sidebarColumnVisible ?? false,
     rightColumnVisible: false,
+    phoneFloating: overrides.phoneFloating,
   };
 }
 
@@ -59,20 +61,14 @@ function renderTopBar(overrides: TopBarOverrides = {}) {
 }
 
 describe("TopBar", () => {
-  it("shows plugin page buttons from md up, and none on a phone", () => {
+  it("shows plugin page buttons unless a phone's session drawer lists them", () => {
     plugin.pages = [
       { plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] },
     ];
     try {
-      for (const wide of [false, true]) {
-        vi.stubGlobal("matchMedia", (query: string) => ({
-          matches: wide,
-          media: query,
-          addEventListener: () => {},
-          removeEventListener: () => {},
-        }));
-        const view = renderTopBar();
-        expect(view.queryAllByRole("button", { name: "Board" })).toHaveLength(wide ? 1 : 0);
+      for (const phoneFloating of [false, true]) {
+        const view = renderTopBar({ phoneFloating });
+        expect(view.queryAllByRole("button", { name: "Board" })).toHaveLength(phoneFloating ? 0 : 1);
         view.unmount();
       }
     } finally {
