@@ -4175,7 +4175,6 @@ sandbox = "unsupported"
         planned.command = "omp --plan".into();
         planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
         assert_eq!(planned.launch_extra_args(), "--model haiku");
-        // Nothing delivered from the arguments: the whole half is sent.
         let mut replaced = custom.clone();
         replaced.extra_args_delivered_turns = Some(Vec::new());
         assert_eq!(
@@ -4223,7 +4222,6 @@ sandbox = "unsupported"
         assert!(command.contains("--model haiku"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
 
-        // A restart that added a turn to the stored command drops only the delivered one.
         let mut supplied = stored.clone();
         supplied.command = "omp --model haiku 'Reply with exactly: ok' 'and then stop'".into();
         supplied.command_delivered_turns = Some(vec!["Reply with exactly: ok".into()]);
@@ -4236,6 +4234,18 @@ sandbox = "unsupported"
         assert!(command.contains("--model haiku"), "{command}");
         assert!(command.contains("and then stop"), "{command}");
         assert!(!command.contains("Reply with exactly"), "{command}");
+
+        let mut reinterpreted = resumed.clone();
+        reinterpreted.command = "omp --model sonnet".into();
+        reinterpreted.extra_args = "haiku 'Reply with exactly: ok'".into();
+        reinterpreted.extra_args_delivered_turns = Some(Vec::new());
+        let command = reinterpreted
+            .prepare_launch_command(reinterpreted.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains("--model sonnet haiku"), "{command}");
+        assert!(command.contains("Reply with exactly"), "{command}");
 
         let mut first = tool_instance("omp", project.to_str().unwrap());
         first.command = "omp --model haiku 'Reply with exactly: ok'".into();

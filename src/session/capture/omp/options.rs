@@ -306,11 +306,7 @@ pub(crate) fn delivered_startup_turns(
 /// already received. A word that does not match what was delivered there is kept, so a turn the
 /// user supplied is never dropped.
 fn is_delivered(delivered: Option<&[String]>, position: usize, word: &str) -> bool {
-    delivered.is_none_or(|words| {
-        words
-            .get(position)
-            .is_some_and(|delivered| delivered == word)
-    })
+    delivered.is_none_or(|words| words.get(position).map(String::as_str) == Some(word))
 }
 
 /// The startup turns each half of a launch contributes, as `(command, extra_args)`.
@@ -887,8 +883,7 @@ mod tests {
 
     #[test]
     fn a_relaunch_drops_only_the_turns_the_outgoing_launch_delivered() {
-        type Launch = (&'static str, &'static str);
-        let rows: [(&str, Launch, Launch, Launch); 12] = [
+        let rows: [(&str, LaunchText, LaunchText, LaunchText); 14] = [
             (
                 "extra args gain a turn, options keep their quoting",
                 ("omp", "--model haiku 'a'"),
@@ -961,6 +956,18 @@ mod tests {
                 ("omp 'a' 'b'", ""),
                 ("omp 'b'", ""),
             ),
+            (
+                "the command gains a turn before its own --",
+                ("omp 'a' -- 'x'", ""),
+                ("omp 'a' 'b' -- 'x'", ""),
+                ("omp 'b' -- 'x'", ""),
+            ),
+            (
+                "an unreadable outgoing launch strips an unchanged half",
+                ("omp 'a'", "$MODEL"),
+                ("omp 'a'", "'b'"),
+                ("omp", "'b'"),
+            ),
         ];
         for (label, outgoing, candidate, (command, extra_args)) in rows {
             let (extra_delivered, command_delivered) = delivered_startup_turns(outgoing, candidate);
@@ -979,6 +986,31 @@ mod tests {
     }
 
     #[test]
+    fn a_word_counts_as_delivered_only_where_it_matches() {
+        let delivered = ["a".to_string()];
+        for (label, words, position, word, expected) in [
+            ("everything delivered", None, 3, "z", true),
+            ("the delivered word", Some(&delivered[..]), 0, "a", true),
+            (
+                "a different word there",
+                Some(&delivered[..]),
+                0,
+                "b",
+                false,
+            ),
+            (
+                "past the delivered words",
+                Some(&delivered[..]),
+                1,
+                "a",
+                false,
+            ),
+        ] {
+            assert_eq!(is_delivered(words, position, word), expected, "{label}");
+        }
+    }
+
+    #[test]
     fn delivered_startup_turns_are_the_leading_turns_both_launches_share() {
         let turns = |words: &[&str]| Some(words.iter().map(|word| (*word).to_string()).collect());
         for (label, outgoing, candidate, expected) in [
@@ -993,6 +1025,12 @@ mod tests {
                 ("omp 'a'", "'x'"),
                 ("omp 'a' 'b'", "'x'"),
                 (None, turns(&["a"])),
+            ),
+            (
+                "an unreadable candidate keeps a changed half whole",
+                ("omp", "'a'"),
+                ("omp", "'a' $MODEL"),
+                (turns(&[]), None),
             ),
             (
                 "an unreadable outgoing launch keeps a changed half whole",

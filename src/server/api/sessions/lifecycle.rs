@@ -2618,7 +2618,8 @@ struct ReplacedArgument {
     previous: String,
 }
 
-/// The startup turn a restart substitutes for the one its conversation received.
+/// The startup turns a restart's conversation already received, and what to put back if its
+/// launch stops before its pane.
 #[derive(Default)]
 struct ReplacedLaunch {
     /// The leading positional words of each half the outgoing launch already delivered.
@@ -2632,8 +2633,8 @@ struct ReplacedLaunch {
     previous_command: Option<String>,
 }
 
-/// Which of a restart's supplied fields carry a startup turn its conversation has not
-/// received, and what to restore if that launch stops before its pane.
+/// The leading turns of each half a restart's conversation already received, and what to
+/// restore if that launch stops before its pane.
 ///
 /// The two launches are compared whole, so moving the same turn between the command and the
 /// extra arguments is not a replacement, and an option one half leaves pending still owns the
@@ -6018,13 +6019,11 @@ mod replaced_launch_tests {
         }
     }
 
-    type Delivered = (Option<Vec<String>>, Option<Vec<String>>);
-
-    fn keeps(
+    fn delivered(
         outgoing: (&str, &str),
         default_command: &str,
         body: &crate::daemon::RestartSessionBody,
-    ) -> Delivered {
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         // The delivered words do not depend on what a rollback would restore, so the stored
         // command here is the effective one.
         let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
@@ -6056,21 +6055,12 @@ mod replaced_launch_tests {
                 "a new turn in the arguments",
             ),
         ] {
-            assert_eq!(keeps(outgoing, "omp", &body), expected, "{label}");
+            assert_eq!(delivered(outgoing, "omp", &body), expected, "{label}");
         }
-        assert_eq!(
-            keeps(
-                ("omp", "'fix the parser'"),
-                "omp",
-                &restart(None, Some("'fix the parser' 'then the lexer'")),
-            ),
-            (Some(vec!["fix the parser".to_string()]), None),
-            "a turn added after a delivered one"
-        );
         // A row that stores no command launches the agent's default one, so its turn still
         // reads as a turn rather than as unreadable text.
         assert_eq!(
-            keeps(
+            delivered(
                 ("omp", "--model haiku 'fix it'"),
                 "omp",
                 &restart(None, Some("--model haiku 'fix it'")),
@@ -6079,7 +6069,7 @@ mod replaced_launch_tests {
             "a flag-only edit on the default command"
         );
         assert_eq!(
-            keeps(
+            delivered(
                 ("omp", "--model haiku 'fix it'"),
                 "omp",
                 &restart(Some("omp 'fix it'"), Some("")),
