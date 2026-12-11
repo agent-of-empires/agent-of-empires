@@ -584,7 +584,7 @@ impl AgentDetectionMode {
     }
 }
 
-/// One declared pane rule, matched against the ANSI-stripped capture in
+/// One declared pane rule, matched against the whole ANSI-stripped capture in
 /// declaration order. The first match wins; no match reads `idle`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -84,7 +84,12 @@ describe("agentIntegrationDetails", () => {
           ],
         },
       }),
-    ).toEqual(["detection: native_or_pane", "pane rules: 2", "native replies: no"]);
+    ).toEqual([
+      "detection: native_or_pane",
+      'pane rule: running when it matches contains "Working"',
+      "pane rule: waiting when it matches regex ^proceed\\?",
+      "native replies: no",
+    ]);
   });
 
   it("discloses alternative launch variants", () => {

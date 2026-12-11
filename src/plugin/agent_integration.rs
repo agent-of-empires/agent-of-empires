@@ -758,6 +758,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     }
     if let Some(detection) = &integration.detection {
         lines.push(format!("  detection: {:?}", detection.mode));
+        // A rule can pin a status, so the prompt names every rule and not a count.
+        for rule in detection.pane.iter().flatten() {
+            let matcher = match (&rule.contains, &rule.regex) {
+                (Some(contains), None) => {
+                    format!("contains {:?}", display_command(contains))
+                }
+                (None, Some(regex)) => format!("regex {}", display_command(regex)),
+                _ => "no matcher".to_string(),
+            };
+            lines.push(format!(
+                "    pane rule: {} when it matches {matcher}",
+                format!("{:?}", rule.status).to_lowercase()
+            ));
+        }
     }
     // A host-only declaration has no sandbox to report from.
     if !integration
@@ -1139,12 +1153,7 @@ fn pane_rule(
         PaneRuleMatcher::Regex(text) => (None, Some(text.to_string())),
     };
     Some(crate::tmux::detect::DeclaredRule {
-        status: match rule.status {
-            AgentIntegrationStatus::Running => crate::session::Status::Running,
-            AgentIntegrationStatus::Waiting => crate::session::Status::Waiting,
-            AgentIntegrationStatus::Idle => crate::session::Status::Idle,
-            AgentIntegrationStatus::Error => crate::session::Status::Error,
-        },
+        status: session_status(rule.status),
         contains,
         regex,
     })
@@ -1608,6 +1617,7 @@ pub(crate) fn owned_status(
     // owning the status as unavailable. A declaration that asked for pane rules
     // keeps them on the host too.
     if report.is_none()
+        && !pane_dead
         && (instance.is_sandboxed()
             || plugin.is_some_and(|plugin| declares_pane_fallback(plugin, tool)))
     {
@@ -3758,6 +3768,67 @@ oneshot_flag = "-p"
             .status,
             Some(crate::session::Status::Running)
         );
+    }
+
+    /// A dead pane outranks a declared fallback, as it does every other signal:
+    /// the last screen can still show a status the ended pane cannot mean.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_dead_pane_outranks_the_declared_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_pane_rule_test_integration("acme.pane-dead", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("pane-dead", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a dead pane reads Error instead of falling back to its last screen"
+        );
+    }
+
+    #[test]
+    fn consent_lines_disclose_each_declared_pane_rule() {
+        use aoe_plugin_api::agent_integration::{
+            AgentDetectionDeclaration, AgentDetectionMode, AgentPaneRuleDeclaration,
+        };
+        let integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            detection: Some(AgentDetectionDeclaration {
+                mode: AgentDetectionMode::NativeOrPane,
+                pane: Some(vec![
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Running,
+                        contains: Some("Working".into()),
+                        regex: None,
+                    },
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Waiting,
+                        contains: None,
+                        regex: Some("^proceed\\?$".into()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        };
+        let lines = consent_lines("acme.helper", &integration);
+        // A rule can pin a status, so the prompt names each one instead of a count.
+        for expected in [
+            "detection: NativeOrPane",
+            "pane rule: running when it matches contains \"Working\"",
+            "pane rule: waiting when it matches regex ^proceed\\?$",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
     }
 
     /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep

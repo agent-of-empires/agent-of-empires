@@ -1724,7 +1724,7 @@ fn validate_agent_declaration(
         );
     }
     if let Some(detection) = &integration.detection {
-        validate_agent_pane_rules(i, detection, check);
+        validate_agent_pane_rules(i, detection, integration.command.is_some(), check);
     }
     if let Some(reply) = &integration.reply_fallback {
         check(!integration.replies && !reply.allow.is_empty() && !reply.deny.is_empty() && reply.allow_always.as_ref().is_none_or(|keys| !keys.is_empty()), format!("agent_integrations[{i}].reply_fallback requires nonempty keys and native replies disabled"));
@@ -1785,6 +1785,7 @@ const AGENT_PANE_RULE_TEXT_MAX: usize = 256;
 fn validate_agent_pane_rules(
     i: usize,
     detection: &crate::agent_integration::AgentDetectionDeclaration,
+    has_command: bool,
     check: &mut impl FnMut(bool, String),
 ) {
     use crate::agent_integration::PaneRuleMatcher;
@@ -1797,6 +1798,12 @@ fn validate_agent_pane_rules(
     check(
         !detection.mode.reads_pane() || !pane.is_empty(),
         format!("{at}.mode = \"native_or_pane\" needs at least one pane rule"),
+    );
+    // Rules only ever read a program the host launches, so a declaration without
+    // one would install nothing while still claiming the session's status.
+    check(
+        !detection.mode.reads_pane() || has_command,
+        format!("{at}.pane requires command"),
     );
     check(
         pane.len() <= AGENT_PANE_RULES_MAX,
@@ -2866,6 +2873,22 @@ mod tests {
         }
         PluginManifest::from_toml_str(&manifest(39, "native_only", ""))
             .expect("a declaration without pane rules keeps the API 21 shape");
+    }
+
+    /// Rules only read a program the host launches, so a declaration without a
+    /// command would install nothing while still claiming the session's status.
+    #[test]
+    fn declared_pane_rules_need_a_launch_command() {
+        let error = PluginManifest::from_toml_str(
+            "id = \"acme.panes\"\nname = \"Panes\"\nversion = \"1.0.0\"\napi_version = 39\n\
+             capabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"helper\"\n\
+             [agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+             [[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"Working\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("detection.pane requires command"), "{error}");
     }
 
     fn object_list_toml(api_version: u32) -> String {

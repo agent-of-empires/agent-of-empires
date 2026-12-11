@@ -711,8 +711,9 @@ impl Manifest {
     }
 
     /// A manifest carrying a plugin's declared pane rules: each matches the
-    /// whole recent capture, and declaration order decides, so an earlier rule
-    /// outranks a later one whatever status the later one names.
+    /// whole capture that configured status rules also read, and declaration
+    /// order decides, so an earlier rule outranks a later one whatever status
+    /// the later one names.
     pub(super) fn declared(
         id: &str,
         rules: &[super::declared::DeclaredRule],
@@ -735,7 +736,7 @@ impl Manifest {
                     max_position: None,
                     state: Some(rule.status),
                     priority: (rules.len() - i) as i32,
-                    region: Region::WholeRecent,
+                    region: Region::WholeCapture,
                     visible: true,
                     skip_state_update: false,
                     max_age: None,

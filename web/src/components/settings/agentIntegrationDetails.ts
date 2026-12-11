@@ -95,7 +95,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.install_hint) details.push(`install: ${launch.install_hint}`);
   }
   if (agent.detection) details.push(`detection: ${agent.detection.mode}`);
-  if (agent.detection?.pane?.length) details.push(`pane rules: ${agent.detection.pane.length}`);
+  // A rule can pin a status, so approval lists every rule and not a count.
+  for (const rule of agent.detection?.pane ?? []) {
+    const matcher = rule.contains !== undefined ? `contains ${JSON.stringify(rule.contains)}` : `regex ${rule.regex}`;
+    details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
+  }
   // A host-only declaration has no sandbox to report from.
   if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
   if (agent.provider_versions?.length) details.push(`provider versions: ${agent.provider_versions.join(", ")}`);
