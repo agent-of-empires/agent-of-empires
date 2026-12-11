@@ -6180,6 +6180,13 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
             let launch = tokio::time::timeout(std::time::Duration::from_secs(30), launched.recv())
                 .await?
                 .expect("structured creation launches the agent");
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.session_service.has_profile_creation("fork-workspace") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the detached create settles before the app dir goes away");
             if let Some(parent) = inherits {
                 let checkout = &parent.workspace_info.as_ref().unwrap().repos[0].worktree_path;
                 if launch.config_path != std::path::Path::new(checkout) {
