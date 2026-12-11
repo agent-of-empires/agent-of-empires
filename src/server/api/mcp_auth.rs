@@ -22,6 +22,7 @@ use crate::daemon::{
 use crate::mcp_oauth::OAuthError;
 use crate::server::auth::{CallerAddress, CredentialFreeCaller};
 use crate::server::mcp_auth::{AttemptStatus, CallbackInput, Completed, LoginError, RedirectMode};
+use crate::server::mcp_probe::{Probe, ProbeReason};
 use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyError, McpAuthKeyId};
 use crate::session::mcp::mcp_auth_store::StoredLoginSummary;
 use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
@@ -161,20 +162,35 @@ pub(super) async fn annotate_login_state(
     only: Option<&str>,
 ) {
     let manager = state.mcp_auth.clone();
-    let stored: std::collections::HashSet<McpAuthKeyId> = match tokio::task::spawn_blocking({
-        let manager = manager.clone();
-        move || manager.logins()
-    })
+    let stored: Option<std::collections::HashSet<McpAuthKeyId>> = match tokio::task::spawn_blocking(
+        {
+            let manager = manager.clone();
+            move || manager.logins()
+        },
+    )
     .await
     {
-        Ok(Ok(logins)) => logins.into_iter().map(|login| login.id).collect(),
-        _ => Default::default(),
+        Ok(Ok(logins)) => Some(logins.into_iter().map(|login| login.id).collect()),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api", error = %error, "reading the MCP login store failed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(target: "http.api", error = %error, "reading the MCP login store did not finish");
+            None
+        }
     };
     let probes = futures_util::future::join_all(rows.iter().map(|(_, _, target)| {
         let manager = manager.clone();
-        let logged_in = stored.contains(&target.id);
+        let logged_in = stored.as_ref().map(|stored| stored.contains(&target.id));
         let probe_now = refresh && only.is_none_or(|only| only == target.id.as_str());
         async move {
+            let Some(logged_in) = logged_in else {
+                return Some(Probe {
+                    support: McpLoginSupport::Unknown,
+                    reason: Some(ProbeReason::StoreUnreadable),
+                });
+            };
             if logged_in {
                 return None;
             }

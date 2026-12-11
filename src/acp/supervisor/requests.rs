@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use super::launch::{apply_mode, set_spawn_model};
+use super::teardown::OrphanStop;
 use super::{
     lock_recover, BroadcastSink, Supervisor, SupervisorError, WorkerKind, WORKER_READY_TIMEOUT,
 };
 use crate::acp::acp_client::{
-    AcpClient, AcpError, CancelClaim, CancelOutcome, ResetSessionOutcome, StopClaim,
+    AcpClient, AcpError, CancelClaim, CancelOutcome, CarriedPrompts, PromptInput,
+    ResetSessionOutcome, StopClaim,
 };
 use crate::acp::approvals::{ApprovalDecision, Nonce};
 use crate::acp::elicitations::ElicitationResolution;
 use crate::acp::event_store::AttachmentBlob;
-use crate::acp::runner_lifecycle::WorkerPhase;
+use crate::acp::runner_lifecycle::{Lease, StopTerminal, WorkerPhase};
 use crate::acp::state::{Event, TurnIdentity};
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -218,11 +220,141 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// Every prompt of the worker not yet consumed: those an earlier restart
+    /// carried to it, then those typed since, and whether its session was
+    /// already assigned (no client counts as unassigned). Call with the
+    /// submission barrier held, so none is accepted after.
+    pub(crate) async fn take_unconsumed_prompts(
+        &self,
+        session_id: &str,
+    ) -> (Vec<PromptInput>, bool) {
+        let mut prompts = lock_recover(&self.lifecycle)
+            .current_lease(session_id)
+            .and_then(|lease| lease.carried_prompts())
+            .map(|carried| carried.take())
+            .unwrap_or_default();
+        let mut assigned = false;
+        if let Ok(client) = self.client_for_session(session_id).await {
+            let (unassigned, was_assigned) = client.take_unassigned_prompts();
+            prompts.extend(unassigned);
+            assigned = was_assigned;
+        }
+        (prompts, assigned)
+    }
+
+    /// Drops the prompts a restart is still handing to its replacement worker,
+    /// from either side of the replacement's admission. True if any remained,
+    /// which makes the caller owner of their `Stopped`. A stop captured for
+    /// another lease than the current one drops nothing.
+    pub(super) fn drop_carried_prompts(
+        &self,
+        session_id: &str,
+        captured: Option<&Lease>,
+        claim: impl Fn(),
+    ) -> bool {
+        if captured.is_some_and(|captured| {
+            lock_recover(&self.lifecycle)
+                .current_lease(session_id)
+                .as_ref()
+                != Some(captured)
+        }) {
+            return false;
+        }
+        let from_restart = lock_recover(&self.restart_requests)
+            .get(session_id)
+            .is_some_and(|(.., carried)| carried.close_and_clear_with(&claim));
+        let from_lease = lock_recover(&self.lifecycle)
+            .current_lease(session_id)
+            .and_then(|lease| lease.carried_prompts())
+            .is_some_and(|carried| carried.close_and_clear_with(&claim));
+        let from_orphan = {
+            let mut orphans = lock_recover(&self.orphan_stops);
+            let owed = orphans.get(session_id).is_some_and(|owed| !owed.in_flight);
+            if owed {
+                orphans.remove(session_id);
+            }
+            owed
+        };
+        if from_orphan {
+            claim();
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.carried_cleared_hook.lock().unwrap().take() {
+            hook();
+        }
+        from_restart || from_lease || from_orphan
+    }
+
+    /// Ends the turns of carried prompts that never reached a worker, under the
+    /// list's lock so a stop or the replacement cannot interleave. A failed
+    /// write leaves the Stopped owed: to the lease's stop debt, or, with no
+    /// lease, to the periodic teardown pass.
+    pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
+        let lease = lock_recover(&self.lifecycle).current_lease(session_id);
+        let mut orphaned = false;
+        let mut owed_to = None;
+        carried.end_turns(|| {
+            let persisted = self.publish_user_stopped(session_id);
+            if !persisted {
+                warn!(target: "acp.supervisor", session = %session_id, "abandoned carried prompts: Stopped write failed");
+                match &lease {
+                    Some(lease) => {
+                        lease.owe_stop_completion_with(Some("user_stopped"), StopTerminal::Publish);
+                        owed_to = Some(lease);
+                    }
+                    None => orphaned = true,
+                }
+            }
+        });
+        // Inserted after the carrier lock drops: the set never nests inside it.
+        // A stop in between finds nothing to own, and the drain still settles once.
+        if orphaned {
+            lock_recover(&self.orphan_stops)
+                .entry(session_id.to_string())
+                .or_insert(OrphanStop::owed("user_stopped"));
+        }
+        if let Some(lease) = owed_to {
+            self.park_if_retired(session_id, lease);
+        }
+    }
+
+    /// A retired lease has no retry: whoever wins its debt parks the Stopped
+    /// for the orphan pass. A live lease keeps the debt.
+    pub(super) fn park_if_retired(&self, session_id: &str, lease: &Lease) {
+        if lock_recover(&self.lifecycle).is_live(lease) {
+            return;
+        }
+        if lease
+            .pending_stop_completion()
+            .is_some_and(|debt| lease.stop_completion_done_if(&debt))
+        {
+            lock_recover(&self.orphan_stops)
+                .entry(session_id.to_string())
+                .or_insert(OrphanStop::owed("user_stopped"));
+        }
+    }
+
+    pub(super) fn publish_user_stopped(&self, session_id: &str) -> bool {
+        super::publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            &Event::Stopped {
+                reason: "user_stopped".into(),
+            },
+        )
+        .1
+    }
+
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
+        let _ = self.drop_carried_prompts(session_id, None, || {});
         let delivered = match self.client_for_session(session_id).await {
-            Ok(client) => client.force_cancel().await.map_err(SupervisorError::Acp),
+            Ok(client) => {
+                client.discard_unassigned_prompts();
+                client.force_cancel().await.map_err(SupervisorError::Acp)
+            }
             Err(error) => Err(error),
         };
         if let Err(error) = delivered {

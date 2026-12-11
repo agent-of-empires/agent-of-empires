@@ -110,6 +110,10 @@ pub(crate) enum ContinuationOutcome {
     /// worker, so the caller still frees the respawn, but no automatic
     /// breadcrumb.
     SupersededByQueue,
+    /// The `Stopped` owed to the session is not stored yet, so the interrupted
+    /// prompt cannot be derived. Nothing is installed and nothing licenses a
+    /// breadcrumb: the park holds and a later pass retries.
+    StopOwed,
 }
 
 /// Installs the rate-limit-interrupted prompt as the next turn so a resume
@@ -128,6 +132,10 @@ pub(crate) async fn install_rate_limit_continuation(
     id: &str,
     _submission: tokio::sync::OwnedMutexGuard<()>,
 ) -> ContinuationOutcome {
+    // The interrupted prompt is read from the history the owed stop closes.
+    if !state.acp_supervisor.settle_owed_stop(id).await {
+        return ContinuationOutcome::StopOwed;
+    }
     if state
         .instances
         .read()
@@ -463,6 +471,10 @@ pub(crate) async fn reap_rate_limit_resumes(
         };
         let outcome = install_rate_limit_continuation(state, &id, submission).await;
         match outcome {
+            ContinuationOutcome::StopOwed => {
+                skip("the stop owed to the session is not stored yet");
+                continue;
+            }
             ContinuationOutcome::Stands | ContinuationOutcome::Installed => {
                 state
                     .acp_supervisor
@@ -834,6 +846,77 @@ mod tests {
             .map(|t| (t.text.clone(), t.synthesized));
         assert_eq!(queued, Some((AGENT_TURN_CONTINUATION.to_string(), true)));
         assert_eq!(auto_resumed_breadcrumbs(&state, id), 1);
+    }
+
+    /// An owed `rate_limited` stop is stored before the continuation is chosen,
+    /// and a failing write holds the park: no breadcrumb, no release, and no
+    /// resume that would launch without the interrupted prompt (#6701).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_owed_rate_limit_stop_is_stored_before_the_continuation_is_chosen() {
+        let id = "sess-6701-owed-stop";
+        let (_home, state, _project) = test_state(id);
+        enable_auto_resume(true);
+        let store = &state.acp_event_store;
+        let long_ago = Timestamp::now() - crate::time::Duration::hours(1);
+        let events = [
+            Event::UserPromptSent {
+                merged_prompt_ids: Vec::new(),
+                text: "run the nightly task".into(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Unknown,
+            },
+            Event::RateLimit {
+                info: crate::acp::state::RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: Some(long_ago),
+                    kind: "usage".into(),
+                },
+            },
+        ];
+        for (seq, event) in events.iter().enumerate() {
+            store
+                .record_at(id, seq as u64 + 1, event, long_ago.as_millis())
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .hydrate_seqs([(id.to_string(), store.highest_seq(id))]);
+        state.acp_supervisor.test_owe_stop(id, "rate_limited");
+        store.test_set_writes_failing(true);
+        let mut attempted: HashSet<String> = [id.to_string()].into();
+        let none = HashSet::new();
+
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &none).await;
+        assert!(released.is_empty());
+        assert!(attempted.contains(id));
+        assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
+        assert_eq!(latest_stop_reason(&state, id), None);
+        assert_eq!(pending_turn(&state, id).await, None);
+
+        store.test_set_writes_failing(false);
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &none).await;
+        assert!(released.contains(id));
+        assert!(!attempted.contains(id));
+        assert_eq!(pending_turn(&state, id).await, Some(true));
+        let seq_of = |wanted: fn(&Event) -> bool| {
+            store
+                .replay_from(id, 0)
+                .into_iter()
+                .find(|(_, e)| wanted(e))
+                .map(|(seq, _)| seq)
+        };
+        let stopped =
+            seq_of(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
+        let resumed = seq_of(|e| matches!(e, Event::RateLimitAutoResumed { .. }));
+        assert!(
+            stopped.is_some() && stopped < resumed,
+            "{stopped:?} {resumed:?}"
+        );
     }
 
     fn auto_resumed_breadcrumbs(state: &AppState, id: &str) -> usize {

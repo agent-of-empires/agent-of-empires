@@ -28,7 +28,7 @@ const ICON = "h-3.5 w-3.5";
 
 /** The text `completion_row` in src/acp/transcript.rs stands in with when a call returned nothing. */
 const COMPLETED_PLACEHOLDER = "completed";
-const META = "hidden md:inline text-[11px] text-text-dim";
+const META = "hidden md:inline text-[11px] md:text-meta text-text-dim";
 
 /** Fallback chain for a header's key field: real arg, then the ACP title, then the tool name. */
 function primaryArg(tool: ToolCall, args: Record<string, unknown> | null, ...keys: string[]) {
@@ -73,7 +73,7 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {description && (
-            <div className="border-t border-surface-800 bg-surface-900/40 px-3 py-1 text-[11px] text-text-muted italic">
+            <div className="border-t border-surface-800 bg-surface-900/40 px-3 py-1 text-[11px] md:text-meta text-text-muted italic">
               {description}
             </div>
           )}
@@ -127,7 +127,7 @@ export function ReadToolCard({ tool, result }: ToolCardProps) {
       primary={<ClickableFilePath rawPath={rawPath} display={path} />}
       meta={
         <>
-          {range && <span className="text-[11px] text-text-dim">{range}</span>}
+          {range && <span className="text-[11px] md:text-meta text-text-dim">{range}</span>}
           {content && <span className={META}>{content.split("\n").length} lines</span>}
         </>
       }
@@ -203,7 +203,7 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
         status !== "err" &&
         hasDiff &&
         (adds > 0 || dels > 0) && (
-          <span className="hidden md:inline text-[11px]">
+          <span className="hidden md:inline text-[11px] md:text-meta">
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         )
@@ -217,7 +217,7 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
               {structuredDiffs.map((d, i) => (
                 <div key={`${d.path}-${i}`}>
                   {multiFile && (
-                    <div className="px-2 py-1 text-[11px] text-text-dim" title={d.path}>
+                    <div className="px-2 py-1 text-[11px] md:text-meta text-text-secondary" title={d.path}>
                       {relativeDisplayPath(d.path, fileRefSession)}
                     </div>
                   )}
@@ -293,7 +293,7 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
         <>
           {path && <span className={META}>in {path}</span>}
           {lines.length > 0 && (
-            <span className="text-[11px] text-text-dim">
+            <span className="text-[11px] md:text-meta text-text-dim">
               {lines.length} match{lines.length === 1 ? "" : "es"}
             </span>
           )}
@@ -306,13 +306,13 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
           {lines.length > 0 && status !== "err" && (
             <div className="border-t border-surface-800 bg-surface-950 max-h-64 overflow-y-auto">
               {lines.slice(0, 50).map((l, i) => (
-                <div key={i} className="flex font-mono text-[11px] hover:bg-surface-900">
+                <div key={i} className="flex font-mono text-[11px] md:text-meta hover:bg-surface-900">
                   <span className="select-none w-10 shrink-0 px-2 py-0.5 text-right text-text-dim">{i + 1}</span>
                   <span className="px-2 py-0.5 text-text-secondary truncate">{l}</span>
                 </div>
               ))}
               {lines.length > 50 && (
-                <div className="border-t border-surface-800 px-3 py-1 text-center text-[11px] text-text-dim">
+                <div className="border-t border-surface-800 px-3 py-1 text-center text-meta text-text-secondary">
                   {lines.length - 50} more match
                   {lines.length - 50 === 1 ? "" : "es"}
                 </div>
@@ -352,7 +352,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
 
 export function ThinkToolCard({ tool }: ToolCardProps) {
   return (
-    <div className="my-1 flex items-center gap-2 px-3 py-1 text-xs italic text-text-muted">
+    <div className="my-1 flex items-center gap-2 px-3 py-1 text-xs md:text-meta italic text-text-muted">
       <Sparkles className="h-3 w-3 text-text-dim" />
       <span>{tool.name || "thinking…"}</span>
     </div>

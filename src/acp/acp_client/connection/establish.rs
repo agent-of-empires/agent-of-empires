@@ -35,6 +35,7 @@ use crate::acp::acp_client::control::{establish_session_v3, DaemonControlClient}
 use crate::acp::acp_client::errors::{acp_internal_error, AcpError, IncompatibleAgentError};
 use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::session_identity::ordered_session_request;
 
 /// Fully silent grace after reattaching to an in-flight turn.
@@ -106,6 +107,7 @@ pub(super) struct EstablishCtx {
     pub(super) agent_cwd: PathBuf,
     pub(super) cmd_rx: mpsc::Receiver<ClientCmd>,
     pub(super) lifecycle_rx: mpsc::Receiver<LifecycleEnvelope>,
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// Whether the agent is proxied, or why its hello is unacceptable. A launched
@@ -305,6 +307,7 @@ pub(super) async fn establish(
         cmd_rx: ctx.cmd_rx,
         lifecycle_rx: ctx.lifecycle_rx,
         pending_prompts: VecDeque::new(),
+        carried_prompts: ctx.carried_prompts,
     };
     session.acp_session_id = match ctx.mode {
         ConnectMode::Resume { acp_session_id, .. } => {
@@ -613,6 +616,7 @@ impl Session {
                     );
                     self.channels =
                         SessionChannels::new(resp.modes.as_ref(), resp.config_options.as_deref());
+                    self.shared.pre_assignment.mark_assigned();
                     self.shared
                         .emit(Event::AcpSessionAssigned {
                             acp_session_id: stored.clone(),

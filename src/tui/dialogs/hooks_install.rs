@@ -10,7 +10,7 @@ use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::styles::Theme;
 
 pub struct HooksInstallDialog {
-    status_hooks_enabled: bool,
+    reports_status: bool,
     settings_paths: Vec<String>,
     hook_commands: Vec<(String, String)>,
     needs_codex_trust_note: bool,
@@ -40,7 +40,7 @@ impl HooksInstallDialog {
             hook_commands: disclosure.hook_commands,
             needs_codex_trust_note: disclosure.needs_codex_trust_note,
             disabled_by_agent: disclosure.disabled_by_agent,
-            status_hooks_enabled: disclosure.status_hooks_enabled,
+            reports_status: disclosure.reports_status,
             extra_settings_paths: disclosure.extra_settings_paths,
             post_install_notes: crate::session::host_hook_post_install_notes(),
             selected: true,
@@ -163,7 +163,7 @@ impl HooksInstallDialog {
         }
 
         lines.push(Line::from(""));
-        if self.status_hooks_enabled {
+        if self.reports_status {
             lines.push(Line::from(Span::styled(
                 "A status event runs:",
                 Style::default().bold(),
@@ -176,11 +176,11 @@ impl HooksInstallDialog {
             )));
         } else if self.hook_commands.is_empty() {
             lines.push(Line::from(
-                "No status hook survives here, and none is listed:",
+                "No hook reports status here, and none is listed:",
             ));
         } else {
             lines.push(Line::from(
-                "No status hook survives here, so these only publish the id",
+                "No hook reports status here, so these only publish the id",
             ));
             lines.push(Line::from(
                 "AoE resumes from. Each event's command is above.",
@@ -212,7 +212,7 @@ impl HooksInstallDialog {
             lines.push(Line::from(
                 "Codex may ask you to review and trust these hooks in /hooks.",
             ));
-            if self.status_hooks_enabled {
+            if self.reports_status {
                 lines.push(Line::from(
                     "Until then, AoE falls back to pane-based status detection.",
                 ));
@@ -229,7 +229,7 @@ impl HooksInstallDialog {
 
         let dialog_width = 64.min(area.width.saturating_sub(4));
         let dialog_height = (content_height + 6).min(area.height.saturating_sub(4));
-        let title = if self.status_hooks_enabled {
+        let title = if self.reports_status {
             " Agent Hooks "
         } else {
             " Agent Identity Hooks "
@@ -251,10 +251,10 @@ impl HooksInstallDialog {
         // nothing, and promising an install there contradicts the body below.
         let header = Paragraph::new(if self.disabled_by_agent.is_some() {
             "This agent's own config turns its hooks off,\nso AoE installs nothing for it."
-        } else if self.status_hooks_enabled {
+        } else if self.reports_status {
             "AoE needs to install hooks into your agent's settings\nto detect session status (running/waiting/idle)."
         } else {
-            "AoE needs to install identity hooks into your agent's settings\nfor native resume. No status hook survives for this config."
+            "AoE needs to install identity hooks into your agent's settings\nfor native resume. No hook reports status for this config."
         })
         .style(Style::default().fg(theme.text))
         .wrap(Wrap { trim: true });

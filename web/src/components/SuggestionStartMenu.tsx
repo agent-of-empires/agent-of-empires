@@ -6,7 +6,7 @@ import type { SuggestionProject } from "../lib/types";
 import { useOutsideDismiss } from "./useOutsideDismiss";
 
 export const MENU_ITEM =
-  "flex min-h-11 w-full flex-col justify-center px-3 py-2 text-left text-xs text-text-secondary hover:bg-surface-700 focus-visible:bg-surface-700 focus-visible:outline-none disabled:opacity-50 md:min-h-0 md:py-1.5";
+  "flex min-h-11 w-full flex-col justify-center px-3 py-2 text-left text-xs md:text-meta text-text-secondary hover:bg-surface-700 focus-visible:bg-surface-700 focus-visible:outline-none disabled:opacity-50 md:min-h-0 md:py-1.5";
 export const CHEVRON_BUTTON =
   "relative inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 text-text-primary hover:bg-surface-700/50 disabled:opacity-50 after:absolute after:left-1/2 after:top-1/2 after:h-11 after:w-11 after:-translate-x-1/2 after:-translate-y-1/2 after:content-[''] md:after:hidden";
 
@@ -198,7 +198,7 @@ export function StartMenu({
       {(close) => (
         <>
           {uses && (
-            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-[11px] text-text-dim">
+            <div className="border-b border-surface-700/60 px-3 pb-2 pt-1 text-meta text-text-secondary">
               <div>Start uses</div>
               <div className="mt-0.5 text-text-secondary">{uses}</div>
             </div>
@@ -214,7 +214,7 @@ export function StartMenu({
             }}
           >
             Start with changes
-            <span className="block text-[11px] text-text-dim">Opens the New session dialog, prefilled</span>
+            <span className="block text-meta text-text-secondary">Opens the New session dialog, prefilled</span>
           </button>
           <button
             type="button"
@@ -250,7 +250,7 @@ export function StartMenu({
               }}
             >
               Edit the {kindLabel} preset
-              <span className="block text-[11px] text-text-dim">Settings › Suggestions</span>
+              <span className="block text-meta text-text-secondary">Settings › Suggestions</span>
             </button>
           )}
           {onDismiss && (
@@ -323,11 +323,11 @@ export function StartInMenu({
     >
       {(close) =>
         projects === null ? (
-          <p className="px-3 py-2 text-xs text-text-dim" role="status">
+          <p className="px-3 py-2 text-meta text-text-secondary" role="status">
             {failed ? "Could not load Projects." : "Loading Projects…"}
           </p>
         ) : projects.length === 0 ? (
-          <p className="px-3 py-2 text-xs text-text-dim">No Projects yet. Add one from the dashboard.</p>
+          <p className="px-3 py-2 text-meta text-text-secondary">No Projects yet. Add one from the dashboard.</p>
         ) : (
           projects.map((p) => (
             <button
@@ -369,7 +369,7 @@ function StartInTrigger({
       disabled={disabled}
       title={title}
       onClick={onToggle}
-      className={`${CHEVRON_BUTTON} px-3 text-xs font-medium`}
+      className={`${CHEVRON_BUTTON} px-3 text-xs md:text-meta font-medium`}
     >
       Start in…
       <ChevronDown className="h-3.5 w-3.5" />

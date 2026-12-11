@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::{
-    AttachmentBlob, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
+    AttachmentBlob, CheckpointWrite, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
 };
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
@@ -47,6 +47,16 @@ pub trait BroadcastSink: Send + Sync + 'static {
     /// Publish an event pumped from a worker, tagged with that worker's generation.
     fn publish_from_worker(&self, session_id: &str, seq: u64, event: &Event, _generation: u64) {
         self.publish(session_id, seq, event);
+    }
+    /// Like `publish_from_worker`, reporting whether the event reached the durable store.
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        _generation: u64,
+    ) -> Persisted {
+        self.queue_persisted(session_id, seq, event)
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
@@ -106,6 +116,12 @@ enum Receipt {
 }
 
 impl Persisted {
+    /// A publication whose outcome arrives later on `wait`, for test sinks.
+    #[cfg(test)]
+    pub(crate) fn pending(wait: std::sync::mpsc::Receiver<bool>) -> Self {
+        Self(Receipt::Pending(wait))
+    }
+
     pub fn wait(self) -> bool {
         match self.0 {
             Receipt::Ready(stored) => stored,
@@ -288,6 +304,25 @@ impl BroadcastSink for ChannelSink {
         })));
     }
 
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        generation: u64,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_string(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: Some(generation),
+            persisted: Some(done),
+        })));
+        Persisted(Receipt::Pending(wait))
+    }
+
     fn clear_session_events(&self, session_id: &str) {
         self.flushed_store().delete_session(session_id);
         self.persister.control_cache.forget(session_id);
@@ -444,6 +479,25 @@ impl Persister {
                 if let Some(persisted) = persisted {
                     let _ = persisted.send(stored);
                 }
+                // After the receipt, so no publisher waits on it. On this
+                // thread, so it lands before later events for the session.
+                if let Some(due) = self.control_cache.take_due_checkpoint(&session_id) {
+                    let written = due.gate.write(|| {
+                        blocking_io(|| {
+                            self.event_store.write_checkpoint(
+                                &session_id,
+                                due.last_seq,
+                                due.sidebar_status,
+                                &due.state_json,
+                            )
+                        })
+                    });
+                    // The next event's checkpoint is newer, so the store
+                    // takes it. A failing store waits for the next due one.
+                    if written == Some(CheckpointWrite::Refused) {
+                        self.control_cache.rearm_checkpoint(&session_id, &due);
+                    }
+                }
             }
             Job::Flush(done) => {
                 let _ = done.send(());
@@ -541,6 +595,47 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    #[test]
+    fn a_warm_fold_checkpoints_when_its_turn_ends() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.persister
+            .control_cache
+            .get_or_hydrate("s-1", |_| (crate::acp::state::AcpState::default(), 0, 0));
+        assert!(sink.publish_persisted("s-1", 1, &prompt("go")));
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 2, &stopped("end_turn")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn a_failed_checkpoint_write_waits_for_the_next_due_checkpoint() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.persister
+            .control_cache
+            .get_or_hydrate("s-1", |_| (crate::acp::state::AcpState::default(), 0, 0));
+        let rename = |from: &str, to: &str| {
+            store
+                .hold_writer()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        rename("acp_control_checkpoint", "parked_checkpoint");
+        assert!(sink.publish_persisted("s-1", 1, &stopped("end_turn")));
+        sink.flush();
+        rename("parked_checkpoint", "acp_control_checkpoint");
+        assert!(store.load_checkpoint("s-1").is_none());
+        // A failing store is not retried on every event.
+        assert!(sink.publish_persisted("s-1", 2, &prompt("go")));
+        sink.flush();
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
 
     /// A failed writer job must not discard the publications queued behind it.
     #[test]

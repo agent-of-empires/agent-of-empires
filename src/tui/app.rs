@@ -391,7 +391,7 @@ impl App {
             }
         };
         let version = env!("CARGO_PKG_VERSION");
-        // Finishing or skipping the web setup ends the welcome too.
+        // Finishing or deferring first run on the dashboard ends the welcome too.
         let first_run =
             !app_state.has_seen_welcome && !app_state.setup_finished && !app_state.setup_deferred;
         if first_run {
@@ -905,7 +905,9 @@ impl App {
                                                             || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                                             || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                                         {
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
+                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                                        {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
                                                             let action = self.home.handle_click(mouse.column, mouse.row);
@@ -1118,6 +1120,7 @@ impl App {
                                     || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                     || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
                                     || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();

@@ -23,7 +23,15 @@ function subscribe(cb: () => void): () => void {
 }
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
-const unstored = new Map<string, string>();
+// `over` is what storage held at the refusal: an event announcing that value is a write this page already saw.
+const unstored = new Map<string, { text: string; over: string | null }>();
+// Another tab's write supersedes this page's copy, so a stale sheet compares against that write rather than its own.
+// Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
+if (typeof window !== "undefined")
+  window.addEventListener("storage", (e) => {
+    if (e.key === null) unstored.clear();
+    else if (e.key.startsWith(PREFIX) && e.newValue !== unstored.get(e.key)?.over) unstored.delete(e.key);
+  });
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
 const versions = new Map<string, object>();
@@ -38,7 +46,7 @@ function bump(key: string): void {
 }
 
 export function getComposeDraft(key: string): string {
-  return unstored.get(key) ?? safeGetItem(key) ?? "";
+  return unstored.get(key)?.text ?? safeGetItem(key) ?? "";
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
@@ -47,9 +55,17 @@ export function setComposeDraft(key: string, text: string): boolean {
   // A removal storage refuses leaves the old text there, so an empty entry here hides it until a reload.
   const stored = text.trim() ? safeSetItem(key, text) : safeRemoveItem(key);
   if (stored) unstored.delete(key);
-  else unstored.set(key, text.trim() ? text : "");
+  else unstored.set(key, { text: text.trim() ? text : "", over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
+}
+
+/** Clears the draft only while it still holds `text`, so a sheet left open in another tab can't wipe the newer draft
+ *  that tab saved. Whether it cleared. */
+export function clearComposeDraftIfHeld(key: string, text: string): boolean {
+  if (getComposeDraft(key) !== text) return false;
+  setComposeDraft(key, "");
+  return true;
 }
 
 /** The draft and whether storage holds it, read without side effects so a render can call it. */
@@ -64,15 +80,16 @@ export function markComposeDraftOpened(key: string): void {
 }
 
 /**
- * Clears the draft and offers an Undo through `offerUndo`, which returns the toast's dismiss. The Undo restores
- * `text` only while nothing has written the draft or opened it since; the first such write or opening dismisses it.
+ * Clears the draft if it still holds `text` and offers an Undo through `offerUndo`, which returns the toast's dismiss.
+ * The Undo restores `text` only while nothing has written the draft or opened it since; the first such write or
+ * opening dismisses it.
  */
 export function discardComposeDraft(
   key: string,
   text: string,
   offerUndo: (undo: () => void) => (() => void) | undefined,
 ): void {
-  setComposeDraft(key, "");
+  if (!clearComposeDraftIfHeld(key, text)) return;
   const at = versions.get(key);
   const dismiss = offerUndo(() => {
     if (versions.get(key) === at && getComposeDraft(key) === "") setComposeDraft(key, text);

@@ -26,7 +26,7 @@ aoe serve --no-open             # Do not open a browser
 aoe serve --remote --read-only  # Monitor without sending keystrokes
 ```
 
-From the TUI, press `R` (`Ctrl+R` with strict hotkeys), shown as `R Web` in the shortcut bar, to open Connections. Press the same key again after a short pause, or Enter on **Web dashboard**, to open the dashboard controls, where you can start a background server on your network or over a tunnel. While it runs, the entry reads `R ● Web` in green. When the Daemon needs attention, the entry shows that instead, in red for a problem (`R ● Runtime outcome unknown`) or dim for a limit (`R ● Unavailable`), and Connections lists the Daemon with what it means. If the Daemon goes offline, Connections replaces the home screen, with `r` to reconnect.
+From the TUI, press `R` (`Ctrl+R` with strict hotkeys), shown as `R Web` in the shortcut bar, to open Connections. Press the same key again after a short pause, or Enter on **Web dashboard**, to open the dashboard controls, where you can start a background server on your network or over a tunnel. While it runs, the entry reads `R ● Web` in green, and a `web ↗` link at the top of the session list opens the dashboard in your browser (so does **Open web dashboard** in the command palette). When the Daemon needs attention, the entry shows that instead, in red for a problem (`R ● Runtime outcome unknown`) or dim for a limit (`R ● Unavailable`), and Connections lists the Daemon with what it means. If the Daemon goes offline, Connections replaces the home screen, with `r` to reconnect.
 
 Connections also replaces the home screen when the local Daemon answers but can't be used, and the Daemon row gives the state:
 
@@ -38,10 +38,11 @@ The Daemon prints a URL carrying an auth token and opens it in your default brow
 
 When a poll expires, the dashboard aborts its request and shows the server as
 unreachable while retaining the last session list and workspace order. A later
-successful poll restores the online state; **Try again** on the banner reloads
-at once. An installed dashboard that loads with no connection shows the last
-copy of the app it fetched, with that banner, or a page with **Try again** if it
-has none yet. When only the live status stream is down and the Daemon still answers,
+successful poll restores the online state; **Try again** on the banner retries
+at once, without reloading the page, as does the network coming back. An
+installed dashboard that loads with no connection shows the last copy of the
+app it fetched, with that banner, or a page with **Try again** if it has none
+yet. When only the live status stream is down and the Daemon still answers,
 the header says **Live updates are delayed** instead: the session list keeps
 refreshing, and status changes and their sounds follow that refresh rather than
 arriving at once. **Reconnect** retries the stream without reloading the page. A save acknowledgement alone does not

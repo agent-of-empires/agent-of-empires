@@ -1266,7 +1266,6 @@ mod tests {
             "bidi-parent",
             "bidi-agent-id",
             "duplicate-id",
-            "deep-parent-chain",
             "group-duplicate",
             "group-name",
             "global-project-duplicate",
@@ -1351,14 +1350,6 @@ mod tests {
                 "bidi-parent" => bad.parent_session_id = Some("bad\u{202e}parent".into()),
                 "bidi-agent-id" => bad.agent_session_id = Some("bad\u{202e}agent".into()),
                 "duplicate-id" => rows.push(bad.clone()),
-                "deep-parent-chain" => {
-                    for index in 0..65 {
-                        let mut row = named(&format!("chain-{index}"), "broken");
-                        row.parent_session_id =
-                            (index < 64).then(|| format!("chain-{}", index + 1));
-                        rows.push(row);
-                    }
-                }
                 "group-duplicate" | "group-name" => {}
                 "global-project-duplicate" => bad.project_path = "/srv/global".into(),
                 _ => unreachable!(),

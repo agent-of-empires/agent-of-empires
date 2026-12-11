@@ -1875,14 +1875,14 @@ fn tui_input_barrier_survives_escape_in_same_read() {
     harness.spawn_tui();
     harness.wait_for("No sessions yet");
     harness.send_keys("n");
-    harness.wait_for("Title");
+    harness.wait_for(" New Session ");
 
     // One send-keys is one write, so the TUI reads Escape and the fence together.
     let f12 = ["1b", "5b", "32", "34", "7e"];
     let sequence = harness.input_sequence() + 1;
     harness.send_hex_keys(&[ESCAPE_CSI_U, &f12].concat());
     harness.wait_for_input_ack(sequence, Duration::from_secs(10));
-    assert!(!harness.capture_screen().contains("Title"));
+    assert!(!harness.capture_screen().contains(" New Session "));
 }
 
 #[cfg(unix)]

@@ -955,10 +955,27 @@ impl Instance {
         crate::tmux::utils::is_shell_command(&self.get_tool_command())
     }
 
+    /// As [`Self::expects_shell`], with the caller's declaration lookup.
+    pub(crate) fn expects_shell_with(
+        &self,
+        declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
+        if !self.command.is_empty() {
+            return crate::tmux::utils::is_shell_command(&self.command);
+        }
+        crate::tmux::utils::is_shell_command(&self.tool_command_with(declared))
+    }
+
     pub fn get_tool_command(&self) -> std::borrow::Cow<'_, str> {
         if !self.command.is_empty() {
             return std::borrow::Cow::Borrowed(&self.command);
         }
+        self.get_default_tool_command()
+    }
+
+    /// The command this session launches when it stores no override, which is also what a
+    /// restart that clears the command runs.
+    pub fn get_default_tool_command(&self) -> std::borrow::Cow<'_, str> {
         self.tool_command_with(self.declared_agent().as_ref())
     }
 
@@ -1359,6 +1376,75 @@ impl Instance {
         )
     }
 
+    /// The effective agent definition: a declaration answers for its tool, otherwise the
+    /// native definition, then the legacy selector one. Managed validation resolves the same
+    /// way, so launch filtering and validation read one agent.
+    fn effective_agent<R>(
+        &self,
+        use_agent: impl FnOnce(&crate::agents::AgentDef<'_>) -> R,
+    ) -> Option<R> {
+        if let Some(declared) = self.declared_agent() {
+            return declared.with_definition(use_agent);
+        }
+        self.resolved_agent()
+            .or_else(|| self.legacy_default_selector_agent())
+            .map(use_agent)
+    }
+
+    /// Whether this launch follows OMP's argv contract, by the predicate
+    /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
+    /// word as a turn, so only it strips one or owes a replacement.
+    pub(crate) fn launches_omp_argv(&self) -> bool {
+        self.effective_agent(super::execution::follows_omp_argv_contract)
+            .unwrap_or(false)
+    }
+
+    /// The stored command with a positional startup prompt removed, for a relaunch that
+    /// replays a conversation which already received it. A declaration or override can carry
+    /// the prompt in its own argv (`omp --model haiku 'review this patch'`), not only in
+    /// `extra_args`, and the frozen command would otherwise send that turn again.
+    ///
+    /// A restart that replaced the command supplies a turn of its own, so it is kept.
+    fn launch_base_command(&self, supplied: String) -> String {
+        if self.command_replaced || !self.conversation_state().replays_startup_prompt() {
+            return supplied;
+        }
+        let stripped = self.effective_agent(|agent| {
+            super::execution::follows_omp_argv_contract(agent)
+                .then(|| crate::session::capture::strip_startup_prompt(&supplied, agent.binary))
+                .flatten()
+        });
+        stripped.flatten().unwrap_or(supplied)
+    }
+
+    /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
+    /// positional startup prompt is dropped only when this launch replays the
+    /// conversation that already received it.
+    fn launch_extra_args(&self) -> String {
+        if !self.launches_omp_argv()
+            || self.extra_args_replaced
+            || !self.conversation_state().replays_startup_prompt()
+        {
+            return self.extra_args.clone();
+        }
+        let Ok(command) = shell_words::split(&self.get_launch_command()) else {
+            return self.extra_args.clone();
+        };
+        let Some(stripped) =
+            crate::session::capture::strip_startup_messages(&command, &self.extra_args)
+        else {
+            return self.extra_args.clone();
+        };
+        if stripped != self.extra_args {
+            tracing::info!(
+                target: "session.store",
+                instance = %self.id,
+                "relaunched conversation already received this OMP startup prompt; not sending it again"
+            );
+        }
+        stripped
+    }
+
     /// `unpinned` applies to a host launch only when `execution` is absent.
     pub(super) fn build_launch_command_in(
         &mut self,
@@ -1531,11 +1617,12 @@ impl Instance {
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
-            let supplied = self.get_launch_command();
+            let supplied = self.launch_base_command(self.get_launch_command());
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let launch_cmd =
                 self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
-            let base_cmd = if self.extra_args.is_empty() {
+            let extra_args = self.launch_extra_args();
+            let base_cmd = if extra_args.is_empty() {
                 launch_cmd
             } else if self.command.is_empty() {
                 // Default agent binary: quote a shell-active --model/-m value
@@ -1545,10 +1632,10 @@ impl Instance {
                 format!(
                     "{} {}",
                     launch_cmd,
-                    crate::session::config::quote_model_value_in_args(&self.extra_args)
+                    crate::session::config::quote_model_value_in_args(&extra_args)
                 )
             } else {
-                format!("{} {}", launch_cmd, self.extra_args)
+                format!("{} {}", launch_cmd, extra_args)
             };
             let mut tool_cmd = if self.is_yolo_mode() {
                 match yolo {
@@ -1819,7 +1906,7 @@ impl Instance {
                     // A blank stored command can still select an approved
                     // declaration whose command carries an assignment and fixed
                     // arguments; the binary alone would drop them.
-                    let supplied = self.get_launch_command();
+                    let supplied = self.launch_base_command(self.get_launch_command());
                     let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
                         supplied.clone(),
@@ -1830,14 +1917,15 @@ impl Instance {
                     if let Some((ref flag, _)) = identity_extension {
                         cmd.push_str(flag);
                     }
-                    if !self.extra_args.is_empty() {
+                    let extra_args = self.launch_extra_args();
+                    if !extra_args.is_empty() {
                         // A model id carrying shell metacharacters (a
                         // context-window suffix such as `[1m]`) would abort the
                         // launch line before the agent starts.
                         cmd = format!(
                             "{} {}",
                             cmd,
-                            crate::session::config::quote_model_value_in_args(&self.extra_args)
+                            crate::session::config::quote_model_value_in_args(&extra_args)
                         );
                     }
                     if host_command.is_none() {
@@ -1931,7 +2019,7 @@ impl Instance {
                 }),
             }
         } else {
-            let supplied = self.command.clone();
+            let supplied = self.launch_base_command(self.command.clone());
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let mut cmd = self.freeze_native_invocation(
                 supplied.clone(),
@@ -1942,8 +2030,9 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            if !self.extra_args.is_empty() {
-                cmd = format!("{} {}", cmd, self.extra_args);
+            let extra_args = self.launch_extra_args();
+            if !extra_args.is_empty() {
+                cmd = format!("{} {}", cmd, extra_args);
             }
             if host_command.is_none() {
                 if let Some(yolo) = yolo {
@@ -4016,6 +4105,175 @@ sandbox = "unsupported"
                 assert_eq!(inst.conversation_state(), before);
             }
         }
+    }
+
+    /// A positional OMP argument is a turn. The pane that opened the conversation
+    /// sends it once; a relaunch resumes instead of sending it again.
+    #[test]
+    #[serial_test::serial]
+    fn omp_relaunch_keeps_its_flags_but_not_the_startup_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(&root.path().join("app"));
+        let _omp_env = crate::session::test_support::EnvGuard::unset(
+            &crate::session::capture::OMP_STORE_ENV_KEYS,
+        );
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("HOME", root.path().to_path_buf())]);
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _omp = crate::session::test_support::install_login_shell_path_command(
+            root.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let extra_args = "--model haiku 'Reply with exactly: ok'";
+
+        let mut fresh = tool_instance("omp", project.to_str().unwrap());
+        fresh.extra_args = extra_args.into();
+        let command = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .unwrap()
+            .command
+            .expect("fresh launch command");
+        assert!(command.contains("Reply with exactly"), "{command}");
+
+        let mut resumed = tool_instance("omp", project.to_str().unwrap());
+        resumed.extra_args = extra_args.into();
+        let native = resumed.resolve_native_execution(None).unwrap();
+        let transcript = native.binding.stores[0].join(format!("original/time_{sid}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","id":sid,"cwd":project})
+            ),
+        )
+        .unwrap();
+        let binding = resumed
+            .asserted_resume_binding(sid, Some(&transcript))
+            .unwrap();
+        // A custom command that ends on a value-taking option keeps the value
+        // that this session supplies in its extra args.
+        let mut custom = resumed.clone();
+        custom.command = "omp --model".into();
+        custom.extra_args = "haiku 'Reply with exactly: ok'".into();
+        custom.set_agent_conversation(
+            Some(sid.into()),
+            Some(
+                resumed
+                    .asserted_resume_binding(sid, Some(&transcript))
+                    .unwrap(),
+            ),
+            None,
+        );
+        assert_eq!(custom.launch_extra_args(), "haiku");
+        // A command whose last word is a consumed value leaves no pending option,
+        // so the message here is still a message.
+        let mut consumed = custom.clone();
+        consumed.command = "omp --system-prompt --model".into();
+        consumed.extra_args = "'Reply with exactly: ok'".into();
+        assert_eq!(consumed.launch_extra_args(), "");
+        // A trailing optional value does not swallow the next option's own value.
+        let mut planned = custom.clone();
+        planned.command = "omp --plan".into();
+        planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
+        assert_eq!(planned.launch_extra_args(), "--model haiku");
+        // A restart that replaced the arguments supplies a new turn, which the
+        // conversation has not received yet.
+        let mut replaced = custom.clone();
+        replaced.extra_args_replaced = true;
+        assert_eq!(
+            replaced.launch_extra_args(),
+            "haiku 'Reply with exactly: ok'"
+        );
+        // A restart that edits only the value of a flag is not a replacement: the new
+        // value reaches the relaunch and the turn the conversation already received does
+        // not.
+        let mut retuned = custom.clone();
+        retuned.extra_args = "sonnet 'Reply with exactly: ok'".into();
+        retuned.extra_args_replaced = crate::session::capture::replaces_startup_turn(
+            ("omp --model", "haiku 'Reply with exactly: ok'"),
+            ("omp --model", &retuned.extra_args),
+        );
+        assert!(!retuned.extra_args_replaced);
+        assert_eq!(retuned.launch_extra_args(), "sonnet");
+        // An explicit target has not received this prompt yet, so its turn is new.
+        for intent in [
+            ResumeIntent::Fork { from: sid.into() },
+            ResumeIntent::Use(sid.into()),
+        ] {
+            let mut explicit = custom.clone();
+            explicit.resume_intent = intent.clone();
+            assert_eq!(
+                explicit.launch_extra_args(),
+                "haiku 'Reply with exactly: ok'",
+                "{intent:?}"
+            );
+            // Once the one-shot fork is consumed, the restart strips it.
+            explicit.resume_intent = ResumeIntent::Default;
+            assert_eq!(explicit.launch_extra_args(), "haiku");
+        }
+
+        resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);
+        let prepared = resumed
+            .prepare_launch_command(resumed.conversation_state())
+            .unwrap();
+        assert!(prepared.is_existing);
+        let command = prepared.command.expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        // A stored command can carry the turn itself, not only the appended arguments: the
+        // first launch sends it and a relaunch that replays the conversation does not.
+        let mut stored = resumed.clone();
+        stored.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        stored.extra_args = String::new();
+        let command = stored
+            .prepare_launch_command(stored.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(!command.contains("Reply with exactly"), "{command}");
+
+        // A restart that replaced the stored command supplies a turn of its own, which
+        // the resumed conversation has not received.
+        let mut supplied = stored.clone();
+        supplied.command_replaced = true;
+        let command = supplied
+            .prepare_launch_command(supplied.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains("--model haiku"), "{command}");
+        assert!(command.contains("Reply with exactly"), "{command}");
+
+        // A command edit can make an unchanged argument positional (`omp --model` + `haiku`
+        // to `omp --model sonnet` + `haiku`): the arguments keep their text so the new turn
+        // reaches the resumed conversation.
+        let mut reinterpreted = resumed.clone();
+        reinterpreted.command = "omp --model sonnet".into();
+        reinterpreted.extra_args = "haiku".into();
+        reinterpreted.extra_args_replaced = true;
+        let command = reinterpreted
+            .prepare_launch_command(reinterpreted.conversation_state())
+            .unwrap()
+            .command
+            .expect("resume command");
+        assert!(command.contains("--model sonnet haiku"), "{command}");
+
+        let mut first = tool_instance("omp", project.to_str().unwrap());
+        first.command = "omp --model haiku 'Reply with exactly: ok'".into();
+        let command = first
+            .prepare_launch_command(first.conversation_state())
+            .unwrap()
+            .command
+            .expect("fresh launch command");
+        assert!(command.contains("Reply with exactly"), "{command}");
     }
 
     #[test]
