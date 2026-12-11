@@ -4731,6 +4731,11 @@ mod tests {
         bundled.tool = crate::acp::quickstart::BUNDLED_AGENT.into();
         bundled.view = View::Structured;
         bundled.source_profile = "default".into();
+        // A blank override names no command, so it must not pass for one.
+        let mut blank_command = bundled.clone();
+        blank_command.id = uuid::Uuid::new_v4().to_string();
+        blank_command.title = "blank".into();
+        blank_command.command = "   ".into();
         // As `aoe add -t claude --agent aoe-agent` leaves it: the tool still launches claude.
         let mut tool_with_agent = structured_claude_row("tool", path, None);
         tool_with_agent.agent_name = Some("aoe-agent".into());
@@ -4738,9 +4743,14 @@ mod tests {
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 12] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 13] = [
             (
                 &bundled,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &blank_command,
                 StatusCode::OK,
                 serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
             ),

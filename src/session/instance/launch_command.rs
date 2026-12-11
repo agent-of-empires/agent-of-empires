@@ -1014,21 +1014,26 @@ impl Instance {
         }
     }
 
-    /// Launch command including any agent `launch_subcommand` (e.g.
-    /// `kiro-cli chat`). A user command override takes precedence verbatim and
-    /// the subcommand is not applied to it. Used when assembling the launch
-    /// command so subcommand-scoped flags (yolo, resume) parse correctly.
     /// Whether a Terminal launch resolves a command of its own, rather than the bare-shell
-    /// fallback [`Self::get_launch_command`] takes when nothing names one.
+    /// fallback [`Self::get_launch_command`] takes when nothing names one. A blank command
+    /// resolves nothing.
     pub(crate) fn terminal_launch_resolves_command(&self) -> bool {
-        !self.command.is_empty()
-            || self
-                .declared_agent()
-                .is_some_and(|declared| declared.contribution().command.is_some())
+        !self.command.trim().is_empty()
+            || self.declared_agent().is_some_and(|declared| {
+                declared
+                    .contribution()
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| !command.trim().is_empty())
+            })
             || crate::agents::get_agent(&self.tool).is_some()
             || crate::plugin::bundled_agents::definition(&self.tool).is_some()
     }
 
+    /// Launch command including any agent `launch_subcommand` (e.g.
+    /// `kiro-cli chat`). A user command override takes precedence verbatim and
+    /// the subcommand is not applied to it. Used when assembling the launch
+    /// command so subcommand-scoped flags (yolo, resume) parse correctly.
     pub(super) fn get_launch_command(&self) -> String {
         if self.command.is_empty() {
             if let Some(declared) = self.declared_agent() {
