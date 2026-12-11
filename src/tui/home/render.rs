@@ -1547,8 +1547,8 @@ impl HomeView {
     }
 
     /// The `web ↗` link on the list's top border, right-aligned before the collapse button,
-    /// drawn only where it clears the title. The label never shows the URL, which can carry
-    /// the token; the cells carry it as an OSC 8 target.
+    /// drawn only where it clears the title. aoe's click handler opens it, so the token-bearing
+    /// URL stays out of the cells, unlike an OSC 8 target a terminal would show on hover.
     fn render_web_link(
         &mut self,
         frame: &mut Frame,
@@ -1558,9 +1558,9 @@ impl HomeView {
         theme: &Theme,
     ) {
         const LABEL: &str = "web \u{2197}";
-        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
+        if self.web_dashboard_link().is_none() {
             return;
-        };
+        }
         let label_width = unicode_width::UnicodeWidthStr::width(LABEL) as u16;
         // One blank column each side, the right one shared with the collapse button's.
         let end = if self.collapse_button_area.is_empty() {
@@ -1583,20 +1583,6 @@ impl HomeView {
             Style::default().fg(theme.accent).underlined(),
         );
         self.web_link_rect = Some(rect);
-        // An overlay paints over these cells later, and the backend would wrap its text.
-        if self.has_non_live_send_overlay() {
-            return;
-        }
-        // As in the preview: the target lives outside the `Buffer`, so these cells are
-        // redrawn every frame and handed to the backend.
-        let mut cells = self
-            .hyperlink_cells
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for cell_x in rect.left()..rect.right() {
-            buf[(cell_x, rect.y)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
-            cells.insert(cell_x, rect.y, &url);
-        }
     }
 
     /// Paint list rows and record hit regions, leaving the shared border to the preview.

@@ -335,7 +335,8 @@ impl HomeView {
             serve_url: None,
             serve_probe: crate::tui::worker::Worker::spawn("aoe-serve-probe", |()| {
                 let running = crate::cli::serve::web_daemon_pid().is_some();
-                let url = running
+                // A build without the dashboard bundle serves only the API: no page to link.
+                let url = (running && cfg!(feature = "web"))
                     .then(|| {
                         crate::cli::serve::local_browser_url(&crate::cli::serve::read_serve_urls())
                     })

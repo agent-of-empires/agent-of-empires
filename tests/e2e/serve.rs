@@ -2428,7 +2428,8 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
 }
 
 /// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
-/// `aoe serve` wrote, token and all, though the screen never shows the token.
+/// `aoe serve` wrote, token and all, though the screen never shows the token. A build
+/// without the dashboard bundle serves only the API and shows no link.
 #[test]
 #[parallel]
 fn tui_header_web_link_opens_the_served_dashboard() {
@@ -2446,6 +2447,13 @@ fn tui_header_web_link_opens_the_served_dashboard() {
         .to_owned();
     let token = url.split_once("token=").map(|(_, t)| t.to_owned());
     h.spawn_tui_sized(200, 30);
+    if !cfg!(feature = "web") {
+        // The probe result that lights the R entry is the one that would carry the URL.
+        h.wait_for("R \u{25CF} API");
+        let screen = h.capture_screen();
+        assert!(!screen.contains("web \u{2197}"), "{screen}");
+        return;
+    }
     h.wait_for("web \u{2197}");
     let screen = h.capture_screen();
     if let Some(token) = &token {

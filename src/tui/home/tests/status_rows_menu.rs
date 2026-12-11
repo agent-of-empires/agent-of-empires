@@ -2100,8 +2100,8 @@ fn update_bar_live_line_shows_no_dismiss_hint() {
 }
 
 /// The sidebar header's `web ↗` link shows only while the dashboard is served and the runtime
-/// is connected, never names the URL, and records an OSC 8 target. A title too long to share
-/// the row keeps the row; the link drops.
+/// is connected, and never names the URL: not in the text, nor as an OSC 8 target a terminal
+/// shows on hover. A title too long to share the row keeps the row; the link drops.
 #[test]
 #[serial]
 fn web_link_shows_only_for_a_served_dashboard_and_yields_to_the_title() {
@@ -2132,20 +2132,13 @@ fn web_link_shows_only_for_a_served_dashboard_and_yields_to_the_title() {
         assert_eq!(top.contains(link), shown, "{case}\n{screen}");
         assert_eq!(env.view.web_link_rect.is_some(), shown, "{case}");
         assert!(!screen.contains("secret"), "{case}\n{screen}");
-        let cells = env.view.hyperlink_cells.lock().unwrap();
-        assert_eq!(!cells.is_empty(), shown, "{case}: OSC 8 target");
+        assert!(
+            env.view.hyperlink_cells.lock().unwrap().is_empty(),
+            "{case}: no OSC 8 target"
+        );
     }
 
     env.view.set_sidebar_source(SidebarSource::Daemon, None);
-    env.view.serve_url = Some(url.to_owned());
-    env.view.show_help = true;
-    render_home_to_string(&mut env.view, 160, 12);
-    assert!(
-        env.view.hyperlink_cells.lock().unwrap().is_empty(),
-        "an overlay's cells carry no OSC 8 target"
-    );
-    env.view.show_help = false;
-
     env.view.serve_running = true;
     env.view.group_by = GroupByMode::Group;
     env.view.list_width = 18;
