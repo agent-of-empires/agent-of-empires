@@ -5,7 +5,7 @@
 //! `home`/`app_dir` resolve once at construction, so the mutating helpers take
 //! no resolution path of their own and a test can hand them a tempdir.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -58,6 +58,7 @@ pub struct SkillsManagerDialog {
     sync_worker: Option<Worker<SyncRequest, Vec<SyncOutcome>>>,
     syncing: bool,
     mouse: RefCell<ListMouse>,
+    view_scroll_max: Cell<u16>,
 }
 
 impl Default for SkillsManagerDialog {
@@ -126,6 +127,7 @@ impl SkillsManagerDialog {
             sync_worker: None,
             syncing: false,
             mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
         };
         dialog.reload();
         dialog
@@ -771,6 +773,7 @@ mod tests {
             sync_worker: None,
             syncing: false,
             mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
         }
     }
 
