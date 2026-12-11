@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 import type {
   Approval,
@@ -14,7 +14,16 @@ import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
-afterEach(cleanup);
+const connection = vi.hoisted(() => ({ down: false }));
+vi.mock("../../lib/connectionState", () => ({
+  useServerDown: () => connection.down,
+  OFFLINE_TITLE: "Disconnected",
+}));
+
+afterEach(() => {
+  cleanup();
+  connection.down = false;
+});
 
 const approval = (nonce: string, name: string, at: string, extra: Partial<Approval> = {}): Approval => ({
   nonce,
@@ -76,7 +85,6 @@ const link = (nonce: string, at: string): Elicitation => ({
   resolved: null,
 });
 const never = () => new Promise<void>(() => {});
-const settled = () => new Promise((r) => setTimeout(r, 0));
 const bar = () => screen.getByRole("region", { name: "Needs you" });
 const answer = () => fireEvent.click(within(bar()).getByRole("button", { name: "Answer" }));
 const sheet = () => screen.getByRole("dialog");
@@ -193,7 +201,6 @@ describe("NeedsYouBar", () => {
     fireEvent.click(within(sheet()).getByRole("button", { name: "Next request" }));
     fireEvent.click(allowIn(sheet()));
     fireEvent.click(keep());
-    await settled();
     expect(resolveApproval.mock.calls.map(([nonce, decision]) => `${nonce} ${decision}`)).toEqual([
       "p1 Deny",
       "p2 Allow",
@@ -268,31 +275,57 @@ describe("NeedsYouBar", () => {
     expect(screen.queryByRole("dialog", { name: "Plan", hidden: true }), "not even under a hidden card").toBeNull();
   });
 
-  it("acts on a late Keep planning only while the sheet is still on that visit and that plan", async () => {
-    const { show, resolveApproval, onKeepPlanning } = setup();
-    const finish: (() => void)[] = [];
-    resolveApproval.mockImplementation(() => new Promise<void>((r) => finish.push(r)));
-    show([plan("p1", "2026-12-11T10:00:00Z"), plan("p2", "2026-12-11T10:00:01Z")]);
-    answer();
-    fireEvent.click(within(sheet()).getByRole("button", { name: "Keep planning" }));
-    fireEvent.keyDown(sheet(), { key: "Escape" });
-    answer();
-    finish[0]();
-    await settled();
-    expect([onKeepPlanning.mock.calls.length, label()?.startsWith("Plan ready")], "folded and opened again").toEqual([
-      0,
-      true,
-    ]);
+  it("hands a late Keep planning to the composer however the queue moves, unless the user moved the sheet", async () => {
+    const cases: [string, number, () => void, number][] = [
+      ["the plan goes first, nothing left", 1, () => {}, 1],
+      ["the plan goes first, another left", 2, () => {}, 1],
+      ["the user steps", 2, () => fireEvent.click(screen.getByRole("button", { name: "Next request" })), 0],
+      ["the user folds", 2, () => fireEvent.keyDown(sheet(), { key: "Escape" }), 0],
+      [
+        "the user folds and opens again",
+        2,
+        () => {
+          fireEvent.keyDown(sheet(), { key: "Escape" });
+          answer();
+        },
+        0,
+      ],
+    ];
+    const seen: [string, number, number][] = [];
+    for (const [name, plans, move, calls] of cases) {
+      // Fresh nonces: a request's shared state outlives the previous case's unmount by a microtask.
+      const queue = [plan(`${name} 1`, "2026-12-11T10:00:00Z"), plan(`${name} 2`, "2026-12-11T10:00:01Z")].slice(
+        0,
+        plans,
+      );
+      const { show, resolveApproval, onKeepPlanning } = setup();
+      let finish!: () => void;
+      const declined = new Promise<void>((r) => (finish = r));
+      resolveApproval.mockReturnValue(declined);
+      show(queue);
+      answer();
+      fireEvent.click(within(sheet()).getByRole("button", { name: "Keep planning" }));
+      move();
+      if (calls) show(queue.slice(1));
+      // The sheet's continuation was chained on `declined` first, so it has run once this await resumes.
+      await act(async () => {
+        finish();
+        await declined;
+      });
+      seen.push([name, resolveApproval.mock.calls.length, onKeepPlanning.mock.calls.length]);
+      cleanup();
+    }
+    expect(seen).toEqual(cases.map(([name, , , calls]) => [name, 1, calls]));
+  });
 
-    fireEvent.click(within(sheet()).getByRole("button", { name: "Next request" }));
-    fireEvent.click(within(sheet()).getByRole("button", { name: "Keep planning" }));
-    fireEvent.click(within(sheet()).getByRole("button", { name: "Previous request" }));
-    finish[1]();
-    await settled();
-    expect([onKeepPlanning.mock.calls.length, screen.queryByRole("dialog") !== null], "stepped away").toEqual([
-      0,
-      true,
-    ]);
+  it("disables Keep planning while the Daemon is disconnected, as the card's own buttons are", () => {
+    const { show, resolveApproval } = setup();
+    connection.down = true;
+    show([plan("p1", "2026-12-11T10:00:00Z")]);
+    answer();
+    const keep = within(sheet()).getByRole<HTMLButtonElement>("button", { name: "Keep planning" });
+    fireEvent.click(keep);
+    expect([keep.disabled, resolveApproval.mock.calls.length]).toEqual([true, 0]);
   });
 
   it("hands focus on when the last request goes while the sheet holds it, and leaves it alone otherwise", () => {
@@ -308,6 +341,13 @@ describe("NeedsYouBar", () => {
     fireEvent.keyDown(sheet(), { key: "Escape" });
     show([]);
     expect(onEmptied, "from Answer").toHaveBeenCalledOnce();
+
+    // A browser drops focus to the body when the focused answer button is disabled while it sends.
+    show([approval("c", "Bash", "2026-12-11T10:00:02Z")]);
+    answer();
+    (document.activeElement as HTMLElement).blur();
+    show([]);
+    expect(onEmptied, "from an open sheet whose button lost focus").toHaveBeenCalledTimes(2);
   });
 
   it("keeps focus on an arrow that steps the sheet", () => {

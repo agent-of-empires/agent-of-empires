@@ -3,6 +3,7 @@ import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useLatestRef } from "../../hooks/useLatestRef";
 import { useSwipeToClose } from "../../hooks/useSwipeToClose";
 import type { ApprovalDecision, ElicitationResolution } from "../../lib/acpTypes";
+import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { BACKDROP, BUTTON_GHOST, BUTTON_SECONDARY, SHEET, SHEET_HANDLE } from "../../lib/surfaces";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
@@ -14,14 +15,14 @@ interface Props {
   items: NeedsYouItem[];
   index: number;
   open: boolean;
-  /** Changes with every opening and folding. */
+  /** Changes with each of the user's moves: opening, folding, stepping. */
   visit: number;
   snapshotSeen: boolean;
   onIndex: (index: number) => void;
   onFold: () => void;
   onShowInChat: (nonce: string) => void;
-  /** After Keep planning, sent during `visit`, declined the plan `nonce`. */
-  onKeepPlanning: (nonce: string, visit: number) => void;
+  /** After Keep planning, sent during `visit`, declined its plan. */
+  onKeepPlanning: (visit: number) => void;
   /** Takes focus when the sheet goes away while holding it. */
   onGone: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
@@ -49,14 +50,20 @@ export function NeedsYouSheet(props: Props) {
     if (!el.contains(document.activeElement)) el.focus();
   }, [open, current?.nonce]);
 
-  // Removing the sheet with focus inside would leave focus on the page.
+  // Removing the sheet with focus inside would leave focus on the page. A button disabled while its answer is in flight
+  // has already dropped focus to the body, so an open sheet hands off from there too.
   const onGone = useLatestRef(props.onGone);
-  const handOff = useCallback(() => onGone.current(), [onGone]);
+  const openNow = useLatestRef(open);
+  const handOff = useCallback(
+    (el: HTMLElement | null) => {
+      const at = document.activeElement;
+      if (el?.contains(at) || (openNow.current && (!at || at === document.body))) onGone.current();
+    },
+    [onGone, openNow],
+  );
   useLayoutEffect(() => {
     const el = dialogRef.current;
-    return () => {
-      if (el?.contains(document.activeElement)) handOff();
-    };
+    return () => handOff(el);
   }, [handOff]);
 
   if (!current) return null;
@@ -135,7 +142,7 @@ export function NeedsYouSheet(props: Props) {
             <KeepPlanning
               nonce={current.nonce}
               decline={() => props.resolveApproval(current.nonce, "Deny")}
-              onDeclined={(nonce) => props.onKeepPlanning(nonce, props.visit)}
+              onDeclined={() => props.onKeepPlanning(props.visit)}
             />
           )}
         </div>
@@ -145,8 +152,9 @@ export function NeedsYouSheet(props: Props) {
 }
 
 /** Declines the plan through the same in-flight state as its card's buttons, so only one decision is ever sent. */
-function KeepPlanning(props: { nonce: string; decline: () => Promise<void>; onDeclined: (nonce: string) => void }) {
+function KeepPlanning(props: { nonce: string; decline: () => Promise<void>; onDeclined: () => void }) {
   const [phase, setPhase] = useRequestState<RequestPhase>(props.nonce, "phase", () => "pending");
+  const offline = useServerDown();
   const keepPlanning = async () => {
     setPhase("submitting");
     try {
@@ -154,12 +162,13 @@ function KeepPlanning(props: { nonce: string; decline: () => Promise<void>; onDe
     } catch {
       return setPhase("rolled-back");
     }
-    props.onDeclined(props.nonce);
+    props.onDeclined();
   };
   return (
     <button
       type="button"
-      disabled={phase === "submitting"}
+      disabled={phase === "submitting" || offline}
+      title={offline ? OFFLINE_TITLE : undefined}
       onClick={() => void keepPlanning()}
       className={BUTTON_SECONDARY}
     >

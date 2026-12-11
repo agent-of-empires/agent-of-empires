@@ -82,6 +82,23 @@ test("Answer opens the oldest request, and answering it shows the next", async (
   await expect(bar(page).getByRole("status")).toHaveText("");
 });
 
+test("answering the last request in the sheet hands focus to the composer's collapse control", async ({ page }) => {
+  await openWith(page, [approval("a1", "Bash", 5)]);
+  await bar(page).getByRole("button", { name: "Answer" }).tap();
+  await sheet(page).getByRole("button", { name: "Allow", exact: true }).tap();
+  await expect(bar(page)).toHaveCount(0);
+  await expect(page.getByTestId("composer-collapse-toggle")).toBeFocused();
+});
+
+test("a stepping arrow keeps focus as the sheet moves to another request", async ({ page }) => {
+  await openWith(page, [approval("a", "Bash", 9), approval("b", "Read", 5), approval("c", "Write", 2)]);
+  await bar(page).getByRole("button", { name: "Answer" }).tap();
+  const next = sheet(page).getByRole("button", { name: "Next request" });
+  await next.tap();
+  await expect(sheet(page)).toHaveAccessibleName("Approval needed: Read");
+  await expect(next).toBeFocused();
+});
+
 test("answering in the sheet while the card also shows in the chat sends one request", async ({ page }) => {
   const decisions = await openWith(page, [approval("a1", "Bash", 5)]);
   await expect(page.locator('[data-nonce="a1"]')).toHaveCount(2);

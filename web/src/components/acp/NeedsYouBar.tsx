@@ -26,7 +26,8 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const [open, setOpen] = useState(false);
   // The request shown, by nonce, and where it was, to fall back to that place once it goes.
   const [selected, setSelected] = useState<{ nonce: string; index: number } | null>(null);
-  // Counts openings and foldings, so a Keep planning that settles late acts only on the visit that sent it.
+  // Counts the user's own moves (opening, folding, stepping), so a Keep planning that settles late still acts after the
+  // queue moves on by itself, but not after the user did.
   const [visit, setVisit] = useState(0);
   const answerRef = useRef<HTMLButtonElement>(null);
 
@@ -39,7 +40,7 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const current = found < 0 ? Math.min(selected?.index ?? 0, items.length - 1) : found;
   if (selected && items[current] && (items[current].nonce !== selected.nonce || current !== selected.index))
     setSelected({ nonce: items[current].nonce, index: current });
-  const latest = useLatestRef({ open, visit, nonce: items[current]?.nonce });
+  const latestVisit = useLatestRef(visit);
   const first = items[0];
   if (!first) return null;
 
@@ -93,12 +94,14 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
           open={open}
           visit={visit}
           snapshotSeen={ctx.snapshotSeen}
-          onIndex={select}
+          onIndex={(index) => {
+            select(index);
+            setVisit((v) => v + 1);
+          }}
           onFold={fold}
           onShowInChat={showInChat}
-          onKeepPlanning={(nonce, at) => {
-            const now = latest.current;
-            if (!now.open || now.visit !== at || now.nonce !== nonce) return;
+          onKeepPlanning={(at) => {
+            if (latestVisit.current !== at) return;
             setOpen(false);
             onKeepPlanning();
           }}
