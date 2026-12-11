@@ -4464,9 +4464,6 @@ primitive_schema_version = 3
         assert_eq!(name_and_icon("claude"), ("Claude Code", None));
     }
 
-    /// A takeover of Claude lets `agent_acp_cmd` pick the adapter a create launches, so
-    /// Install, which puts the registry adapter in place, is offered only for that one.
-    #[tokio::test]
     /// Both fields follow the structured create check, so a custom agent counts when its
     /// adapter is on the configured `environment` PATH. A preparation hook makes a missing
     /// adapter create-ready but never installed, which the Import tab relies on: the

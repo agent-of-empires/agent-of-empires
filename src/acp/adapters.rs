@@ -408,6 +408,23 @@ pub async fn ensure(
         .map_err(std::io::Error::other)?
 }
 
+/// `AOE_ACP_ADAPTERS_DIR` holds prebuilt pinned adapters, one executable per
+/// binary name. When set, aoe runs those and never installs its own.
+pub fn prebuilt_dir() -> Option<PathBuf> {
+    std::env::var_os("AOE_ACP_ADAPTERS_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether a pinned adapter can start: a prebuilt copy, or the agent CLI that
+/// aoe's own install drives.
+pub fn pinned_available(binary: &str) -> bool {
+    match prebuilt_dir() {
+        Some(dir) => dir.join(binary).is_file(),
+        None => agent_cli_env(binary).is_ok(),
+    }
+}
+
 /// The `(variable, path)` that points `binary` at the user's agent CLI, or
 /// `None` for an adapter that drives no external CLI.
 pub fn agent_cli_env(binary: &str) -> Result<Option<(&'static str, PathBuf)>, AdapterError> {

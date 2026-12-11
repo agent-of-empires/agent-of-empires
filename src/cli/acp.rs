@@ -679,9 +679,8 @@ pub(crate) fn command_present(command: &str) -> bool {
     } else if command.contains('/') || command.contains('\\') {
         std::path::Path::new(command).exists()
     } else {
-        // aoe installs its pinned copies itself; they need only the agent CLI they drive.
         if crate::acp::adapters::is_bundled(command) {
-            return crate::acp::adapters::agent_cli_env(command).is_ok();
+            return crate::acp::adapters::pinned_available(command);
         }
         find_in_path(command).is_some()
     }

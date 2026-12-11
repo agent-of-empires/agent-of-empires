@@ -621,7 +621,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_spawn_request_id: AtomicU64::new(1),
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
-            launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            launcher: Arc::new(|mut config, session_id| {
+                Box::pin(async move {
+                    crate::acp::acp_client::prepare_pinned_adapter(&mut config).await?;
+                    AcpClient::spawn(config, session_id).await
+                })
+            }),
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),

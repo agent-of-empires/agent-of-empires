@@ -8,6 +8,9 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// aoe could not set up its pinned copy of `adapter`, or the agent CLI it drives.
+    #[error("Couldn't set up `{adapter}`: {message}")]
+    AdapterSetup { adapter: String, message: String },
     /// Its own variant because POSIX cannot tell a missing cwd from a missing
     /// binary at the libc level, and the UI needs a different banner (#1089).
     #[error("project path no longer exists: {path}")]

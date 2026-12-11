@@ -313,22 +313,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         };
-        let publish = |event: &Event| {
-            self.publish_next(session_id, event);
-        };
-        match await_resume_to_completion(
-            reservation.cancellation(),
-            prepare_pinned_adapter(&mut config, publish),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(SupervisorError::Acp(error)),
-            Err(()) => {
-                drop(warmup_guard);
-                return Err(self.cancelled_spawn(&lease).await);
-            }
-        }
         if !config.uses_native_prime() {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         }
@@ -1191,67 +1175,6 @@ pub(super) fn blames_adapter_binary(err: &AcpError) -> bool {
     }
 }
 
-/// Install aoe's pinned copy of a host Session's adapter when it is missing or
-/// stale, and point it at the user's agent CLI. A failure is published with
-/// its cause, so clients and plugins can tell it from a crash.
-async fn prepare_pinned_adapter(
-    config: &mut SpawnConfig,
-    publish: impl Fn(&Event),
-) -> Result<(), AcpError> {
-    const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-    const NOTICE_KEY: &str = "adapter-setup";
-    let sandboxed = config
-        .sandbox_info
-        .as_ref()
-        .is_some_and(|info| info.enabled);
-    let Some(adapter) = crate::acp::adapters::lookup(&config.spec.command).filter(|_| !sandboxed)
-    else {
-        return Ok(());
-    };
-    let binary = adapter.binary;
-    let fail = |error: crate::acp::adapters::AdapterError| {
-        let message = format!("Couldn't set up `{binary}`: {error}");
-        publish(&Event::AgentStartupError {
-            message: message.clone(),
-            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
-                adapter: binary.to_string(),
-            }),
-        });
-        AcpError::Spawn(message)
-    };
-    if let Some((key, path)) = crate::acp::adapters::agent_cli_env(binary).map_err(fail)? {
-        if !config.host_environment.iter().any(|(k, _)| k == key) {
-            let value = path.to_string_lossy().into_owned();
-            config.host_environment.push((key.to_string(), value));
-        }
-    }
-    let Ok(app_dir) = crate::session::get_app_dir() else {
-        return Ok(());
-    };
-    let ready = crate::acp::adapters::runtime_is_ready(&app_dir, binary);
-    if ready
-        || !crate::session::Config::load_or_warn()
-            .acp
-            .auto_install_adapters
-    {
-        return Ok(());
-    }
-    let notice = |title: String| Event::SessionNotice {
-        severity: "info".into(),
-        title,
-        description: None,
-        key: Some(NOTICE_KEY.into()),
-    };
-    publish(&notice(format!(
-        "Setting up {binary} for its first Session…"
-    )));
-    crate::acp::adapters::ensure(&app_dir, binary, Some(SETUP_TIMEOUT))
-        .await
-        .map_err(fail)?;
-    publish(&notice(format!("Set up {binary}.")));
-    Ok(())
-}
-
 /// Retire a `neutral_boot` proxy's failed runner so the launch can run once more without
 /// it. `Some` names the dropped proxy; `None` leaves the failure to the ordinary path.
 pub(super) async fn neutral_boot_fallback(
@@ -1320,6 +1243,12 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
+        AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
+                adapter: adapter.clone(),
+            }),
+        }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
             publish(Event::RateLimit {

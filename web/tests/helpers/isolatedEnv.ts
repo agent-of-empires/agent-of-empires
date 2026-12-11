@@ -22,6 +22,7 @@ export const HOST_STATE_VARS = new Set([
   "AGENT_OF_EMPIRES_DEBUG",
   // Moves the profile dir and config.
   "AGENT_OF_EMPIRES_PROFILE",
+  "AOE_ACP_ADAPTERS_DIR", // host-built adapters that would replace aoe's pinned ones
   "AOE_ACP_AGENT_ENV", // the daemon -> runner env carrier, decoded into agents
   "AOE_ACP_NODE", // an arbitrary host Node executable for the ACP runner
   "AOE_CITYHALL_MODE", // serves the daemon as a client of a host CityHall

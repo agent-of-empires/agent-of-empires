@@ -136,7 +136,7 @@ impl AgentRegistry {
                 "pi",
                 "pi-acp",
                 &[],
-                "Pi coding agent (`pi`) via the pi-acp adapter (npm i -g pi-acp)",
+                "Pi coding agent (`pi`) via the pi-acp adapter",
             ),
             (
                 "omp",

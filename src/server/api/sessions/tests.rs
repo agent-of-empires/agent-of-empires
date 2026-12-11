@@ -6450,13 +6450,14 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
         if let Some(view) = view {
             body["view"] = view.into();
         }
-        let (status, json) = post_create(&state, body).await;
+        let (status, bytes) = post_create_bytes(&state, body).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         match refused_as {
             Some(message) => {
                 assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
                 assert_eq!(json["message"], message);
             }
-            // No adapter is installed here, so only the view and identity checks are in question.
+            // The create may fail later in this bare test app; only the view and identity checks count.
             None => {
                 assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}");
                 assert_ne!(

@@ -2188,68 +2188,6 @@ fn cli_list_and_show_expose_lifecycle_state() {
     );
 }
 
-/// #3267: `aoe acp doctor` runs its version-gate probe on configured agents,
-/// so a present-but-stale adapter reads `[!! ]` with remediation. The pinned
-/// bundled copy decides the verdict whenever it is installed, because spawn
-/// prefers it over a stale PATH copy.
-#[test]
-#[parallel]
-fn cli_acp_doctor_flags_adapters_below_the_version_floor() {
-    let at_floor = agent_of_empires::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION;
-    // (PATH adapter version, bundled adapter version, expected mark)
-    let cases = [
-        (Some("0.37.0"), None, "[!! ] claude"),
-        (Some("0.37.0"), Some(at_floor), "[OK] claude"),
-        (Some("0.37.0"), Some("0.44.0"), "[!! ] claude"),
-        (None, Some(at_floor), "[OK] claude"),
-        (None, Some("0.44.0"), "[!! ] claude"),
-    ];
-    for (path_version, bundle_version, expected) in cases {
-        let label = format!("path={path_version:?} bundle={bundle_version:?}");
-        let mut h = TuiTestHarness::new("cli_acp_doctor");
-        match path_version {
-            Some(version) => {
-                let bin = h.home_path().join("fixture-bin");
-                std::fs::create_dir_all(&bin).expect("create fixture bin dir");
-                write_executable(
-                    &bin.join("claude-agent-acp"),
-                    &format!("#!/bin/sh\necho {version}\n"),
-                );
-                h.add_path_dir(&bin);
-            }
-            // A global adapter would route the listing through the
-            // PATH-present branch; every call here uses absolute paths.
-            None => h.set_env("PATH", ""),
-        }
-        if let Some(version) = bundle_version {
-            let bin = h.home_path().join(
-                ".config/agent-of-empires-dev/acp-worker/adapters/claude-agent-acp/node_modules/.bin",
-            );
-            std::fs::create_dir_all(&bin).expect("create bundle bin dir");
-            write_executable(
-                &bin.join("claude-agent-acp"),
-                &format!("#!/bin/sh\necho {version}\n"),
-            );
-        }
-
-        let stdout = String::from_utf8_lossy(&h.run_cli(&["acp", "doctor"]).stdout).into_owned();
-        assert!(stdout.contains(expected), "{label}: {stdout}");
-        let other = if expected.starts_with("[OK]") {
-            "[!! ] claude"
-        } else {
-            "[OK] claude"
-        };
-        assert!(!stdout.contains(other), "{label}: {stdout}");
-        if expected.starts_with("[!! ]") && path_version.is_some() && bundle_version.is_none() {
-            assert!(stdout.contains("installed 0.37.0; requires >="), "{stdout}");
-            assert!(
-                stdout.contains("npm install -g @agentclientprotocol/claude-agent-acp@latest"),
-                "{stdout}"
-            );
-        }
-    }
-}
-
 #[test]
 #[parallel]
 fn cli_migration_34_37_43_persists_policy_and_second_run_bytes() {

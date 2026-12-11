@@ -1595,7 +1595,7 @@ pub mod structured {
         }
         // aoe installs its own copy at the first start.
         if crate::acp::adapters::is_bundled(command) {
-            return true;
+            return crate::acp::adapters::pinned_available(command);
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {

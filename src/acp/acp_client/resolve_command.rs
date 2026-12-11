@@ -31,6 +31,16 @@ pub fn resolve_agent_command(
         return Err(Unresolved::NotBare);
     }
     if crate::acp::adapters::is_bundled(command) {
+        if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+            let path = dir.join(command);
+            return match path.is_file() {
+                true => Ok(ResolvedAgentCommand {
+                    path,
+                    prepend_paths: vec![dir],
+                }),
+                false => Err(Unresolved::NotInstalled),
+            };
+        }
         return match app_dir {
             Some(dir) if crate::acp::adapters::installation_is_current(dir, command) => {
                 let path = crate::acp::adapters::bundled_adapter_bin(dir, command)
@@ -46,6 +56,47 @@ pub fn resolve_agent_command(
         path,
         prepend_paths: dir.into_iter().collect(),
     })
+}
+
+/// Install aoe's pinned copy of a host Session's adapter when it is missing or
+/// stale, and point it at the user's agent CLI. A sandbox runs its image's copy.
+pub async fn prepare_pinned_adapter(
+    config: &mut super::SpawnConfig,
+) -> Result<(), super::AcpError> {
+    const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    let sandboxed = config
+        .sandbox_info
+        .as_ref()
+        .is_some_and(|info| info.enabled);
+    let prebuilt = crate::acp::adapters::prebuilt_dir().is_some();
+    let Some(adapter) =
+        crate::acp::adapters::lookup(&config.spec.command).filter(|_| !sandboxed && !prebuilt)
+    else {
+        return Ok(());
+    };
+    let fail = |error: crate::acp::adapters::AdapterError| super::AcpError::AdapterSetup {
+        adapter: adapter.binary.to_string(),
+        message: error.to_string(),
+    };
+    if let Some((key, path)) = crate::acp::adapters::agent_cli_env(adapter.binary).map_err(fail)? {
+        if !config.host_environment.iter().any(|(k, _)| k == key) {
+            let value = path.to_string_lossy().into_owned();
+            config.host_environment.push((key.to_string(), value));
+        }
+    }
+    let Ok(app_dir) = crate::session::get_app_dir() else {
+        return Ok(());
+    };
+    if crate::acp::adapters::runtime_is_ready(&app_dir, adapter.binary)
+        || !crate::session::Config::load_or_warn()
+            .acp
+            .auto_install_adapters
+    {
+        return Ok(());
+    }
+    crate::acp::adapters::ensure(&app_dir, adapter.binary, Some(SETUP_TIMEOUT))
+        .await
+        .map_err(fail)
 }
 
 /// A bare binary on PATH, else in a node-version-manager or user bin dir the
@@ -203,5 +254,17 @@ mod tests {
         write_digest(app.path(), pinned);
         let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
         assert!(resolved.path.starts_with(app.path()));
+
+        let _prebuilt = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_ACP_ADAPTERS_DIR",
+            path_dir.path(),
+        )]);
+        let resolved = resolve_agent_command(pinned, Some(app.path())).unwrap();
+        assert_eq!(resolved.path, path_dir.path().join(pinned));
+        assert_eq!(
+            resolve_agent_command("codex-acp", Some(app.path())).err(),
+            Some(Unresolved::NotInstalled),
+            "a prebuilt dir replaces aoe's install for every pinned adapter"
+        );
     }
 }
