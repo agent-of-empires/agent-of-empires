@@ -109,16 +109,6 @@ pub(super) fn fork_parent<'a>(
     }
 }
 
-pub(super) fn fork_from_parent_toggles(
-    parent_id: &str,
-    structured: bool,
-    parents: &[crate::session::Instance],
-) -> crate::session::mcp::mcp_toggle::McpToggles {
-    fork_parent(parent_id, structured, parents)
-        .map(|row| row.mcp_toggles.clone())
-        .unwrap_or_default()
-}
-
 fn elect_fork_parent<'a>(
     parent_id: &str,
     parents: &'a [crate::session::Instance],
@@ -2177,16 +2167,16 @@ pub(crate) async fn create_session_with(
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
-                    if structured {
+                    let inherited = |row: &crate::session::Instance| {
+                        (row.mcp_toggles.clone(), row.workspace_info.clone())
+                    };
+                    (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
-                        fork_toggles = fork_from_parent_toggles(parent_id, true, &rows);
-                        fork_workspace = fork_parent(parent_id, true, &rows)
-                            .and_then(|row| row.workspace_info.clone());
+                        fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
-                        fork_toggles = fork_from_parent_toggles(parent_id, false, &parents);
-                        fork_workspace = fork_parent(parent_id, false, &parents)
-                            .and_then(|row| row.workspace_info.clone());
+                        fork_parent(parent_id, false, &parents).map(inherited)
                     }
+                    .unwrap_or_default();
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so
@@ -2231,14 +2221,14 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
-        {
-            let rows = state.instances.read().await;
-            let source = rows.iter().find(|row| row.id == source_id);
-            fork_toggles = source
-                .map(|row| row.mcp_toggles.clone())
-                .unwrap_or_default();
-            fork_workspace = source.and_then(|row| row.workspace_info.clone());
-        }
+        (fork_toggles, fork_workspace) = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|row| row.id == source_id)
+            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
+            .unwrap_or_default();
     }
 
     let initial_turn = initial_turn.or(body

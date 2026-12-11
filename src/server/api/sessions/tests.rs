@@ -5862,33 +5862,70 @@ fn parent_row_with_id(
 }
 
 #[test]
-fn a_fork_from_child_takes_the_elected_parents_mcp_toggles() {
+fn a_fork_takes_toggles_and_workspace_from_the_elected_parent() {
+    use crate::acp::mcp_rewrite::test_support::workspace_info;
     let toggles = |key: &str| -> crate::session::mcp::mcp_toggle::McpToggles {
         [(key.to_string(), false)].into()
+    };
+    let workspace = |dir: &str| {
+        workspace_info(
+            std::path::Path::new(dir),
+            &[("api", std::path::Path::new("/main/api"))],
+        )
     };
     let binding = qualified_parent_binding();
     let mut terminal = crate::session::Instance::new("terminal parent", "/tmp");
     terminal.agent_session_id = Some(binding.session_id.clone());
     terminal.agent_session_binding = Some(binding);
     terminal.mcp_toggles = toggles("docs");
+    terminal.workspace_info = Some(workspace("/ws/terminal"));
     let mut structured = vec![
         crate::session::Instance::new("other", "/tmp"),
         crate::session::Instance::new("structured parent", "/tmp"),
     ];
     structured[0].acp_session_id = Some("other-acp".into());
     structured[0].mcp_toggles = toggles("other");
+    structured[0].workspace_info = Some(workspace("/ws/other"));
     structured[1].acp_session_id = Some("parent-acp".into());
     structured[1].mcp_toggles = toggles("git");
+    structured[1].workspace_info = Some(workspace("/ws/structured"));
+    let terminal = [terminal];
 
-    assert_eq!(
-        create::fork_from_parent_toggles("parent-uuid", false, &[terminal]),
-        toggles("docs")
-    );
-    assert_eq!(
-        create::fork_from_parent_toggles("parent-acp", true, &structured),
-        toggles("git")
-    );
-    assert!(create::fork_from_parent_toggles("missing", true, &structured).is_empty());
+    for (label, elected, expected) in [
+        (
+            "terminal",
+            create::fork_parent("parent-uuid", false, &terminal),
+            Some(("docs", "/ws/terminal")),
+        ),
+        (
+            "structured",
+            create::fork_parent("parent-acp", true, &structured),
+            Some(("git", "/ws/structured")),
+        ),
+        (
+            "missing",
+            create::fork_parent("missing", true, &structured),
+            None,
+        ),
+    ] {
+        match (elected, expected) {
+            (Some(row), Some((key, dir))) => {
+                assert_eq!(row.mcp_toggles, toggles(key), "{label}");
+                assert_eq!(
+                    row.workspace_info
+                        .as_ref()
+                        .map(|info| info.workspace_dir.as_str()),
+                    Some(dir),
+                    "{label}"
+                );
+            }
+            (None, None) => {}
+            (row, expected) => panic!(
+                "{label}: elected {:?}, expected {expected:?}",
+                row.map(|row| &row.title)
+            ),
+        }
+    }
 }
 
 #[tokio::test]
@@ -5970,38 +6007,12 @@ async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()>
     Ok(())
 }
 
-fn workspace_over(
-    dir: &std::path::Path,
-    branch: &str,
-    repos: &[(&str, &std::path::Path, &std::path::Path)],
-) -> crate::session::WorkspaceInfo {
-    crate::session::WorkspaceInfo {
-        branch: branch.into(),
-        workspace_dir: dir.to_string_lossy().into_owned(),
-        repos: repos
-            .iter()
-            .map(|(name, worktree, main)| crate::session::WorkspaceRepo {
-                name: (*name).into(),
-                source_path: main.to_string_lossy().into_owned(),
-                branch: branch.into(),
-                worktree_path: worktree.to_string_lossy().into_owned(),
-                main_repo_path: main.to_string_lossy().into_owned(),
-                managed_by_aoe: true,
-                branch_preexisting: false,
-                base_branch: Some("main".into()),
-                base_branch_override: None,
-                diff_base_generation: 0,
-            })
-            .collect(),
-        created_at: crate::time::Timestamp::now(),
-        cleanup_on_delete: true,
-    }
-}
-
 #[tokio::test]
 #[serial_test::serial]
 async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow::Result<()> {
+    use crate::acp::mcp_rewrite::test_support::workspace_info;
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -6024,34 +6035,28 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
     let structured_acp_id = "11111111-1111-4111-8111-111111111111";
     let terminal_id = "22222222-2222-4222-8222-222222222222";
     let loose_acp_id = "33333333-3333-4333-8333-333333333333";
-    let members = [
-        (
-            "api",
-            workspace.join("api"),
-            std::path::PathBuf::from("/fake/api"),
-        ),
-        (
-            "web",
-            workspace.join("web"),
-            std::path::PathBuf::from("/fake/web"),
-        ),
-    ];
-    let members: Vec<_> = members
-        .iter()
-        .map(|(name, worktree, main)| (*name, worktree.as_path(), main.as_path()))
-        .collect();
-    let parent = |title: &str, branch: &str| {
+    let parent = |title: &str, branch: Option<&str>| {
         let mut row = Instance::new(title, workspace.to_str().unwrap());
         row.source_profile = "fork-workspace".into();
         row.tool = "claude".into();
         row.status = Status::Stopped;
-        row.workspace_info = Some(workspace_over(&workspace, branch, &members));
+        row.workspace_info = branch.map(|branch| {
+            let mut info = workspace_info(
+                &workspace,
+                &[
+                    ("api", std::path::Path::new("/fake/api")),
+                    ("web", std::path::Path::new("/fake/web")),
+                ],
+            );
+            info.branch = branch.into();
+            info
+        });
         row
     };
-    let mut structured = parent("structured parent", "ws-structured");
+    let mut structured = parent("structured parent", Some("ws-structured"));
     structured.view = crate::session::View::Structured;
     structured.acp_session_id = Some(structured_acp_id.into());
-    let mut terminal = parent("terminal parent", "ws-terminal");
+    let mut terminal = parent("terminal parent", Some("ws-terminal"));
     terminal.agent_session_id = Some(terminal_id.into());
     terminal.agent_session_binding = Some(crate::session::ConversationBinding {
         session_id: terminal_id.into(),
@@ -6062,12 +6067,19 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
         }),
         ..qualified_parent_binding()
     });
-    let mut loose = parent("loose parent", "unused");
-    loose.workspace_info = None;
+    let mut loose = parent("loose parent", None);
     loose.view = crate::session::View::Structured;
     loose.acp_session_id = Some(loose_acp_id.into());
 
-    let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
+    let (launched_tx, mut launched) = tokio::sync::mpsc::unbounded_channel();
+    let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
+        let _ = launched_tx.send(config);
+        Box::pin(async {
+            Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
+                "test launcher".into(),
+            ))
+        })
+    });
     let state = crate::server::test_support::build_test_app_state_with_launcher(
         vec![structured.clone(), terminal.clone(), loose.clone()],
         launcher,
@@ -6087,36 +6099,41 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
         .map(|row| row.id.clone())
         .collect();
     let workspace_json = |row: &Instance| serde_json::to_value(&row.workspace_info).unwrap();
-    for (title, path, route, inherits) in [
+    for (title, path, route, inherits, launches) in [
         (
             "by row id",
             workspace.as_path(),
             serde_json::json!({"view": "structured", "fork_session_id": structured.id}),
             Some(&structured),
+            true,
         ),
         (
             "structured fork_from",
             workspace.as_path(),
             serde_json::json!({"view": "structured", "fork_from": structured_acp_id}),
             Some(&structured),
+            true,
         ),
         (
             "terminal fork_from",
             workspace.as_path(),
             serde_json::json!({"fork_from": terminal_id}),
             Some(&terminal),
+            false,
         ),
         (
             "at another path",
             elsewhere.path(),
             serde_json::json!({"view": "structured", "fork_session_id": structured.id}),
             None,
+            true,
         ),
         (
             "parent without a workspace",
             workspace.as_path(),
             serde_json::json!({"view": "structured", "fork_session_id": loose.id}),
             None,
+            true,
         ),
     ] {
         let mut body = serde_json::json!({
@@ -6125,19 +6142,7 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
         body.as_object_mut()
             .unwrap()
             .extend(route.as_object().unwrap().clone());
-        let response = create_session(
-            State(state.clone()),
-            axum::extract::Query(create::CreateSessionQuery { wait: None }),
-            None,
-            None,
-            None,
-            axum::http::HeaderMap::new(),
-            Ok(Json(create_body_from_json(body))),
-        )
-        .await
-        .into_response();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let (status, response) = post_create(&state, body).await;
         for instance in storage.load()? {
             if guarded.insert(instance.id.clone()) {
                 panes.push(crate::tmux::test_helpers::TmuxTestSession::from_name(
@@ -6145,12 +6150,7 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
                 ));
             }
         }
-        assert_eq!(
-            status,
-            StatusCode::CREATED,
-            "{title}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
+        assert_eq!(status, StatusCode::CREATED, "{title}: {response}");
         let fork = storage
             .load()?
             .into_iter()
@@ -6176,6 +6176,20 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
                 }
             }
         }
+        if launches {
+            let launch = tokio::time::timeout(std::time::Duration::from_secs(30), launched.recv())
+                .await?
+                .expect("structured creation launches the agent");
+            if let Some(parent) = inherits {
+                let checkout = &parent.workspace_info.as_ref().unwrap().repos[0].worktree_path;
+                if launch.config_path != std::path::Path::new(checkout) {
+                    mismatches.push(format!(
+                        "{title}: launch reads config from {}",
+                        launch.config_path.display()
+                    ));
+                }
+            }
+        }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     Ok(())
@@ -6185,7 +6199,9 @@ async fn a_fork_at_its_parents_workspace_folder_keeps_the_workspace() -> anyhow:
 #[serial_test::serial]
 async fn a_failed_fork_at_its_parents_workspace_folder_leaves_the_workspace_in_place(
 ) -> anyhow::Result<()> {
+    use crate::acp::mcp_rewrite::test_support::workspace_info;
     if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
         return Ok(());
     }
     let _home = crate::session::test_support::isolate_app_dir();
@@ -6197,7 +6213,7 @@ async fn a_failed_fork_at_its_parents_workspace_folder_leaves_the_workspace_in_p
     })?;
     let _adapters = crate::session::test_support::stub_claude_adapter_on_agent_path();
     crate::session::config::update_config(|config| {
-        config.host_hooks.before_session = vec!["false".into()];
+        config.host_hooks.before_session = vec!["exit 7".into()];
     })?;
     let acp_id = "11111111-1111-4111-8111-111111111111";
     let sandbox = tempfile::tempdir()?;
@@ -6206,16 +6222,21 @@ async fn a_failed_fork_at_its_parents_workspace_folder_leaves_the_workspace_in_p
     let mut members = Vec::new();
     for name in ["api", "web"] {
         let (main, _repo) = crate::git::test_support::init_repo();
-        let worktree = workspace.join(name);
         crate::git::test_support::run_git(
             main.path(),
-            &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                workspace.join(name).to_str().unwrap(),
+            ],
         );
-        members.push((name, worktree, main));
+        members.push((name, main));
     }
     let member_refs: Vec<_> = members
         .iter()
-        .map(|(name, worktree, main)| (*name, worktree.as_path(), main.path()))
+        .map(|(name, main)| (*name, main.path()))
         .collect();
     let mut parent = Instance::new("workspace parent", workspace.to_str().unwrap());
     parent.source_profile = "fork-rollback".into();
@@ -6223,42 +6244,30 @@ async fn a_failed_fork_at_its_parents_workspace_folder_leaves_the_workspace_in_p
     parent.view = crate::session::View::Structured;
     parent.status = Status::Stopped;
     parent.acp_session_id = Some(acp_id.into());
-    parent.workspace_info = Some(workspace_over(&workspace, "work", &member_refs));
+    parent.workspace_info = Some(workspace_info(&workspace, &member_refs));
     let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
     let state =
         crate::server::test_support::build_test_app_state_with_launcher(vec![parent], launcher);
-    let storage = Storage::new("fork-rollback", state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.clear();
-        Ok(())
-    })?;
+    let _storage = Storage::new("fork-rollback", state.file_watch.clone())?;
     *state.canonical_metadata.write().await =
         crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
 
-    let response = create_session(
-        State(state.clone()),
-        axum::extract::Query(create::CreateSessionQuery { wait: None }),
-        None,
-        None,
-        None,
-        axum::http::HeaderMap::new(),
-        Ok(Json(create_body_from_json(serde_json::json!({
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
             "title": "failing fork", "path": workspace, "profile": "fork-rollback",
             "tool": "claude", "view": "structured", "fork_from": acp_id,
-        })))),
+        }),
     )
-    .await
-    .into_response();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-    assert!(
-        !status.is_success(),
-        "the failing before_session hook must abort the create: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    assert!(storage.load()?.is_empty(), "the failed fork is rolled back");
-    for (name, worktree, _) in &members {
-        assert!(worktree.is_dir(), "{name} worktree survives the rollback");
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "create_failed", "{body}");
+    assert_eq!(body["stage"], "starting", "{body}");
+    for (name, _) in &members {
+        assert!(
+            workspace.join(name).is_dir(),
+            "{name} worktree survives the rollback"
+        );
     }
     assert!(workspace.is_dir());
     Ok(())

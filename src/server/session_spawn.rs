@@ -494,14 +494,16 @@ pub(crate) async fn spawn_structured_session(
             &profile,
         )?;
         let instance = &mut plan.result.instance;
-        let inherited_workspace = fork_workspace.is_some_and(|workspace| {
-            let in_place = crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
-                == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir);
-            if in_place {
+        let inherited_workspace = match fork_workspace {
+            Some(workspace)
+                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
+                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
+            {
                 instance.workspace_info = Some(workspace);
+                true
             }
-            in_place
-        });
+            _ => false,
+        };
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
