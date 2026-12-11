@@ -1,13 +1,11 @@
 //! Remote home screen for cross-machine structured-session attach.
-//!
-//! Each session row carries its daemon-derived context-resume state.
 mod render;
 
 use std::io::Stdout;
 
 use crate::acp::client::HttpClient;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::{ContextResumeAvailability, SessionResponse};
+use crate::daemon::SessionResponse;
 use crate::plugin::ui_state::UiSnapshot;
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::plugin_ui::{self, SortSpec};
@@ -24,7 +22,6 @@ pub struct RemoteSession {
     pub title: String,
     pub project_path: String,
     pub status: String,
-    pub context_resume: Option<ContextResumeAvailability>,
 }
 
 pub struct RemoteHomeState {
@@ -235,7 +232,6 @@ fn sessions_from_snapshot(wire_sessions: Vec<SessionResponse>) -> Vec<RemoteSess
             title: session.title,
             project_path: session.project_path,
             status: session.status,
-            context_resume: session.context_resume,
         })
         .collect();
     sessions.sort_by(|a, b| a.title.cmp(&b.title));
@@ -292,7 +288,6 @@ mod tests {
             title: id.to_string(),
             project_path: format!("/tmp/{id}"),
             status: "Stopped".to_string(),
-            context_resume: Some(ContextResumeAvailability::Available),
         }
     }
 
@@ -303,7 +298,6 @@ mod tests {
             "project_path": format!("/tmp/{id}"),
             "status": "Stopped",
             "view": view,
-            "context_resume": { "state": "available" },
         }))
         .unwrap()
     }

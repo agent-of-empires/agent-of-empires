@@ -71,7 +71,7 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
 
   return (
     <div className="mb-4" data-testid="project-plugin-settings">
-      <h3 className="text-[12px] text-text-dim mb-2">Plugin settings</h3>
+      <h3 className="text-meta text-text-secondary mb-2">Plugin settings</h3>
       {plugins.map(([id, fields]) => {
         const global = globalValues(settings, id);
         // The effective section as this project sees it, so a control resolves dependencies from it.
@@ -83,7 +83,7 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
         }
         return (
           <div key={id} className="mb-3 space-y-3">
-            <h4 className="text-xs font-mono text-text-secondary">{id}</h4>
+            <h4 className="text-xs md:text-meta font-mono text-text-secondary">{id}</h4>
             {fields
               .filter((d) => d.per_project)
               .map((d) => {
@@ -101,7 +101,7 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
                         return true;
                       }}
                     />
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-text-dim">
+                    <div className="mt-1 flex items-center gap-2 text-meta text-text-secondary">
                       <span>{overridden ? "Set for this project" : "Using the global value"}</span>
                       {overridden && (
                         <button

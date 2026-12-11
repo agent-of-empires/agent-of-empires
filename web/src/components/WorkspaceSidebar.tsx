@@ -48,6 +48,7 @@ import { FilterMenu } from "./sidebar/FilterMenu";
 import { FilterChips } from "./sidebar/FilterChips";
 import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { SidebarNav } from "./sidebar/SidebarNav";
+import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
@@ -456,7 +457,7 @@ export function WorkspaceSidebar(props: Props) {
                       placeholder="Filter sessions"
                       aria-label="Filter Sessions by Title, branch, path, Agent or group"
                       data-testid="sidebar-filter-input"
-                      className="min-w-0 flex-1 h-[34px] max-md:h-11 bg-surface-800 border border-surface-700 rounded-md pl-8 pr-8 text-[13px] max-md:text-[16px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
+                      className="min-w-0 flex-1 h-[34px] max-md:h-11 bg-surface-800 border border-surface-700 rounded-md pl-8 pr-8 md:text-body max-md:text-[16px] text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
                     />
                     {filterQuery && (
                       <button
@@ -483,7 +484,7 @@ export function WorkspaceSidebar(props: Props) {
                     onClick={() => setNeedsYou((v) => !v)}
                     data-testid="sidebar-filter-needs-you"
                     title="Show only sessions that need you"
-                    className={`shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 px-2 rounded-full border text-[12px] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+                    className={`shrink-0 inline-flex items-center gap-1 h-[26px] max-md:h-11 px-2 rounded-full border text-[12px] md:text-meta cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
                       needsYou
                         ? "border-brand-600 bg-brand-500/15 text-brand-500"
                         : "border-surface-700 text-text-secondary hover:text-text-primary hover:bg-surface-700/40"
@@ -502,7 +503,7 @@ export function WorkspaceSidebar(props: Props) {
             )}
 
             {hasFilter && !compact && (
-              <div className="px-3 pb-2 flex items-center justify-between gap-2 text-[12px] text-text-muted">
+              <div className="px-3 pb-2 flex items-center justify-between gap-2 text-[12px] md:text-meta text-text-muted">
                 <span role="status" data-testid="sidebar-filter-result">
                   {shownSessionCount(
                     isNested ? filteredNested.flatMap((ng) => ng.subgroups) : filteredGroups,
@@ -551,7 +552,7 @@ export function WorkspaceSidebar(props: Props) {
                   // A header for the arrow keys like a Group's, so Left on one of its rows comes back here.
                   aria-controls={SUNK_ROWS}
                   {...{ [NAV_ITEM]: "" }}
-                  className={`w-full flex items-center gap-2 py-1.5 rounded-md text-[12px] font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:border-t-0 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
+                  className={`w-full flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:border-t-0 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
                     compact ? "px-2" : "px-3 md:tracking-widest"
                   }`}
                 >
@@ -586,13 +587,13 @@ export function WorkspaceSidebar(props: Props) {
             {noMatches && (
               <div className="px-4 py-8 text-center" data-testid="sidebar-filter-empty">
                 <p className="text-sm font-medium text-text-secondary">No Sessions match</p>
-                <p className="mt-1 text-[13px] text-text-muted">
+                <p className="mt-1 text-[13px] md:text-body text-text-muted">
                   {noMatchSentence(activeFilterQuery.trim(), activeNeedsYou, menuOn)}
                 </p>
                 <button
                   type="button"
                   onClick={clearAll}
-                  className="mt-4 inline-flex items-center h-8 max-md:h-11 px-3 rounded-md border border-surface-700 text-[13px] text-text-secondary hover:text-text-primary hover:bg-surface-700/40 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                  className="mt-4 inline-flex items-center h-8 max-md:h-11 px-3 rounded-md border border-surface-700 text-[13px] md:text-body text-text-secondary hover:text-text-primary hover:bg-surface-700/40 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
                 >
                   Clear filters
                 </button>
@@ -603,11 +604,13 @@ export function WorkspaceSidebar(props: Props) {
             {!hasResults && !hasFilter && !offline && (
               <div className="px-4 py-10 text-center" data-testid="sidebar-empty-state">
                 <p className="text-sm font-medium text-text-secondary">No sessions yet</p>
-                <p className="mt-1 text-[13px] text-text-muted">Create a session to start working in a repo.</p>
+                <p className="mt-1 text-[13px] md:text-body text-text-muted">
+                  Create a session to start working in a repo.
+                </p>
                 <button
                   onClick={() => props.onNew()}
                   disabled={offline}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-brand-500 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] md:text-body font-medium text-white hover:bg-brand-500 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
                 >
                   <PlusIcon size={14} />
                   New session
@@ -656,6 +659,11 @@ export function WorkspaceSidebar(props: Props) {
           <div className="contents max-md:flex max-md:order-first max-md:basis-full">
             <SidebarSystemHealth />
           </div>
+          {props.drawer && (
+            <div className="order-first basis-full md:hidden">
+              <PluginPageDrawerRows />
+            </div>
+          )}
           {/* Wide screens keep Search and New session in the row above the list. */}
           {!compact && props.onOpenPalette && (
             // iOS raises the keyboard only for a focus inside the tap, and the palette's input mounts after it: this

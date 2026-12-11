@@ -323,6 +323,8 @@ pub struct NewSessionDialog {
     pub(super) browsing_from_recent: bool,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
+    /// The registry load failure shown in `error_message`, so a later successful load clears only it.
+    registry_error: Option<String>,
     pub(super) show_help: bool,
     pub(super) path_invalid_flash_until: Option<Instant>,
     /// Ghost text completion for the path field (fish-shell style).
@@ -796,6 +798,7 @@ impl NewSessionDialog {
             extra_args: Input::new(extra_args_value),
             command_override: Input::new(command_override_value),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -1048,6 +1051,16 @@ impl NewSessionDialog {
     #[cfg(test)]
     pub fn group_picker_items(&self) -> Vec<String> {
         self.group_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Rows the open Path picker is showing, after its filter.
+    #[cfg(test)]
+    pub fn recent_picker_items(&self) -> Vec<String> {
+        self.recent_picker
             .filtered_items()
             .into_iter()
             .cloned()
@@ -1672,6 +1685,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -1770,6 +1784,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -2507,7 +2522,24 @@ impl NewSessionDialog {
     /// Seeds the Path picker from [`Self::set_recent_sessions`] and the project registry; with
     /// neither, Ctrl+P browses directories as before.
     fn open_recent_picker(&mut self) {
-        let projects = crate::session::projects::load_merged(&self.profile).unwrap_or_default();
+        // A registry that cannot be read must not pass for one with no
+        // projects; the picker still opens over the recent sessions, or browse.
+        let projects = match crate::session::projects::load_merged(&self.profile) {
+            Ok(projects) => {
+                if let Some(shown) = self.registry_error.take() {
+                    if self.error_message.as_ref() == Some(&shown) {
+                        self.error_message = None;
+                    }
+                }
+                projects
+            }
+            Err(error) => {
+                let message = format!("Could not load registered Projects: {error}");
+                self.error_message = Some(message.clone());
+                self.registry_error = Some(message);
+                Vec::new()
+            }
+        };
         let items = recent_projects(&self.recent_sessions, &projects);
         if items.is_empty() {
             self.open_path_browser();

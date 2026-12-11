@@ -56,7 +56,16 @@ export const MOBILE_KEYS_ROW: SettingsSearchRow = {
   keywords: ["phone", "toolbar", "keyboard", "esc", "ctrl"],
 };
 
+export const FONT_ROW: SettingsSearchRow = {
+  id: "font-family",
+  tab: "theme",
+  label: "Font",
+  summary: "Font for the whole dashboard, terminals included.",
+  keywords: ["typeface", "family", "monospace", "nerd font", "terminal"],
+};
+
 export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
+  FONT_ROW,
   CONNECTED_DEVICES_ROW,
   PASSKEYS_ROW,
   SPLIT_DIFF_ROW,

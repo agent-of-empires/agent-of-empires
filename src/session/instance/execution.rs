@@ -3075,6 +3075,14 @@ fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
     }
 }
 
+/// Whether a managed agent reads a bare word as a turn, by the same rule
+/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Session launch filtering and managed validation share this so a launch is validated under
+/// one grammar and rewritten under the same one.
+pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
+    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+}
+
 /// The resume contract a recorded binding answers to: whether its identity
 /// declares resume, and the capture backend that identity names.
 fn resume_contract(
@@ -3117,6 +3125,12 @@ pub(super) fn validate_managed_arguments(
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
+        // OMP sends a bare word as a turn and selects no store with it, so a
+        // positional startup prompt stays attestable.
+        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+            index += 1;
+            continue;
+        }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
@@ -3474,6 +3488,13 @@ impl ConversationState {
             ResumeIntent::Use(_) | ResumeIntent::Fork { .. } => true,
             ResumeIntent::Default => self.session_id.is_some(),
         }
+    }
+
+    /// Whether this launch re-delivers a startup prompt that a conversation
+    /// already received. An explicit `Use` or `Fork` target has not been launched
+    /// with it yet, so its positional word is a new turn, not a replay.
+    pub(crate) fn replays_startup_prompt(&self) -> bool {
+        matches!(self.intent, ResumeIntent::Default) && self.session_id.is_some()
     }
 }
 
@@ -5857,6 +5878,29 @@ sandbox = "unsupported"
             assert!(
                 validate_managed_arguments(agent, &[String::from("--verbose=x")]).is_err(),
                 "{name} must refuse a valued verbosity override"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_omp_startup_message_is_attested() {
+        let agent = crate::agents::get_agent("omp").unwrap();
+        for (arguments, allowed) in [
+            ("--model haiku 'Reply with exactly: ok'", true),
+            ("hello there", true),
+            // A delimiter is not a managed argument, so a stored command or argument list
+            // that carries one is refused before launch filtering can read a word after it
+            // as a turn.
+            ("-- 'Reply with exactly: ok'", false),
+            ("--resume abc123", false),
+            ("--no-session", false),
+            ("--settings foreign.json", false),
+        ] {
+            let words = shell_words::split(arguments).unwrap();
+            assert_eq!(
+                validate_managed_arguments(agent, &words).is_ok(),
+                allowed,
+                "{arguments}"
             );
         }
     }
