@@ -242,7 +242,13 @@ export function TopBar({
               <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden />
               Back
             </button>
-            <span className="text-[13px] md:text-body font-medium text-text-primary truncate">{page.title}</span>
+            {/* A plugin names its own page, at any length; capped so the header's controls keep their place. */}
+            <span
+              className="max-w-80 text-[13px] md:text-body font-medium text-text-primary truncate"
+              title={page.title}
+            >
+              {page.title}
+            </span>
           </>
         )}
         {/* The left zone is content-sized unless the sidebar column is showing, so the chips are capped and hidden
