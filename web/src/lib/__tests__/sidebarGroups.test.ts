@@ -144,6 +144,23 @@ describe("buildSessionGroups", () => {
     expect(sidebarGroupHasLiveWorkspace(build([ws("w1", "feature", archived)])[0]!)).toBe(false);
     expect(sidebarGroupHasLiveWorkspace(build([ws("w1", "feature")])[0]!)).toBe(true);
   });
+  it("drops the Ungrouped header, open, only while no other Group shows", () => {
+    const allCollapsed = () => true;
+    // (workspaces, Ungrouped headerless)
+    const cases: [Workspace[], boolean][] = [
+      [[ws("w0", "")], true],
+      // A Group whose rows are all archived renders nothing, so Ungrouped is still alone.
+      [[ws("w0", ""), ws("w1", "feature", archived)], true],
+      [[ws("w0", ""), ws("w1", "feature")], false],
+    ];
+    for (const [workspaces, headerless] of cases) {
+      const ungrouped = build(workspaces, allCollapsed).find((g) => g.id === UNGROUPED_GROUP_ID)!;
+      expect([!!ungrouped.headerless, ungrouped.collapsed], workspaces.map((w) => w.id).join()).toEqual([
+        headerless,
+        !headerless,
+      ]);
+    }
+  });
 });
 
 describe("repoGroupToSidebarGroup", () => {

@@ -7,6 +7,7 @@ import {
   smartRenameSession,
   summarizeSession,
   updateSessionGroup,
+  saveSessionMcpAccess,
   type SessionMutation,
 } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
@@ -18,6 +19,7 @@ import { requestSwitchAgent } from "../../lib/switchAgentTrigger";
 import { reportError, reportInfo } from "../../lib/toastBus";
 import { ContextMenu } from "../ContextMenu";
 import { SessionGroupModal } from "../SessionGroupModal";
+import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { StatusGlyph } from "../StatusGlyph";
 import type { RowModel } from "./rowModel";
 import { BulkTriageMenuItems, SingleRowMenuItems, type SingleRowActions } from "./SessionRowMenu";
@@ -30,7 +32,7 @@ import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
 
-type Modal = "snooze" | "workdir" | "group" | null;
+type Modal = "snooze" | "workdir" | "group" | "mcpAccess" | null;
 
 /** What a session's actions call back into; the sidebar and a plugin page's host menu both supply them. */
 export interface SessionActionHandlers {
@@ -139,7 +141,7 @@ export function SessionActionsMenu({
                   {model.sessionCount > 0 && (
                     <span
                       data-testid="sidebar-context-menu-summary"
-                      className="block font-sans text-xs text-text-subtle"
+                      className="block font-sans text-meta text-text-secondary"
                     >
                       {model.sessionCount === 1 && model.firstSession
                         ? `${model.firstSession.status} · ${model.firstSession.view === "structured" ? "Structured view" : "Terminal view"}`
@@ -170,6 +172,7 @@ export function SessionActionsMenu({
         modal={modal}
         setModal={setModal}
         model={model}
+        returnFocusTo={returnFocusTo}
         onSessionMutation={handlers.onSessionMutation}
         onSnooze={(minutes) => {
           closeMenu();
@@ -251,6 +254,7 @@ function buildRowActions(
     editWorkdir: after(() => setModal("workdir")),
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
+    editMcpAccess: after(() => setModal("mcpAccess")),
     switchView: afterTarget("switchView", (s) => props.onSwitchView?.(s.id, s.view !== "structured")),
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
@@ -320,12 +324,14 @@ function RowModals({
   modal,
   setModal,
   model,
+  returnFocusTo,
   onSnooze,
   onSessionMutation,
 }: {
   modal: Modal;
   setModal: (m: Modal) => void;
   model: RowModel;
+  returnFocusTo?: RefObject<HTMLElement | null>;
   onSnooze: (minutes: number) => void;
   onSessionMutation: SessionActionHandlers["onSessionMutation"];
 }) {
@@ -345,6 +351,25 @@ function RowModals({
           const mutation = await updateSessionGroup(sessionId, group);
           if (!mutation) return false;
           onSessionMutation(mutation);
+          return true;
+        }}
+        onClose={close}
+      />,
+      document.body,
+    );
+  }
+  if (modal === "mcpAccess") {
+    return createPortal(
+      <SessionMcpAccessModal
+        key={sessionId}
+        returnFocusTo={returnFocusTo}
+        sessionTitle={model.sessionTitle || label}
+        current={model.firstSession?.mcp_access ?? "inherit"}
+        onSave={async (level) => {
+          if (!sessionId) return false;
+          const saved = await saveSessionMcpAccess(sessionId, level);
+          if (!saved) return false;
+          onSessionMutation(saved.mutation);
           return true;
         }}
         onClose={close}

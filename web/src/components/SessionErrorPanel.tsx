@@ -62,7 +62,7 @@ export function SessionErrorPanel({ session, readOnly }: Props) {
       <h2 className="text-lg font-semibold text-text-primary">
         <span className="font-mono">{name}</span> reported an error
       </h2>
-      <p className="mt-1 text-sm text-text-subtle">
+      <p className="mt-1 text-sm text-text-secondary">
         {deleting
           ? "This Session is being deleted."
           : lastError
@@ -74,7 +74,7 @@ export function SessionErrorPanel({ session, readOnly }: Props) {
       {lastError && (
         <pre
           data-testid="session-error-text"
-          className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-xs text-text-primary"
+          className="mt-3 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-md border border-surface-700 bg-surface-950 p-2 font-mono text-xs md:text-meta text-text-primary"
         >
           {lastError}
         </pre>
@@ -100,7 +100,7 @@ export function SessionErrorPanel({ session, readOnly }: Props) {
         )
       )}
       {restart.state === "failed" && (
-        <p data-testid="session-error-restart-failed" className="mt-2 text-xs text-status-error-text">
+        <p data-testid="session-error-restart-failed" className="mt-2 text-xs md:text-meta text-status-error-text">
           Restart failed: {restart.message}
         </p>
       )}

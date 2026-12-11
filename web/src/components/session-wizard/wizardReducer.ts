@@ -1,4 +1,11 @@
-import type { AgentInfo, CreateFailure, GroupInfo, ProfileInfo, ProjectOverrides } from "../../lib/types";
+import type {
+  AgentInfo,
+  CreateFailure,
+  GroupInfo,
+  McpAccessChoice,
+  ProfileInfo,
+  ProjectOverrides,
+} from "../../lib/types";
 import { normalizeProjectPathKey } from "../../lib/registeredProjects";
 import { failureFields } from "./createFailureView";
 import { slugifyBranch } from "./sessionNames";
@@ -42,6 +49,7 @@ export interface WizardData {
   tool: string;
   profile: string;
   yoloMode: boolean;
+  mcpAccess: McpAccessChoice;
   sandboxEnabled: boolean;
   sandboxImage: string;
   /** "Pull latest image first"; null until the user chooses, so the offer's default applies. */
@@ -116,7 +124,13 @@ export type Action =
   | { type: "SUBMIT_SUCCESS" }
   | { type: "SUBMIT_CANCEL" }
   /** `resetTool` replaces a remembered tool the list no longer offers; it is not a user edit, so profileDirty stays. */
-  | { type: "SET_AGENTS"; agents: AgentInfo[]; agentsFor: string; agentsProject: string; resetTool?: string }
+  | {
+      type: "SET_AGENTS";
+      agents: AgentInfo[];
+      agentsFor: string;
+      agentsProject: string;
+      resetTool?: string;
+    }
   | { type: "AGENTS_FAILED"; agentsFor: string; missing: boolean }
   | { type: "SET_GROUPS"; groups: GroupInfo[]; groupsFor: string }
   | { type: "SET_PROFILES"; profiles: ProfileInfo[] }
@@ -137,6 +151,9 @@ export type Action =
       structuredViewAgents?: string[];
       /** Mount-time seeding sets this so a late settings response cannot clobber user edits. */
       skipIfDirty?: boolean;
+      /** With `skipIfDirty`, the fields set by hand or by a restored draft. Only those are
+       *  kept; without it one early edit keeps every profile field. */
+      edited?: readonly string[];
     }
   /** `path`, when set, drops the seed if the selected path has since changed. */
   /** A confirmed profile pick drops the hand-set view; edits made afterward still win over its response. */
@@ -168,6 +185,7 @@ export const initialData: WizardData = {
   tool: "claude",
   profile: "",
   yoloMode: false,
+  mcpAccess: "inherit",
   sandboxEnabled: false,
   sandboxImage: "",
   pullLatestImage: null,
@@ -299,6 +317,33 @@ function defaultStructuredView(
     data.structuredViewOffered &&
     (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
   );
+}
+
+/** The profile's agent, model, effort, environment and Yolo for the fields not in `edited`,
+ *  so a draft that changed one of them still opens on the profile's values for the rest. */
+function untouchedProfileDefaults(
+  data: WizardData,
+  edited: readonly string[],
+  defaults: { yoloMode: boolean; extraEnv: string[]; tool: string; agentModel?: string; agentEffort?: string },
+  tool: string,
+): Partial<WizardData> {
+  const kept = (field: string) => edited.includes(field);
+  // The seeded model and effort describe `defaults.tool`, and a kept one describes the kept agent.
+  const seeded = tool === (defaults.tool || data.tool);
+  const scoped = (field: "agentModel" | "agentEffort") =>
+    kept(field) && tool === data.tool ? data[field] : seeded ? (defaults[field] ?? "") : "";
+  return {
+    tool,
+    yoloMode: kept("yoloMode") ? data.yoloMode : defaults.yoloMode,
+    extraEnv: kept("extraEnv") ? data.extraEnv : defaults.extraEnv,
+    agentModel: scoped("agentModel"),
+    agentEffort: scoped("agentEffort"),
+  };
+}
+
+/** Replays field edits as direct ones, dirty flags included. */
+export function applyEdits(data: WizardData, edits: Array<[string, unknown]>): WizardData {
+  return edits.reduce((d, [field, value]) => setField(d, field, value), data);
 }
 
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
@@ -543,7 +588,7 @@ function reduce(state: WizardState, action: Action): WizardState {
             ...state.data,
             useStructuredView: seededStructuredView(
               state.data,
-              { useStructuredView: defaultViewFor(state.data.tool) },
+              { useStructuredView: defaultViewFor(action.edited ? resolvedTool : state.data.tool) },
               structuredViewOffered,
             ),
             structuredViewOffered,
@@ -557,6 +602,7 @@ function reduce(state: WizardState, action: Action): WizardState {
             useWorktree: state.data.worktreeDirty ? state.data.useWorktree : resolvedUseWorktree(),
             useWorkspace: state.data.workspaceDirty ? state.data.useWorkspace : action.workspaceByDefault,
             sandboxEnabled: state.data.sandboxDirty ? state.data.sandboxEnabled : resolvedSandbox,
+            ...(action.edited && untouchedProfileDefaults(state.data, action.edited, action, resolvedTool)),
           },
         };
       }

@@ -8,8 +8,8 @@ import { SettingsIntro, SettingsIntroReopen } from "../SettingsIntro";
 afterEach(cleanup);
 
 describe("SettingsIntro", () => {
-  // resolved.rs holds text-primary and text-subtle at AA on surface-850 and -900 in every
-  // built-in; the brand ramp and text-secondary fall below it in Latte and Deep Ocean.
+  // resolved.rs holds text-primary and text-secondary at AA in every built-in; the brand ramp
+  // falls below it in Latte and Deep Ocean, and the dim role is decorative.
   it("keeps its controls on the foregrounds held at AA text contrast", () => {
     render(
       <div>
@@ -20,12 +20,12 @@ describe("SettingsIntro", () => {
     const cases: [string, string][] = [
       ["Details", "text-text-primary"],
       ["Got it", "text-text-primary"],
-      ["About this tab", "text-text-subtle"],
+      ["About this tab", "text-text-secondary"],
     ];
     for (const [name, token] of cases) {
       const { className } = screen.getByRole("button", { name: new RegExp(name) });
       expect(className.split(/\s+/), name).toContain(token);
-      expect(className, name).not.toMatch(/(?:^|\s)(?:text-brand-|text-text-secondary)/);
+      expect(className, name).not.toMatch(/(?:^|\s)(?:text-brand-|text-text-dim|text-text-subtle)/);
     }
   });
 });

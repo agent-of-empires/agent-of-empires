@@ -1465,7 +1465,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },
@@ -1664,6 +1666,104 @@ mod tests {
             .map(|t| t.task_id.as_str())
             .collect();
         assert_eq!(running, ["open", "reused"]);
+    }
+
+    #[test]
+    fn the_sweep_keeps_only_the_newest_turn_started_past_the_cutoff() {
+        use crate::acp::state::TurnIdentity;
+
+        let started = |ordinal| Event::TurnStarted {
+            generation: 1,
+            ordinal,
+        };
+        let finished_turns = |count: u64| -> Vec<Event> {
+            (1..=count)
+                .flat_map(|ordinal| {
+                    [user_prompt("go"), started(ordinal)]
+                        .into_iter()
+                        .chain((0..5).map(|_| agent_chunk("x")))
+                        .chain([stopped("end_turn")])
+                })
+                .collect()
+        };
+        let started_ordinals = |store: &EventStore, session: &str| -> Vec<u64> {
+            store
+                .replay_from(session, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::TurnStarted { ordinal, .. } => Some(ordinal),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let cases: [(&str, Vec<Event>, Vec<u64>); 3] = [
+            (
+                "open turn inside the window",
+                vec![started(21), agent_chunk("x"), agent_chunk("x")],
+                vec![21],
+            ),
+            (
+                "superseded start inside the window",
+                vec![started(21), started(22), agent_chunk("x")],
+                vec![21, 22],
+            ),
+            (
+                "newest start below the cutoff",
+                vec![started(21)]
+                    .into_iter()
+                    .chain((0..4).map(|_| agent_chunk("x")))
+                    .collect(),
+                vec![21],
+            ),
+        ];
+
+        for (label, tail, kept) in cases {
+            let live = *kept.last().unwrap();
+            let (_tmp, store) = open_store(3);
+            record_from(&store, "s-2", 1, finished_turns(5));
+
+            let mut events = finished_turns(20);
+            while !((events.len() + tail.len()) as u64)
+                .is_multiple_of(super::super::COMPLETED_WORK_SWEEP_INTERVAL)
+            {
+                events.push(agent_chunk("x"));
+            }
+            events.extend(tail);
+            let seq_of = |wanted: u64| {
+                events
+                    .iter()
+                    .position(|event| {
+                        matches!(event, Event::TurnStarted { ordinal, .. } if *ordinal == wanted)
+                    })
+                    .unwrap() as u64
+                    + 1
+            };
+            let (live_seq, oldest_kept_seq) = (seq_of(live), seq_of(kept[0]));
+            record_from(&store, "s-1", 1, events);
+
+            assert_eq!(started_ordinals(&store, "s-1"), kept, "{label}: s-1 starts");
+            assert_eq!(
+                store.lowest_seq("s-1"),
+                Some(oldest_kept_seq),
+                "{label}: lowest_seq"
+            );
+            assert_eq!(
+                started_ordinals(&store, "s-2"),
+                (1..=5).collect::<Vec<_>>(),
+                "{label}: s-2 starts"
+            );
+            let state = fold_log(&store);
+            assert_eq!(state.turn_seq, Some(live_seq), "{label}: turn_seq");
+            assert_eq!(
+                state.turn_identity,
+                Some(TurnIdentity {
+                    generation: 1,
+                    ordinal: live
+                }),
+                "{label}: turn_identity"
+            );
+        }
     }
 
     /// A finished shell stays replayable until it falls out of the newest
@@ -2667,7 +2767,9 @@ mod tests {
                 title: None,
                 description: None,
                 tool_call_id: None,
-                questions: Vec::new(),
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
                 requested_at: crate::time::Timestamp::now(),
                 resolved: None,
             },

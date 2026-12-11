@@ -23,7 +23,11 @@ export function Spinner() {
 // SHEET on phones, DIALOG from md up. Tailwind only sees literal classes, so DIALOG's are spelled out under md:.
 const PANEL = `${SHEET} relative w-full flex flex-col max-h-[calc(100dvh-env(safe-area-inset-top))] max-md:pb-[env(safe-area-inset-bottom)] md:rounded-2xl md:border md:border-surface-700/60 md:bg-surface-850 md:shadow-2xl animate-slide-up`;
 
-type DivProps = HTMLAttributes<HTMLDivElement> & { ref?: Ref<HTMLDivElement>; "data-testid"?: string };
+type DivProps = HTMLAttributes<HTMLDivElement> & {
+  ref?: Ref<HTMLDivElement>;
+  "data-testid"?: string;
+  "data-no-bare-shortcuts"?: boolean;
+};
 
 /**
  * The dimmed overlay and panel every modal shares: centered on desktop, a bottom sheet with a grab handle on

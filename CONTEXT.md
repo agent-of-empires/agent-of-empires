@@ -113,6 +113,10 @@ _Avoid_: Docker (as the generic word)
 A named, isolated set of Sessions, Projects and setting overrides. One Profile is the default.
 _Avoid_: workspace, separate workspace
 
+**MCP access level**:
+How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
+_Avoid_: permission level, scope (for the setting), role
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
@@ -174,12 +178,20 @@ _Avoid_: hook (unqualified), git hook
 
 ### Turns and views
 
+**Runtime**:
+How a Session's agent process is held: a tmux pane, or a detached ACP runner. One per Session, owned by the Daemon.
+_Avoid_: container runtime (that is the Sandbox's engine), backend, mode
+
+**Surface**:
+What a Client draws for a Session, its Structured view or its Terminal view. Today a Client reaches one directly. The target is that the Daemon serves the surfaces a Session offers, reports what each can do, and a Client attaches to one (ADR 0009).
+_Avoid_: Client (that is the program), frontend
+
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. The Agent runs under a Worker instead of a tmux pane.
+A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
-A Session rendered as its raw tmux pane.
+A Session rendered as its raw tmux pane. Today it exists only over a pane runtime.
 _Avoid_: terminal (unqualified)
 
 **Paired terminal**:
@@ -211,7 +223,7 @@ A pending permission request from the Agent for one tool call, settled once.
 _Avoid_: permission request, approval card
 
 **Elicitation**:
-A form-style request from the Agent asking the user for structured input. Not an Approval.
+A request from the Agent for the user, either structured input (form mode) or to open a link (URL mode). Opening the link of a URL-mode Elicitation (an explicit `open` resolution; a generic accept is rejected) records consent to open the link, not completion of what the link does. Not an Approval.
 
 **Wakeup**:
 A scheduled re-invocation of an Agent, started by the Agent itself rather than by a user Prompt.
@@ -231,7 +243,7 @@ _Avoid_: server, agent daemon
 
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
-_Avoid_: surface, frontend
+_Avoid_: surface (that is what a Client draws), frontend
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.

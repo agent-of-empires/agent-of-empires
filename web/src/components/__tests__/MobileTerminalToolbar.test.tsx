@@ -31,6 +31,8 @@ function renderToolbar(
     compact?: boolean;
     secretPrompt?: boolean;
     disabled?: boolean;
+    hasDraft?: boolean;
+    enterOpensKeyboard?: () => boolean;
   } = {},
 ) {
   const sendData = vi.fn<(data: string) => boolean>(() => true);
@@ -44,6 +46,7 @@ function renderToolbar(
       sendData={sendData}
       sendPaste={sendPaste}
       onCompose={onCompose}
+      hasDraft={opts.hasDraft}
       secretPrompt={opts.secretPrompt}
       inputElRef={{ current: opts.inputEl ?? null }}
       keyboardOpen={opts.keyboardOpen ?? false}
@@ -51,6 +54,7 @@ function renderToolbar(
       ctrlActive={false}
       onCtrlToggle={onCtrlToggle}
       onCtrlClear={vi.fn()}
+      enterOpensKeyboard={opts.enterOpensKeyboard}
       disabled={disabled}
     />
   );
@@ -74,6 +78,15 @@ describe("MobileTerminalToolbar keys", () => {
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Enter", "Escape"]);
     cleanup();
     expect(renderToolbar({ keys: [] }).container.firstChild).toBeNull();
+  });
+
+  it.each([
+    { draft: false, name: "Compose" },
+    { draft: true, name: "Compose, draft saved. Tap to continue" },
+  ])("names the Compose key by whether this terminal has a draft: $draft", ({ draft, name }) => {
+    const { onCompose } = renderToolbar({ keys: ["compose"], hasDraft: draft });
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(onCompose).toHaveBeenCalledTimes(1);
   });
 
   it("disables the Compose key at a password prompt", () => {
@@ -378,5 +391,37 @@ describe("MobileTerminalToolbar before the socket opens", () => {
       expect(toolbar.sendData.mock.calls.length, label).toBe(sends);
       toolbar.unmount();
     }
+  });
+});
+
+describe("MobileTerminalToolbar Enter on a free-text choice", () => {
+  it.each([
+    { case: "a free-text choice, keyboard closed", keyboardOpen: false, answer: true, sent: true, focused: true },
+    { case: "a fixed choice, keyboard closed", keyboardOpen: false, answer: false, sent: true, focused: false },
+    { case: "a free-text choice the write refuses", keyboardOpen: false, answer: true, sent: false, focused: false },
+    { case: "keyboard already open", keyboardOpen: true, answer: true, sent: true, focused: true },
+  ])("focuses the input inside the tap only on a match: $case", ({ keyboardOpen, answer, sent, focused }) => {
+    const input = document.createElement("textarea");
+    document.body.append(input);
+    if (keyboardOpen) input.focus();
+    const check = vi.fn(() => answer);
+    const { sendData } = renderToolbar({ keys: ["enter"], inputEl: input, keyboardOpen, enterOpensKeyboard: check });
+    sendData.mockReturnValue(sent);
+    // iOS opens the keyboard only for focus moved while the tap's handler runs. A native dispatch runs React's
+    // handler before it returns; anything an effect does comes after, when act flushes.
+    let inTap = false;
+    let focusedInTap = false;
+    input.addEventListener("focus", () => (focusedInTap = inTap));
+    const enter = screen.getByRole("button", { name: "Enter" });
+    act(() => {
+      inTap = true;
+      enter.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      inTap = false;
+    });
+    expect(sendData).toHaveBeenCalledWith("\r");
+    expect(document.activeElement === input, "focused").toBe(focused);
+    if (!keyboardOpen) expect(focusedInTap, "focus moved inside the tap").toBe(focused);
+    expect(check.mock.calls.length > 0, "asked").toBe(!keyboardOpen);
+    input.remove();
   });
 });

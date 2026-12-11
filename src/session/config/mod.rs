@@ -139,7 +139,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRuntimeConfig {
     /// Per-agent hook event to AoE status mapping. Overrides built-in hook
-    /// defaults by event name when status hooks are installed.
+    /// defaults by event name when agent hooks are installed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub status_map: BTreeMap<String, crate::agents::HookStatus>,
 
@@ -816,7 +816,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
+pub use aoe_daemon_client::{ClientKind, GroupByMode, McpAccess, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -844,14 +844,6 @@ impl AppStateConfig {
 pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_welcome: bool,
-
-    /// Whether the user has completed or skipped the web dashboard's
-    /// first-run interactive tour. Stored server-side (rather than in
-    /// per-browser localStorage) so a new browser or device does not
-    /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI welcome.
-    #[serde(default)]
-    pub has_seen_web_tour: bool,
 
     #[serde(default)]
     pub last_seen_version: Option<String>,
@@ -912,6 +904,11 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
+    /// The TUI Projects add form's More options was left open. Missing means folded, so older
+    /// state files need no rewrite.
+    #[serde(default)]
+    pub projects_more_options_open: bool,
+
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -950,6 +947,19 @@ pub struct AppStateConfig {
     /// Restored on subsequent opens so users don't re-navigate every time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_browse_dir: Option<PathBuf>,
+
+    /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_more_options: Option<bool>,
+
+    /// The agent last launched from the TUI New Session dialog, which it preselects next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_tool: Option<String>,
+
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
 
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out
@@ -1006,21 +1016,13 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub used_system_health: bool,
 
-    /// Web setup wizard steps the user chose to skip. See `GET /api/setup`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_skipped_steps: Vec<String>,
-    /// Optional web setup steps whose defaults the user kept.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_confirmed_steps: Vec<String>,
-    /// The user finished the web setup wizard.
+    /// First run is over: the dashboard opened its New Session form, or the TUI welcome
+    /// started a session. See `GET /api/setup`.
     #[serde(default)]
     pub setup_finished: bool,
-    /// The user left the wizard for the dashboard, so `/` stops redirecting.
+    /// First run was skipped from the TUI welcome.
     #[serde(default)]
     pub setup_deferred: bool,
-    /// The user closed the dashboard's "Finish setting up" banner.
-    #[serde(default)]
-    pub setup_banner_dismissed: bool,
     /// Where the first session starts, from either first-run surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_project_path: Option<String>,
@@ -1285,21 +1287,21 @@ pub struct SessionConfig {
     )]
     pub agent_command_override: HashMap<String, String>,
 
-    /// Install status-detection hooks into the agent's config file (e.g.
-    /// ~/.claude/settings.json). When disabled, AoE will not modify the
-    /// agent's settings file; status detection falls back to tmux pane
-    /// content parsing, which is less reliable.
+    /// Install agent hooks that report status into the agent's config file
+    /// (e.g. ~/.claude/settings.json). When disabled, status detection falls
+    /// back to tmux pane content parsing, which is less reliable; identity
+    /// hooks that native resume needs stay installed.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks",
+        label = "Agent hooks",
         widget = "toggle",
         category = "Agents",
-        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal."
+        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal; identity hooks for native resume stay installed."
     )]
-    pub agent_status_hooks: bool,
+    pub agent_hooks: bool,
 
     /// For agents whose hooks are scoped to a user-selected named agent (e.g.
-    /// Kiro's `--agent NAME`), install AoE's status hooks into that agent's own
+    /// Kiro's `--agent NAME`), install AoE's agent hooks into that agent's own
     /// config file so status detection keeps working, on both host and sandbox
     /// sessions. Such CLIs have no global hooks, so without this AoE's standalone
     /// hooks agent is never loaded for a user-selected agent and status goes
@@ -1307,10 +1309,10 @@ pub struct SessionConfig {
     /// leaves the user's agent file untouched.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks for --agent NAME",
+        label = "Agent hooks for --agent NAME",
         widget = "toggle",
         category = "Agents",
-        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's status hooks to its file so status keeps working."
+        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's Agent hooks to its file so status keeps working."
     )]
     pub merge_hooks_into_selected_agent: bool,
 
@@ -2297,7 +2299,7 @@ impl Default for SessionConfig {
             inherit_host_environment: false,
             agent_extra_args: HashMap::new(),
             agent_command_override: HashMap::new(),
-            agent_status_hooks: true,
+            agent_hooks: true,
             merge_hooks_into_selected_agent: true,
             conversation_summary: false,
             smart_rename: true,
@@ -2803,10 +2805,25 @@ pub struct McpConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, reaching as far as its access level allows (its own tree by default)."
     )]
     pub enabled: bool,
 
+    /// How far the `aoe` tools of a Session AoE launches reach. `tree` is the Session,
+    /// the Sessions it started and, to send, read and wait, its siblings; `profile` is
+    /// every live Session in its profile; `full` has no limit and also skips the
+    /// passphrase login. A project and a Session can override it, `inherit` defers to the
+    /// next layer up, and a sandboxed Session never exceeds `tree`.
+    #[serde(default)]
+    #[setting(
+        label = "How far a Session's aoe tools reach",
+        widget = "select",
+        options = "inherit:Inherit (own tree if nothing above sets it),tree:Own tree,profile:Whole profile,full:Everything",
+        repo = "deny",
+        web = "elevation:widens what a Session's credential can do to other Sessions",
+        summary = "Own tree is the Session, the Sessions it started and its siblings. Whole profile reaches every live Session in its profile. Everything has no limit."
+    )]
+    pub access: McpAccess,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[setting(skip)]
     pub toggles: crate::session::mcp::mcp_toggle::McpToggles,

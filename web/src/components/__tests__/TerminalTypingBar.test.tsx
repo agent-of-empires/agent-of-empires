@@ -30,7 +30,25 @@ describe("TerminalTypingBar", () => {
       given: false,
       shown: false,
     },
-  ])("offers Compose: $case", ({ keyboardOpen, disabled, secretPrompt, given, shown }) => {
+    {
+      case: "saved draft",
+      keyboardOpen: false,
+      disabled: false,
+      secretPrompt: false,
+      given: true,
+      shown: true,
+      draft: true,
+    },
+    {
+      case: "saved draft at a password prompt",
+      keyboardOpen: false,
+      disabled: false,
+      secretPrompt: true,
+      given: true,
+      shown: false,
+      draft: true,
+    },
+  ])("offers Compose: $case", ({ keyboardOpen, disabled, secretPrompt, given, shown, draft = false }) => {
     const onCompose = vi.fn();
     render(
       <TerminalTypingBar
@@ -39,10 +57,12 @@ describe("TerminalTypingBar", () => {
         disabled={disabled}
         secretPrompt={secretPrompt}
         onCompose={given ? onCompose : undefined}
+        hasDraft={draft}
       />,
     );
-    const compose = screen.queryByRole("button", { name: "Compose" });
-    if (!shown) return expect(compose).toBeNull();
+    const compose = screen.queryByRole("button", { name: draft ? "Compose, draft saved. Tap to continue" : "Compose" });
+    if (!shown) return expect(screen.queryByRole("button", { name: /^Compose/ })).toBeNull();
+    expect(compose!.textContent).toBe(draft ? "Draft" : "Compose");
     fireEvent.click(compose!);
     expect(onCompose).toHaveBeenCalledTimes(1);
   });

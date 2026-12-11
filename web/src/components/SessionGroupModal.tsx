@@ -73,7 +73,7 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
               onClick={() => void save("")}
               disabled={saving}
               data-testid="session-group-modal-remove"
-              className="mr-auto text-[13px] text-text-secondary hover:text-text-primary disabled:opacity-50"
+              className="mr-auto text-[13px] md:text-body text-text-secondary hover:text-text-primary disabled:opacity-50"
             >
               Remove from group
             </button>
@@ -85,7 +85,7 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
         </div>
       }
     >
-      <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+      <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
         Move <span className="text-text-primary">{sessionTitle}</span> to a group.
       </p>
       <div
@@ -118,12 +118,12 @@ export function SessionGroupModal({ sessionTitle, currentGroup, profile, onSave,
           groups={groups}
         />
       </div>
-      <p className="text-[12px] text-text-dim">
+      <p className="text-meta text-text-secondary">
         Use <span className="font-mono">/</span> for hierarchy, for example{" "}
         <span className="font-mono">work/projects</span>.
       </p>
       {error && (
-        <p data-testid="session-group-modal-error" className="text-[12px] text-status-error">
+        <p data-testid="session-group-modal-error" className="text-[12px] md:text-meta text-status-error">
           {error}
         </p>
       )}

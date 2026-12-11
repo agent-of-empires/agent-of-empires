@@ -10,6 +10,13 @@
 // an inline <script>. Referenced from web/index.html via
 // `<script src="/theme-bootstrap.js"></script>`. See #1189.
 (function () {
+  // The app font useAppFont last resolved, so a picked font doesn't swap in after the first paint.
+  try {
+    var font = localStorage.getItem("aoe-app-font");
+    if (font) document.documentElement.style.setProperty("--aoe-app-font", font);
+  } catch (_) {
+    // Storage disabled; useAppFont applies the font once React boots.
+  }
   try {
     var raw = localStorage.getItem("aoe-resolved-theme");
     if (!raw) return;

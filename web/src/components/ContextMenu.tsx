@@ -3,7 +3,6 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
@@ -15,6 +14,7 @@ import { Check } from "lucide-react";
 import { CloseButton } from "./Dialog";
 import { createPortal } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import {
   BACKDROP,
   MENU,
@@ -31,8 +31,6 @@ import { moveMenuFocus } from "./menuFocus";
 
 // Below Tailwind's `md`, where `sheetOnMobile` docks the menu as a sheet.
 const MOBILE_QUERY = "(max-width: 767.98px)";
-// How far the sheet's header must be dragged down to dismiss it.
-const SWIPE_CLOSE_PX = 72;
 /** A phone's floating menu is frosted; a menu docked as a sheet takes SHEET instead. */
 /** MENU_HEADING's type, for a heading row that sets its own padding. */
 
@@ -149,39 +147,6 @@ export function ContextMenu({
   );
 }
 
-/** Drags the sheet with a finger on its header and closes it past `SWIPE_CLOSE_PX`. */
-function useSwipeToClose(menuRef: RefObject<HTMLDivElement | null>, onClose: (() => void) | undefined) {
-  const startY = useRef<number | null>(null);
-  const offset = (dy: number, animate: boolean) => {
-    const el = menuRef.current;
-    if (!el) return;
-    el.style.transition = animate ? "transform 150ms ease-out" : "";
-    el.style.transform = dy > 0 ? `translateY(${dy}px)` : "";
-  };
-  if (!onClose) return {};
-  return {
-    onTouchStart: (e: React.TouchEvent) => {
-      startY.current = e.touches[0]?.clientY ?? null;
-    },
-    onTouchMove: (e: React.TouchEvent) => {
-      const y = e.touches[0]?.clientY;
-      if (startY.current == null || y == null) return;
-      offset(y - startY.current, false);
-    },
-    onTouchEnd: (e: React.TouchEvent) => {
-      const y = e.changedTouches[0]?.clientY;
-      const dy = startY.current == null || y == null ? 0 : y - startY.current;
-      startY.current = null;
-      if (dy > SWIPE_CLOSE_PX) onClose();
-      else offset(0, true);
-    },
-    onTouchCancel: () => {
-      startY.current = null;
-      offset(0, true);
-    },
-  };
-}
-
 /** One row of a menu. `role` and `checked` make it a menu item, or one of a set of choices with a check on
  *  the current one; icons take the menu's size whatever their own. */
 export function MenuItem({
@@ -254,12 +219,14 @@ export function MenuItem({
         <span className="block truncate">{children}</span>
         {/* Out of the name, so it reads once, as the description. */}
         {detail && (
-          <span id={detailId} aria-hidden="true" className="block truncate text-[12px] text-text-dim">
+          <span id={detailId} aria-hidden="true" className="block truncate text-meta text-text-secondary">
             {detail}
           </span>
         )}
       </span>
-      {trailing != null && <span className="shrink-0 font-mono text-[11px] text-text-dim">{trailing}</span>}
+      {trailing != null && (
+        <span className="shrink-0 font-mono text-[11px] md:text-meta text-text-dim">{trailing}</span>
+      )}
       {checked && <Check className="size-4 shrink-0 text-text-primary" strokeWidth={2} aria-hidden />}
     </button>
   );
@@ -283,10 +250,10 @@ export function MenuChoiceRow({ label, hint, children }: { label: string; hint?:
   return (
     <div className="px-3 py-1.5">
       <div className="flex items-center gap-2">
-        <span className="w-12 shrink-0 text-[12px] text-text-dim">{label}</span>
+        <span className="w-12 shrink-0 text-meta text-text-secondary">{label}</span>
         <div className="flex flex-1 flex-wrap items-center">{children}</div>
       </div>
-      {hint && <p className="mt-1 pl-14 text-[11px] text-text-dim">{hint}</p>}
+      {hint && <p className="mt-1 pl-14 text-meta text-text-secondary">{hint}</p>}
     </div>
   );
 }

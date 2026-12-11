@@ -127,6 +127,7 @@ pub(super) fn session_response_from_instance_with_plan(
             .as_ref()
             .map(|w| w.created_at.to_rfc3339()),
         is_sandboxed: inst.is_sandboxed(),
+        mcp_access: inst.mcp_access,
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()

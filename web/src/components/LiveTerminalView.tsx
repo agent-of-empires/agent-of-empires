@@ -6,6 +6,7 @@ import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
+import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
 
@@ -21,6 +22,9 @@ import {
   resetHiddenInput,
 } from "../lib/mobileKeyboardProxy";
 import { isSecretPromptAt } from "../lib/secretPrompt";
+import { stripAnsi } from "../lib/ansi";
+import { usableAgentProfile } from "../lib/agentProfile";
+import { highlightsFreeTextOption } from "../lib/freeTextOption";
 import { cursorLineIndex } from "../lib/liveMouse";
 import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
@@ -162,6 +166,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [keyboardSeen, setKeyboardSeen] = useState(false);
   const seen = terminalFocused && (keyboardSeen || keyboardOpen);
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
+  // iOS can drop the keyboard and keep the focus, as after an app switch.
+  const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
   // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
   // renders nothing, so the bar keeps the bottom edge.
@@ -189,6 +195,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       ? isSecretPromptAt(frameRows, frame.wrapped, cursorLineIndex(frameRows.length, frame.rows, frame.cursor.y))
       : secretPrompt;
   if (atSecretPrompt !== secretPrompt) setSecretPrompt(atSecretPrompt);
+  // Only an Agent waiting on one of its option prompts; read inside Enter's tap, from the screen as drawn.
+  const freeText =
+    surface === "agent" && session.status === "Waiting"
+      ? usableAgentProfile(session.agent_profile).free_text_options
+      : null;
+  const enterOpensKeyboard = useCallback(() => {
+    if (!freeText || !frame) return false;
+    const rows = frame.lines ?? frameLines(frame.content);
+    const top = Math.max(0, rows.length - frame.rows);
+    const wrapped = frame.wrapped?.filter((row) => row >= top).map((row) => row - top);
+    return highlightsFreeTextOption(rows.slice(top).map(stripAnsi), freeText, wrapped);
+  }, [freeText, frame]);
   // A new policy object revokes write admission, so only these fences replace it.
   const policyRef = useRef({ readOnly, errorHeld, sessionId: session.id, surface, terminalIndex });
   useLayoutEffect(() => {
@@ -362,8 +380,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [surface, readOnly, session.id, sendKeysNow, socketOpen, notOwner]);
   // A queued paste goes out only once this tab owns the pane, possibly much later, so Compose never queues and keeps the draft.
   const submitCompose = useCallback(
-    (text: string, submit: boolean) => {
-      if (!submitPaste(text, submit)) {
+    (text: string) => {
+      if (!submitPaste(text)) {
         noteBlocked();
         return false;
       }
@@ -381,6 +399,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     if (active) invalidateRetainedImeContextWhenIdle(inputRef.current);
     else if (inputRef.current) resetHiddenInput(inputRef.current);
   }, [secretPrompt, active]);
+  const draftKey = composeDraftKey(session.id, surface, terminalIndex);
+  const hasDraft = useComposeDraftSaved(draftKey);
   const openCompose = useCallback(() => flushSync(() => setComposeOpen(true)), []);
   const closeCompose = useCallback((refocusTerminal: boolean) => {
     // Focus first, inside the tap, so iOS keeps the keyboard up for the terminal.
@@ -546,7 +566,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
     if (policyRef.current.readOnly) return;
-    inputRef.current?.focus();
+    const input = inputRef.current;
+    // iOS raises no keyboard for an input that kept focus after dropping it, so refocus within the tap.
+    if (input && document.activeElement === input) input.blur();
+    input?.focus();
   }, []);
   const closeKeyboard = useCallback(() => {
     inputRef.current?.blur();
@@ -560,7 +583,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />
-        <span className="text-xs">Starting session...</span>
+        <span className="text-meta text-text-secondary">Starting session...</span>
       </div>
     );
   }
@@ -568,7 +591,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   if (!readOnly && ensureState === "error") {
     return (
       <div className="flex-1 flex flex-col items-center justify-center bg-surface-950 gap-2 px-4 text-center">
-        <span className="text-xs text-status-error max-w-md break-words">
+        <span className="text-xs md:text-meta text-status-error max-w-md break-words">
           {ensureError ?? "Could not start session."}
         </span>
         {ensureRetryable && (
@@ -614,7 +637,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       {(ensureWarning || session.initial_prompt_error) && (
         <div className="absolute left-0 right-0 top-12 z-20 flex flex-col items-center gap-2 px-3 pointer-events-none">
           {ensureWarning && (
-            <span className="text-xs text-status-warning bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
+            <span className="text-xs md:text-meta text-status-warning bg-surface-900/90 border border-surface-700/60 rounded-full px-4 py-2 max-w-md break-words text-center">
               {ensureWarning}
             </span>
           )}
@@ -693,7 +716,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           title={session.title}
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={inputFocused || proxyFocused}
+          keyboardOpen={typingInTerminal}
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
@@ -704,6 +727,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
               <ArrowJoystick onArrow={sendArrow} disabled={!live.state.connected || !active} />
             ) : undefined
           }
+          hasDraft={hasDraft}
           bottomEdge={!keyRowShown}
         />
       )}
@@ -717,6 +741,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           sendData={sendDataOrReport}
           sendPaste={sendPasteOrReport}
           onCompose={openCompose}
+          hasDraft={hasDraft}
           secretPrompt={secretPrompt}
           inputElRef={inputRef}
           keyboardOpen={inputFocused}
@@ -724,13 +749,15 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           ctrlActive={ctrlActive}
           onCtrlToggle={() => setCtrlActive((v) => !v)}
           onCtrlClear={clearCtrl}
+          enterOpensKeyboard={enterOpensKeyboard}
           rowRef={setKeyRowEl}
         />
       )}
 
       {composeOpen && (
         <TerminalComposeSheet
-          draftKey={`${session.id}:${surface}:${terminalIndex}`}
+          draftKey={draftKey}
+          title={session.title}
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           onSubmit={submitCompose}

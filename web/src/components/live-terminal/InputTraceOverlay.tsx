@@ -30,13 +30,13 @@ export function InputTraceOverlay({
         // Keeps the hidden input focused, so copying does not dismiss the keyboard mid-trace.
         onPointerDown={(e) => e.preventDefault()}
         onClick={() => void writeClipboard(entries.join("\n"))}
-        className="pointer-events-auto font-mono text-[10px] text-amber-300 bg-black/80 rounded px-1.5 py-0.5"
+        className="pointer-events-auto font-mono text-[10px] md:text-meta text-amber-300 bg-black/80 rounded px-1.5 py-0.5"
       >
         copy trace ({entries.length})
       </button>
       <div
         aria-hidden="true"
-        className="max-w-full overflow-hidden font-mono text-[9px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 whitespace-pre"
+        className="max-w-full overflow-hidden font-mono text-[9px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 whitespace-pre"
         data-input-trace
       >
         {entries.slice(-SHOWN).join("\n")}
