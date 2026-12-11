@@ -354,6 +354,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(SupervisorError::Acp(error));
                 }
                 Err(()) => {
+                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    self.publish_next(session_id, &stopped);
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
                 }

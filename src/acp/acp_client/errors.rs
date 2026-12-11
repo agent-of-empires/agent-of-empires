@@ -116,6 +116,17 @@ impl AcpError {
             Unresolved::NotBare | Unresolved::NotFound => {
                 Self::missing_binary_spawn_error(err, command, configured_path_source(config))
             }
+            // doctor never replaces an AOE_ACP_NODE override, so name that first.
+            Unresolved::NodeTooOld
+                if std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty()) =>
+            {
+                AcpError::Spawn(format!(
+                    "`{command}` needs Node {}.{} or newer, and AOE_ACP_NODE doesn't point at \
+                     one. Update or unset it, then retry",
+                    crate::acp::node::MIN_NODE_MAJOR,
+                    crate::acp::node::MIN_NODE_MINOR
+                ))
+            }
             Unresolved::NodeTooOld => AcpError::Spawn(format!(
                 "`{command}` needs Node {}.{} or newer. Run aoe acp doctor --fix --adapter \
                  {command}, which downloads it",

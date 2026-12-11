@@ -554,6 +554,7 @@ impl Persister {
             _ => None,
         };
         let event = inherited.as_ref().map_or(event, |(event, _)| event);
+        let diagnosed = event;
         let failure;
         let (event, persisted) = match blocking_io(|| match (&inherited, &provenance) {
             (Some((_, source_window)), Some(provenance)) => {
@@ -588,7 +589,13 @@ impl Persister {
             self.control_cache.invalidate_fold(session_id);
             None
         };
-        self.control_cache.record_start_error(session_id, event);
+        // A lost write must not replace the diagnosis plugins read with a bare write error.
+        let start_error = match diagnosed {
+            Event::IncompatibleAgent { .. } | Event::AgentStartupError { .. } => diagnosed,
+            _ => event,
+        };
+        self.control_cache
+            .record_start_error(session_id, start_error);
         let _ = self.tx.send(crate::server::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
