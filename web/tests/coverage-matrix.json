@@ -7137,6 +7137,19 @@
         "web/src/lib/sidebarView.ts"
       ],
       "notes": "The list options button is a plain sliders icon with no dot, neutral rather than amber while its menu is open. Its accessible name and tooltip say the view, such as \"List options: grouped, sorted by name\", naming a plugin sort by its label; on a 320px phone a long label wraps inside the viewport. Each current choice in the menu carries a ✓, a plugin sort included. The heading above the list reads Sessions under either grouping. #6448."
+    },
+    {
+      "id": "acp.voice-mode",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/acp/__tests__/VoiceMode.test.tsx",
+        "src/lib/__tests__/voiceLoop.test.ts",
+        "src/lib/__tests__/voiceScript.test.ts",
+        "src/lib/__tests__/wakeLock.test.ts"
+      ],
+      "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
+      "notes": "The composer microphone opens a foreground hands-free loop over the Web Speech API: recognized speech is confirmed before it is sent, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. A blocked microphone, an offline session, or a turn with nothing speakable ends or re-arms the loop with the right state. The open panel holds a screen wake lock, re-acquired after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
     }
   ]
 }

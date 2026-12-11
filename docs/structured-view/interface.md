@@ -89,6 +89,18 @@ The paperclip is disabled with a tooltip when the agent accepts no attachments, 
 
 Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Audio and embedded resources are stored and sent but render as a labelled chip.
 
+### Voice mode
+
+The microphone in the web composer opens a hands-free loop for a structured session: **listen**, **confirm**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin.
+
+Recognized speech is never sent straight to the agent. The command appears in the panel and you tap **Send** or **Say again**, matching the composer's review step. While the turn runs the panel says it is waiting; when the agent goes idle it reads the reply aloud and returns to listening, so you can steer without touching the screen. **End** stops the loop and **Close** dismisses the panel.
+
+Replies are filtered before they are spoken. Fenced code, tables, HTML, markdown emphasis and list markers are dropped or replaced with short cues such as "Code omitted", links become "a link", and inline code naming a path becomes "a file path". What is left is chunked at paragraph and sentence boundaries, so a long answer is read in pieces instead of one utterance. Only the finished turn is read: tool cards, approvals, and questions that need on-screen input are never spoken, and a turn with nothing speakable returns to listening silently.
+
+While the panel is open it holds a screen wake lock, so the phone does not dim or sleep in the middle of a call; the browser releases that lock whenever the page is hidden and the panel takes it again on the way back. A browser without the Screen Wake Lock API (Firefox, iOS before 16.4) keeps the loop but lets the screen time out.
+
+Voice mode is foreground only. Locking the phone or switching apps suspends the page, which stops both recognition and speech, so a turn that finishes while locked is read the next time you open it rather than spoken to you. It stops when the panel is closed or the session goes offline (reconnecting, stopped, or restarting), and it speaks with the system voice, so the speech locale follows the browser or dashboard language. Audio for recognition is handled by the browser's speech provider under that provider's policy.
+
 ### Queued prompts
 
 Queued prompts can drain between turns while background tasks or sub-agents continue running. A queued `/clear` waits for that background work to finish before resetting the conversation.
