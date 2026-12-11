@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { liveSession } from "../lib/suggestionPlan";
@@ -34,6 +34,8 @@ interface Props {
   sessions?: SessionResponse[];
   /** The setup sheet just finished and removed the control that had focus; the heading takes it. */
   focusHeading?: boolean;
+  /** Told whether the section shows at least one suggestion. */
+  onShowsItems?: (showsItems: boolean) => void;
 }
 
 const focusOnMount = (el: HTMLElement | null) => el?.focus();
@@ -48,6 +50,7 @@ export function DashboardSuggestions({
   onOpenSession,
   sessions,
   focusHeading = false,
+  onShowsItems,
 }: Props) {
   const wide = useIsWideViewport();
   const [shown, setShown] = useState(false);
@@ -73,6 +76,11 @@ export function DashboardSuggestions({
   // emptied list never pulls focus out from under View all or Refresh.
   const qualifies = loadError || (listed && (snapshot.items.length > 0 || focusHeading || failing));
   if (qualifies && !shown) setShown(true);
+  const showsItems = !loadError && listed && (qualifies || shown) && snapshot.items.some((item) => !item.dismissed);
+  useLayoutEffect(() => {
+    onShowsItems?.(showsItems);
+    return () => onShowsItems?.(false);
+  }, [onShowsItems, showsItems]);
 
   if (loadError) {
     return (
