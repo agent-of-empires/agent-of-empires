@@ -274,8 +274,9 @@ pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchT
 ///
 /// The turns of each launch are joined command first, and the common leading run of the two
 /// lists is delivered; every turn from the first new one onward is sent. `None` means the half's
-/// own turns did not change, so every turn it holds is dropped. `Some(vec![])` drops none, which
-/// is also what a half whose text changed gets when either launch can't be read.
+/// own turns did not change, so every turn it holds is dropped. Those turns are then credited to
+/// that half alone, so a command that repeats one of them still sends it. `Some(vec![])` drops
+/// none, which is also what a half whose text changed gets when either launch can't be read.
 pub(crate) fn delivered_startup_turns(
     previous: LaunchText<'_>,
     candidate: LaunchText<'_>,
@@ -288,12 +289,15 @@ pub(crate) fn delivered_startup_turns(
             (previous.0 != candidate.0).then(Vec::new),
         );
     };
-    let shared = before_command
+    let mut shared = before_command
         .iter()
         .chain(&before_extra)
         .zip(after_command.iter().chain(&after_extra))
         .take_while(|(before, after)| before == after)
         .count();
+    if before_extra == after_extra {
+        shared = shared.min(before_command.len());
+    }
     let command_share = after_command[..shared.min(after_command.len())].to_vec();
     let extra_share = after_extra[..shared.saturating_sub(after_command.len())].to_vec();
     (
@@ -883,7 +887,7 @@ mod tests {
 
     #[test]
     fn a_relaunch_drops_only_the_turns_the_outgoing_launch_delivered() {
-        let rows: [(&str, LaunchText, LaunchText, LaunchText); 15] = [
+        let rows: [(&str, LaunchText, LaunchText, LaunchText); 16] = [
             (
                 "extra args gain a turn, options keep their quoting",
                 ("omp", "--model haiku 'a'"),
@@ -943,6 +947,12 @@ mod tests {
                 ("omp", "'a'"),
                 ("omp 'b'", "'a'"),
                 ("omp 'b'", ""),
+            ),
+            (
+                "the command repeats a turn the unchanged extra args hold",
+                ("omp", "'continue'"),
+                ("omp 'continue'", "'continue'"),
+                ("omp 'continue'", ""),
             ),
             (
                 "a standalone -- in extra args",
@@ -1031,6 +1041,12 @@ mod tests {
                 ("omp 'a'", "'x'"),
                 ("omp 'a' 'b'", "'x'"),
                 (None, turns(&["a"])),
+            ),
+            (
+                "unchanged extra args credit the command only with its own turns",
+                ("omp", "'continue'"),
+                ("omp 'continue'", "'continue'"),
+                (None, turns(&[])),
             ),
             (
                 "an unreadable candidate keeps a changed half whole",
