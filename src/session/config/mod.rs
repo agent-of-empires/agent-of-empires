@@ -1296,7 +1296,7 @@ pub struct SessionConfig {
         label = "Agent hooks",
         widget = "toggle",
         category = "Agents",
-        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal."
+        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal; identity hooks for native resume stay installed."
     )]
     pub agent_hooks: bool,
 
