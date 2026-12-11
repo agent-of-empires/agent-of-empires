@@ -90,6 +90,38 @@ test("answering the last request in the sheet hands focus to the composer's coll
   await expect(page.getByTestId("composer-collapse-toggle")).toBeFocused();
 });
 
+test("Keep planning leaves the composer open when the plan goes and the user opens it before the reply", async ({
+  page,
+}) => {
+  const plan = { ...approval("p1", "ExitPlanMode", 5), plan: "# Plan\n\n1. Do it" };
+  const mock = await mockAcpSession(page, { title: "needs-you", reducedState: { pending_approvals: [plan] } });
+  let reply!: () => void;
+  const asked = new Promise<void>((started) =>
+    page.route("**/api/sessions/*/acp/approvals/**", async (r) => {
+      started();
+      await new Promise<void>((go) => (reply = go));
+      await r.fulfill({ json: {} });
+    }),
+  );
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  const toggle = page.getByTestId("composer-collapse-toggle");
+  await toggle.tap();
+  await expect.poll(async () => (await composer(page).boundingBox())!.height).toBe(0);
+
+  await bar(page).getByRole("button", { name: "Answer" }).tap();
+  await sheet(page).getByRole("button", { name: "Keep planning" }).tap();
+  await asked;
+  // The plan goes before the decline's reply, and the user opens the composer meanwhile.
+  mock.sendReducedState({ pending_approvals: [] });
+  await expect(bar(page)).toHaveCount(0);
+  await toggle.tap();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  reply();
+  await expect(composer(page).locator("textarea")).toBeFocused();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+});
+
 test("a stepping arrow keeps focus as the sheet moves to another request", async ({ page }) => {
   await openWith(page, [approval("a", "Bash", 9), approval("b", "Read", 5), approval("c", "Write", 2)]);
   await bar(page).getByRole("button", { name: "Answer" }).tap();

@@ -436,6 +436,7 @@ function AcpChrome({
               collapsible={composerCollapsible}
               collapsed={composerCollapsed}
               onToggleCollapsed={() => setComposerCollapsed((v) => !v)}
+              onExpand={() => setComposerCollapsed(false)}
               startingAgent={startingAgent}
               agent={agentName(state.agent ?? acpAgent)}
             />
@@ -456,6 +457,7 @@ function ComposerDock({
   collapsible,
   collapsed,
   onToggleCollapsed,
+  onExpand,
   startingAgent,
   agent,
 }: {
@@ -466,6 +468,7 @@ function ComposerDock({
   collapsible: boolean;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  onExpand: () => void;
   /** Set while a new Session starts, as for the startup line. */
   startingAgent: string | null;
   /** The Session's Agent by display name. */
@@ -495,9 +498,10 @@ function ComposerDock({
     state.startupError && state.startupCause?.kind === "container_missing"
       ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
       : null;
-  // Keep planning hands the reply to the composer, opening it first when a phone has it folded away.
+  // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
+  // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
-    if (collapsible && collapsed) onToggleCollapsed();
+    if (collapsible) onExpand();
     requestAnimationFrame(() =>
       document.getElementById(`conversation-composer-${sessionId}`)?.querySelector("textarea")?.focus(),
     );
