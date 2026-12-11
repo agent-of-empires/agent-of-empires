@@ -1582,6 +1582,11 @@ impl HomeView {
             LABEL,
             Style::default().fg(theme.accent).underlined(),
         );
+        self.web_link_rect = Some(rect);
+        // An overlay paints over these cells later, and the backend would wrap its text.
+        if self.has_non_live_send_overlay() {
+            return;
+        }
         // As in the preview: the target lives outside the `Buffer`, so these cells are
         // redrawn every frame and handed to the backend.
         let mut cells = self
@@ -1592,7 +1597,6 @@ impl HomeView {
             buf[(cell_x, rect.y)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
             cells.insert(cell_x, rect.y, &url);
         }
-        self.web_link_rect = Some(rect);
     }
 
     /// Paint list rows and record hit regions, leaving the shared border to the preview.
@@ -3492,6 +3496,7 @@ impl HomeView {
                 view_label
                     .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
             });
+        let title_width = session_title.as_ref().map_or(0, Line::width);
         if let Some(line) = session_title {
             block = block.title(line);
         }
@@ -3524,9 +3529,15 @@ impl HomeView {
                 None
             };
 
+            // The session title comes first: the hint drops before it would draw over it,
+            // then the indicator. Two corners and a one-column gap stay clear.
+            let room = (area.width as usize).saturating_sub(title_width + 3);
             let mut hint_spans = vec![Span::styled(hint_text, hint_style)];
             if let Some(ind) = scroll_indicator {
                 hint_spans.push(Span::styled(ind, hint_style));
+            }
+            while hint_spans.iter().map(Span::width).sum::<usize>() > room {
+                hint_spans.remove(0);
             }
             block = block.title_top(Line::from(hint_spans).right_aligned());
         }

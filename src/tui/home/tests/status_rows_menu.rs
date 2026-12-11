@@ -1520,6 +1520,17 @@ fn preview_title_names_the_session_and_masks_a_stale_spinner_on_a_trashed_row() 
         );
         assert!(!screen.contains("Preview"), "width={width}\n{screen}");
     }
+
+    // A title long enough to meet the info hint keeps its text; the hint gives way.
+    let long = "a-session-title-long-enough-to-reach-the-info-hint-on-the-right";
+    env.view
+        .mutate_instance(&id, |inst| inst.title = long.to_owned());
+    for (width, hint) in [(200, true), (120, false)] {
+        let screen = render_home_to_string(&mut env.view, width, 40);
+        let top = screen.lines().next().unwrap_or_default();
+        assert!(top.contains(&format!("{long} \u{00b7} terminal ")), "{top}");
+        assert_eq!(top.contains("info with"), hint, "width={width}: {top}");
+    }
 }
 
 /// Regression for #2489: `w` (jump to next needing-attention) must skip
@@ -2126,6 +2137,15 @@ fn web_link_shows_only_for_a_served_dashboard_and_yields_to_the_title() {
     }
 
     env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    env.view.serve_url = Some(url.to_owned());
+    env.view.show_help = true;
+    render_home_to_string(&mut env.view, 160, 12);
+    assert!(
+        env.view.hyperlink_cells.lock().unwrap().is_empty(),
+        "an overlay's cells carry no OSC 8 target"
+    );
+    env.view.show_help = false;
+
     env.view.serve_running = true;
     env.view.group_by = GroupByMode::Group;
     env.view.list_width = 18;

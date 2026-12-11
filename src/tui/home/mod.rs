@@ -443,7 +443,7 @@ pub struct HomeView {
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
     pub(super) tips_badge_rect: Option<ratatui::layout::Rect>,
     pub(super) tips_badge_hovered: bool,
-    /// The footer's web dashboard link, when drawn.
+    /// The sidebar header's web dashboard link, when drawn.
     pub(super) web_link_rect: Option<Rect>,
     pub(super) send_message_dialog: Option<super::dialogs::SendMessageDialog>,
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,

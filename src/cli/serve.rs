@@ -2604,10 +2604,7 @@ async fn start_daemon(
             for url in &urls {
                 println!("  {}", url.url);
             }
-        } else if let Some(url) =
-            // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
-            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
-        {
+        } else if let Some(url) = local_browser_url(&urls) {
             println!("  {url}");
         }
         println!("Stop it with `aoe serve --stop`.");

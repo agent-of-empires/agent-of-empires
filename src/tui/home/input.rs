@@ -937,7 +937,7 @@ impl HomeView {
         hit
     }
 
-    /// The running web dashboard's URL, for the footer link and the palette. None during a
+    /// The running web dashboard's URL, for the header link and the palette. None during a
     /// runtime takeover, where the Serve key does nothing either.
     pub(super) fn web_dashboard_link(&self) -> Option<&str> {
         let connected = self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon;
@@ -963,7 +963,7 @@ impl HomeView {
         self.flash_status(status);
     }
 
-    /// Click on the footer's web link. Gated like the tips badge.
+    /// Click on the sidebar header's web link. Gated like the tips badge.
     pub fn handle_web_link_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() || self.diff_view.is_some() {
             return false;

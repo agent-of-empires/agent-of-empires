@@ -2437,7 +2437,7 @@ fn tui_header_web_link_opens_the_served_dashboard() {
     h.stop_daemon_on_drop();
     let opened = h.home_path().join("opened-urls.txt");
     h.set_env("AOE_OPEN_URL_TO", opened.as_os_str());
-    h.start_daemon_with(&["--behind-proxy", "--allowed-host", "127.0.0.1"]);
+    h.start_daemon_with(&["--behind-proxy", "--allowed-host", "127.0.0.1", "--no-open"]);
     let url = std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.url"))
         .expect("serve.url")
         .lines()
