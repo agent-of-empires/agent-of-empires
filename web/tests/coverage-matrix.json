@@ -1826,7 +1826,7 @@
       "risk": "high",
       "specs": ["tests/profile-lifecycle.spec.ts", "src/components/settings/__tests__/ProfileSelector.test.tsx"],
       "components": ["web/src/components/settings/ProfileSelector.tsx"],
-      "notes": "Enter is ignored while an IME composes."
+      "notes": "Enter is ignored while an IME composes. At 390px with a non-default Profile picked, the picker row wraps, so + New, Rename and Delete stay on screen and the Settings content does not pan sideways."
     },
     {
       "id": "profiles.page",
