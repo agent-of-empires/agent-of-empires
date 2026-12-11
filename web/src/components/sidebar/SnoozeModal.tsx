@@ -14,7 +14,7 @@ type SnoozeUnit = keyof typeof UNITS;
 const FIELD =
   "rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none";
 const SUBMIT =
-  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-primary hover:bg-brand-500 cursor-pointer transition-colors";
+  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-on-brand hover:bg-brand-500 cursor-pointer transition-colors";
 
 function customMinutes(value: string, unit: SnoozeUnit): number | string {
   const n = Number.parseInt(value, 10);

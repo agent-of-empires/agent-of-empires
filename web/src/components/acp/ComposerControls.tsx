@@ -342,7 +342,7 @@ export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
 function sendButtonClass(disabled: boolean, extra = "") {
   return [
     `group/send ${extra}inline-flex items-center justify-center gap-1`,
-    "rounded-lg bg-brand-600 px-2.5 py-1.5 text-white shadow-sm",
+    "rounded-lg bg-brand-600 px-2.5 py-1.5 text-text-on-brand shadow-sm",
     "transition-all duration-100",
     disabled ? "cursor-not-allowed opacity-40" : "hover:bg-brand-500 active:scale-[0.98]",
   ].join(" ");

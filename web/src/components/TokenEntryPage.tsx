@@ -101,7 +101,7 @@ export function TokenEntryPage({ onSuccess }: Props) {
           <button
             type="submit"
             disabled={loading || !value.trim()}
-            className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
+            className="w-full py-2.5 bg-brand-600 hover:bg-brand-500 text-text-on-brand text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
           >
             {loading ? (
               <>

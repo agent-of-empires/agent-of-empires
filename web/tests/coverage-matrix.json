@@ -1015,6 +1015,26 @@
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
+      "id": "ui.primary-label-on-brand",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6848",
+      "risk": "low",
+      "reason": "Styling only: labels on a solid brand-600 fill use the text-on-brand token. Contrast is pinned by brandLabels.test.ts and resolved.rs.",
+      "components": [
+        "web/src/components/NotificationSettings.tsx",
+        "web/src/components/settings/FormFields.tsx",
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/LoginPage.tsx",
+        "web/src/components/TokenEntryPage.tsx",
+        "web/src/components/SuggestionsView.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/sidebar/SnoozeModal.tsx",
+        "web/src/components/session-wizard/VolumeIgnoresGlobDialog.tsx"
+      ]
+    },
+    {
       "id": "sessions.startup-recovery",
       "kind": "live-playwright",
       "risk": "high",
