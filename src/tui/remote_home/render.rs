@@ -325,10 +325,10 @@ mod tests {
 
     #[test]
     fn plugin_column_shows_text_and_pads_rows_without_a_cell() {
-        // Highlight, title, status and context-resume columns occupy 54 cells
-        // before the path when no plugin column is present.
+        // Highlight, title and status columns occupy 41 cells before the path
+        // when no plugin column is present.
         let painted = rows(&state_with(&["s1"], json!([])));
-        assert_eq!(column_of(&painted, "/tmp/s1"), 54);
+        assert_eq!(column_of(&painted, "/tmp/s1"), 41);
         // s2 has no cell; both rows must start the path at the same column.
         let state = state_with(
             &["s1", "s2"],
@@ -563,7 +563,7 @@ mod tests {
                 column_of(&painted, "/tmp/s2"),
                 "title {title:?} status {status:?}: {painted:?}"
             );
-            assert_eq!(column_of(&painted, "/tmp/s1"), 54, "{painted:?}");
+            assert_eq!(column_of(&painted, "/tmp/s1"), 41, "{painted:?}");
         }
     }
 
