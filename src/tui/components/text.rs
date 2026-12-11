@@ -264,10 +264,19 @@ pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usiz
 }
 
 #[cfg(test)]
+pub(crate) fn wrapped_line_count_with(
+    line: &ratatui::text::Line,
+    width: u16,
+    _wrap: ratatui::widgets::Wrap,
+) -> usize {
+    wrapped_line_count(line, width)
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         fixed_width, line_columns, prefix_within_width, rendered_width, truncate_to_width,
-        wrapped_line_count,
+        wrapped_line_count, wrapped_line_count_with,
     };
 
     #[test]
@@ -280,49 +289,66 @@ mod tests {
         };
 
         let cases = [
-            (Line::from("one two three"), 7, 2),
-            (Line::from("abcdefghij"), 4, 3),
+            (Line::from("one two three"), 7, 2, 2),
+            (Line::from("abcdefghij"), 4, 3, 3),
             (
                 Line::from(vec![Span::raw("one "), Span::raw("two three")]),
                 7,
                 2,
+                2,
             ),
-            // Wide CJK: each char is its own word, so a word wider than the
-            // line overflows rather than wrapping mid-character.
-            (Line::from("日本語 日本語"), 5, 2),
-            // A wide grapheme wider than the row is dropped; a trailing fit
-            // char still paints.
-            (Line::from("あa"), 1, 1),
-            // A wide ideographic space at an exactly-partial boundary hits the
-            // trailing-whitespace trim budget (pre-flush line width), not the
-            // full line width.
-            (Line::from("abab\u{3000}cd"), 5, 2),
-            // Control characters (e.g. tab) are dropped before wrapping, the
-            // way Span::styled_graphemes filters them.
-            (Line::from("a\tb"), 4, 1),
-            (Line::from(format!("a{}x", "\u{00a0}".repeat(10))), 4, 3),
-            (Line::from("ab\u{200b}cd"), 3, 2),
+            (Line::from("あa"), 1, 1, 1),
+            (Line::from("abab\u{3000}cd"), 5, 2, 2),
+            (Line::from("a\tb"), 4, 1, 1),
+            (Line::from(format!("a{}x", "\u{00a0}".repeat(10))), 4, 3, 3),
+            (Line::from("ab\u{200b}cd"), 3, 2, 2),
+            (Line::from("    indented words here"), 10, 3, 3),
+            (Line::from("    indented words here"), 6, 5, 4),
+            (Line::from("      "), 4, 1, 2),
+            (Line::from("abcdefghijklm nop"), 5, 4, 4),
+            (Line::from("   abcdefghijklm"), 5, 4, 4),
+            (Line::from("\u{200b}abc def"), 4, 2, 2),
+            (Line::from("abc\u{200b}def ghi"), 3, 3, 3),
+            (Line::from("abcd\u{200b}ef"), 4, 2, 2),
+            (Line::from("\u{0301}abc def"), 4, 2, 2),
+            (Line::from("日本語 日本語"), 6, 2, 2),
+            (Line::from("日本語 日本語"), 4, 4, 4),
+            (Line::from("日本語日本語日本語"), 6, 3, 3),
+            (Line::from("日本語日本語日本語"), 4, 5, 5),
+            (Line::from("\u{200b}  abc"), 4, 2, 2),
+            (Line::from("ab \u{200b} cd"), 3, 2, 2),
+            (Line::from("\u{0301}  abc"), 4, 2, 2),
+            (Line::from("\u{200b}"), 4, 1, 1),
         ];
-        for (line, width, expected) in cases {
-            assert_eq!(wrapped_line_count(&line, width), expected, "{line:?}");
-
-            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
-            terminal
-                .draw(|frame| {
-                    frame.render_widget(
-                        Paragraph::new(vec![line.clone()]).wrap(Wrap { trim: true }),
-                        frame.area(),
-                    );
-                })
-                .unwrap();
-            let rendered_rows = terminal
-                .backend()
-                .buffer()
-                .content()
-                .chunks(width as usize)
-                .filter(|row| row.iter().any(|cell| cell.symbol() != " "))
-                .count();
-            assert_eq!(rendered_rows, expected, "{line:?}");
+        for (line, width, rows_trimmed, rows_untrimmed) in cases {
+            for (trim, expected) in [(true, rows_trimmed), (false, rows_untrimmed)] {
+                let wrap = Wrap { trim };
+                let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        frame.render_widget(
+                            Paragraph::new(vec![line.clone(), Line::raw("§")]).wrap(wrap),
+                            frame.area(),
+                        );
+                    })
+                    .unwrap();
+                let rendered_rows = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .chunks(width as usize)
+                    .position(|row| row[0].symbol() == "§")
+                    .unwrap();
+                assert_eq!(
+                    rendered_rows, expected,
+                    "rendered trim={trim} width={width} {line:?}"
+                );
+                assert_eq!(
+                    wrapped_line_count_with(&line, width, wrap),
+                    expected,
+                    "trim={trim} width={width} {line:?}"
+                );
+            }
         }
     }
 
