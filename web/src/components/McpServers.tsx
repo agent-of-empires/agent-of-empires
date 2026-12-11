@@ -185,12 +185,14 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const own = useMcpToggles(GLOBAL_SCOPE, GLOBAL_SCOPE, !data?.profile);
   const ownList = data?.profile ? own.list : toggles.list;
+  const ownListRef = useRef<McpToggleList | null>(ownList);
   const globalLocked = !!data?.profile && own.list === null;
   const refocus = useRef<{
     key: string;
-    prevData: McpServersResponse | null;
+    serversLoaded: boolean;
     prevOwnList: McpToggleList | null;
   } | null>(null);
+  const [refocusTick, setRefocusTick] = useState(0);
 
   const { reload: reloadToggles } = toggles;
   const { reload: reloadOwn } = own;
@@ -201,15 +203,18 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       if (request === latestLoad.current) setLogins(loginList ?? []);
     });
     const result = await fetchMcpServers(undefined, refresh);
+    let loaded = false;
     if (request === latestLoad.current) {
       if (result === null) {
         setError(true);
       } else {
         setError(false);
         setData(result);
+        loaded = true;
       }
     }
     await loginsDone;
+    return loaded;
   }, []);
 
   useEffect(() => {
@@ -241,11 +246,26 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const agent = data?.agent ?? "";
 
+  useEffect(() => {
+    ownListRef.current = ownList;
+  }, [ownList]);
+
   const onToggle = async (key: string, enabled: boolean | null) => {
-    refocus.current = { key, prevData: data, prevOwnList: ownList };
+    const pending = { key, serversLoaded: false, prevOwnList: ownListRef.current };
+    refocus.current = pending;
     await toggles.pick(key, enabled);
+    if (refocus.current === pending) {
+      pending.prevOwnList = ownListRef.current;
+    }
     reloadOwn();
-    await loadServers();
+    const ok = await loadServers();
+    if (refocus.current !== pending) return;
+    if (!ok) {
+      refocus.current = null;
+      return;
+    }
+    pending.serversLoaded = true;
+    setRefocusTick((n) => n + 1);
   };
 
   useEffect(() => {
@@ -263,7 +283,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
   useEffect(() => {
     const pending = refocus.current;
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (pending === null || toggles.busy || data === pending.prevData || ownList === pending.prevOwnList) return;
+    if (pending === null || toggles.busy || !pending.serversLoaded || ownList === pending.prevOwnList) return;
     refocus.current = null;
     const active = document.activeElement;
     if (active && active !== document.body) return;
@@ -271,7 +291,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
       (el) => el.dataset.mcpKey === pending.key,
     );
     row?.querySelector<HTMLElement>("[aria-pressed=true]")?.focus();
-  }, [data, ownList, toggles.busy]);
+  }, [ownList, toggles.busy, refocusTick]);
 
   const rowFor = (list: McpToggleList | null, s: McpServerView) =>
     ownsToggle(s.provenance)
