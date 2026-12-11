@@ -188,6 +188,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    pub fork_workspace: Option<crate::session::WorkspaceInfo>,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -371,6 +372,7 @@ pub(crate) async fn spawn_structured_session(
             import_binding,
             fork_seed,
             mcp_toggles,
+            fork_workspace,
             session_id,
             progress,
             cli,
@@ -492,6 +494,14 @@ pub(crate) async fn spawn_structured_session(
             &profile,
         )?;
         let instance = &mut plan.result.instance;
+        let inherited_workspace = fork_workspace.is_some_and(|workspace| {
+            let in_place = crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
+                == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir);
+            if in_place {
+                instance.workspace_info = Some(workspace);
+            }
+            in_place
+        });
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -766,7 +776,8 @@ pub(crate) async fn spawn_structured_session(
             session_id: instance.id.clone(),
             delete_worktree: created_worktree.as_ref().is_some_and(|worktree| worktree.checkout_created)
                 || created_workspace_worktrees.iter().any(|worktree| worktree.checkout_created)
-                || instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete),
+                || (!inherited_workspace
+                    && instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete)),
             delete_branch: created_worktree.as_ref().is_some_and(|worktree| worktree.owned_branch.is_some())
                 || created_workspace_worktrees.iter().any(|worktree| worktree.owned_branch.is_some()),
             delete_sandbox: instance.sandbox_info.as_ref().is_some_and(|sandbox| sandbox.enabled),
@@ -1676,6 +1687,7 @@ mod tests {
                 fork_seed: None,
                 mcp_access: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 session_id: None,
                 progress: Some(progress.clone()),
                 cli: None,
@@ -1843,6 +1855,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 progress: None,
                 cli: None,
             };
@@ -2127,6 +2140,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {

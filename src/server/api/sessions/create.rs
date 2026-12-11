@@ -92,12 +92,12 @@ pub(super) fn resolve_create_fork_seed(
     .map_err(|denied| (denied, Some(index)))
 }
 
-pub(super) fn fork_from_parent_toggles(
+pub(super) fn fork_parent<'a>(
     parent_id: &str,
     structured: bool,
-    parents: &[crate::session::Instance],
-) -> crate::session::mcp::mcp_toggle::McpToggles {
-    let parent = if structured {
+    parents: &'a [crate::session::Instance],
+) -> Option<&'a crate::session::Instance> {
+    if structured {
         parents
             .iter()
             .filter(|row| row.acp_session_id.as_deref() == Some(parent_id))
@@ -106,8 +106,15 @@ pub(super) fn fork_from_parent_toggles(
         elect_fork_parent(parent_id, parents)
             .ok()
             .map(|(index, _)| &parents[index])
-    };
-    parent
+    }
+}
+
+pub(super) fn fork_from_parent_toggles(
+    parent_id: &str,
+    structured: bool,
+    parents: &[crate::session::Instance],
+) -> crate::session::mcp::mcp_toggle::McpToggles {
+    fork_parent(parent_id, structured, parents)
         .map(|row| row.mcp_toggles.clone())
         .unwrap_or_default()
 }
@@ -2120,6 +2127,7 @@ pub(crate) async fn create_session_with(
     // structured view and sets the one-shot `fork_pending`/`import_pending`
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
+    let mut fork_workspace = None;
     let mut fork_seed = match body
         .fork_from
         .as_deref()
@@ -2169,11 +2177,16 @@ pub(crate) async fn create_session_with(
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
-                    fork_toggles = if structured {
-                        fork_from_parent_toggles(parent_id, true, &state.instances.read().await)
+                    if structured {
+                        let rows = state.instances.read().await;
+                        fork_toggles = fork_from_parent_toggles(parent_id, true, &rows);
+                        fork_workspace = fork_parent(parent_id, true, &rows)
+                            .and_then(|row| row.workspace_info.clone());
                     } else {
-                        fork_from_parent_toggles(parent_id, false, &parents)
-                    };
+                        fork_toggles = fork_from_parent_toggles(parent_id, false, &parents);
+                        fork_workspace = fork_parent(parent_id, false, &parents)
+                            .and_then(|row| row.workspace_info.clone());
+                    }
                     Some(seed)
                 }
                 // The remedy carries the id of the row the refusal is about, so
@@ -2218,14 +2231,14 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
-        fork_toggles = state
-            .instances
-            .read()
-            .await
-            .iter()
-            .find(|row| row.id == source_id)
-            .map(|row| row.mcp_toggles.clone())
-            .unwrap_or_default();
+        {
+            let rows = state.instances.read().await;
+            let source = rows.iter().find(|row| row.id == source_id);
+            fork_toggles = source
+                .map(|row| row.mcp_toggles.clone())
+                .unwrap_or_default();
+            fork_workspace = source.and_then(|row| row.workspace_info.clone());
+        }
     }
 
     let initial_turn = initial_turn.or(body
@@ -2292,6 +2305,7 @@ pub(crate) async fn create_session_with(
         import_binding,
         fork_seed,
         mcp_toggles: fork_toggles,
+        fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),
     };
