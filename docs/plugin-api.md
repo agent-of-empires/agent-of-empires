@@ -322,7 +322,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.integration` | Provider-native status and user-requested replies for an agent (`api_version >= 19`). Launch-only agent metadata does not require this capability. |
 | `mcp.rewrite` | Serving the `mcp.rewrite` hook. The worker receives each session's resolved MCP server definitions **including secret env and header values**, and returns the set AoE forwards to the agent (`api_version >= 24`). A distinct, high-severity grant, never implied by another. See [Hooks](#hooks). |
 | `mcp.serve` | Serving MCP servers from the plugin's worker (`api_version >= 26`, requires a `[runtime]` worker). Gives the plugin an authenticated per-session MCP endpoint, so it can answer tool calls an agent makes in that session; the worker never sees the credentials. A distinct, high-severity grant, never implied by another. |
-| `session.transcript.read` | Reading agent text from **any** structured session via `sessions.last_turn.get`. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
+| `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 41`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 
@@ -723,7 +723,7 @@ Failures keep their cause and map to distinct statuses and `AoE-Error-Code` valu
 
 ## Reading the last turn
 
-`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any structured session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. Calls are audited by plugin and session, never by content.
+`sessions.last_turn.get` takes `{ session_id }` and returns the agent's last cleanly completed turn, so a plugin that sees `session.status.changed` to `Idle` can read what the agent said. It needs `session.transcript.read` (`api_version >= 32`). Any session can be read, with no ownership check and no profile limit, like `sessions.message.send`: the grant is the gate. A pane session's turns exist only once its plugin provides them, and are read exactly like a worker's. Calls are audited by plugin and session, never by content.
 
 **Result.** `{ turn_id, text, truncated, at, mid_turn }`.
 

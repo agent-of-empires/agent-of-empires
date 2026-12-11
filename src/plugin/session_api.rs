@@ -1012,6 +1012,12 @@ async fn append_transcript(
     req: &TranscriptAppendRequest,
 ) -> Result<TranscriptAppendResponse, DispatchError> {
     validate_transcript(&req.turn_id, &req.entries)?;
+    // A permanent purge holds this lock across its row removal and the event cleanup, so an
+    // append either lands before that cleanup deletes the Session's events, or runs after it
+    // and finds the Session gone. Without the fence an append admitted just before the purge
+    // could write rows the purge had already swept.
+    let fence = deps.session_service.instance_lock(&req.session_id).await;
+    let _fence = fence.lock().await;
     let pane = {
         let instances = deps.session_service.instances.read().await;
         !instances

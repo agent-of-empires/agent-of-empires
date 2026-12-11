@@ -3162,6 +3162,60 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
     Ok(())
 }
 
+/// A pane Session has no worker of its own, but a plugin may have recorded its turns, so a
+/// permanent purge must drop those rows too.
+#[tokio::test]
+#[serial_test::serial]
+async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript", "/tmp/pane-transcript-purge");
+    row.source_profile = "pane-transcript".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+        },
+    ];
+    assert!(
+        matches!(
+            state
+                .acp_event_store
+                .append_provider_turn(&id, "turn-1", &turn)?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    assert!(state.acp_event_store.highest_seq(&id) > 0);
+
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.acp_event_store.highest_seq(&id),
+        0,
+        "a permanent purge must drop a pane session's provided turns"
+    );
+    assert!(state.acp_event_store.replay_from(&id, 0).is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() -> anyhow::Result<()>

@@ -242,7 +242,13 @@ async fn purge_session_artifacts_inner(
             }
         }
     } else {
-        tokio::task::spawn_blocking(move || transaction.complete()).await?
+        let result = tokio::task::spawn_blocking(move || transaction.complete()).await?;
+        // A pane Session records no worker events, but its plugin may have provided turns:
+        // they belong to the Session that was just removed.
+        if matches!(result.disposition, DeletionDisposition::Removed) {
+            state.acp_event_store.delete_session(id);
+        }
+        result
     };
     let mut messages = result.messages;
     match result.disposition {
@@ -365,8 +371,10 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             store.check_available()?;
             if structured {
                 state.acp_supervisor.forget_session(id)?;
-                state.acp_event_store.delete_session(id);
             }
+            // A pane Session holds no supervisor state, but a plugin may have recorded its
+            // turns, so its rows go too.
+            state.acp_event_store.delete_session(id);
             prune_unused_session_locks(&state, id);
             Ok(())
         })
@@ -392,8 +400,8 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
     );
     if instance.is_structured() {
         state.acp_supervisor.forget_session(&instance.id)?;
-        state.acp_event_store.delete_session(&instance.id);
     }
+    state.acp_event_store.delete_session(&instance.id);
     prune_unused_session_locks(&state, &instance.id);
     crate::session::deletion::cleanup_abandoned_session(instance);
     Ok(())
