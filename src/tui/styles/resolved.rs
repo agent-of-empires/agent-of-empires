@@ -224,10 +224,19 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     {
         css.insert(format!("--color-brand-{step}"), hex(color));
     }
-    css.insert(
-        "--color-text-on-brand".into(),
-        hex(readable_on(brand_ramp[5])),
-    );
+    let on_brand = readable_on(brand_ramp[5]);
+    css.insert("--color-text-on-brand".into(), hex(on_brand));
+    // A primary button hovers to brand-500, unless its text-on-brand label would read under AA
+    // there (a mid-tone accent); then to whichever of brand-500 and brand-700 reads better.
+    let hover = if contrast_ratio(on_brand, brand_ramp[4]) >= TEXT_CONTRAST_RATIO {
+        brand_ramp[4]
+    } else {
+        [brand_ramp[4], brand_ramp[6]]
+            .into_iter()
+            .max_by(|a, b| contrast_ratio(on_brand, *a).total_cmp(&contrast_ratio(on_brand, *b)))
+            .unwrap()
+    };
+    css.insert("--color-brand-hover".into(), hex(hover));
 
     // Frame around the open session's sidebar row. It is a hairline over
     // the row fill, so it has to clear the WCAG 1.4.11 non-text floor
@@ -673,11 +682,17 @@ mod tests {
                 contrast_ratio(var("--color-text-on-brand"), var("--color-brand-600")) >= 4.5,
                 "{name}: color-text-on-brand must remain readable on brand-600"
             );
-            // Primary buttons hover to brand-500 and keep their text-on-brand label.
-            let hover = contrast_ratio(var("--color-text-on-brand"), var("--color-brand-500"));
+            // Primary buttons hover to brand-hover and keep their text-on-brand label. No builtin
+            // needs the brand-700 fallback.
+            let hover = contrast_ratio(var("--color-text-on-brand"), var("--color-brand-hover"));
             assert!(
                 hover >= TEXT_CONTRAST_RATIO,
-                "{name}: color-text-on-brand on brand-500 (a primary button's hover) is {hover:.2}, below AA"
+                "{name}: color-text-on-brand on brand-hover (a primary button's hover) is {hover:.2}, below AA"
+            );
+            assert_eq!(
+                var("--color-brand-hover"),
+                var("--color-brand-500"),
+                "{name}: brand-hover left brand-500"
             );
             // The startup error surfaces' primary button: label on a solid error fill,
             // the same at rest and on hover.
@@ -891,6 +906,13 @@ mod tests {
         assert!(
             contrast_ratio(fg, bg) >= 4.5,
             "custom amber text-on-brand must use the WCAG-readable foreground"
+        );
+        // White reads 3.76:1 on this accent's brand-500, so the hover falls back to brand-700.
+        let hover = color_from_hex(projection.css_vars.get("--color-brand-hover").unwrap());
+        let ratio = contrast_ratio(fg, hover);
+        assert!(
+            ratio >= TEXT_CONTRAST_RATIO,
+            "custom amber text-on-brand on brand-hover is {ratio:.2}, below AA"
         );
     }
 

@@ -29,7 +29,7 @@ function rateLimitWording(status: string): string {
 
 const SECONDARY = `${BUTTON_SECONDARY_SM} shrink-0`;
 // Hover rings rather than changing the fill.
-const PRIMARY = `${BUTTON_PRIMARY_SM.replace("hover:bg-brand-500", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
+const PRIMARY = `${BUTTON_PRIMARY_SM.replace("hover:bg-brand-hover", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
 
 /** Shown above the composer while the Agent's usage limit pauses the Session. */
 export function UsageLimitBanner({

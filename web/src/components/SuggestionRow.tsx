@@ -316,7 +316,7 @@ export function SuggestionActions({
         <button
           type="button"
           onClick={started.onOpen}
-          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-500`}
+          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-hover`}
         >
           Open
         </button>

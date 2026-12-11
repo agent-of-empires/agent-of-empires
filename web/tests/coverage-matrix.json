@@ -1845,13 +1845,17 @@
       "kind": "deferred",
       "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6848",
       "risk": "low",
-      "reason": "Styling only: primary buttons draw their label in the projected text-on-brand, which resolved.rs's builtins_clear_contrast_floors holds at 4.5:1 or more on brand-600 and on the brand-500 hover in every builtin theme.",
+      "reason": "Styling only: primary buttons draw their label in the projected text-on-brand and hover to the projected brand-hover. resolved.rs holds the label at 4.5:1 or more on brand-600 and on brand-hover in every builtin theme and in the custom mid-amber fixture.",
       "components": [
         "web/src/lib/surfaces.ts",
         "web/src/components/NotificationSettings.tsx",
         "web/src/components/profiles/ProfilesSection.tsx",
         "web/src/components/settings/FormFields.tsx",
-        "web/src/components/acp/UsageLimitBanner.tsx"
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/diff/comments/CommentsBanner.tsx",
+        "web/src/components/LiveControlStrip.tsx",
+        "web/src/components/SkillsManager.tsx",
+        "web/src/components/SuggestionRow.tsx"
       ]
     },
     {

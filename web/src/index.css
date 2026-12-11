@@ -121,6 +121,8 @@
   --color-brand-800: #865606;
   --color-brand-900: #6e4705;
   --color-text-on-brand: #000000;
+  /* A primary button's hover fill: brand-500 unless its label reads under AA there (see resolved.rs). */
+  --color-brand-hover: #f59e0b;
 
   /* Accent -- Muted Teal (used sparingly) */
   --color-accent-500: #14b8a6;
