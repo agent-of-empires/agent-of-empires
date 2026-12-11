@@ -35,6 +35,14 @@ default_tool = "fake-agent"
     std::fs::write(config_dir.join("config.toml"), config_content).expect("write live-send config");
 }
 
+fn tmux_supports_vt_pipe() -> bool {
+    let output = Command::new("tmux").arg("-V").output().expect("tmux -V");
+    output.status.success()
+        && agent_of_empires::tmux::tmux_pipe_version_supported(&String::from_utf8_lossy(
+            &output.stdout,
+        ))
+}
+
 fn list_sessions_on(socket: &std::path::Path) -> Vec<String> {
     let output = Command::new("tmux")
         .arg("-S")
@@ -167,6 +175,10 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
     use tokio_tungstenite::tungstenite::Message as Ws;
 
     require_tmux!();
+    if !tmux_supports_vt_pipe() {
+        eprintln!("Skipping test: tmux 3.4+ required for a VT pipe");
+        return;
+    }
 
     let mut h = TuiTestHarness::new("live_takeover_pipe");
     write_live_send_config(&h);
