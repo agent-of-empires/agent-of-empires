@@ -1406,17 +1406,18 @@ one stream the pane forwards.
 
 `structured.transcript`, `prompt` and `plan` name `worker` where the Daemon's
 event log and ACP dispatch carry them, and `none` where nothing does. `approvals`
-is `control` on a `worker` runtime, `plugin` on a `pane` runtime whose agent
-integration owns replies, and `none` otherwise. `keys` is false, because a
-structured surface carries no raw keys.
+is `control` on a `worker` runtime and `none` otherwise: a pane integration's
+prompt is read and answered by the TUI in process, so the Daemon serves no
+approval path a Client could reach. `keys` is false, because a structured
+surface carries no raw keys.
 
 **Responses**
 
 | Status | Body | When |
 | --- | --- | --- |
 | `200` | the document above | Session found |
-| `403` | CityHall refusal | CityHall mode and the id is not a structured Session |
-| `404` | `{"error": "not_found"}` | No session with that id |
+| `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
+| `404` | `{"error": "not_found"}` | Outside CityHall mode, and no session has that id |
 
 `surfaces` does not require write access, so it works under `--read-only`.
 
