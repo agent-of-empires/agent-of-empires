@@ -1848,6 +1848,17 @@
       "components": ["web/src/components/profiles/HooksReadOnlyPanel.tsx"]
     },
     {
+      "id": "profiles.override-badge-contrast",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6845",
+      "risk": "low",
+      "reason": "Styling only: the Profile override hooks badge and the Profiles list's default chip read in brand-300 on a brand-600/15 chip. The badge clears 7:1 in every builtin theme. The default chip clears 7:1 on an unselected row at rest, 5.72:1 or more on a hovered one, and 5.59:1 or more on the selected row, where it shows when the page opens. The badge and its label are covered by profiles.hooks-readonly.",
+      "components": [
+        "web/src/components/profiles/HooksReadOnlyPanel.tsx",
+        "web/src/components/profiles/ProfilesSection.tsx"
+      ]
+    },
+    {
       "id": "profiles.write-guard",
       "kind": "vitest",
       "risk": "high",
