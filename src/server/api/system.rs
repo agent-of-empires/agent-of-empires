@@ -4687,7 +4687,11 @@ primitive_schema_version = 3
         assert!(row.structured_only && row.installed && row.acp_create_ready);
         assert!(serde_json::to_value(&row).unwrap()["structured_only"] == true);
 
-        assert!(bundled_agent_info(&config, &open, None, || false).is_none());
+        // A Session start installs it, so only with that off does a missing install hide it.
+        assert!(bundled_agent_info(&config, &open, None, || false).is_some());
+        let mut manual = Config::default();
+        manual.acp.auto_install_adapters = false;
+        assert!(bundled_agent_info(&manual, &open, None, || false).is_none());
         let closed = AgentPolicy::for_test(true, &["claude"]);
         assert!(bundled_agent_info(&config, &closed, None, || true).is_none());
         let mut off = Config::default();

@@ -884,10 +884,14 @@ done
         )
         .unwrap();
         let path = std::env::join_paths(
-            std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            std::iter::once(bin.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
-        let _env = crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", path);
+        // aoe runs its pinned pi-acp only from its own install or the prebuilt dir.
+        let _env = crate::session::test_support::isolate_home(tmp.path())
+            .and_set("PATH", path)
+            .and_set("AOE_ACP_ADAPTERS_DIR", &bin);
         for name in ["a", "b"] {
             let profile: crate::session::config::profile_config::ProfileConfig = toml::from_str(
                 &format!(r#"environment = ["PI_CODING_AGENT_DIR=/stores/{name}"]"#),

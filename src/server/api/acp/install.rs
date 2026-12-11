@@ -203,7 +203,7 @@ pub async fn agent_install_info(
         sandboxed: instance.is_sandboxed(),
         container_install_command: package
             .filter(|_| instance.is_sandboxed())
-            .map(|package| container_install_argv(&id, package).join(" ")),
+            .map(|package| container_install_argv(&id, &package).join(" ")),
         agent,
     })
     .into_response()
@@ -306,9 +306,9 @@ pub async fn install_agent(
     let _guard = inst_lock.lock().await;
 
     let installed = if instance.is_sandboxed() {
-        install_in_container(&id, package).await
+        install_in_container(&id, &package).await
     } else {
-        install_on_host(package).await
+        install_on_host(&package).await
     };
     let output = match installed {
         Ok(output) => output,
@@ -398,7 +398,7 @@ mod tests {
         .unwrap();
         let claude_npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
         let in_container =
-            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@latest";
+            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@0.103.0";
         // Installs are off; the sandboxed session's container never ran, which wins.
         for (id, agent, name, command, npm, sandboxed, container) in [
             (

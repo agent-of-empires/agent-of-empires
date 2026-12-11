@@ -321,22 +321,33 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         };
         if let Some(adapter) = self.adapter_to_install(&config).await {
-            let notice = |title: String| Event::SessionNotice {
-                severity: "info".into(),
+            // A missing agent CLI fails the start anyway, so check it before downloading.
+            if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
+                publish_rejection(&error, |event| {
+                    self.publish_next(session_id, &event);
+                });
+                return Err(SupervisorError::Acp(error));
+            }
+            let notice = |severity: &str, title: String| Event::SessionNotice {
+                severity: severity.into(),
                 title,
                 description: None,
                 key: Some("adapter-setup".into()),
             };
             self.publish_next(
                 session_id,
-                &notice(format!("Installing {adapter} for its first Session…")),
+                &notice("info", format!("Installing {adapter}…")),
             );
+            // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+            // timeout, and the install lock serializes whatever starts next.
             let install = crate::acp::acp_client::install_pinned_adapter(adapter);
-            match await_resume_to_completion(reservation.cancellation(), install).await {
+            match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
-                    self.publish_next(session_id, &notice(format!("Installed {adapter}.")));
+                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
                 }
                 Ok(Err(error)) => {
+                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    self.publish_next(session_id, &failed);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
                     });
@@ -1278,6 +1289,12 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
+        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
+                agent: agent.clone(),
+            }),
+        }),
         AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {

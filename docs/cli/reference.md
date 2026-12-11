@@ -294,7 +294,7 @@ Configure the default Structured view in one run: the bundled aoe-agent adapter,
 
 ###### **Options:**
 
-* `--quick` — Never prompt. The bundled adapter is installed only with `--install-adapter` or an `acp.allow_agent_install` already set; otherwise the command that installs it is printed
+* `--quick` — Never prompt. With `acp.auto_install_adapters` off, the bundled adapter is installed only with `--install-adapter`; otherwise the command that installs it is printed
 * `--install-adapter` — Consent to installing the bundled `aoe-agent` adapter into the data dir (no global npm install, no sudo)
 * `--agent <AGENT>` — Default to this agent, which must already be on the machine, instead of the bundled one. Reuses the CLI you already have and its login. A rerun without this flag keeps the default it finds; passing it changes that default
 
@@ -2107,7 +2107,7 @@ Verify the structured view can start: Node runtime, configured agents, provider 
 ###### **Options:**
 
 * `--json` — Emit machine-readable JSON instead of a human report
-* `--fix` — Attempt safe remediations: download the bundled Node runtime if none is present, then install the pinned npm ACP adapter into the data dir with that Node's own npm (no global install, no sudo). Installs claude-agent-acp by default; each adapter is a separate several-hundred-MB tree, so pick others with --adapter
+* `--fix` — Install aoe's pinned ACP adapter now rather than at a Session's first start, downloading Node if none fits (no global install, no sudo). Installs claude-agent-acp by default; pick others with --adapter
 * `--adapter <ADAPTER>` — Adapter to install with --fix (repeatable). Defaults to claude-agent-acp
 
   Possible values: `claude-agent-acp`, `codex-acp`, `pi-acp`, `aoe-agent`

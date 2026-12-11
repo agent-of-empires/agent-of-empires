@@ -25,10 +25,10 @@ Two things have to be in place first. The model id is what routes the turn throu
 a session needs `OTARI_API_KEY` ([Create an Otari account](#create-an-otari-account)
 below); a direct-provider model such as `claude-opus-4-7` uses that provider's key instead,
 and [Choosing the model](#choosing-the-model) has the other forms. And the bundled adapter
-has to be installed: if no install was agreed to, `aoe setup` falls back to an agent that is
-already on the machine and names it in the command it prints. On a machine with no such
-agent, it keeps `aoe-agent` and prints the install command, so install the adapter before
-running this. With `[acp] restrict_agents` on, only agents in `acp.allowed_agents` are
+has to be installed, which `aoe setup` does while `acp.auto_install_adapters` is on (the
+default). With it off and no install agreed to, setup falls back to an agent that is already
+on the machine and names it in the command it prints; on a machine with no such agent, it
+keeps `aoe-agent` and prints the install command. With `[acp] restrict_agents` on, only agents in `acp.allowed_agents` are
 chosen; if none of them is available, setup stops and names the list instead of saving a
 default the supervisor would refuse.
 
@@ -40,7 +40,7 @@ default the supervisor would refuse.
 | Default the agent | Writes `acp.default_agent = "aoe-agent"`, the one adapter AoE ships and maintains, while nothing is saved there. A saved value is kept, and `--agent` is how you change it. An agent `acp.allowed_agents` does not permit is never suggested, saved, or installed. |
 | Default the view | Writes `acp.structured_view = "structured"` while it is still `auto`. `terminal` and `off` are left alone. |
 | Pick the model | Unless a detected `OPENAI_BASE_URL` gateway supplies its own model ids or `ANTHROPIC_API_KEY` is set with no gateway key, writes `acp.acp_defaults.aoe-agent.model = "openai-compatible:anthropic/claude-fable-5"` while that agent has no model. Without it the adapter's own default is an Anthropic id your Otari key cannot authenticate. The model is written before a key exists, so exporting `OTARI_API_KEY` afterwards is enough. A model you set for `aoe-agent` is kept, and so is a `pin_model` with no model. |
-| Install the adapter | Offers the bundled `aoe-agent` adapter with consent. It installs into the data dir with bundled Node's npm, exactly as `aoe acp doctor --fix --adapter aoe-agent` does. |
+| Install the adapter | Installs the bundled `aoe-agent` adapter into the data dir, as `aoe acp doctor --fix --adapter aoe-agent` does. With `acp.auto_install_adapters` off it asks first. |
 | Otari guidance | With no gateway credential present, prints the account steps below. Setup never blocks on it. |
 
 Every step except the write looks at this machine, while the write reaches the host its Daemon
@@ -49,9 +49,8 @@ runs on. With `AOE_DAEMON_URL` set to another host those are two different machi
 
 Flags:
 
-- `--quick` never prompts. The adapter is installed only with `--install-adapter` or an
-  `acp.allow_agent_install = true` already in `config.toml`; otherwise the install command is
-  printed.
+- `--quick` never prompts. With `acp.auto_install_adapters` off, the adapter is installed
+  only with `--install-adapter`; otherwise the install command is printed.
 - `--install-adapter` is the consent, so an unattended run can install in one go.
 - `--agent <name>` defaults to an agent that is already on this machine instead of the
   bundled one. Reusing `claude`, `codex`, `opencode` and friends keeps their existing login

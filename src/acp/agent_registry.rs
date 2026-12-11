@@ -1,7 +1,7 @@
 //! Named agent registry: maps an agent name (e.g. `claude`, `aoe-agent`) to a spawn command.
 
 use super::acp_client::ProxySpec;
-use super::install_hints::{install_hint_for, AOE_AGENT_BINARY};
+use super::install_hints::AOE_AGENT_BINARY;
 use super::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,12 +95,14 @@ impl AgentRegistry {
     }
 
     fn builtin() -> Self {
-        let claude_install = install_hint_for("claude-agent-acp").unwrap_or("(see project docs)");
-        let claude_description =
-            format!("Anthropic Claude via the official ACP adapter ({claude_install})");
         // (name, command, args, description)
         let defaults: Vec<(&str, &str, &[&str], &str)> = vec![
-            ("claude", "claude-agent-acp", &[], &claude_description),
+            (
+                "claude",
+                "claude-agent-acp",
+                &[],
+                "Anthropic Claude Code via the official ACP adapter, which aoe installs",
+            ),
             // Legacy alias from older session records.
             (
                 "claude-code",
@@ -124,7 +126,7 @@ impl AgentRegistry {
                 "codex",
                 "codex-acp",
                 &[],
-                "OpenAI Codex CLI via ACP adapter (npm i -g @agentclientprotocol/codex-acp@latest)",
+                "OpenAI Codex CLI via the ACP adapter, which aoe installs",
             ),
             (
                 "vibe",

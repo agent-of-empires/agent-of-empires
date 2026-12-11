@@ -652,7 +652,6 @@ impl AcpClient {
         mut config: SpawnConfig,
         session_id: AcpSessionId,
     ) -> Result<Self, AcpError> {
-        inject_agent_cli_env(&mut config)?;
         if config
             .launch_lease
             .as_ref()
@@ -673,6 +672,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);

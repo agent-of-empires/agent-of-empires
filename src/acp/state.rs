@@ -369,8 +369,10 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
-    /// aoe could not install its pinned copy of the adapter, or the agent CLI it drives is missing.
+    /// aoe could not install its pinned copy of the adapter.
     AdapterSetupFailed { adapter: String },
+    /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
+    AgentCliMissing { agent: String },
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
@@ -392,6 +394,7 @@ impl StartupCause {
             Self::AdapterSetupFailed { adapter } => Some(format!(
                 "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
             )),
+            Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
             Self::SandboxLoginRequired { tool: None, .. }
             | Self::ContainerMissing
             | Self::SandboxLoginUnsupported

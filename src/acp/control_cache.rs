@@ -230,6 +230,12 @@ impl ControlStateCache {
     /// Drop a session's fold and start error, and close its checkpoint gate.
     pub fn forget(&self, session_id: &str) {
         self.clear_start_error(session_id);
+        self.invalidate_fold(session_id);
+    }
+
+    /// Drop the control fold but keep the start error, which a failed write
+    /// must not erase.
+    pub fn invalidate_fold(&self, session_id: &str) {
         let slot = lock(&self.sessions).remove(session_id);
         let had = slot.inspect(|slot| slot.gate.close()).is_some();
         tracing::debug!(

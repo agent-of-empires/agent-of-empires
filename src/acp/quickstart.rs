@@ -108,6 +108,9 @@ fn non_empty(env: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
 /// Whether the bundled agent can start a turn here, by the rule launch applies:
 /// the adapter is installed and its Node runtime can run the sources.
 pub fn bundled_ready(app_dir: Option<&Path>) -> bool {
+    if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+        return dir.join(BUNDLED_AGENT).is_file();
+    }
     app_dir.is_some_and(|app_dir| crate::acp::adapters::runtime_is_ready(app_dir, BUNDLED_AGENT))
 }
 
@@ -148,7 +151,9 @@ pub fn bundled_offered(
     config.acp.structured_view != StructuredView::Off
         && policy.allows(BUNDLED_AGENT)
         && !bundled_name_taken(&config.session)
-        && ready()
+        // A Session start installs it, so it needs no install beforehand.
+        && ((config.acp.auto_install_adapters && crate::acp::adapters::prebuilt_dir().is_none())
+            || ready())
 }
 
 /// A built-in, custom or plugin agent has the bundled agent's name, so the agent list

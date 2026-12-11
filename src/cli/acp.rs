@@ -16,11 +16,10 @@ pub enum AcpCommands {
         /// Emit machine-readable JSON instead of a human report.
         #[arg(long)]
         json: bool,
-        /// Attempt safe remediations: download the bundled Node runtime if
-        /// none is present, then install the pinned npm ACP adapter into the
-        /// data dir with that Node's own npm (no global install, no sudo).
-        /// Installs claude-agent-acp by default; each adapter is a separate
-        /// several-hundred-MB tree, so pick others with --adapter.
+        /// Install aoe's pinned ACP adapter now rather than at a Session's
+        /// first start, downloading Node if none fits (no global install, no
+        /// sudo). Installs claude-agent-acp by default; pick others with
+        /// --adapter.
         #[arg(long)]
         fix: bool,
         /// Adapter to install with --fix (repeatable). Defaults to
@@ -458,6 +457,13 @@ fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static s
 /// Install each named adapter into `app_dir`, downloading Node when none fits.
 /// Shared by `doctor --fix` and `aoe setup`. Returns whether every install succeeded.
 pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
+    if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+        println!(
+            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs adapters from {} and installs none.",
+            dir.display()
+        );
+        return true;
+    }
     let mut all_installed = true;
     for binary in wanted {
         println!("Installing aoe's pinned {binary}...");
@@ -585,8 +591,15 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         if !entry.command_present {
             if let Some(spec) = registry_for_hints.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
-                if let Err(missing_cli) = crate::acp::adapters::agent_cli_env(bin) {
-                    println!("    {missing_cli}");
+                let config = crate::session::Config::load_or_warn();
+                if crate::acp::adapters::is_bundled(bin) {
+                    let environment = doctor_environment();
+                    let auto_install = config.acp.auto_install_adapters;
+                    if let Some(reason) =
+                        crate::acp::adapters::pinned_launch_block(bin, &environment, auto_install)
+                    {
+                        println!("    {reason}");
+                    }
                 } else if let Some(hint) = install_hint_for(bin) {
                     println!("    install: {hint}");
                 }
@@ -665,6 +678,13 @@ fn bundled_adapter_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// The configured `environment`, whose PATH a spawn also searches for an agent CLI.
+fn doctor_environment() -> Vec<(String, String)> {
+    crate::session::environment::resolve_host_environment_pairs(
+        &crate::session::Config::load_or_warn().environment,
+    )
+}
+
 pub(crate) fn command_present(command: &str) -> bool {
     if command.contains("${aoe_data_dir}") {
         return crate::session::get_app_dir()
@@ -680,7 +700,14 @@ pub(crate) fn command_present(command: &str) -> bool {
         std::path::Path::new(command).exists()
     } else {
         if crate::acp::adapters::is_bundled(command) {
-            return crate::acp::adapters::pinned_available(command);
+            return crate::acp::adapters::pinned_launch_block(
+                command,
+                &doctor_environment(),
+                crate::session::Config::load_or_warn()
+                    .acp
+                    .auto_install_adapters,
+            )
+            .is_none();
         }
         find_in_path(command).is_some()
     }

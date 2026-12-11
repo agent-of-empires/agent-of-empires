@@ -1,5 +1,7 @@
 # aoe-sandbox: Docker image for Agent of Empires sandbox sessions
 # This image provides Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Antigravity CLI, Cursor CLI, Copilot CLI, Pi, OMP, Kiro CLI, Qwen Code, Kimi Code, and Prime Agent in an isolated environment
+# Build from the repo root, which also supplies the pinned ACP adapters:
+#   docker build -f docker/Dockerfile --build-context adapters=acp-worker/adapters docker
 
 FROM ubuntu:26.04
 

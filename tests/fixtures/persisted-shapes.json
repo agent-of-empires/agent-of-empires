@@ -62,6 +62,7 @@
         "allowed_agents": [
           "string"
         ],
+        "auto_install_adapters": "boolean",
         "auto_stop_idle_secs": "number",
         "compaction_reminder": "boolean",
         "compaction_reminder_percent": "number",

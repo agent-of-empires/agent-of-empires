@@ -171,6 +171,14 @@ pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
     BUNDLED_ADAPTERS.iter().find(|a| a.binary == binary)
 }
 
+/// `package@version` for an adapter's single pinned npm dependency.
+pub fn pinned_npm_spec(binary: &str) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(lookup(binary)?.package_json).ok()?;
+    let deps = manifest["dependencies"].as_object()?;
+    let (name, version) = deps.iter().next().filter(|_| deps.len() == 1)?;
+    Some(format!("{name}@{}", version.as_str()?))
+}
+
 pub fn is_bundled(binary: &str) -> bool {
     lookup(binary).is_some()
 }
@@ -246,13 +254,10 @@ pub fn runtime_is_ready(app_dir: &Path, binary: &str) -> bool {
     if !installation_is_current(app_dir, binary) {
         return false;
     }
-    if !ships_sources(binary) {
-        return true;
-    }
-    match crate::acp::node::resolve_for("", app_dir, true) {
-        Ok(node) => crate::acp::node::supports_strip_types(&node.version),
-        Err(_) => false,
-    }
+    // Every adapter's npm launcher needs a Node; in-tree sources need a newer one.
+    let sources = ships_sources(binary);
+    crate::acp::node::resolve_for("", app_dir, sources)
+        .is_ok_and(|node| !sources || crate::acp::node::supports_strip_types(&node.version))
 }
 
 /// Whether `binary` is an in-tree adapter that runs from TypeScript sources.
@@ -299,6 +304,17 @@ pub fn install(
 
     let parent = bundled_adapters_dir(app_dir).join(binary);
     std::fs::create_dir_all(&parent)?;
+    // `aoe acp doctor --fix` and the Daemon can install at once.
+    let install_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join(".install.lock"))?;
+    install_lock.lock()?;
+    if installation_is_current(app_dir, binary) {
+        return Ok(());
+    }
+    sweep_stale(&bundled_adapters_dir(app_dir));
     sweep_stale(&parent);
 
     // Build in a sibling temp dir, then publish by rename so readers never
@@ -405,14 +421,24 @@ pub async fn ensure(
         tokio::task::spawn_blocking(move || crate::acp::node::resolve_for("", &dir, sources))
             .await
             .map_err(std::io::Error::other)?;
+    // Startup resolves the override first too, so a download would not reach it.
+    let overridden = std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty());
+    let usable =
+        |node: &ResolvedNode| !sources || crate::acp::node::supports_strip_types(&node.version);
     let node = match resolved {
-        Ok(node) => node,
-        // Startup resolves the override first too, so a download would not reach it.
+        Ok(node) if usable(&node) => node,
+        Ok(node) if overridden => {
+            return Err(AdapterError::NodeTooOld {
+                adapter: binary.to_string(),
+                major: crate::acp::node::MIN_NODE_MAJOR,
+                minor: crate::acp::node::MIN_NODE_MINOR,
+                found: node.version,
+            });
+        }
+        Ok(_) => crate::acp::node::download(app_dir, timeout).await?,
         Err(
             crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
-        ) if std::env::var_os("AOE_ACP_NODE").is_none_or(|v| v.is_empty()) => {
-            crate::acp::node::download(app_dir, timeout).await?
-        }
+        ) if !overridden => crate::acp::node::download(app_dir, timeout).await?,
         Err(e) => return Err(e.into()),
     };
     let dir = app_dir.to_path_buf();
@@ -429,22 +455,55 @@ pub fn prebuilt_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Whether a pinned adapter can start: a prebuilt copy, or the agent CLI that
-/// aoe's own install drives.
-pub fn pinned_available(binary: &str) -> bool {
-    match prebuilt_dir() {
-        Some(dir) => dir.join(binary).is_file(),
-        None => agent_cli_env(binary).is_ok(),
+/// Why a Session start can't run `binary`'s pinned adapter, or `None` when it
+/// can: from the prebuilt dir, or aoe's own install, which a start makes while
+/// `auto_install` is on, once the agent CLI it drives is found.
+pub fn pinned_launch_block(
+    binary: &str,
+    environment: &[(String, String)],
+    auto_install: bool,
+) -> Option<String> {
+    if let Some(dir) = prebuilt_dir() {
+        return (!dir.join(binary).is_file()).then(|| {
+            format!(
+                "`{binary}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
+                dir.display()
+            )
+        });
     }
+    if let Err(error) = agent_cli_env(binary, environment) {
+        return Some(error.to_string());
+    }
+    let installed =
+        || crate::session::get_app_dir().is_ok_and(|dir| runtime_is_ready(&dir, binary));
+    (!auto_install && !installed()).then(|| {
+        format!(
+            "aoe's copy of `{binary}` isn't installed, and acp.auto_install_adapters is off. \
+             Install it with: aoe acp doctor --fix --adapter {binary}"
+        )
+    })
 }
 
 /// The `(variable, path)` that points `binary` at the user's agent CLI, or
-/// `None` for an adapter that drives no external CLI.
-pub fn agent_cli_env(binary: &str) -> Result<Option<(&'static str, PathBuf)>, AdapterError> {
+/// `None` for an adapter that drives no external CLI. Looks on the Daemon's
+/// PATH and node-manager dirs, then the PATH set in `environment`.
+pub fn agent_cli_env(
+    binary: &str,
+    environment: &[(String, String)],
+) -> Result<Option<(&'static str, PathBuf)>, AdapterError> {
     let Some(cli) = lookup(binary).and_then(|a| a.agent_cli.as_ref()) else {
         return Ok(None);
     };
+    // A path the user set for the CLI wins over any lookup.
+    if let Some((_, path)) = environment.iter().rev().find(|(key, _)| key == cli.env) {
+        return Ok(Some((cli.env, PathBuf::from(path))));
+    }
+    let configured = || {
+        let (_, path) = environment.iter().rev().find(|(key, _)| key == "PATH")?;
+        which::which_in(cli.binary, Some(path), "/").ok()
+    };
     crate::acp::acp_client::find_agent_binary(cli.binary)
+        .or_else(configured)
         .map(|path| Some((cli.env, path)))
         .ok_or(AdapterError::AgentCliMissing {
             display_name: cli.display_name,
@@ -544,17 +603,26 @@ fn remove_unused_versions(parent: &Path, current: &Path, binary: &str) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        if path == current || name.to_string_lossy().starts_with(".tmp.") {
+        let name = name.to_string_lossy();
+        if path == current || name.starts_with(".tmp.") || name == ".install.lock" {
             continue;
         }
         let is_version = path.join(DIGEST_FILE).is_file() || path.join(LEASE_FILE).is_file();
+        // Held through the removal, so no runner can lease the version midway.
+        let mut _held = None;
         let removable = if is_version {
-            let unleased = std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .open(path.join(LEASE_FILE))
-                .map(|lease| lease.try_lock().is_ok())
-                .unwrap_or(true);
-            unleased
+            {
+                Ok(lease) => {
+                    lease.try_lock().is_ok() && {
+                        _held = Some(lease);
+                        true
+                    }
+                }
+                Err(_) => true,
+            }
         } else {
             !*legacy_checked.get_or_insert_with(legacy_in_use)
         };
@@ -580,7 +648,7 @@ fn sweep_stale(parent: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(".tmp.") {
+        if !name.contains(".tmp.") && !name.contains(".old.") {
             continue;
         }
         let old_enough = entry
@@ -788,6 +856,8 @@ mod tests {
         }
         let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir).join("codex-acp"))
             .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name() != ".install.lock")
             .collect();
         assert!(staged.is_empty(), "{staged:?}");
     }

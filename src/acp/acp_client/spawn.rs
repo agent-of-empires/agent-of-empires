@@ -547,6 +547,14 @@ pub(super) fn spawn_subprocess(
             r.prepend_paths.clone(),
         ),
         Err(Unresolved::NotBare) => (config.spec.command.clone(), Vec::new()),
+        // A pinned adapter runs only from aoe's copy, never a same-named one on PATH.
+        Err(reason @ (Unresolved::NotInstalled | Unresolved::NodeTooOld)) => {
+            return Err(AcpError::unresolved_adapter_spawn_error(
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+                config,
+                reason,
+            ));
+        }
         Err(error) => {
             debug!(
                 target: "acp.protocol.spawn",

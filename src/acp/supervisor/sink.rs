@@ -585,7 +585,7 @@ impl Persister {
         let sidebar_status = if persisted {
             self.control_cache.apply_if_cached(session_id, seq, event)
         } else {
-            self.control_cache.forget(session_id);
+            self.control_cache.invalidate_fold(session_id);
             None
         };
         self.control_cache.record_start_error(session_id, event);

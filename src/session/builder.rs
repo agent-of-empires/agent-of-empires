@@ -1471,6 +1471,11 @@ pub mod structured {
         {
             return Ok(());
         }
+        if let Some(reason) = pinned_block(&command, config, host_environment) {
+            return Err(StructuredChoiceError::AdapterMissing(format!(
+                "{reason}. Or turn Structured off for a terminal session."
+            )));
+        }
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
@@ -1572,6 +1577,20 @@ pub mod structured {
         )
     }
 
+    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    fn pinned_block(
+        command: &str,
+        config: &crate::session::Config,
+        host_environment: &[(String, String)],
+    ) -> Option<String> {
+        crate::acp::adapters::is_bundled(command).then_some(())?;
+        crate::acp::adapters::pinned_launch_block(
+            command,
+            host_environment,
+            config.acp.auto_install_adapters,
+        )
+    }
+
     fn adapter_reachable_with(
         command: &str,
         project_path: Option<&std::path::Path>,
@@ -1593,9 +1612,8 @@ pub mod structured {
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
         }
-        // aoe installs its own copy at the first start.
         if crate::acp::adapters::is_bundled(command) {
-            return crate::acp::adapters::pinned_available(command);
+            return pinned_block(command, config, host_environment).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {

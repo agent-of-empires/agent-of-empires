@@ -17,6 +17,8 @@ pub enum Unresolved {
     NotFound,
     /// An adapter aoe pins whose copy is missing or predates this build.
     NotInstalled,
+    /// An in-tree adapter whose sources the resolved Node cannot run.
+    NodeTooOld,
 }
 
 /// An adapter aoe pins runs only from its own installed copy, never from PATH,
@@ -45,7 +47,7 @@ pub fn resolve_agent_command(
             Some(dir) if crate::acp::adapters::installation_is_current(dir, command) => {
                 let path = crate::acp::adapters::bundled_adapter_bin(dir, command)
                     .ok_or(Unresolved::NotInstalled)?;
-                Ok(bundled_resolution(path, dir, command))
+                bundled_resolution(path, dir, command)
             }
             _ => Err(Unresolved::NotInstalled),
         };
@@ -84,7 +86,18 @@ pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super
     let Some(binary) = host_pinned_adapter(config) else {
         return Ok(());
     };
-    let cli = crate::acp::adapters::agent_cli_env(binary).map_err(|e| setup_error(binary, e))?;
+    let cli =
+        crate::acp::adapters::agent_cli_env(binary, &config.host_environment).map_err(|error| {
+            match error {
+                crate::acp::adapters::AdapterError::AgentCliMissing { display_name, .. } => {
+                    super::AcpError::AgentCliMissing {
+                        agent: display_name.to_string(),
+                        message: error.to_string(),
+                    }
+                }
+                error => setup_error(binary, error),
+            }
+        })?;
     if let Some((key, path)) = cli {
         if !config.host_environment.iter().any(|(k, _)| k == key) {
             let value = path.to_string_lossy().into_owned();
@@ -160,12 +173,20 @@ fn bundled_resolution(
     path: std::path::PathBuf,
     app_dir: &std::path::Path,
     command: &str,
-) -> ResolvedAgentCommand {
+) -> Result<ResolvedAgentCommand, Unresolved> {
     let sources = crate::acp::adapters::ships_sources(command);
-    let node_bin = crate::acp::node::resolve_for("", app_dir, sources)
+    let node = crate::acp::node::resolve_for("", app_dir, sources);
+    if sources
+        && !node
+            .as_ref()
+            .is_ok_and(|n| crate::acp::node::supports_strip_types(&n.version))
+    {
+        return Err(Unresolved::NodeTooOld);
+    }
+    let node_bin = node
         .ok()
         .and_then(|node| node.path.parent().map(std::path::Path::to_path_buf));
-    ResolvedAgentCommand {
+    Ok(ResolvedAgentCommand {
         prepend_paths: path
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -173,7 +194,7 @@ fn bundled_resolution(
             .chain(node_bin)
             .collect(),
         path,
-    }
+    })
 }
 
 /// Node bin dirs the adapter is likely installed into. First hit wins.

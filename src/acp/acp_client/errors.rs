@@ -11,6 +11,9 @@ pub enum AcpError {
     /// aoe could not set up its pinned copy of `adapter`, or the agent CLI it drives.
     #[error("Couldn't set up `{adapter}`: {message}")]
     AdapterSetup { adapter: String, message: String },
+    /// The agent CLI a pinned adapter drives, such as `claude`, isn't installed.
+    #[error("{message}")]
+    AgentCliMissing { agent: String, message: String },
     /// Its own variant because POSIX cannot tell a missing cwd from a missing
     /// binary at the libc level, and the UI needs a different banner (#1089).
     #[error("project path no longer exists: {path}")]
@@ -113,6 +116,12 @@ impl AcpError {
             Unresolved::NotBare | Unresolved::NotFound => {
                 Self::missing_binary_spawn_error(err, command, configured_path_source(config))
             }
+            Unresolved::NodeTooOld => AcpError::Spawn(format!(
+                "`{command}` needs Node {}.{} or newer. Run aoe acp doctor --fix --adapter \
+                 {command}, which downloads it",
+                crate::acp::node::MIN_NODE_MAJOR,
+                crate::acp::node::MIN_NODE_MINOR
+            )),
             Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
                 Some(dir) => AcpError::Spawn(format!(
                     "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
