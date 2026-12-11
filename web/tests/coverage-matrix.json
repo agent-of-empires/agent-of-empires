@@ -1078,6 +1078,14 @@
       "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"]
     },
     {
+      "id": "settings.live-debug-overlay",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/settings/__tests__/LiveDebugSetting.test.tsx"],
+      "components": ["web/src/components/settings/LiveDebugSetting.tsx"],
+      "notes": "Settings > Logging switches the terminal debug overlay on and off for this device without a reload, and the saved choice is read on load; ?livedebug=1 still shows it for that page."
+    },
+    {
       "id": "settings.logs-endpoint-access",
       "kind": "live-playwright",
       "risk": "high",

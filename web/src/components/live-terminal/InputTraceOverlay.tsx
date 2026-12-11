@@ -4,7 +4,7 @@ import { inputTraceSnapshot, subscribeInputTrace, traceInputEvents } from "../..
 
 const SHOWN = 30;
 
-/** `?livedebug=1` trace of both hidden inputs' events and what they sent, with a copy button for bug reports. */
+/** The debug overlay's trace of both hidden inputs' events and what they sent, with a copy button for bug reports. */
 export function InputTraceOverlay({
   inputRef,
   active,
