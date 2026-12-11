@@ -1546,6 +1546,55 @@ impl HomeView {
         frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
     }
 
+    /// The `web ↗` link on the list's top border, right-aligned before the collapse button,
+    /// drawn only where it clears the title. The label never shows the URL, which can carry
+    /// the token; the cells carry it as an OSC 8 target.
+    fn render_web_link(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        borders: Borders,
+        title_end: u16,
+        theme: &Theme,
+    ) {
+        const LABEL: &str = "web \u{2197}";
+        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
+            return;
+        };
+        let label_width = unicode_width::UnicodeWidthStr::width(LABEL) as u16;
+        // One blank column each side, the right one shared with the collapse button's.
+        let end = if self.collapse_button_area.is_empty() {
+            area.right()
+                .saturating_sub(u16::from(borders.contains(Borders::RIGHT)) + 1)
+        } else {
+            self.collapse_button_area.x
+        };
+        let x = end.saturating_sub(label_width);
+        if x <= title_end || area.height == 0 {
+            return;
+        }
+        let rect = Rect::new(x, area.y, label_width, 1);
+        let buf = frame.buffer_mut();
+        buf.set_string(x - 1, area.y, " ", Style::default());
+        buf.set_string(
+            x,
+            area.y,
+            LABEL,
+            Style::default().fg(theme.accent).underlined(),
+        );
+        // As in the preview: the target lives outside the `Buffer`, so these cells are
+        // redrawn every frame and handed to the backend.
+        let mut cells = self
+            .hyperlink_cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for cell_x in rect.left()..rect.right() {
+            buf[(cell_x, rect.y)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+            cells.insert(cell_x, rect.y, &url);
+        }
+        self.web_link_rect = Some(rect);
+    }
+
     /// Paint list rows and record hit regions, leaving the shared border to the preview.
     fn render_list(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, layout: ListLayout) {
         self.list_area = area;
@@ -1589,6 +1638,9 @@ impl HomeView {
         // Sort indicator rides `title_bottom`; ratatui only renders it when the
         // BOTTOM border exists, so it yields in stacked mode (still reachable via `s`).
         let sort_indicator = format!(" sort: {} ", self.sort_order.label());
+        let title_end = area.x
+            + u16::from(borders.contains(Borders::LEFT))
+            + unicode_width::UnicodeWidthStr::width(title.as_str()) as u16;
         let mut block = Block::default()
             .borders(borders)
             .border_type(BorderType::Rounded)
@@ -1646,6 +1698,7 @@ impl HomeView {
                 btn_rect,
             );
         }
+        self.render_web_link(frame, area, borders, title_end, theme);
 
         if !self.has_instances() && !self.has_any_groups() && self.flat_items.is_empty() {
             let empty_text = vec![
@@ -3374,75 +3427,78 @@ impl HomeView {
         // couple of output rows, and the passive fleet would size every pane to match.
         let show_info = self.show_preview_info && split.is_none();
 
-        // In compact mode, hoist session name + status icon into the
-        // outer title so the (now omitted) info header isn't missed.
-        let compact_title: Option<Line> = if compact {
-            self.selected_session
-                .as_ref()
-                .and_then(|id| self.get_instance(id))
-                .map(|inst| {
-                    let idle_age = inst.idle_age();
-                    let is_fresh_idle =
-                        matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                    // An archived/trashed row is parked and its body renders the
-                    // placeholder, so force the compact title icon to the stopped glyph:
-                    // a stale pre-poll status could otherwise show a live spinner.
-                    // Error/Deleting are live delete-op states and keep their icon.
-                    let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                        && !matches!(inst.status, Status::Error | Status::Deleting)
-                    {
-                        (ICON_STOPPED, theme.dimmed)
-                    } else if inst.is_shown_dormant() {
-                        // Dormant (idle-reaped, resumable) structured worker;
-                        // distinct glyph + dim amber. See #2250.
-                        (ICON_DORMANT, theme.dormant())
-                    } else {
-                        match inst.status {
-                            Status::Running => (spinner_running(&inst.created_at), theme.running),
-                            Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                            Status::Idle if is_fresh_idle => (
-                                spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Idle => (
-                                ICON_IDLE,
-                                theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                            ),
-                            Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                            Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                            Status::Error => (ICON_ERROR, theme.error),
-                            Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                            Status::Deleting => (ICON_DELETING, theme.waiting),
-                            Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                        }
-                    };
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(icon, Style::default().fg(icon_color)),
-                        Span::raw(" "),
-                        Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                        Span::raw(" "),
-                    ])
-                })
-        } else {
-            None
+        // The title names the selected session with its status icon, plus the view when it
+        // isn't the agent's; with no session selected, just the view.
+        let view_label = match &self.view_mode {
+            ViewMode::Structured => None,
+            ViewMode::Terminal => Some("terminal".to_owned()),
+            ViewMode::Tool(name) => Some(name.clone()),
         };
-
-        if let Some(line) = compact_title {
+        let session_title: Option<Line> = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.get_instance(id))
+            .map(|inst| {
+                let idle_age = inst.idle_age();
+                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+                // An archived/trashed row is parked and its body renders the
+                // placeholder, so force the title icon to the stopped glyph:
+                // a stale pre-poll status could otherwise show a live spinner.
+                // Error/Deleting are live delete-op states and keep their icon.
+                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+                    && !matches!(inst.status, Status::Error | Status::Deleting)
+                {
+                    (ICON_STOPPED, theme.dimmed)
+                } else if inst.is_shown_dormant() {
+                    // Dormant (idle-reaped, resumable) structured worker;
+                    // distinct glyph + dim amber. See #2250.
+                    (ICON_DORMANT, theme.dormant())
+                } else {
+                    match inst.status {
+                        Status::Running => (spinner_running(&inst.created_at), theme.running),
+                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
+                        Status::Idle if is_fresh_idle => (
+                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Idle => (
+                            ICON_IDLE,
+                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                        ),
+                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
+                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
+                        Status::Error => (ICON_ERROR, theme.error),
+                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
+                        Status::Deleting => (ICON_DELETING, theme.waiting),
+                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
+                    }
+                };
+                let mut spans = vec![
+                    Span::raw(" "),
+                    Span::styled(icon, Style::default().fg(icon_color)),
+                    Span::raw(" "),
+                    Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
+                ];
+                if let Some(view) = &view_label {
+                    spans.push(Span::styled(
+                        format!(" \u{00b7} {view}"),
+                        Style::default().fg(title_color),
+                    ));
+                }
+                spans.push(Span::raw(" "));
+                Line::from(spans)
+            })
+            .or_else(|| {
+                view_label
+                    .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
+            });
+        if let Some(line) = session_title {
             block = block.title(line);
-        } else {
-            let title = match &self.view_mode {
-                ViewMode::Structured => " Preview ".to_string(),
-                ViewMode::Terminal => " Terminal Preview ".to_string(),
-                ViewMode::Tool(name) => format!(" {} Preview ", name),
-            };
-            block = block
-                .title(title)
-                .title_style(Style::default().fg(title_color));
+        }
 
-            // Advertise the info-header toggle: `i` gates the header in every view mode
-            // (Agent's worktree-flavored one, Terminal/Tool's minimal one), so the hint
-            // applies everywhere except the compact branch, whose title is taken.
+        if !compact {
+            // Advertise the info-header toggle, which applies in every view mode. A compact
+            // layout has no room beside the session title.
             let key = self.key_label(ActionId::TogglePreviewInfo);
             let hint_text = if split.is_some() || key.is_empty() {
                 String::new()
@@ -4613,7 +4669,6 @@ impl HomeView {
         // Shortcut groups carry a priority, optional key action, and display spans.
         let mut groups: Vec<(u8, Option<KeyEvent>, Vec<Span<'static>>)> = Vec::new();
         let mut serving_status = None;
-        let mut web_link = None;
         // The focused suggestions pane lists its own keys.
         if self.suggestions_focused {
             groups.push((
@@ -4817,19 +4872,6 @@ impl HomeView {
             groups.push((1, click, mk(&key, "Cmds")));
             let (click, key) = bound(ActionId::Help);
             groups.push((0, click, mk_key(&key)));
-            // Last and lowest priority, so it only takes space nothing else wants. The label
-            // never shows the URL, which can carry the token.
-            if let Some(url) = self.web_dashboard_link() {
-                web_link = Some((groups.len(), url.to_owned()));
-                groups.push((
-                    5,
-                    None,
-                    vec![Span::styled(
-                        "web \u{2197}",
-                        Style::default().fg(theme.accent).underlined(),
-                    )],
-                ));
-            }
         } else {
             let focused = self.retained_reader_focused();
             if focused {
@@ -4941,7 +4983,6 @@ impl HomeView {
         // to record each clickable button's hit rect as it's laid out.
         let mut col = area.x.saturating_add(1);
         let mut badge_line = None;
-        let mut web_link_cells = None;
         for (i, (_, key, mut group)) in groups.into_iter().enumerate() {
             if !keep[i] {
                 continue;
@@ -4979,30 +5020,12 @@ impl HomeView {
                 }
                 None => spans.extend(group),
             }
-            if let Some((_, url)) = web_link.as_ref().filter(|(index, _)| *index == i) {
-                let rect = Rect::new(col, area.y, width, 1).intersection(area);
-                self.web_link_rect = Some(rect);
-                web_link_cells = Some((rect, url.clone()));
-            }
             col = col.saturating_add(width);
             first = false;
         }
 
         let status = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection));
         frame.render_widget(status, area);
-        if let Some((rect, url)) = web_link_cells {
-            // As in the preview: the target lives outside the `Buffer`, so its cells are
-            // redrawn every frame and handed to the backend for OSC 8.
-            let mut cells = self
-                .hyperlink_cells
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let buf = frame.buffer_mut();
-            for x in rect.left()..rect.right() {
-                buf[(x, rect.y)].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
-                cells.insert(x, rect.y, &url);
-            }
-        }
 
         if let Some(line) = badge_line {
             let rect = Rect {

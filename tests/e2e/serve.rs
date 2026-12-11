@@ -2427,13 +2427,13 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
     h.wait_for(&format!("R \u{25CF} {what}"));
 }
 
-/// A served dashboard puts a `web ↗` link in the footer; a click opens the URL `aoe serve`
-/// wrote, token and all, though the screen never shows the token.
+/// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
+/// `aoe serve` wrote, token and all, though the screen never shows the token.
 #[test]
 #[parallel]
-fn tui_footer_web_link_opens_the_served_dashboard() {
+fn tui_header_web_link_opens_the_served_dashboard() {
     require_tmux!();
-    let mut h = TuiTestHarness::new("serve_footer_web_link");
+    let mut h = TuiTestHarness::new("serve_header_web_link");
     h.stop_daemon_on_drop();
     let opened = h.home_path().join("opened-urls.txt");
     h.set_env("AOE_OPEN_URL_TO", opened.as_os_str());
