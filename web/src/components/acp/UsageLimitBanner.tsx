@@ -28,8 +28,8 @@ function rateLimitWording(status: string): string {
 }
 
 const SECONDARY = `${BUTTON_SECONDARY_SM} shrink-0`;
-// The theme-projected readable pair on brand; hover rings rather than changing the fill.
-const PRIMARY = `${BUTTON_PRIMARY_SM.replace("text-surface-950", "text-text-on-brand").replace("hover:bg-brand-500", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
+// Hover rings rather than changing the fill.
+const PRIMARY = `${BUTTON_PRIMARY_SM.replace("hover:bg-brand-500", "hover:ring-2 hover:ring-brand-600/50")} shrink-0`;
 
 /** Shown above the composer while the Agent's usage limit pauses the Session. */
 export function UsageLimitBanner({

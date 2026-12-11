@@ -183,7 +183,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
           <button
             type="button"
             onClick={submitName}
-            className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-xs md:text-meta font-medium text-surface-950 cursor-pointer"
+            className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-xs md:text-meta font-medium text-text-on-brand cursor-pointer"
           >
             {creating ? "Create" : "Rename"}
           </button>

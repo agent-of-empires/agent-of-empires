@@ -1841,6 +1841,20 @@
       ]
     },
     {
+      "id": "web.primary-button-on-brand",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6848",
+      "risk": "low",
+      "reason": "Styling only: primary buttons draw their label in the projected text-on-brand, which resolved.rs's builtins_clear_contrast_floors holds at 4.5:1 or more on brand-600 and on the brand-500 hover in every builtin theme.",
+      "components": [
+        "web/src/lib/surfaces.ts",
+        "web/src/components/NotificationSettings.tsx",
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/settings/FormFields.tsx",
+        "web/src/components/acp/UsageLimitBanner.tsx"
+      ]
+    },
+    {
       "id": "profiles.hooks-readonly",
       "kind": "vitest",
       "risk": "high",

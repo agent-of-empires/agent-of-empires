@@ -444,7 +444,7 @@ export function ListField({
         />
         <button
           onClick={submit}
-          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-sm font-medium text-surface-950 cursor-pointer"
+          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-sm font-medium text-text-on-brand cursor-pointer"
         >
           {editing === null ? "Add" : "Save"}
         </button>
