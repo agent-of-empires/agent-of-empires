@@ -17,7 +17,7 @@ interface Props {
 }
 
 /** A plugin's short status badge. */
-export const PILL = "rounded px-1.5 py-0.5 font-mono text-[11px] leading-4";
+export const PILL = "rounded px-1.5 py-0.5 font-mono text-[11px] md:text-meta leading-4";
 
 /** One installed plugin: identity, badges, access, update state, and controls. */
 export function PluginCard({
@@ -50,7 +50,7 @@ export function PluginCard({
             >
               {plugin.name}
             </button>
-            <span className="font-mono text-[12px] text-text-dim">v{plugin.version}</span>
+            <span className="font-mono text-[12px] md:text-meta text-text-dim">v{plugin.version}</span>
             <span
               className={`${PILL} ${plugin.validation === "dev" ? "bg-status-warning/20 text-status-warning" : "bg-accent-500/20 text-accent-500"}`}
               data-testid={`plugin-validation-${plugin.id}`}
@@ -74,22 +74,22 @@ export function PluginCard({
               </span>
             )}
           </div>
-          <p className="mt-1 text-[13px] leading-normal text-text-secondary">{plugin.description}</p>
+          <p className="mt-1 text-[13px] md:text-body leading-normal text-text-secondary">{plugin.description}</p>
           {plugin.capabilities.length > 0 && (
-            <p className="mt-1 text-[12px] text-text-dim">
+            <p className="mt-1 text-meta text-text-secondary">
               Capabilities: {plugin.capabilities.join(", ")}
               {plugin.granted ? "" : " (not granted)"}
             </p>
           )}
-          {ui.length > 0 && <p className="mt-1 text-[12px] text-text-dim">UI: {uniqueSlots(ui)}</p>}
+          {ui.length > 0 && <p className="mt-1 text-meta text-text-secondary">UI: {uniqueSlots(ui)}</p>}
           {plugin.needs_reapproval && (
-            <p className="mt-1 text-[12px] text-status-warning">
+            <p className="mt-1 text-[12px] md:text-meta text-status-warning">
               Installed but inactive. Re-approve with <code>aoe plugin update {plugin.id}</code>.
             </p>
           )}
           {update?.needs_update && (
             <div className="mt-1 flex flex-wrap items-center gap-2">
-              <span className="text-[12px] text-text-dim">
+              <span className="text-meta text-text-secondary">
                 Update available ({update.current} → {update.available ?? "modified"}).
               </span>
               {!readOnly && (
@@ -106,12 +106,12 @@ export function PluginCard({
             </div>
           )}
           {update?.error && (
-            <p className="mt-1 text-[12px] text-status-error-text">Update check failed: {update.error}</p>
+            <p className="mt-1 text-[12px] md:text-meta text-status-error-text">Update check failed: {update.error}</p>
           )}
         </div>
         {!readOnly && (
           <div className="flex shrink-0 flex-col items-end gap-2">
-            <label className="flex min-h-7 max-md:min-h-11 cursor-pointer items-center gap-1.5 text-[13px] text-text-secondary">
+            <label className="flex min-h-7 max-md:min-h-11 cursor-pointer items-center gap-1.5 text-[13px] md:text-body text-text-secondary">
               <input
                 type="checkbox"
                 role="switch"

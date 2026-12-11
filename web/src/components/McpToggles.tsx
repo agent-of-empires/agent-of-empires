@@ -62,9 +62,9 @@ const ownChoice = (effective: McpToggleRow, layer: McpToggleLayer): Choice => {
 export function McpToggleState({ row, layer }: { row: McpToggleRow; layer: McpToggleLayer }) {
   return (
     <>
-      <p className="text-[12px] text-text-secondary">{decision(row, layer)}</p>
+      <p className="text-meta text-text-secondary">{decision(row, layer)}</p>
       {notes(row).map((note) => (
-        <p key={note} className="text-[12px] text-text-dim">
+        <p key={note} className="text-meta text-text-secondary">
           {note}
         </p>
       ))}
@@ -97,7 +97,7 @@ export function McpToggleChoices({
           disabled={busy}
           aria-pressed={own === choice}
           onClick={() => own !== choice && onPick(enabled)}
-          className={`rounded-md px-2.5 py-1 max-md:py-2.5 text-[12px] cursor-pointer transition-colors disabled:cursor-default ${
+          className={`rounded-md px-2.5 py-1 max-md:py-2.5 text-[12px] md:text-meta cursor-pointer transition-colors disabled:cursor-default ${
             own === choice ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:text-text-primary"
           }`}
         >
@@ -137,7 +137,7 @@ function ToggleRow({
       className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 outline-none"
     >
       <div className="min-w-0 flex-1">
-        <span className="break-all font-mono text-[13px] text-text-primary">{row.key}</span>
+        <span className="break-all font-mono text-[13px] md:text-body text-text-primary">{row.key}</span>
         <McpToggleState row={row} layer={layer} />
       </div>
       {!readOnly && row.unknown && ownChoice(own, layer) !== "inherit" && (
@@ -213,7 +213,7 @@ function SilentPlugins({ list }: { list: McpToggleList }) {
   return (
     <div data-testid="mcp-toggle-plugins" className="mt-2 px-1">
       {lines.map((line) => (
-        <p key={line} className="text-[12px] text-text-dim">
+        <p key={line} className="text-meta text-text-secondary">
           {line}
         </p>
       ))}

@@ -17,6 +17,7 @@ import {
   sessionMatchesFacets,
   tallyFacetValues,
   toneClasses,
+  toneTextClass,
   validColor,
 } from "../pluginUi";
 
@@ -70,6 +71,7 @@ describe("pluginUi selectors", () => {
     expect(toneClasses("success")).toContain("status-running");
     expect(toneClasses("danger")).toContain("status-error");
     expect(toneClasses(undefined)).toContain("status-idle");
+    expect(toneTextClass(undefined)).toBe("text-text-secondary");
   });
 
   it("validColor accepts only hex literals and normalizes them", () => {
