@@ -1184,8 +1184,8 @@ pub struct SessionConfig {
 
     /// Width in columns below which the TUI switches to `narrow_layout`: the
     /// list above the preview instead of beside it. The preview also compares
-    /// its own pane width against this value to pick its compact title over its
-    /// info header, so a narrow preview can be compact while the layout is still
+    /// its own pane width against this value to drop its info header, so a
+    /// narrow preview can be compact while the layout is still
     /// side by side. Narrower than this is also where a collapsed sidebar stops
     /// being available to `one_pane`. Values below 50
     /// are raised to 50, the narrowest side-by-side split that keeps the

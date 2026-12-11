@@ -2464,6 +2464,56 @@ fn tui_footer_web_entry_tracks_core_to_web_promotion() {
     h.wait_for(&format!("R \u{25CF} {what}"));
 }
 
+/// A served dashboard puts a `web ↗` link on the sidebar header; a click opens the URL
+/// `aoe serve` wrote, token and all, though the screen never shows the token. A build
+/// without the dashboard bundle serves only the API and shows no link.
+#[test]
+#[parallel]
+fn tui_header_web_link_opens_the_served_dashboard() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("serve_header_web_link");
+    h.stop_daemon_on_drop();
+    let opened = h.home_path().join("opened-urls.txt");
+    h.set_env("AOE_OPEN_URL_TO", opened.as_os_str());
+    h.start_daemon_with(&["--behind-proxy", "--allowed-host", "127.0.0.1", "--no-open"]);
+    let url = std::fs::read_to_string(app_dir_in(h.home_path()).join("serve.url"))
+        .expect("serve.url")
+        .lines()
+        .next()
+        .expect("primary URL")
+        .to_owned();
+    let token = url.split_once("token=").map(|(_, t)| t.to_owned());
+    h.spawn_tui_sized(200, 30);
+    if !cfg!(feature = "web") {
+        // The probe result that lights the R entry is the one that would carry the URL.
+        h.wait_for("R \u{25CF} API");
+        let screen = h.capture_screen();
+        assert!(!screen.contains("web \u{2197}"), "{screen}");
+        return;
+    }
+    h.wait_for("web \u{2197}");
+    let screen = h.capture_screen();
+    if let Some(token) = &token {
+        assert!(
+            !screen.contains(token.as_str()),
+            "token on screen:\n{screen}"
+        );
+    }
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("web \u{2197}"))
+        .map(|(i, l)| (i as u16 + 1, l.to_string()))
+        .expect("link row");
+    let col = line[..line.find("web \u{2197}").unwrap()].chars().count() as u16 + 2;
+    h.send_mouse_click(0, col, row);
+    wait_until(Duration::from_secs(10), Duration::from_millis(100), || {
+        let got = std::fs::read_to_string(&opened).unwrap_or_default();
+        (got.trim() == url).then_some(()).ok_or(got)
+    });
+    h.wait_for("opened the web dashboard");
+}
+
 /// `aoe serve` must spawn a child that actually binds the port and
 /// stays alive. Regression guard for the self-detection bug where the parent
 /// pre-wrote the child's PID into `serve.pid`, then the child re-entered
