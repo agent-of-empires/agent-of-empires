@@ -22,38 +22,21 @@ function subscribe(cb: () => void): () => void {
   };
 }
 
-// Every stored draft write also stores a fresh `<id> <key>` here. Storage events can arrive after a refusal for writes
-// made before it, and a later write can put back the very value storage held then; the ids order writes regardless.
-const STAMP = "terminal:compose-draft-write";
+// A stored draft is `<id>\u001f<text>` with a fresh id per write, so every later write changes the stored value, even
+// one that puts back the same text or clears it (an empty text). A value without the separator is all text.
+const SEP = "\u001f";
+const textOf = (stored: string | null) => stored?.slice(stored.indexOf(SEP) + 1) ?? null;
 
-// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
-// `over` is the draft storage held at the refusal and `anchor` the last stamp. The first later write is the event
-// whose old stamp is `anchor`; from then on, every stamp event is a later write.
-const unstored = new Map<string, { text: string; over: string | null; anchor: string | null; later: boolean }>();
-// Another tab's write supersedes this page's copy, so a stale sheet compares against that write rather than its own.
+// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
+// the value storage held at the refusal.
+const unstored = new Map<string, { text: string; over: string | null }>();
+// Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
     if (e.key === null) unstored.clear();
-    else if (e.key === STAMP) {
-      const written = e.newValue?.slice(e.newValue.indexOf(" ") + 1);
-      for (const [key, entry] of unstored) {
-        entry.later ||= e.oldValue === entry.anchor;
-        if (entry.later && key === written) unstored.delete(key);
-      }
-    }
-    // A writer that stamps nothing still supersedes this copy once storage no longer holds what it held at the refusal.
     else if (e.key.startsWith(PREFIX) && safeGetItem(e.key) !== unstored.get(e.key)?.over) unstored.delete(e.key);
   });
-
-function stamp(key: string): void {
-  const before = safeGetItem(STAMP);
-  const now = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)} ${key}`;
-  if (!safeSetItem(STAMP, now)) return;
-  // This page's own write fires no event here, so it continues the chain from `anchor` itself.
-  for (const entry of unstored.values()) if (!entry.later && entry.anchor === before) entry.anchor = now;
-}
-
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
 const versions = new Map<string, object>();
@@ -68,24 +51,17 @@ function bump(key: string): void {
 }
 
 export function getComposeDraft(key: string): string {
-  return unstored.get(key)?.text ?? safeGetItem(key) ?? "";
+  return unstored.get(key)?.text ?? textOf(safeGetItem(key)) ?? "";
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
-  // A removal storage refuses leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = text.trim() ? safeSetItem(key, text) : safeRemoveItem(key);
-  if (stored) {
-    unstored.delete(key);
-    stamp(key);
-  } else
-    unstored.set(key, {
-      text: text.trim() ? text : "",
-      over: safeGetItem(key),
-      anchor: safeGetItem(STAMP),
-      later: false,
-    });
+  const kept = text.trim() ? text : "";
+  // A clear storage refuses leaves the old text there, so an empty entry here hides it until a reload.
+  const stored = safeSetItem(key, `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`);
+  if (stored) unstored.delete(key);
+  else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
 }

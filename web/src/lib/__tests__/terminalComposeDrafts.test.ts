@@ -17,22 +17,15 @@ afterEach(() => {
 });
 
 let writes = 0;
-/** What another tab's `setComposeDraft` writes, and the storage events this tab receives for it, in order. */
-function otherTabWrites(key: string, value: string | null): StorageEvent[] {
-  const [draft, stamp] = [
-    window.localStorage.getItem(key),
-    window.localStorage.getItem("terminal:compose-draft-write"),
-  ];
-  if (value === null) window.localStorage.removeItem(key);
-  else window.localStorage.setItem(key, value);
-  const next = `other${++writes} ${key}`;
-  window.localStorage.setItem("terminal:compose-draft-write", next);
-  return [
-    new StorageEvent("storage", { key, oldValue: draft, newValue: value }),
-    new StorageEvent("storage", { key: "terminal:compose-draft-write", oldValue: stamp, newValue: next }),
-  ];
+/** What another tab's `setComposeDraft` writes, and the storage event this tab receives for it. */
+function otherTabWrites(key: string, text: string | null): StorageEvent {
+  const oldValue = window.localStorage.getItem(key);
+  const newValue = `other${++writes}\u001f${text ?? ""}`;
+  window.localStorage.setItem(key, newValue);
+  return new StorageEvent("storage", { key, oldValue, newValue });
 }
-const deliver = (...events: StorageEvent[][]) => events.flat().forEach((e) => window.dispatchEvent(e));
+const deliver = (...events: StorageEvent[]) => events.forEach((e) => window.dispatchEvent(e));
+const storedText = (key: string) => window.localStorage.getItem(key)?.split("\u001f")[1] ?? null;
 const refuseWrites = () =>
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
     throw new DOMException("full", "QuotaExceededError");
@@ -46,7 +39,7 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(composeDraftKey("b", "agent", 0)), "another Session").toBe("");
     expect(getComposeDraft(composeDraftKey("a", "paired", 0)), "another terminal").toBe("");
     setComposeDraft(a, "  \n");
-    expect(window.localStorage.getItem(a)).toBeNull();
+    expect(getComposeDraft(a)).toBe("");
   });
 
   it("tells a subscriber when its draft appears and goes, from this tab and another", () => {
@@ -62,15 +55,15 @@ describe("terminalComposeDrafts", () => {
     expect(result.current, "cleared in another tab").toBe(false);
   });
 
-  it("clears a draft on this page when storage refuses to remove it", () => {
+  it("clears a draft on this page when storage refuses to clear it", () => {
     const key = composeDraftKey("a", "agent", 0);
     setComposeDraft(key, "sent already");
     const { result } = renderHook(() => useComposeDraftSaved(key));
-    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("denied", "SecurityError");
     });
-    act(() => expect(setComposeDraft(key, ""), "not removed from storage").toBe(false));
-    expect(window.localStorage.getItem(key), "storage still holds it").toBe("sent already");
+    act(() => expect(setComposeDraft(key, ""), "not cleared in storage").toBe(false));
+    expect(storedText(key), "storage still holds it").toBe("sent already");
     expect(getComposeDraft(key), "but this page reads it as cleared").toBe("");
     expect(result.current, "and the Draft dot goes").toBe(false);
     setComposeDraft(key, "  \n");
@@ -92,7 +85,7 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(swept), "its Session is gone").toBe("");
     refused.mockRestore();
     expect(setComposeDraft(kept, "stored"), "storage works again").toBe(true);
-    expect(window.localStorage.getItem(kept)).toBe("stored");
+    expect(storedText(kept)).toBe("stored");
     act(() => {
       window.localStorage.setItem(kept, "from another tab");
       window.dispatchEvent(new StorageEvent("storage", { key: kept }));
@@ -156,7 +149,7 @@ describe("terminalComposeDrafts", () => {
     const last = later.findLast(([, session]) => !session)![0];
     expect(getComposeDraft(key), "this tab reads the other tab's latest").toBe(last ?? "");
     expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "a stale sheet can't clear it").toBe(false);
-    expect(window.localStorage.getItem(key)).toBe(last);
+    expect(storedText(key)).toBe(last ?? "");
   });
 
   it("sweeping a gone Session dismisses its discard's Undo, which then can't write the draft back", () => {
