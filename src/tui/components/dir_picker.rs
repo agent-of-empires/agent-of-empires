@@ -339,8 +339,12 @@ impl DirPicker {
         )
     }
 
-    /// Rows a frame needs around the body to show up to 10 entries: filter, spacer, list, hint, margins.
+    /// Rows a frame needs inside its border: up to 10 entries with the filter, spacer, hint and margins, or,
+    /// while `?` is open, every help line with its margins, whatever the entries.
     pub fn body_height(&self) -> u16 {
+        if self.show_help {
+            return self.help_bindings().len() as u16 + 5;
+        }
         self.filtered_dirs().len().min(10) as u16 + 5
     }
 
@@ -473,8 +477,8 @@ impl DirPicker {
             .render(frame, chunks[3], theme, &HINTS, Alignment::Left);
     }
 
-    fn help_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
-        let bindings: &[(&str, &str)] = &[
+    fn help_bindings(&self) -> [(&'static str, &'static str); 7] {
+        [
             ("Enter / \u{2192}", "Open directory"),
             ("Enter on ./", "Select current directory"),
             ("\u{2190} / Backspace", "Go to parent directory"),
@@ -489,11 +493,14 @@ impl DirPicker {
                 },
             ),
             ("Esc", "Cancel"),
-        ];
+        ]
+    }
 
+    /// A blank line, the bindings, a blank line and the closing hint: `body_height` counts them.
+    fn help_lines(&self, theme: &Theme) -> Vec<Line<'static>> {
         let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::from(""));
-        for (key, desc) in bindings {
+        for (key, desc) in self.help_bindings() {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  {:20}", key),

@@ -3706,41 +3706,49 @@ fn frame_rows(buf: &ratatui::buffer::Buffer) -> (usize, usize, usize) {
 #[test]
 fn each_picker_draws_inside_the_dialogs_own_frame() {
     let tree = tempfile::tempdir().expect("tree");
+    // Longer than either frame leaves for the path on any host, so both Browse titles show it cut from the left.
+    let leaf = "a-folder-name-long-enough-to-be-cut-from-the-left";
+    let browsed = tree.path().join(leaf);
     for name in ["alpha", "beta", "gamma"] {
-        fs::create_dir(tree.path().join(name)).expect("subdir");
+        fs::create_dir_all(browsed.join(name)).expect("subdir");
     }
-    let root = tree.path().display().to_string();
+    let root = browsed.display().to_string();
+    let cut = (
+        "Browse: ...".to_string(),
+        leaf[leaf.len() - 20..].to_string(),
+    );
+    let whole = |title: &str| (title.to_string(), title.to_string());
     let many: Vec<String> = (1..=9).map(|n| format!("/projects/p{n}")).collect();
-    // (case, worktree view, title after "›", open)
+    // (case, worktree view, how the title after "›" starts and ends, open)
     type Open = Box<dyn Fn(&mut NewSessionDialog)>;
-    let cases: Vec<(&str, bool, String, Open)> = vec![
-        ("recent", false, "Recent projects".into(), {
+    let cases: Vec<(&str, bool, (String, String), Open)> = vec![
+        ("recent", false, whole("Recent projects"), {
             let many = many.clone();
             Box::new(move |d| d.recent_picker.activate(many.clone()))
         }),
-        ("browse", false, format!("Browse: {root}"), {
+        ("browse", false, cut.clone(), {
             let root = root.clone();
             Box::new(move |d| d.dir_picker.activate(&root))
         }),
         (
             "group",
             false,
-            "Select Group".into(),
+            whole("Select Group"),
             Box::new(|d| d.group_picker.activate(vec!["work".into(), "home".into()])),
         ),
         (
             "branch",
             true,
-            "Select Branch".into(),
+            whole("Select Branch"),
             Box::new(|d| d.branch_picker.activate(vec!["main".into(), "dev".into()])),
         ),
         (
             "projects",
             true,
-            "Add registered project".into(),
+            whole("Add registered project"),
             Box::new(|d| d.projects_picker.activate(vec!["aoe".into()])),
         ),
-        ("worktree browse", true, format!("Browse: {root}"), {
+        ("worktree browse", true, cut.clone(), {
             let root = root.clone();
             Box::new(move |d| d.dir_picker.activate(&root))
         }),
@@ -3759,7 +3767,10 @@ fn each_picker_draws_inside_the_dialogs_own_frame() {
         } else {
             "New Session"
         };
-        let heading = format!(" {dialog_name} \u{203a} {title} ");
+        let (starts, ends) = (
+            format!(" {dialog_name} \u{203a} {}", title.0),
+            format!("{} ", title.1),
+        );
         let form_row = if *worktree {
             "Base Branch"
         } else {
@@ -3769,12 +3780,12 @@ fn each_picker_draws_inside_the_dialogs_own_frame() {
         if boxes != 1 {
             wrong.push(format!("{boxes} boxes drawn"));
         }
-        if !text
-            .lines()
-            .nth(top)
-            .is_some_and(|row| row.contains(&heading))
-        {
-            wrong.push(format!("top border lacks {heading:?}"));
+        let row = text.lines().nth(top).unwrap_or_default();
+        let titled = row
+            .find(&starts)
+            .is_some_and(|at| row[at + starts.len() - title.0.len()..].contains(&ends));
+        if !titled {
+            wrong.push(format!("top border lacks {starts:?} ... {ends:?}: {row}"));
         }
         if top != form_top {
             wrong.push(format!("top edge moved from row {form_top} to {top}"));
@@ -3852,4 +3863,29 @@ fn esc_steps_back_from_browse_to_recent_to_the_form_in_one_box() {
         "{row}"
     );
     assert_eq!(boxes, 1);
+}
+
+/// The `?` help sizes the box itself, so every line shows when no entry is listed and the form is short.
+#[test]
+fn browse_help_shows_every_line_when_no_entry_is_listed() {
+    let empty = tempfile::tempdir().expect("empty dir");
+    let full = tempfile::tempdir().expect("dir");
+    fs::create_dir(full.path().join("alpha")).expect("subdir");
+    for (case, dir, filter) in [
+        ("empty directory", empty.path(), ""),
+        ("no match", full.path(), "zzz"),
+    ] {
+        let mut dialog = single_tool_dialog();
+        dialog.dir_picker.activate(&dir.display().to_string());
+        for c in filter.chars() {
+            dialog.handle_key(key(KeyCode::Char(c)));
+        }
+        dialog.handle_key(key(KeyCode::Char('?')));
+        let text = crate::tui::dialogs::test_render::text(&draw(&mut dialog));
+        let hidden: Vec<&str> = ["Open directory", "Show dotfiles", "Cancel", "to close"]
+            .into_iter()
+            .filter(|line| !text.contains(line))
+            .collect();
+        assert!(hidden.is_empty(), "{case}: {hidden:?} hidden\n{text}");
+    }
 }
