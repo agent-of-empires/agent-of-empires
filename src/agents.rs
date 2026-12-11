@@ -656,7 +656,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             current: &YoloMode::CliFlag("--auto"),
         }),
         set_default_command: true,
-        detect_status: status_detection::detect_opencode_status,
+        detect_status: status_detection::detect_native_only_status,
         session_support: session_support(
             ResumeStrategy::Flag("--session"),
             SessionCaptureBackend::OpenCode,

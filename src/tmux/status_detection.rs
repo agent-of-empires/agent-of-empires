@@ -151,7 +151,6 @@ macro_rules! manifest_detectors {
 // Stable `fn` pointers for the agent registry.
 manifest_detectors! {
     detect_claude_status => "claude",
-    detect_opencode_status => "opencode",
     detect_vibe_status => "vibe",
     detect_codex_status => "codex",
     detect_cursor_status => "cursor",
@@ -608,42 +607,6 @@ enter to select · esc to cancel"],
     3. Auto-generate KEK in DB
 
   Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Running,
-            &[
-                "Processing your request\nesc to interrupt",
-                "Working... esc interrupt",
-                "Generating ⠋",
-                "Loading ⠹",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Waiting,
-            &[
-                "allow this action? [y/n]",
-                "continue? (y/n)",
-                "△ Permission required\n  Allow once   Allow always   Reject",
-                "task complete.\n>",
-                "ready for input\n> ",
-                "done! what else can i help with?\n>",
-                "Select:\n❯ 1. Option A\n  2. Option B",
-                "Task complete! What else can I help with?\n>",
-                "Ready\n>>",
-            ],
-        );
-        assert_all(
-            detect_opencode_status,
-            Status::Idle,
-            &[
-                "some random output",
-                "file saved successfully",
-                "The approved plan remains:",
-                "the config will allow overrides",
-                "No permission required to run the tests.",
             ],
         );
         assert_all(
@@ -1242,16 +1205,6 @@ path: /workspace/secrets.env
             (
                 "claude",
                 "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m",
-                Status::Running,
-            ),
-            (
-                "opencode",
-                "\x1b[38;2;255;255;255m⠋\x1b[0m generating",
                 Status::Running,
             ),
             ("unknown_tool", "Processing ⠋", Status::Idle),
@@ -3218,13 +3171,14 @@ Final prose line.\n";
 
     #[test]
     fn named_profile_and_direct_ansi_entrypoints_keep_their_boundaries() {
-        for (profile, tool, pane, expected) in [
-            ("unknown-tool-without-rules", "unknown_tool", "Processing ⠋", Status::Idle),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;39;62;94m⬝⬝⬝⬝⬝⬝⬝⬝\x1b[0m  \x1b[38;2;238;238;238mesc \x1b[38;2;128;128;128minterrupt\x1b[0m", Status::Running),
-            ("ansi-dispatch-without-rules", "opencode", "\x1b[38;2;255;255;255m⠋\x1b[0m generating", Status::Running),
-        ] {
-            assert_eq!(detect_status_from_content_in(profile, pane, tool), expected);
-        }
+        assert_eq!(
+            detect_status_from_content_in(
+                "unknown-tool-without-rules",
+                "Processing ⠋",
+                "unknown_tool"
+            ),
+            Status::Idle
+        );
         let pane = "\x1b[38;5;174m✶\x1b[39m \x1b[38;5;180mWorking…\x1b[38;5;174m \x1b[38;5;246m(4s · ↓\x1b[39m \x1b[38;5;246m88 tokens)\x1b[39m\n\x1b[39m  \x1b[38;5;246mesc\x1b[39m \x1b[38;5;246mto\x1b[39m \x1b[38;5;246minterrupt\x1b[39m";
         assert_eq!(detect_claude_status(pane), Status::Running);
     }
