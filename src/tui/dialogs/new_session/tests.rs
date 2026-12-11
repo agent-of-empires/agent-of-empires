@@ -6,14 +6,14 @@ use std::fs;
 
 const TEST_PATH: &str = ".";
 
-/// Field layout with one tool and one profile: path 0, title 1, yolo 2,
-/// worktree 3, group 4.
+/// Field layout with one tool and one profile: path 0, title 1, more 2, then
+/// when unfolded yolo, aoe tools, worktree, group.
 fn single_tool_dialog() -> NewSessionDialog {
     NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string())
 }
 
-/// Field layout with two tools: path 0, title 1, tool 2, yolo 3, worktree 4,
-/// sandbox 5 (when a runtime is available), group last.
+/// Field layout with two tools: path 0, tool 1, title 2, more 3, then when
+/// unfolded yolo, aoe tools, worktree, sandbox (when a runtime is available), group.
 fn multi_tool_dialog() -> NewSessionDialog {
     NewSessionDialog::new_with_tools(vec!["claude", "opencode"], TEST_PATH.to_string())
 }
@@ -479,9 +479,9 @@ fn focused_row(dialog: &NewSessionDialog) -> &'static str {
         ("prompt", f.prompt),
         ("path", f.path),
         ("tool", f.tool),
+        ("title", f.title),
         ("issue", f.issue_text),
         ("more", f.more),
-        ("title", f.title),
         ("profile", f.profile),
         ("structured", f.structured),
         ("yolo", f.yolo),
@@ -495,21 +495,28 @@ fn focused_row(dialog: &NewSessionDialog) -> &'static str {
     .map_or("none", |(name, _)| name)
 }
 
-/// Path and Agent lead, after a suggestion's Prompt, and More options folds the rest.
+/// Path, Agent and Title lead, after a suggestion's Prompt, and More options folds the rest.
 /// Sub-options live in Ctrl+P overlays, so turning worktree or sandbox on adds no stop.
 #[test]
 fn tab_walks_the_visible_rows_in_both_directions() {
     // (tools, suggested, container runtime, worktree on, unfolded, Tab order from the first row)
     type Case<'a> = (&'a [&'a str], bool, bool, bool, bool, &'a [&'a str]);
     let cases: &[Case] = &[
-        (&["claude"], false, false, false, false, &["path", "more"]),
+        (
+            &["claude"],
+            false,
+            false,
+            false,
+            false,
+            &["path", "title", "more"],
+        ),
         (
             &["claude"],
             false,
             false,
             true,
             true,
-            &["path", "more", "title", "yolo", "aoe", "worktree", "group"],
+            &["path", "title", "more", "yolo", "aoe", "worktree", "group"],
         ),
         (
             &["claude", "opencode"],
@@ -517,7 +524,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             false,
             false,
             false,
-            &["path", "tool", "more"],
+            &["path", "tool", "title", "more"],
         ),
         (
             &["claude", "opencode"],
@@ -526,7 +533,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             false,
             true,
             &[
-                "path", "tool", "more", "title", "yolo", "aoe", "worktree", "sandbox", "group",
+                "path", "tool", "title", "more", "yolo", "aoe", "worktree", "sandbox", "group",
             ],
         ),
         (
@@ -535,7 +542,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             false,
             false,
             false,
-            &["prompt", "path", "tool", "issue", "more"],
+            &["prompt", "path", "tool", "title", "issue", "more"],
         ),
     ];
     for (tools, suggested, docker, worktree, unfolded, order) in cases {
@@ -646,7 +653,7 @@ fn the_folded_summary_names_what_differs_from_a_plain_session() {
                 d.sandbox_enabled = true;
                 d.group = Input::new("work".into());
             },
-            "title plan, yolo on, sandbox on, group work",
+            "yolo on, sandbox on, group work",
         ),
         (
             |d| {
@@ -792,7 +799,7 @@ fn path_ghost_completes_the_typed_prefix() {
     let mut dialog = ghosting(at, "pro");
     assert!(dialog.ghost_text().is_some());
     dialog.handle_key(key(KeyCode::Tab));
-    assert_eq!(focused_row(&dialog), "more");
+    assert_eq!(focused_row(&dialog), "title");
     assert_eq!(dialog.ghost_text(), None);
 
     // A cursor away from the end has nothing to complete.
@@ -1477,10 +1484,10 @@ fn structured_view_setting_gates_the_offer_and_sets_the_default() {
 
 #[test]
 fn the_structured_row_appears_only_for_an_acp_capable_tool() {
-    // Without the row, the one after Title is YOLO.
+    // Without the row, the one after More options is YOLO.
     let mut dialog = single_tool_dialog();
     assert!(!dialog.structured_capable);
-    focus(&mut dialog, |f| f.title + 1);
+    focus(&mut dialog, |f| f.more + 1);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.yolo_mode);
     assert!(!dialog.structured_enabled);
@@ -1488,7 +1495,7 @@ fn the_structured_row_appears_only_for_an_acp_capable_tool() {
     // With it, that row is Structured and it rides along on submit.
     let mut dialog = single_tool_dialog();
     dialog.set_structured_capable(true);
-    focus(&mut dialog, |f| f.title + 1);
+    focus(&mut dialog, |f| f.more + 1);
     dialog.handle_key(key(KeyCode::Char(' ')));
     assert!(dialog.structured_enabled);
     assert!(!dialog.yolo_mode);
@@ -2813,7 +2820,6 @@ fn only_a_title_the_user_typed_is_marked_typed() {
 #[test]
 fn an_unfocused_long_title_shows_its_start() {
     let mut dialog = single_tool_dialog();
-    dialog.more_options = true;
     dialog.set_title(format!("Review: the start {}the end", "x".repeat(200)));
     let screen = screen_of(&mut dialog, 100, 40);
     assert!(screen.contains("Title: Review: the start"), "{screen}");
@@ -3445,7 +3451,7 @@ fn the_next_dialog_opens_on_the_last_launched_agent_and_the_chosen_fold() {
     assert_eq!(dialog.selected_tool(), "claude");
     assert!(!dialog.more_options);
     // An error's unfold is not the user's choice.
-    dialog.reveal(|f| f.title);
+    dialog.reveal(|f| f.group);
     dialog.remember_choices();
     assert!(!open().more_options);
 
