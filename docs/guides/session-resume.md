@@ -61,7 +61,6 @@ The transport preserves non-UTF-8 keys and values, arbitrary environment names a
 The helper executes the pinned program directly and receives literal argv values. Only valid initial `KEY=value` assignments override the environment; `=` in an executable path or a later argument is preserved. A missing or empty program is refused before execution.
 Successful host generation and first-launch naming answers are reprobed without retaining their launch environments.
 A failed help probe cools down only the identical program, working directory and complete environment for 30 seconds; a different context, including a new launch-source ID, probes immediately.
-After a failure, later probes of that executable use the longer retry timeout.
 On Linux, if a running AoE's executable was replaced in place, the managed launch resolves the installed replacement.
 AoE and its installed helper must implement the same payload contract; restart AoE if an upgrade changes that contract.
 

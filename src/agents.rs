@@ -1379,7 +1379,6 @@ enum HelpAnswer {
 
 #[derive(Default)]
 struct ProgramHelpCache {
-    retry_timeout_escalated: bool,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1417,12 +1416,7 @@ impl ProgramHelpCache {
                 HelpAnswer::Available(_) => {}
             }
         }
-        let timeout = if self.retry_timeout_escalated {
-            HELP_RETRY_TIMEOUT
-        } else {
-            HELP_PROBE_TIMEOUT
-        };
-        let help = probe(timeout).filter(|help| !help.trim().is_empty());
+        let help = probe(HELP_PROBE_TIMEOUT).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
                 if let Some(index) = index {
@@ -1434,8 +1428,7 @@ impl ProgramHelpCache {
         let answer = match help {
             Some(help) => HelpAnswer::Available(help),
             None => {
-                self.retry_timeout_escalated = true;
-                tracing::warn!(target: "session.create", timeout_secs = timeout.as_secs(),
+                tracing::warn!(target: "session.create", timeout_secs = HELP_PROBE_TIMEOUT.as_secs(),
                     "agent --help did not answer; this launch context cools down before retrying");
                 HelpAnswer::RetryAt(clock() + HELP_RETRY_COOLDOWN)
             }
@@ -1519,8 +1512,7 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
-const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Every native definition, whether or not a plugin has taken it over. Bundled
