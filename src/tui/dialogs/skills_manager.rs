@@ -16,6 +16,7 @@ use ratatui_textarea::TextArea;
 use super::{centered_rect, DialogResult};
 use crate::session::skills_model::{self, DiscoveredSkill, SkillError, SyncOutcome, SyncStatus};
 use crate::tui::components::hint_buttons::ListMouse;
+use crate::tui::components::text::wrapped_line_count_with;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
@@ -257,18 +258,18 @@ impl SkillsManagerDialog {
     }
 
     fn handle_view_key(&mut self, key: KeyEvent, content: String, scroll: u16) -> DialogResult<()> {
+        let max = self.view_scroll_max.get();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Down | KeyCode::Char('j') => {
-                let max = content.lines().count().saturating_sub(1) as u16;
                 self.popup = Some(Popup::View {
-                    scroll: scroll.saturating_add(1).min(max),
+                    scroll: scroll.min(max).saturating_add(1).min(max),
                     content,
                 });
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.popup = Some(Popup::View {
-                    scroll: scroll.saturating_sub(1),
+                    scroll: scroll.min(max).saturating_sub(1),
                     content,
                 });
             }
@@ -374,6 +375,7 @@ impl SkillsManagerDialog {
         let directory = row.directory.clone();
         match skills_model::read_skill(&self.home, &self.app_dir, &provenance, &directory) {
             Ok(skill) => {
+                self.view_scroll_max.set(0);
                 self.popup = Some(Popup::View {
                     content: skill.content,
                     scroll: 0,
@@ -606,10 +608,18 @@ impl SkillsManagerDialog {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
+        let body_area = chunks[0];
+        let rows: usize = content
+            .lines()
+            .map(|l| wrapped_line_count_with(&Line::raw(l), body_area.width, Wrap { trim: false }))
+            .sum();
+        let max =
+            u16::try_from(rows.saturating_sub(usize::from(body_area.height))).unwrap_or(u16::MAX);
+        self.view_scroll_max.set(max);
         let body = Paragraph::new(content.to_string())
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
-        f.render_widget(body, chunks[0]);
+            .scroll((scroll.min(max), 0));
+        f.render_widget(body, body_area);
         f.render_widget(
             Paragraph::new("j/k scroll · esc close").style(Style::default().fg(theme.dimmed)),
             chunks[1],
