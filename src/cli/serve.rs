@@ -1254,6 +1254,17 @@ pub(crate) fn loopback_url(urls: &[ServeUrl]) -> Option<String> {
         .map(|u| u.url.clone())
 }
 
+/// The address a browser on this machine can open, for a Client launching one: the loopback
+/// one, else an HTTPS primary. Plaintext LAN and tailnet addresses refuse a browser unless
+/// plaintext remote is allowed, which a Client cannot tell from `serve.url`.
+pub(crate) fn local_browser_url(urls: &[ServeUrl]) -> Option<String> {
+    loopback_url(urls).or_else(|| {
+        urls.first()
+            .filter(|u| u.url.starts_with("https://"))
+            .map(|u| u.url.clone())
+    })
+}
+
 /// Read `$APP_DIR/serve.url`. Returns `[]` when the file is missing or
 /// empty. The primary URL gets `label: None` for rendering; alternates
 /// carry their label.
@@ -2598,10 +2609,7 @@ async fn start_daemon(
             for url in &urls {
                 println!("  {}", url.url);
             }
-        } else if let Some(url) =
-            // Local mode refuses plaintext LAN and tailnet URLs, so name the loopback one.
-            loopback_url(&urls).or_else(|| urls.first().map(|u| u.url.clone()))
-        {
+        } else if let Some(url) = local_browser_url(&urls) {
             println!("  {url}");
         }
         println!("Stop it with `aoe serve --stop`.");
@@ -3411,21 +3419,23 @@ mod tests {
     }
 
     #[test]
-    fn open_picks_the_loopback_url_unless_plaintext_remote() {
+    fn open_picks_the_loopback_url_unless_plaintext_remote_and_clients_skip_plaintext_lan() {
         let url = |label: Option<&str>, url: &str| super::ServeUrl {
             label: label.map(str::to_string),
             url: url.to_string(),
         };
-        // (urls, plaintext remote allowed, opened)
-        for (urls, plaintext, want) in [
+        // (urls, plaintext remote allowed, opened, a Client's local browser URL)
+        for (urls, plaintext, want, local) in [
             (
                 vec![url(None, "http://127.0.0.1:8080/?token=t")],
                 false,
+                Some("http://127.0.0.1:8080/?token=t"),
                 Some("http://127.0.0.1:8080/?token=t"),
             ),
             (
                 vec![url(None, "http://[::1]:8080/?token=t")],
                 false,
+                Some("http://[::1]:8080/?token=t"),
                 Some("http://[::1]:8080/?token=t"),
             ),
             (
@@ -3435,19 +3445,31 @@ mod tests {
                 ],
                 false,
                 Some("http://localhost:8080/"),
+                Some("http://localhost:8080/"),
             ),
-            (vec![url(None, "https://box.ts.net/")], false, None),
+            (
+                vec![url(None, "https://box.ts.net/")],
+                false,
+                None,
+                Some("https://box.ts.net/"),
+            ),
             (
                 vec![url(None, "http://192.168.1.2:8080/")],
                 true,
                 Some("http://192.168.1.2:8080/"),
+                None,
             ),
-            (vec![], true, None),
+            (vec![], true, None, None),
         ] {
             assert_eq!(
                 super::browser_url(&urls, plaintext).as_deref(),
                 want,
                 "{urls:?} {plaintext}"
+            );
+            assert_eq!(
+                super::local_browser_url(&urls).as_deref(),
+                local,
+                "{urls:?}"
             );
         }
     }
