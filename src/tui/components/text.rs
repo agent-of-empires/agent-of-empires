@@ -212,12 +212,9 @@ pub(crate) fn wrapped_line_count_with(
             ratatui::text::StyledGrapheme::new(grapheme, ratatui::style::Style::default())
                 .is_whitespace();
         let word_found = non_whitespace_previous && is_whitespace;
-        // Current word would overflow after removing whitespace.
         let trimmed_overflow = pending_line_len == 0 && trim && word_width + symbol_width > max;
-        // Separated whitespace would overflow on its own.
         let whitespace_overflow =
             pending_line_len == 0 && trim && whitespace_width + symbol_width > max;
-        // Current full word (including whitespace) would overflow.
         let untrimmed_overflow =
             pending_line_len == 0 && !trim && word_width + whitespace_width + symbol_width > max;
 
@@ -331,6 +328,9 @@ mod tests {
             (Line::from("ab \u{200b} cd"), 3, 2, 2),
             (Line::from("\u{0301}  abc"), 4, 2, 2),
             (Line::from("\u{200b}"), 4, 1, 1),
+            (Line::from(""), 4, 1, 1),
+            (Line::from("abcd  "), 4, 2, 2),
+            (Line::from("a\tb \u{ad}"), 1, 3, 3),
         ];
         for (line, width, rows_trimmed, rows_untrimmed) in cases {
             for (trim, expected) in [(true, rows_trimmed), (false, rows_untrimmed)] {

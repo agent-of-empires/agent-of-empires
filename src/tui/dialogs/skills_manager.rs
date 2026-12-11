@@ -259,17 +259,18 @@ impl SkillsManagerDialog {
 
     fn handle_view_key(&mut self, key: KeyEvent, content: String, scroll: u16) -> DialogResult<()> {
         let max = self.view_scroll_max.get();
+        let scroll = scroll.min(max);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Down | KeyCode::Char('j') => {
                 self.popup = Some(Popup::View {
-                    scroll: scroll.min(max).saturating_add(1).min(max),
+                    scroll: scroll.saturating_add(1).min(max),
                     content,
                 });
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.popup = Some(Popup::View {
-                    scroll: scroll.min(max).saturating_sub(1),
+                    scroll: scroll.saturating_sub(1),
                     content,
                 });
             }
@@ -801,10 +802,6 @@ mod tests {
         fn bottom_row(&self) -> &str {
             &self.rows[self.bottom]
         }
-
-        fn body(&self) -> &[String] {
-            &self.rows[self.top..=self.bottom]
-        }
     }
 
     fn draw_view(dialog: &SkillsManagerDialog, height: u16) -> ViewRows {
@@ -834,7 +831,14 @@ mod tests {
             content: wrapping_skill(20),
             scroll: 0,
         });
-        draw_view(&dialog, 20);
+        let first = draw_view(&dialog, 20);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let after_one_j = draw_view(&dialog, 20);
+        assert_eq!(
+            after_one_j.top_row(),
+            first.rows[first.top + 1],
+            "one j must move the view down exactly one row"
+        );
 
         for _ in 0..80 {
             dialog.handle_key(key(KeyCode::Char('j')));
@@ -842,12 +846,8 @@ mod tests {
         }
         let at_end = draw_view(&dialog, 20);
         assert!(
-            at_end.rows.iter().any(|r| r.contains("LAST-MARKER")),
-            "pressing j repeatedly must bring the last line into view"
-        );
-        assert!(
             at_end.bottom_row().contains("LAST-MARKER"),
-            "the last line must sit on the bottom body row, got {:?}",
+            "pressing j repeatedly must bring the last line onto the bottom body row, got {:?}",
             at_end.bottom_row()
         );
 
@@ -865,8 +865,7 @@ mod tests {
             grown.bottom_row()
         );
         assert!(
-            grown
-                .body()
+            grown.rows[grown.top..=grown.bottom]
                 .iter()
                 .all(|r| !r.trim_matches(['│', ' ']).is_empty()),
             "growing the view must not leave blank rows under the last line"
@@ -881,16 +880,20 @@ mod tests {
             "one k must move the view up exactly one row"
         );
 
-        dialog.popup = Some(Popup::View {
-            content: "FIRST-LINE\nsecond line\nthird line".to_string(),
-            scroll: 0,
-        });
+        write_host_skill(&dialog.home, "short1");
+        dialog.handle_key(key(KeyCode::Esc));
+        dialog.reload();
+        dialog.handle_key(key(KeyCode::Enter));
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert!(
+            matches!(dialog.popup, Some(Popup::View { scroll: 0, .. })),
+            "j before the first draw of a newly opened skill must not scroll it"
+        );
         draw_view(&dialog, 20);
-
         dialog.handle_key(key(KeyCode::Char('j')));
         let after = draw_view(&dialog, 20);
         assert!(
-            after.top_row().contains("FIRST-LINE"),
+            after.top_row().contains("---"),
             "a skill that fits must keep its first line on the top body row, got {:?}",
             after.top_row()
         );
