@@ -208,6 +208,7 @@ impl HomeView {
             pending_tip_pop: None,
             tips_badge_rect: None,
             web_link_rect: None,
+            web_link_hover: Default::default(),
             tips_badge_hovered: false,
             send_message_dialog: None,
             permission_response_dialog: None,
