@@ -135,7 +135,7 @@ export function NewGroupDialog({
             className={INPUT}
           />
           {profiles.length > 1 && (
-            <label className="flex items-center gap-2 text-[13px] text-text-secondary">
+            <label className="flex items-center gap-2 text-[13px] md:text-body text-text-secondary">
               Profile
               <select
                 value={profile}
@@ -156,22 +156,26 @@ export function NewGroupDialog({
             </label>
           )}
           <fieldset className="min-w-0">
-            <legend className="mb-1 text-[11px] font-mono uppercase tracking-widest text-text-dim">Sessions</legend>
+            <legend className="mb-1 text-[11px] md:text-meta font-mono uppercase tracking-widest text-text-dim">
+              Sessions
+            </legend>
             <div className="max-h-56 overflow-y-auto flex flex-col" data-testid="new-group-sessions">
               {shown.map((s) => (
                 <label
                   key={s.id}
-                  className="flex items-center gap-2 py-1 text-[13px] text-text-secondary cursor-pointer min-w-0"
+                  className="flex items-center gap-2 py-1 text-[13px] md:text-body text-text-secondary cursor-pointer min-w-0"
                 >
                   <input type="checkbox" disabled={busy} checked={checked.has(s.id)} onChange={() => toggle(s.id)} />
                   <span className="font-mono truncate">{s.title}</span>
-                  {s.group_path && <span className="shrink-0 text-[11px] text-text-dim">{s.group_path}</span>}
+                  {s.group_path && (
+                    <span className="shrink-0 text-[11px] md:text-meta text-text-secondary">{s.group_path}</span>
+                  )}
                 </label>
               ))}
             </div>
           </fieldset>
           {error && (
-            <div role="alert" data-testid="new-group-error" className="text-[11px] text-status-error">
+            <div role="alert" data-testid="new-group-error" className="text-[11px] md:text-meta text-status-error">
               {error}
             </div>
           )}

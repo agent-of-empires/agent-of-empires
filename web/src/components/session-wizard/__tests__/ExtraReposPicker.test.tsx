@@ -12,12 +12,21 @@ const fetchBranches = vi.fn();
 vi.mock("../../../lib/api", () => ({
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
   fetchSessions: () =>
-    Promise.resolve({ sessions: [], workspace_ordering: [], cursor: { epoch: "boot", revision: 1n } }),
+    Promise.resolve({
+      sessions: [],
+      workspace_ordering: [],
+      cursor: { epoch: "boot", revision: 1n },
+    }),
   fetchRecentProjects: () => fetchRecentProjects(),
   fetchBranches: (...args: unknown[]) => fetchBranches(...args),
 }));
 
-const project = (name: string): ProjectInfo => ({ name, path: `/repos/${name}`, scope: "global", pinned: false });
+const project = (name: string): ProjectInfo => ({
+  name,
+  path: `/repos/${name}`,
+  scope: "global",
+  pinned: false,
+});
 
 beforeEach(() => {
   fetchProjects.mockResolvedValue([project("primary"), project("alpha"), project("beta")]);
@@ -30,7 +39,13 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function setup(over: { selectedPaths?: string[]; repoBases?: Record<string, string>; basesEnabled?: boolean } = {}) {
+function setup(
+  over: {
+    selectedPaths?: string[];
+    repoBases?: Record<string, string>;
+    basesEnabled?: boolean;
+  } = {},
+) {
   const onChange = vi.fn();
   const onRepoBasesChange = vi.fn();
   const { container } = render(
@@ -110,7 +125,12 @@ describe("ExtraReposPicker selection", () => {
   it("searches saved projects and selects recents", async () => {
     fetchRecentProjects.mockResolvedValue({
       projects: [
-        { path: "/repos/gamma", display_name: "gamma", tool: "claude", last_used_at: "2025-09-20T00:00:00+00:00" },
+        {
+          path: "/repos/gamma",
+          display_name: "gamma",
+          tool: "claude",
+          last_used_at: "2025-09-20T00:00:00+00:00",
+        },
       ],
     });
     const { container, onChange } = setup();

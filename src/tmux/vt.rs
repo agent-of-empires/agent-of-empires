@@ -1633,8 +1633,8 @@ fn split_seed_capture(raw: &[u8]) -> (&[u8], &str) {
 ///
 /// Order matters: the DEC private-mode SETs come first (the body carries none),
 /// then the CRLF-normalised body (capture-pane joins rows with bare LF; the
-/// parser needs CR to reset the column or each row staircases), then an
-/// absolute CUP and the DECTCEM show/hide.
+/// parser needs CR to reset the column or each row staircases), then an SGR
+/// reset, an absolute CUP and the DECTCEM show/hide.
 ///
 /// The body is fed faithfully, including the blank rows capture-pane pads out to
 /// the full pane height, so the parser's visible screen replicates the pane
@@ -1675,6 +1675,10 @@ fn assemble_seed_stream(
         out.extend_from_slice(b"\x1b[?1h");
     }
     out.extend_from_slice(&seed_rows(body, wraps, cols));
+    // capture-pane's trailing SGR is the last captured cell's style, not the
+    // pane's pen, which tmux does not report. Apps send no SGR for plain text
+    // after their own reset, so continuing that style would paint it on.
+    out.extend_from_slice(b"\x1b[0m");
     // 1-based CUP, clamped to the grid.
     let cy = seeded_cursor_row(body, state, rows).min(rows.saturating_sub(1)) + 1;
     let cx = state.cursor_x + 1;
@@ -4610,6 +4614,47 @@ mod tests {
             assert_eq!(screen.cursor_position(), position, "{}", screen.contents());
             assert_eq!(screen.hide_cursor(), !cursor_visible, "{body:?}");
             assert!(screen.contents().contains(kept), "{}", screen.contents());
+        }
+    }
+
+    #[test]
+    fn seed_leaves_no_pen_from_a_last_row_ending_styled() {
+        // capture-pane leaves a row's style open when it runs to the edge.
+        for (last_row, style) in [
+            (
+                "\x1b[38;5;244m\u{2500}\u{2500}\u{2500}\u{2500}",
+                (vt100::Color::Idx(244), false),
+            ),
+            ("\x1b[4mlink", (vt100::Color::Default, true)),
+        ] {
+            let body = format!("hi\n{last_row}\n");
+            let state = PaneSeedState {
+                cursor_y: 0,
+                pane_height: 2,
+                ..PaneSeedState::default()
+            };
+            let mut grid = new_parser(2, 4, 0);
+            feed_whole(
+                &mut grid,
+                &assemble_seed_stream(body.as_bytes(), &[], &state, (4, 2)),
+            );
+            // The app's pen is already reset, so its next write sends no SGR.
+            feed_whole(&mut grid, b"\x1b[1;1Hok");
+            let style_at = |row, col| {
+                let cell = grid.screen().cell(row, col).unwrap();
+                (cell.fgcolor(), cell.underline())
+            };
+            assert_eq!(
+                style_at(1, 0),
+                style,
+                "seeded row keeps its style: {last_row:?}"
+            );
+            assert_eq!(grid.screen().cell(0, 0).unwrap().contents(), "o");
+            assert_eq!(
+                style_at(0, 0),
+                (vt100::Color::Default, false),
+                "pen: {last_row:?}"
+            );
         }
     }
 

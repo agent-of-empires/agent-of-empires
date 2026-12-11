@@ -18,6 +18,7 @@ use crate::session::config::profile_config::resolve_config_or_warn;
 use crate::session::config::{load_config, update_app_state, DefaultTerminalMode, SandboxConfig};
 #[cfg(test)]
 use crate::session::Config;
+use crate::session::Instance;
 use crate::tmux::AvailableTools;
 use crate::tui::components::hover::HoverState;
 use crate::tui::components::{
@@ -44,6 +45,10 @@ const SANDBOX_HOOK_ENV_FIELD: usize = 2;
 
 pub(super) const FIELD_HELP: &[FieldHelp] = &[
     FieldHelp {
+        name: "Prompt",
+        description: "First message for the agent; Enter launches, Ctrl+O opens a multi-line editor",
+    },
+    FieldHelp {
         name: "Scratch",
         description: "Ctrl+T from any field: run in a fresh scratch dir (no project path needed)",
     },
@@ -60,9 +65,12 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Working directory for the session",
     },
     FieldHelp {
-        name: "Tool",
-        description:
-            "Which AI tool to use (1-9 to pick, Ctrl+P to configure command and extra args)",
+        name: "Agent",
+        description: "Which agent to run (1-9 to pick, Ctrl+P to configure command and extra args)",
+    },
+    FieldHelp {
+        name: "More options",
+        description: "Space or Enter folds or unfolds the rows below; the choice is remembered",
     },
     FieldHelp {
         name: "Structured",
@@ -174,6 +182,7 @@ impl From<NewSessionData> for crate::session::builder::InstanceParams {
         Self {
             title: data.title,
             title_typed: data.title_typed,
+            titled_by_prompt: false,
             path: data.path,
             group: data.group,
             tool: data.tool,
@@ -216,6 +225,12 @@ pub struct NewSessionDialog {
     pub(super) group: Input,
     pub(super) tool_index: usize,
     pub(super) focused_field: usize,
+    /// More options is unfolded, showing the rows after it.
+    pub(super) more_options: bool,
+    /// The fold the user picked here, which the next dialog opens with.
+    more_options_choice: Option<bool>,
+    /// The agent last launched from this dialog, preselected unless the project names its own.
+    last_tool: Option<String>,
     pub(super) available_tools: Vec<String>,
     /// Set by a direct tool choice, so a later path pick keeps the user's choice.
     pub(super) tool_dirty: bool,
@@ -300,8 +315,16 @@ pub struct NewSessionDialog {
     /// Projects as of picker activation, parallel to its display list, to map
     /// the chosen name back to a path.
     pub(super) available_projects: Vec<crate::session::Project>,
+    /// Ctrl+P on Path: recent session paths, then registered projects; Tab browses instead.
+    pub(super) recent_picker: ListPicker,
+    /// Project paths of the existing sessions, most recently used first.
+    pub(super) recent_sessions: Vec<String>,
+    /// The directory browser was opened from `recent_picker`, so Esc returns there.
+    pub(super) browsing_from_recent: bool,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
+    /// The registry load failure shown in `error_message`, so a later successful load clears only it.
+    registry_error: Option<String>,
     pub(super) show_help: bool,
     pub(super) path_invalid_flash_until: Option<Instant>,
     /// Ghost text completion for the path field (fish-shell style).
@@ -322,7 +345,8 @@ pub struct NewSessionDialog {
     prompt_origin: Option<PromptOrigin>,
     /// The prompt editor overlay, opened by Ctrl+O; it shows `prompt_origin.source_text` above the prompt.
     pub(super) prompt_editor: bool,
-    /// A suggestion left the path unresolved: submit waits for the user to pick one.
+    /// No project to open on, or a suggestion left it unresolved: submit waits for the user to
+    /// pick one.
     path_required: bool,
     /// `(focused_field_index, rect)` per main-form field, repopulated every
     /// frame and empty while an overlay is up, so a click during one cannot
@@ -508,16 +532,51 @@ fn build_inherited_settings(sandbox: &SandboxConfig) -> Vec<(String, String)> {
     settings
 }
 
+/// Saves the agent and project of a launch the Daemon accepted, for the next dialog to open on.
+/// A scratch launch has an empty path and keeps the last project.
+pub fn remember_launch(tool: &str, path: &str) {
+    let result = update_app_state(|state| {
+        state.new_session_last_tool = Some(tool.to_string());
+        if let Some(path) = (!path.is_empty())
+            .then(|| std::path::absolute(path).ok())
+            .flatten()
+        {
+            state.new_session_last_path = Some(path);
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
+    }
+}
+
+fn profile_default_tool(profile: &str) -> Option<String> {
+    crate::session::load_profile_config(profile)
+        .ok()?
+        .default_tool()
+        .map(str::to_string)
+}
+
+/// The first of `candidates` that is installed, else the first tool.
+fn first_available(available: &[String], candidates: [Option<&str>; 4]) -> usize {
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|tool| available.iter().position(|t| t == tool))
+        .unwrap_or(0)
+}
+
 /// Row index per main-form field, resolved by
 /// [`NewSessionDialog::field_indices`].
 pub(super) struct FieldIndices {
-    pub profile: usize,
+    pub prompt: usize,
     pub path: usize,
-    pub title: usize,
     pub tool: usize,
+    pub issue_text: usize,
+    pub more: usize,
+    pub title: usize,
+    pub profile: usize,
     pub structured: usize,
     pub yolo: usize,
-    pub issue_text: usize,
     pub mcp_access: usize,
     pub worktree: usize,
     pub sandbox: usize,
@@ -533,13 +592,15 @@ impl FieldIndices {
     /// Where the row at `index` in the `before` layout sits now, or `None` if it is hidden.
     fn follow(&self, before: &FieldIndices, index: usize) -> Option<usize> {
         [
-            (before.profile, self.profile),
+            (before.prompt, self.prompt),
             (before.path, self.path),
-            (before.title, self.title),
             (before.tool, self.tool),
+            (before.issue_text, self.issue_text),
+            (before.more, self.more),
+            (before.title, self.title),
+            (before.profile, self.profile),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
-            (before.issue_text, self.issue_text),
             (before.mcp_access, self.mcp_access),
             (before.worktree, self.worktree),
             (before.sandbox, self.sandbox),
@@ -559,33 +620,56 @@ impl NewSessionDialog {
         profile: &str,
         available_profiles: Vec<String>,
     ) -> Self {
-        let current_dir = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        // state.toml alone, so a broken config.toml does not drop the remembered choices.
+        let app_state = crate::session::config::AppStateConfig::load().unwrap_or_default();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let last_path = app_state
+            .new_session_last_path
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().to_string());
+        let seeded = seed_path(
+            cwd.to_string_lossy().to_string(),
+            crate::git::is_in_work_tree(&cwd),
+            last_path,
+        );
+        let path_required = seeded.is_none();
+        let current_dir = seeded.unwrap_or_default();
 
         let available_tools: Vec<String> = tools.available_list().to_vec();
         let docker_available = containers::get_container_runtime().is_available();
 
-        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-            profile,
-            std::path::Path::new(&current_dir),
-        );
+        let config = if path_required {
+            resolve_config_or_warn(profile)
+        } else {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                profile,
+                std::path::Path::new(&current_dir),
+            )
+        };
 
-        let (initial_overrides, overrides_unresolved, overrides_resolved_for) =
+        let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
+            (None, false, None)
+        } else {
             match project_overrides(profile, &current_dir) {
                 Ok(overrides) => (overrides, false, Some(path_key(&current_dir))),
                 Err(e) => {
                     tracing::warn!("Failed to read the project registry: {e}");
                     (None, true, None)
                 }
-            };
-        let default_tool = initial_overrides
-            .as_ref()
-            .and_then(|o| o.default_tool.as_deref())
-            .or(config.session.default_tool.as_deref());
-        let tool_index = default_tool
-            .and_then(|tool| available_tools.iter().position(|t| t == tool))
-            .unwrap_or(0);
+            }
+        };
+        let last_tool = app_state.new_session_last_tool;
+        let tool_index = first_available(
+            &available_tools,
+            [
+                initial_overrides
+                    .as_ref()
+                    .and_then(|o| o.default_tool.as_deref()),
+                profile_default_tool(profile).as_deref(),
+                last_tool.as_deref(),
+                config.session.default_tool.as_deref(),
+            ],
+        );
 
         let is_default_tool_host_only = available_tools
             .get(tool_index)
@@ -651,12 +735,18 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index,
             focused_field: 0,
+            more_options: app_state.new_session_more_options.unwrap_or(false),
+            more_options_choice: None,
+            last_tool,
             available_tools,
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled,
             workspace: config.worktree.workspace_by_default,
@@ -708,6 +798,7 @@ impl NewSessionDialog {
             extra_args: Input::new(extra_args_value),
             command_override: Input::new(command_override_value),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -719,7 +810,7 @@ impl NewSessionDialog {
             prompt: Input::default(),
             prompt_origin: None,
             prompt_editor: false,
-            path_required: false,
+            path_required,
             focusable_rects: Vec::new(),
             sandbox_config_rects: Vec::new(),
             tool_config_rects: Vec::new(),
@@ -791,6 +882,10 @@ impl NewSessionDialog {
     pub fn set_suggestion(&mut self, prompt: String, origin: PromptOrigin) {
         self.prompt = Input::new(prompt);
         self.prompt_origin = Some(origin);
+        // The Prompt row lands above Path, so a Path still to pick keeps the focus.
+        if self.path_required && self.path.value().trim().is_empty() {
+            self.focused_field = self.path_field();
+        }
     }
 
     pub fn set_fork_from(&mut self, seed: crate::session::ForkSeed) {
@@ -860,9 +955,17 @@ impl NewSessionDialog {
     }
 
     fn reset_yolo(&mut self) {
-        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default)
-            || (self.selected_tool_always_yolo()
-                && (self.structured_enabled || self.selected_declared_agent().is_none()));
+        self.yolo_mode = self.yolo_choice.unwrap_or(self.yolo_mode_default) || self.yolo_locked();
+    }
+
+    /// The agent always runs in Yolo mode in the chosen view.
+    fn yolo_locked(&self) -> bool {
+        self.selected_tool_always_yolo()
+            && (self.structured_enabled || self.selected_declared_agent().is_none())
+    }
+
+    fn effective_yolo(&self) -> bool {
+        self.yolo_mode || self.yolo_locked()
     }
 
     fn step_mcp_access(&mut self, forward: bool) {
@@ -934,12 +1037,6 @@ impl NewSessionDialog {
         }
     }
 
-    /// Move focus to the title field, for "new from selection" where the path
-    /// is already filled.
-    pub fn focus_title(&mut self) {
-        self.focused_field = self.title_field();
-    }
-
     #[cfg(test)]
     pub fn path_value(&self) -> &str {
         self.path.value()
@@ -947,12 +1044,23 @@ impl NewSessionDialog {
 
     #[cfg(test)]
     pub fn focus_group(&mut self) {
+        self.more_options = true;
         self.focused_field = self.field_indices().group;
     }
 
     #[cfg(test)]
     pub fn group_picker_items(&self) -> Vec<String> {
         self.group_picker
+            .filtered_items()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Rows the open Path picker is showing, after its filter.
+    #[cfg(test)]
+    pub fn recent_picker_items(&self) -> Vec<String> {
+        self.recent_picker
             .filtered_items()
             .into_iter()
             .cloned()
@@ -1013,7 +1121,34 @@ impl NewSessionDialog {
         }
     }
 
-    #[cfg(test)]
+    /// Whether a typed prompt would go unsent: the Daemon types a first prompt only
+    /// into a terminal agent that launches its own program, never a custom command,
+    /// a shell or an override.
+    pub(super) fn prompt_undeliverable(&self) -> bool {
+        let issue_blank = self.sent_issue_text().is_none_or(|t| t.trim().is_empty());
+        if (self.structured_enabled && self.structured_capable)
+            || (self.prompt.value().trim().is_empty() && issue_blank)
+        {
+            return false;
+        }
+        // The dialog's config for its profile and path, not the probe's: no disk read per frame.
+        let config = crate::session::config::SessionConfig {
+            custom_agents: self.custom_agents.clone(),
+            agent_command_override: self.agent_command_override.clone(),
+            ..Default::default()
+        };
+        let mut probe = crate::session::Instance::new("", "/");
+        probe.tool = self.selected_tool().to_string();
+        // An empty field launches the configured command, as `apply_agent_launch_config` does.
+        probe.command = match self.command_override.value().trim() {
+            "" => config.resolve_tool_command(&probe.tool),
+            set => set.to_string(),
+        };
+        let declared = probe.declared_agent_in(&config);
+        probe.expects_shell_with(declared.as_ref())
+            || !probe.launches_agent_itself_with(|| declared)
+    }
+
     pub fn selected_tool(&self) -> &str {
         self.available_tools
             .get(self.tool_index)
@@ -1066,15 +1201,13 @@ impl NewSessionDialog {
             return;
         };
         if !self.tool_dirty {
-            let tool = overrides
-                .as_ref()
-                .and_then(|o| o.default_tool.as_deref())
-                .or(config.session.default_tool.as_deref());
-            // No resolvable default falls back the way construction does, rather than keeping the
-            // agent of the project this path replaced.
-            let index = tool
-                .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-                .unwrap_or(0);
+            // Falls back the way construction does, rather than keeping the agent of the project
+            // this path replaced.
+            let index = self.default_tool_index(
+                overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+                profile_default_tool(&profile).as_deref(),
+                &config,
+            );
             self.select_tool_index(index);
         }
         let host_only = self.selected_tool_host_only();
@@ -1253,15 +1386,14 @@ impl NewSessionDialog {
         )
     }
 
-    /// Index of the path field, which precedes title. Shifts by one when the
-    /// profile picker occupies field 0.
-    /// Which main-form row each field occupies. The layout is dynamic: a lone
-    /// profile or tool hides its cycler, a host-only agent drops the sandbox
-    /// and worktree rows, and a non-ACP tool drops the structured toggle.
+    /// Which main-form row each field occupies. The layout is dynamic: folded More options
+    /// hides every row after it, a lone profile or tool hides its cycler, a host-only agent
+    /// drops the sandbox and worktree rows, and a non-ACP tool drops the structured toggle.
     /// Hidden fields get [`FieldIndices::ABSENT`], which no focus index can
     /// equal, so callers compare without special-casing.
     pub(super) fn field_indices(&self) -> FieldIndices {
         let is_host_only = self.selected_tool_host_only();
+        let open = self.more_options;
         let mut next = 0;
         let mut take = |present: bool| {
             if !present {
@@ -1272,19 +1404,107 @@ impl NewSessionDialog {
             index
         };
         FieldIndices {
-            profile: take(self.has_profile_selection()),
+            prompt: take(self.has_prompt()),
             path: take(true),
-            title: take(true),
             tool: take(self.available_tools.len() > 1),
-            structured: take(self.structured_capable),
-            yolo: take(!self.selected_tool_always_yolo()),
             issue_text: take(self.has_issue_text()),
-            mcp_access: take(true),
-            worktree: take(!is_host_only),
-            sandbox: take(self.docker_available && !is_host_only),
-            group: take(true),
+            more: take(true),
+            title: take(open),
+            profile: take(open && self.has_profile_selection()),
+            structured: take(open && self.structured_capable),
+            yolo: take(open && !self.selected_tool_always_yolo()),
+            mcp_access: take(open),
+            worktree: take(open && !is_host_only),
+            sandbox: take(open && self.docker_available && !is_host_only),
+            group: take(open),
             count: next,
         }
+    }
+
+    /// The agent the form starts on: the project's own, then the profile's own `default_tool`,
+    /// then the one last launched here, then the configured default.
+    fn default_tool_index(
+        &self,
+        project_tool: Option<&str>,
+        profile_tool: Option<&str>,
+        config: &crate::session::Config,
+    ) -> usize {
+        first_available(
+            &self.available_tools,
+            [
+                project_tool,
+                profile_tool,
+                self.last_tool.as_deref(),
+                config.session.default_tool.as_deref(),
+            ],
+        )
+    }
+
+    /// What the folded rows would launch with that a glance at the form would miss: the view
+    /// when it differs from the configured one, and every option that is on or filled in.
+    pub(super) fn folded_summary(&self) -> String {
+        let title = self.title.value().trim();
+        let group = self.group.value().trim();
+        let view = (self.structured_capable && self.structured_enabled != self.structured_default)
+            .then_some(if self.structured_enabled {
+                "structured view"
+            } else {
+                "terminal view"
+            });
+        let host_only = self.selected_tool_host_only();
+        [
+            (!title.is_empty()).then(|| format!("title {title}")),
+            self.has_profile_selection()
+                .then(|| format!("profile {}", self.selected_profile())),
+            view.map(str::to_string),
+            self.effective_yolo().then(|| "yolo on".to_string()),
+            (self.worktree_enabled && !self.scratch && !host_only)
+                .then(|| "worktree on".to_string()),
+            (self.sandbox_enabled && !host_only).then(|| "sandbox on".to_string()),
+            (!group.is_empty()).then(|| format!("group {group}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+
+    /// Fold or unfold More options as the user asked, remembered for the next dialog.
+    fn set_more_options(&mut self, open: bool) {
+        self.more_options = open;
+        self.more_options_choice = Some(open);
+    }
+
+    /// Saves the fold picked here for the next dialog.
+    pub fn remember_choices(&self) {
+        let Some(open) = self.more_options_choice else {
+            return;
+        };
+        if let Err(e) = update_app_state(|state| state.new_session_more_options = Some(open)) {
+            tracing::warn!(target: "tui.dialog", "Failed to save New Session choices: {e}");
+        }
+    }
+
+    /// Unfolds More options to show the row an error blames, without changing the remembered fold.
+    fn reveal(&mut self, field: impl Fn(&FieldIndices) -> usize) {
+        self.more_options = true;
+        let index = field(&self.field_indices());
+        if index != FieldIndices::ABSENT {
+            self.focused_field = index;
+        }
+    }
+
+    /// Only a suggestion brings a first prompt; a plain session takes its ask once running.
+    pub(super) fn has_prompt(&self) -> bool {
+        self.prompt_origin.is_some()
+    }
+
+    /// The issue text the launch sends: the suggestion's source text, when its row is on.
+    fn sent_issue_text(&self) -> Option<&str> {
+        self.prompt_origin
+            .as_ref()
+            .and_then(|origin| origin.source_text.as_deref())
+            .filter(|_| self.issue_text_enabled)
     }
 
     /// The Issue text row exists only for a suggestion that carries source text.
@@ -1296,10 +1516,6 @@ impl NewSessionDialog {
 
     fn path_field(&self) -> usize {
         self.field_indices().path
-    }
-
-    fn title_field(&self) -> usize {
-        self.field_indices().title
     }
 
     /// Re-resolve defaults on a profile change, preserving what the user
@@ -1316,13 +1532,11 @@ impl NewSessionDialog {
             ProjectOverridesLookup::Known(overrides) => overrides,
             ProjectOverridesLookup::Unknown => None,
         };
-        let default_tool = overrides
-            .as_ref()
-            .and_then(|o| o.default_tool.as_deref())
-            .or(config.session.default_tool.as_deref());
-        self.tool_index = default_tool
-            .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-            .unwrap_or(0);
+        self.tool_index = self.default_tool_index(
+            overrides.as_ref().and_then(|o| o.default_tool.as_deref()),
+            profile_default_tool(&profile).as_deref(),
+            &config,
+        );
 
         self.yolo_mode_default = config.session.yolo_mode_default;
         self.yolo_mode = self.yolo_mode_default;
@@ -1408,12 +1622,18 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index,
             focused_field: 0,
+            more_options: false,
+            more_options_choice: None,
+            last_tool: None,
             available_tools: tools,
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled: config.worktree.enabled,
             workspace: config.worktree.workspace_by_default,
@@ -1465,6 +1685,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -1500,12 +1721,18 @@ impl NewSessionDialog {
             group: Input::default(),
             tool_index: 0,
             focused_field: 0,
+            more_options: false,
+            more_options_choice: None,
+            last_tool: None,
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
             branch_picker: ListPicker::new("Select Branch"),
             projects_picker: ListPicker::new("Add registered project"),
             available_projects: Vec::new(),
+            recent_picker: recent_picker(),
+            recent_sessions: Vec::new(),
+            browsing_from_recent: false,
             dir_picker: DirPicker::new(),
             worktree_enabled: false,
             workspace: false,
@@ -1557,6 +1784,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -1625,6 +1853,11 @@ impl NewSessionDialog {
             if let ListPickerResult::Selected(value) = self.projects_picker.handle_click(col, row) {
                 self.apply_picked_project(&value);
             }
+            return Some(DialogResult::Continue);
+        }
+        if self.recent_picker.is_active() {
+            let result = self.recent_picker.handle_click(col, row);
+            self.apply_recent_picker_result(result);
             return Some(DialogResult::Continue);
         }
 
@@ -1731,6 +1964,8 @@ impl NewSessionDialog {
             Some(self.branch_picker.handle_hover(col, row))
         } else if self.projects_picker.is_active() {
             Some(self.projects_picker.handle_hover(col, row))
+        } else if self.recent_picker.is_active() {
+            Some(self.recent_picker.handle_hover(col, row))
         } else {
             None
         };
@@ -1746,7 +1981,9 @@ impl NewSessionDialog {
     fn activate_focused_field(&mut self) {
         let fields = self.field_indices();
 
-        if self.focused_field == fields.profile {
+        if self.focused_field == fields.more {
+            self.set_more_options(!self.more_options);
+        } else if self.focused_field == fields.profile {
             if self.available_profiles.len() > 1 && !self.structured_fork() {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
                 self.reload_config_defaults();
@@ -1846,6 +2083,12 @@ impl NewSessionDialog {
             return DialogResult::Continue;
         }
 
+        if self.recent_picker.is_active() {
+            let result = self.recent_picker.handle_key(key);
+            self.apply_recent_picker_result(result);
+            return DialogResult::Continue;
+        }
+
         // Scratch is mutually exclusive with worktrees and extra-repo
         // workspaces, so turning it on clears them.
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1861,12 +2104,11 @@ impl NewSessionDialog {
                 self.refresh_path_agent_config(&config);
                 // The project's agent leaves with the project; a hand-picked one stays.
                 if !self.tool_dirty {
-                    let index = config
-                        .session
-                        .default_tool
-                        .as_deref()
-                        .and_then(|tool| self.available_tools.iter().position(|t| t == tool))
-                        .unwrap_or(0);
+                    let index = self.default_tool_index(
+                        None,
+                        profile_default_tool(&profile).as_deref(),
+                        &config,
+                    );
                     self.select_tool_index(index);
                 }
                 self.seed_sandbox(&config, None);
@@ -1881,13 +2123,7 @@ impl NewSessionDialog {
 
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.focused_field == self.path_field() {
-                let path_value = self.path.value().trim().to_string();
-                let initial = if path_value.is_empty() {
-                    last_browse_dir().unwrap_or_default()
-                } else {
-                    path_value
-                };
-                self.dir_picker.activate(&initial);
+                self.open_recent_picker();
                 return DialogResult::Continue;
             }
             if self.focused_field == fields.tool {
@@ -1913,7 +2149,10 @@ impl NewSessionDialog {
             }
         }
 
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('o')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.has_prompt()
+        {
             self.prompt_editor = true;
             return DialogResult::Continue;
         }
@@ -1927,13 +2166,22 @@ impl NewSessionDialog {
         }
 
         match key.code {
-            KeyCode::Char('?') => {
+            // On the Prompt row `?` is text.
+            KeyCode::Char('?') if self.focused_field != fields.prompt => {
                 self.show_help = true;
                 DialogResult::Continue
             }
             KeyCode::Esc => {
                 self.error_message = None;
                 DialogResult::Cancel
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if self.focused_field == fields.more => {
+                self.set_more_options(!self.more_options);
+                DialogResult::Continue
+            }
+            KeyCode::Left | KeyCode::Right if self.focused_field == fields.more => {
+                self.set_more_options(key.code == KeyCode::Right);
+                DialogResult::Continue
             }
             KeyCode::Enter => {
                 self.error_message = None;
@@ -2087,17 +2335,8 @@ impl NewSessionDialog {
                 DialogResult::Continue
             }
             _ => {
-                if self.focused_field != fields.profile
-                    && self.focused_field != fields.tool
-                    && self.focused_field != fields.worktree
-                    && self.focused_field != fields.sandbox
-                    && self.focused_field != fields.yolo
-                    && self.focused_field != fields.issue_text
-                    && self.focused_field != fields.mcp_access
-                    && self.focused_field != fields.structured
-                {
-                    self.current_input_mut()
-                        .handle_event(&crossterm::event::Event::Key(key));
+                if let Some(input) = self.focused_text_input() {
+                    input.handle_event(&crossterm::event::Event::Key(key));
                     self.error_message = None;
                     if self.focused_field == self.path_field() {
                         self.path_invalid_flash_until = None;
@@ -2202,9 +2441,13 @@ impl NewSessionDialog {
                     self.seed_defaults_for_path();
                     self.recompute_path_ghost();
                 }
+                self.browsing_from_recent = false;
             }
             DirPickerResult::Cancelled => {
                 self.workspace_repo_dir_picker_active = false;
+                if std::mem::take(&mut self.browsing_from_recent) {
+                    self.recent_picker.reopen();
+                }
             }
             DirPickerResult::Continue => {}
         }
@@ -2274,6 +2517,65 @@ impl NewSessionDialog {
                 self.error_message = Some(format!("Cannot list {what} in {path_str}: {e}"));
             }
         }
+    }
+
+    /// Seeds the Path picker from [`Self::set_recent_sessions`] and the project registry; with
+    /// neither, Ctrl+P browses directories as before.
+    fn open_recent_picker(&mut self) {
+        // A registry that cannot be read must not pass for one with no
+        // projects; the picker still opens over the recent sessions, or browse.
+        let projects = match crate::session::projects::load_merged(&self.profile) {
+            Ok(projects) => {
+                if let Some(shown) = self.registry_error.take() {
+                    if self.error_message.as_ref() == Some(&shown) {
+                        self.error_message = None;
+                    }
+                }
+                projects
+            }
+            Err(error) => {
+                let message = format!("Could not load registered Projects: {error}");
+                self.error_message = Some(message.clone());
+                self.registry_error = Some(message);
+                Vec::new()
+            }
+        };
+        let items = recent_projects(&self.recent_sessions, &projects);
+        if items.is_empty() {
+            self.open_path_browser();
+        } else {
+            self.recent_picker.activate(items);
+        }
+    }
+
+    fn open_path_browser(&mut self) {
+        let path_value = self.path.value().trim().to_string();
+        let initial = if path_value.is_empty() {
+            last_browse_dir().unwrap_or_default()
+        } else {
+            path_value
+        };
+        self.dir_picker.activate(&initial);
+    }
+
+    fn apply_recent_picker_result(&mut self, result: ListPickerResult) {
+        match result {
+            ListPickerResult::Selected(path) => {
+                self.path = Input::new(path);
+                self.seed_defaults_for_path();
+                self.recompute_path_ghost();
+            }
+            ListPickerResult::Action => {
+                self.browsing_from_recent = true;
+                self.open_path_browser();
+            }
+            ListPickerResult::Continue | ListPickerResult::Cancelled => {}
+        }
+    }
+
+    /// Lists `sessions` in the Path picker, most recently used first.
+    pub fn set_recent_sessions<'a>(&mut self, sessions: impl IntoIterator<Item = &'a Instance>) {
+        self.recent_sessions = recent_session_paths(sessions);
     }
 
     /// Activate the registered-projects picker, filtering out the primary repo
@@ -2601,18 +2903,38 @@ impl NewSessionDialog {
         self.apply_structured_default();
     }
 
-    fn current_input_mut(&mut self) -> &mut Input {
+    /// The main-form text row under focus, if focus is on one.
+    fn focused_text_input(&mut self) -> Option<&mut Input> {
         let fields = self.field_indices();
         match self.focused_field {
-            n if n == fields.title => &mut self.title,
-            n if n == fields.path => &mut self.path,
-            n if n == fields.group => &mut self.group,
-            _ => &mut self.title,
+            n if n == fields.prompt => Some(&mut self.prompt),
+            n if n == fields.title => Some(&mut self.title),
+            n if n == fields.path => Some(&mut self.path),
+            n if n == fields.group => Some(&mut self.group),
+            _ => None,
         }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if self.prompt_editor {
+        // An open picker is on top and owns typing, so it owns a paste too.
+        for picker in [
+            &mut self.group_picker,
+            &mut self.branch_picker,
+            &mut self.recent_picker,
+        ] {
+            if picker.is_active() {
+                picker.handle_paste(text);
+                return;
+            }
+        }
+        let main_form = !(self.tool_config_mode
+            || self.worktree_config_mode
+            || self.sandbox_config_mode
+            || self.env_editing_input.is_some()
+            || self.hook_env.editing_input.is_some()
+            || self.workspace_repo_editing_input.is_some());
+        // The prompt keeps a pasted text's line breaks, on its row as in the editor.
+        if self.prompt_editor || (main_form && self.focused_field == self.field_indices().prompt) {
             for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
                 self.prompt.handle(tui_input::InputRequest::InsertChar(ch));
             }
@@ -2635,11 +2957,10 @@ impl NewSessionDialog {
         } else if self.sandbox_config_mode && self.sandbox_focused_field == 0 {
             &mut self.sandbox_image
         } else {
-            let fields = self.field_indices();
-            if ![fields.title, fields.path, fields.group].contains(&self.focused_field) {
+            let Some(input) = self.focused_text_input() else {
                 return;
-            }
-            self.current_input_mut()
+            };
+            input
         };
         super::paste_into_input(target, text);
     }
@@ -2684,6 +3005,7 @@ impl NewSessionDialog {
             crate::session::builder::structured::validate_structured_choice(&choice, &config)
         {
             self.error_message = Some(e.to_string());
+            self.reveal(|fields| fields.structured);
             return false;
         }
         true
@@ -2730,9 +3052,7 @@ impl NewSessionDialog {
             workspace: !self.scratch && self.worktree_enabled && self.workspace_effective(),
             sandbox: self.sandbox_enabled,
             sandbox_image: self.sandbox_image.value().trim().to_string(),
-            yolo_mode: self.yolo_mode
-                || (self.selected_tool_always_yolo()
-                    && (self.structured_enabled || self.selected_declared_agent().is_none())),
+            yolo_mode: self.effective_yolo(),
             mcp_access: self.mcp_access,
             extra_env: if self.sandbox_enabled && self.extra_env_overridden {
                 self.extra_env.clone()
@@ -2751,11 +3071,7 @@ impl NewSessionDialog {
             structured: self.structured_enabled && self.structured_capable,
             initial_prompt: (!self.prompt.value().trim().is_empty())
                 .then(|| self.prompt.value().to_string()),
-            issue_text: self
-                .prompt_origin
-                .as_ref()
-                .and_then(|origin| origin.source_text.clone())
-                .filter(|_| self.issue_text_enabled),
+            issue_text: self.sent_issue_text().map(str::to_owned),
             suggestion: self
                 .prompt_origin
                 .as_ref()
@@ -2816,6 +3132,63 @@ impl NewSessionDialog {
             }
         }
     }
+}
+
+fn recent_picker() -> ListPicker {
+    ListPicker::new("Recent projects").with_action("Tab", "browse", KeyCode::Tab)
+}
+
+/// The path New Session opens on: the working directory when it is in a git repo,
+/// otherwise the last launched project. With neither, the user picks one.
+fn seed_path(cwd: String, cwd_in_repo: bool, last_path: Option<String>) -> Option<String> {
+    if cwd_in_repo {
+        Some(cwd)
+    } else {
+        last_path
+    }
+}
+
+/// Project paths of `sessions`, most recently used first, once each. A worktree
+/// session counts as its main repo and a workspace as its repos; scratch sessions
+/// have no project.
+fn recent_session_paths<'a>(sessions: impl IntoIterator<Item = &'a Instance>) -> Vec<String> {
+    let mut sessions: Vec<&Instance> = sessions.into_iter().filter(|i| !i.scratch).collect();
+    sessions.sort_by_key(|i| std::cmp::Reverse(i.last_accessed_at.unwrap_or(i.created_at)));
+    let mut paths: Vec<String> = Vec::new();
+    for inst in sessions {
+        let session_paths: Vec<&String> = match (&inst.workspace_info, &inst.worktree_info) {
+            (Some(ws), _) => ws
+                .repos
+                .iter()
+                .map(|repo| {
+                    if repo.main_repo_path.is_empty() {
+                        &repo.source_path
+                    } else {
+                        &repo.main_repo_path
+                    }
+                })
+                .collect(),
+            (None, Some(wt)) => vec![&wt.main_repo_path],
+            (None, None) => vec![&inst.project_path],
+        };
+        for path in session_paths {
+            if !path.is_empty() && !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    paths
+}
+
+/// Recent session paths, then registered projects not already listed.
+fn recent_projects(session_paths: &[String], projects: &[crate::session::Project]) -> Vec<String> {
+    let mut items = session_paths.to_vec();
+    for project in projects {
+        if !items.contains(&project.path) {
+            items.push(project.path.clone());
+        }
+    }
+    items
 }
 
 fn last_browse_dir() -> Option<String> {

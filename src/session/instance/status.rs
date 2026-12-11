@@ -100,6 +100,50 @@ pub(super) const UNKNOWN_ERROR_WINDOW_NEVER_PRESENT: std::time::Duration =
 pub(super) const UNKNOWN_ERROR_WINDOW_CONFIRMED_PRESENT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+impl Instance {
+    /// The status the Daemon reports to Clients. A live pane whose agent cannot report status
+    /// reads Running; the stored status is left alone so hooks and transitions never see it.
+    pub fn shown_status(&self) -> Status {
+        self.shown_status_of(self.status)
+    }
+
+    /// `status` as Clients read it, for a change that was notified but may no longer be stored.
+    pub fn shown_status_of(&self, status: Status) -> Status {
+        if self.is_live_without_detection(status) {
+            Status::Running
+        } else {
+            status
+        }
+    }
+
+    /// A live pane whose agent cannot report status, such as a shell or a custom agent with
+    /// neither `agent_detect_as` nor status rules. Polling reads it as Unknown, or as Idle
+    /// when the pane holds output, which would tell a Client the agent had finished.
+    fn is_live_without_detection(&self, status: Status) -> bool {
+        let live_pane = match status {
+            // An archived pane is not polled, so its Unknown says nothing about liveness.
+            Status::Unknown => !self.is_archived(),
+            Status::Idle => !self.is_structured() && !self.is_archived(),
+            _ => false,
+        };
+        if !live_pane {
+            return false;
+        }
+        let tool = crate::tmux::status_rules::detection_tool(
+            &self.source_profile,
+            &self.tool,
+            &self.detect_as,
+        );
+        let detected = tool == "prime-agent"
+            || crate::tmux::detect::has_manifest(&tool)
+            || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
+            || crate::agents::get_agent(&tool).is_some()
+            || crate::plugin::bundled_agents::definition(&tool).is_some()
+            || crate::plugin::agent_integration::owns_status(self, &tool, status);
+        !detected
+    }
+}
+
 /// A passively detected status transition queued for a batched disk write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PassiveStatusPatch {
@@ -143,5 +187,91 @@ mod tests {
         }
         assert_eq!(Status::from_api_str(""), None);
         assert_eq!(Status::from_api_str("Hibernating"), None);
+    }
+
+    #[test]
+    fn only_a_live_pane_without_detection_shows_as_running() {
+        let cases = [
+            ("my-shell", "", Status::Unknown, Status::Running),
+            ("my-shell", "", Status::Idle, Status::Running),
+            ("my-shell", "", Status::Stopped, Status::Stopped),
+            ("my-shell", "claude", Status::Unknown, Status::Unknown),
+            ("my-shell", "claude", Status::Idle, Status::Idle),
+            ("claude", "", Status::Unknown, Status::Unknown),
+            ("claude", "", Status::Idle, Status::Idle),
+        ];
+        for (tool, detect_as, status, want) in cases {
+            let mut inst = Instance::new("s", "/tmp");
+            inst.source_profile = "live-without-detection-test".into();
+            inst.tool = tool.into();
+            inst.detect_as = detect_as.into();
+            inst.status = status;
+            assert_eq!(inst.shown_status(), want, "{tool} {detect_as:?} {status:?}");
+            let row = crate::server::api::sessions::session_response_from_instance(&inst);
+            assert_eq!(
+                row.status,
+                want.wire_str(),
+                "{tool} {detect_as:?} {status:?}"
+            );
+            assert_eq!(inst.status, status);
+        }
+        let mut archived = Instance::new("s", "/tmp");
+        archived.tool = "my-shell".into();
+        archived.status = Status::Unknown;
+        archived.archived_at = Some(crate::time::Timestamp::now());
+        assert_eq!(archived.shown_status(), Status::Unknown, "archived");
+
+        // In Structured view Idle is the agent's own report.
+        let mut structured = Instance::new("s", "/tmp");
+        structured.tool = "my-shell".into();
+        structured.status = Status::Idle;
+        structured.view = crate::session::View::Structured;
+        assert_eq!(structured.shown_status(), Status::Idle, "structured");
+    }
+
+    /// A plugin that owns the detection alias can leave Unknown, so it stays Unknown.
+    #[test]
+    #[serial_test::serial]
+    fn a_plugin_claimed_detection_alias_keeps_unknown() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.alias"
+name = "Alias"
+version = "1.0.0"
+api_version = 31
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "alias-agent"
+command = "alias-agent"
+provider_versions = ["^18"]
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        for (detect_as, want) in [("alias-agent", Status::Unknown), ("", Status::Running)] {
+            let mut inst = Instance::new("s", "/tmp");
+            inst.source_profile = "live-without-detection-test".into();
+            inst.tool = "own-agent".into();
+            inst.detect_as = detect_as.into();
+            inst.status = Status::Unknown;
+            assert_eq!(inst.shown_status(), want, "{detect_as:?}");
+        }
+        // An Idle the plugin reported stays Idle for a waiter that reads it after a Stop.
+        let mut stopped = Instance::new("s", "/tmp");
+        stopped.source_profile = "live-without-detection-test".into();
+        stopped.tool = "own-agent".into();
+        stopped.detect_as = "alias-agent".into();
+        stopped.status = Status::Stopped;
+        assert_eq!(stopped.shown_status_of(Status::Idle), Status::Idle);
     }
 }

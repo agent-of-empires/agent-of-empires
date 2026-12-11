@@ -86,6 +86,9 @@ mod v072_default_instructions_sent;
 mod v073_suggestion_dismissal_trigger;
 mod v074_live_attach_default;
 mod v075_elicitation_mode_tag;
+mod v076_retire_web_tour_seen;
+mod v077_auto_start_in_flight;
+mod v078_auto_start_attribution;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -126,7 +129,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 75;
+const CURRENT_VERSION: u32 = 78;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -372,6 +375,13 @@ const MIGRATIONS: &[Migration] = &[
     ),
     (74, "live_attach_default", v074_live_attach_default::run),
     (75, "elicitation_mode_tag", v075_elicitation_mode_tag::run),
+    (76, "retire_web_tour_seen", v076_retire_web_tour_seen::run),
+    (77, "auto_start_in_flight", v077_auto_start_in_flight::run),
+    (
+        78,
+        "auto_start_attribution",
+        v078_auto_start_attribution::run,
+    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

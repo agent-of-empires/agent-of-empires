@@ -69,7 +69,7 @@ export function TerminalTypingBar({
               <polyline points="6 9 12 15 18 9" />
             </StrokeIcon>
           </button>
-          <span className="flex-1 min-w-0 flex items-center gap-2 text-[13px] text-text-secondary">
+          <span className="flex-1 min-w-0 flex items-center gap-2 text-[13px] md:text-body text-text-secondary">
             <span aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-status-waiting" />
             <span className="truncate">Typing in terminal</span>
           </span>

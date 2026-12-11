@@ -130,7 +130,7 @@ export function CronField({
         mono
         placeholder="0 9 * * 1-5"
       />
-      {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+      {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
     </div>
   );
 }
@@ -299,7 +299,7 @@ export function ObjectListField({
       {working.map((item, index) => (
         <div key={String(item[idField] ?? index)} className={`${INSET} p-3 space-y-2`}>
           <div className="flex items-center justify-between">
-            <span className="text-[13px] text-text-dim">Item {index + 1}</span>
+            <span className="text-[13px] md:text-body text-text-secondary">Item {index + 1}</span>
             <div className="flex gap-1">
               {itemButtons(index).map((b) => (
                 <button

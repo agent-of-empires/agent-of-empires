@@ -10,7 +10,7 @@ export const ACTIVE_DEFERRED = "bg-surface-700/50 text-text-secondary";
 export const IDLE = "text-text-dim hover:text-text-secondary";
 export const GROUP = "flex items-center rounded-md border border-surface-700/50 overflow-hidden";
 /** One segment of a GROUP, or a lone toggle beside one. */
-export const SEGMENT = "px-2 py-0.5 max-md:py-2 text-[11px] font-mono cursor-pointer transition-colors";
+export const SEGMENT = "px-2 py-0.5 max-md:py-2 text-[11px] md:text-meta font-mono cursor-pointer transition-colors";
 
 export function ToggleButton({
   pressed,
@@ -43,7 +43,7 @@ export function BackButton({ label, onClick }: { label: string; onClick: () => v
   return (
     <button
       onClick={onClick}
-      className="min-h-7 max-md:min-h-11 text-text-dim hover:text-text-secondary cursor-pointer transition-colors flex items-center gap-1 text-[12px]"
+      className="min-h-7 max-md:min-h-11 text-text-dim hover:text-text-secondary cursor-pointer transition-colors flex items-center gap-1 text-[12px] md:text-meta"
       title={`Back to ${label.toLowerCase()}`}
       aria-label={`Back to ${label.toLowerCase()}`}
     >
@@ -88,9 +88,11 @@ export function MarkdownToggle({ className }: { className?: string }) {
 }
 
 /** A pane's loading, empty or failed state, centered in the space it has. */
-export function Centered({ className = "text-text-dim", children }: { className?: string; children: ReactNode }) {
+export function Centered({ className = "text-text-secondary", children }: { className?: string; children: ReactNode }) {
   return (
-    <div className={`flex-1 flex items-center justify-center px-4 text-center text-[13px] leading-normal ${className}`}>
+    <div
+      className={`flex-1 flex items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal ${className}`}
+    >
       {children}
     </div>
   );
@@ -102,7 +104,7 @@ export function TooLarge({ what, hint }: { what: string; hint: string }) {
     <Centered>
       <div>
         <p className="mb-1 text-text-secondary">{what}</p>
-        <p className="text-[12px]">{hint}</p>
+        <p className="text-meta">{hint}</p>
       </div>
     </Centered>
   );

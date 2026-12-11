@@ -137,7 +137,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
           />
         )}
         {dirty && <span aria-label="Unsaved changes" className="w-2 h-2 rounded-full bg-status-warning shrink-0" />}
-        <span className="font-mono text-[12px] text-text-primary truncate flex-1" title={filePath}>
+        <span className="font-mono text-[12px] md:text-meta text-text-primary truncate flex-1" title={filePath}>
           {filePath}
         </span>
         <button className={button} disabled={saving} onClick={cancel}>
@@ -155,7 +155,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
       {changed && (
         <div
           role="alert"
-          className="px-3 py-2 text-xs text-status-warning bg-status-warning/10 border-b border-status-warning/30"
+          className="px-3 py-2 text-xs md:text-meta text-status-warning bg-status-warning/10 border-b border-status-warning/30"
         >
           <span className="flex items-start gap-2">
             <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
@@ -186,17 +186,17 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         </div>
       )}
       {editDisabledReason && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-meta text-text-secondary">
           {editDisabledReason}
         </div>
       )}
       {checkFailed && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-meta text-text-secondary">
           Cannot check disk changes. Your edits are kept.
         </div>
       )}
       {error && (
-        <div role="alert" className="px-3 py-2 text-xs text-status-error">
+        <div role="alert" className="px-3 py-2 text-xs md:text-meta text-status-error">
           {error}
         </div>
       )}
@@ -208,7 +208,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
-        className="flex-1 min-h-0 w-full resize-none p-3 font-mono text-base md:text-[12px] text-text-primary bg-surface-950 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-brand-500/50 whitespace-pre overflow-auto"
+        className="flex-1 min-h-0 w-full resize-none p-3 font-mono text-base md:text-meta text-text-primary bg-surface-950 focus:outline-none focus:ring-1 focus:ring-inset focus:ring-brand-500/50 whitespace-pre overflow-auto"
         onChange={(event) => {
           const text = event.target.value;
           setDraft(text);

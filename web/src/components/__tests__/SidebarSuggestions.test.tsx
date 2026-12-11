@@ -265,11 +265,14 @@ describe("SidebarSuggestions", () => {
     const started = { id: "s9", title: "Fix", status: "Running" as const, archived: false, created_at: "" };
     fetchSuggestions.mockResolvedValue(snap([mk(1, { started_session: started }), mk(2)], true));
     renderIt();
-    fireEvent.click(await screen.findByTestId("sidebar-suggested-toggle"));
+    const toggle = await screen.findByTestId("sidebar-suggested-toggle");
+    // Only the folded section counts.
+    expect(toggle.textContent).toBe("Suggested (1)");
+    fireEvent.click(toggle);
     expect(screen.getAllByTestId("sidebar-suggested-row").map((r) => r.textContent)).toEqual([
       "Item 2Startex/2 · Assigned to you",
     ]);
-    expect(screen.getByTestId("sidebar-suggested-toggle").textContent).toBe("Suggested (1)");
+    expect(toggle.textContent).toBe("Suggested");
     cleanup();
     fetchSuggestions.mockClear();
     fetchSuggestions.mockResolvedValue(snap([mk(1, { started_session: started })], true));
