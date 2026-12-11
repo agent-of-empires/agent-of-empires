@@ -3758,7 +3758,7 @@ mod tests {
             pane_row: 0,
             text: "m1301".into(),
         };
-        state.note_top_row(Some(top.clone()));
+        state.note_top_row(None, Some(top.clone()));
         handle_terminal_event(&mut state, page_up(), &mut deadline)
             .await
             .unwrap();
@@ -3789,16 +3789,38 @@ mod tests {
         server.abort();
     }
 
+    /// A scroll that reaches the top before any frame paints it anchors the older
+    /// page on the first held row, not on the row the last frame had on top.
+    #[tokio::test]
+    async fn reaching_the_top_anchors_the_older_page_on_the_first_row() {
+        let (mut state, _queries, server) = history_server(1500).await;
+        load_tail_rows(&mut state).await;
+        state.scroll_offset.set(0);
+        draw(&mut state);
+        state.anchor_scroll_to_top_line();
+        let head = state.take_scroll_anchor();
+        assert!(head.is_some());
+        state.scroll_offset.set(3);
+        draw(&mut state);
+        handle_terminal_event(&mut state, page_up(), &mut None)
+            .await
+            .unwrap();
+        assert_eq!(state.transcript.rows().len(), 1500);
+        assert_eq!(state.take_scroll_anchor(), head);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_reader_stuck_to_the_bottom_is_not_anchored_by_an_older_page() {
         let (mut state, _queries, server) = history_server(1500).await;
         load_tail_rows(&mut state).await;
-        state.note_top_row(Some(ScrollAnchor {
+        let top = ScrollAnchor {
             group: "g1".into(),
             row: 0,
             pane_row: 0,
             text: "m501".into(),
-        }));
+        };
+        state.note_top_row(Some(top.clone()), Some(top));
         state.scroll_offset.set(u16::MAX);
         load_older_rows(&mut state, &mut None).await;
         assert_eq!(state.take_scroll_anchor(), None);
