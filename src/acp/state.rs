@@ -356,10 +356,12 @@ pub struct ConfigOptionSwitchFailure {
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
-    /// The launch waits for the sandbox login. `command` and `profile` are what its
-    /// `aoe sandbox login` needs, as the 409 body carries them: the session's profile and, only
-    /// when it matters, its command.
+    /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
+    /// `aoe sandbox login` needs: the session's tool and profile and, only when it matters,
+    /// its command.
     SandboxLoginRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +374,30 @@ pub enum StartupCause {
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
+}
+
+impl StartupCause {
+    /// How to fix this cause, usually a command, if aoe knows one.
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::SandboxLoginRequired {
+                tool: Some(tool),
+                command,
+                profile,
+            } => Some(crate::session::sandbox_login_command(
+                profile.as_deref(),
+                tool,
+                command.as_deref(),
+            )),
+            Self::AdapterSetupFailed { adapter } => Some(format!(
+                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            )),
+            Self::SandboxLoginRequired { tool: None, .. }
+            | Self::ContainerMissing
+            | Self::SandboxLoginUnsupported
+            | Self::Unknown => None,
+        }
+    }
 }
 
 impl Event {
@@ -2831,6 +2857,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
@@ -2844,6 +2871,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: None,
                         profile: None,
                     }),

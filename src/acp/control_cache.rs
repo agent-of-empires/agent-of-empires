@@ -71,6 +71,18 @@ pub struct ControlStateCache {
     /// A seq per session whose sidebar status the next hydrate past it
     /// records, and that status once recorded.
     marks: Mutex<HashMap<String, (u64, Option<Status>)>>,
+    /// Why each session's latest launch failed, as plugins see it.
+    start_errors: Mutex<HashMap<String, StartError>>,
+}
+
+/// A session's launch failure: a machine-stable `kind`, the user-facing `message`, and how
+/// to fix it when aoe knows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartError {
+    pub kind: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Recover a poisoned lock rather than propagating the panic: a poisoned
@@ -168,8 +180,56 @@ impl ControlStateCache {
         guard.as_ref().map(|c| c.state.sidebar_status())
     }
 
-    /// Drop a session's fold and close its checkpoint gate.
+    /// Record the launch failure `event` reports. A bare `AgentStartupError` only fills an
+    /// empty slot: one often follows the richer report of the same failure.
+    pub fn record_start_error(&self, session_id: &str, event: &Event) {
+        let error = match event {
+            Event::IncompatibleAgent { detail } => StartError {
+                kind: detail.kind().into(),
+                message: detail.user_message(),
+                hint: detail.install_command().map(Into::into),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: Some(cause),
+            } => StartError {
+                kind: serde_json::to_value(cause)
+                    .ok()
+                    .and_then(|v| v["kind"].as_str().map(Into::into))
+                    .unwrap_or_default(),
+                message: message.clone(),
+                hint: cause.hint(),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: None,
+            } => {
+                lock(&self.start_errors)
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| StartError {
+                        kind: "startup_failed".into(),
+                        message: message.clone(),
+                        hint: None,
+                    });
+                return;
+            }
+            _ => return,
+        };
+        lock(&self.start_errors).insert(session_id.to_string(), error);
+    }
+
+    /// Drop the session's start error as a new launch begins.
+    pub fn clear_start_error(&self, session_id: &str) {
+        lock(&self.start_errors).remove(session_id);
+    }
+
+    pub fn start_error(&self, session_id: &str) -> Option<StartError> {
+        lock(&self.start_errors).get(session_id).cloned()
+    }
+
+    /// Drop a session's fold and start error, and close its checkpoint gate.
     pub fn forget(&self, session_id: &str) {
+        self.clear_start_error(session_id);
         let slot = lock(&self.sessions).remove(session_id);
         let had = slot.inspect(|slot| slot.gate.close()).is_some();
         tracing::debug!(

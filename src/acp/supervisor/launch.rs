@@ -264,6 +264,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return Err(SupervisorError::NativeStoreUnavailable);
         }
+        self.sink.launch_started(&req.session_id);
         let lease = reservation.lease().clone();
         if req.launch_admission.is_none() {
             match await_resume_to_completion(

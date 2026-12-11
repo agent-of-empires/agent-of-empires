@@ -230,6 +230,28 @@ impl StartupErrorDetail {
         }
     }
 
+    /// The command that updates the adapter, when that fixes it.
+    pub fn install_command(&self) -> Option<&str> {
+        match self {
+            Self::IncompatibleAgentVersion {
+                install_command, ..
+            }
+            | Self::MissingAgentInfo {
+                install_command, ..
+            }
+            | Self::MismatchedAgentName {
+                install_command, ..
+            }
+            | Self::UnparseableAgentVersion {
+                install_command, ..
+            } => Some(install_command),
+            Self::UnsupportedProtocolVersion {
+                install_command, ..
+            } => install_command.as_deref(),
+            Self::InvalidProxyHello { .. } => None,
+        }
+    }
+
     /// User-facing one-liner suitable for the legacy
     /// `AgentStartupError { message, .. }` event channel.
     pub fn user_message(&self) -> String {

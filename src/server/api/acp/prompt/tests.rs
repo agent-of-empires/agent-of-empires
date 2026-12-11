@@ -3237,6 +3237,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
         vec![(
             message.clone(),
             Some(crate::acp::state::StartupCause::SandboxLoginRequired {
+                tool: Some("claude".to_string()),
                 command: None,
                 profile: Some(crate::session::config::effective_profile("")),
             })

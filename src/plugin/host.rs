@@ -154,14 +154,21 @@ fn session_lifecycle_changed_params(change: &LifecycleChange) -> Value {
     params
 }
 
-fn session_status_changed_params(change: &StatusChange) -> Value {
-    serde_json::json!({
+fn session_status_changed_params(
+    change: &StatusChange,
+    error: Option<crate::acp::control_cache::StartError>,
+) -> Value {
+    let mut params = serde_json::json!({
         "session_id": change.instance_id,
         "title": change.instance_title,
         "from": change.old.wire_str(),
         "to": change.new.wire_str(),
         "at": change.at.to_rfc3339(),
-    })
+    });
+    if let Some(error) = error {
+        params["error"] = serde_json::json!(error);
+    }
+    params
 }
 
 /// The plugin worker host, owned by the daemon for its lifetime.
@@ -192,11 +199,14 @@ impl PluginHost {
         worker::ensure_dir(&workers_dir)
             .with_context(|| format!("prepare {}", workers_dir.display()))?;
         worker_logs::prune_legacy(&workers_dir);
-        let api = HostApiState::open(
+        let mut api = HostApiState::open(
             &app_dir.join(crate::plugin::host_api::EVENTS_DB),
             profile,
             EVENT_RETENTION_PER_TOPIC,
         )?;
+        api.start_errors = session_rpc
+            .as_ref()
+            .map(|deps| Arc::clone(&deps.session_service.acp_control_cache));
         Ok(Arc::new(Self {
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
@@ -559,7 +569,10 @@ impl PluginHost {
     pub async fn emit_session_status_changed(&self, change: &StatusChange) {
         self.push_session_event(
             "session.status.changed",
-            session_status_changed_params(change),
+            session_status_changed_params(
+                change,
+                self.api.start_error(&change.instance_id, change.new),
+            ),
             &change.effective_profile,
             false,
         )
@@ -2054,7 +2067,7 @@ mod tests {
         ];
         for (old, new, from, to) in cases {
             assert_eq!(
-                session_status_changed_params(&status_change(old, new)),
+                session_status_changed_params(&status_change(old, new), None),
                 json!({
                     "session_id": "sess-1",
                     "title": "My session",
@@ -2064,6 +2077,18 @@ mod tests {
                 })
             );
         }
+        let error = crate::acp::control_cache::StartError {
+            kind: "incompatible_agent_version".into(),
+            message: "too old".into(),
+            hint: Some("npm i -g x".into()),
+        };
+        assert_eq!(
+            session_status_changed_params(
+                &status_change(Status::Starting, Status::Error),
+                Some(error)
+            )["error"],
+            json!({ "kind": "incompatible_agent_version", "message": "too old", "hint": "npm i -g x" })
+        );
     }
 
     #[tokio::test]
