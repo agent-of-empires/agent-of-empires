@@ -2202,7 +2202,8 @@ fn web_link_click_and_palette_entry_open_the_dashboard() {
 }
 
 /// At rest the link wears the collapse button's foreground on the border's own background,
-/// never reversed or filled; under the pointer it takes the shared hover background.
+/// never reversed or filled; under the pointer it takes the shared hover background, legibly,
+/// except while search blocks its click, and again as soon as search closes.
 #[test]
 #[serial]
 fn web_link_is_a_quiet_hint_that_highlights_only_on_hover() {
@@ -2217,7 +2218,7 @@ fn web_link_is_a_quiet_hint_that_highlights_only_on_hover() {
     env.view.set_sidebar_source(SidebarSource::Daemon, None);
     env.view.serve_running = true;
     env.view.serve_url = Some("http://127.0.0.1:8080/".to_owned());
-    for name in ["zinc", "empire", "light"] {
+    for name in ["zinc", "empire", "light", "dracula"] {
         let theme = crate::tui::styles::load_theme(name);
         let draw = |view: &mut HomeView| -> Buffer {
             let mut terminal = Terminal::new(TestBackend::new(160, 12)).unwrap();
@@ -2242,10 +2243,21 @@ fn web_link_is_a_quiet_hint_that_highlights_only_on_hover() {
         }
 
         assert!(env.view.handle_hover(link.x, link.y));
+        let highlighted = |buf: &Buffer| {
+            (link.left()..link.right()).all(|x| buf[(x, link.y)].bg == theme.selection)
+        };
         let buf = draw(&mut env.view);
-        for x in link.left()..link.right() {
-            assert_eq!(buf[(x, link.y)].bg, theme.selection, "{name}: hover");
-        }
+        assert!(highlighted(&buf), "{name}: hover");
+        let cell = &buf[(link.x, link.y)];
+        assert!(
+            crate::tui::styles::has_min_contrast(cell.fg, cell.bg, 4.5),
+            "{name}: hover legible"
+        );
+
+        env.view.search_active = true;
+        assert!(!highlighted(&draw(&mut env.view)), "{name}: search");
+        env.view.search_active = false;
+        assert!(highlighted(&draw(&mut env.view)), "{name}: search closed");
         assert!(env.view.handle_hover(link.x - 2, link.y));
     }
 }

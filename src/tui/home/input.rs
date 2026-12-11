@@ -963,9 +963,15 @@ impl HomeView {
         self.flash_status(status);
     }
 
-    /// Click on the sidebar header's web link. Gated like the tips badge.
+    /// Whether the sidebar header's web link takes clicks and shows hover; gated like the
+    /// tips badge.
+    pub(super) fn web_link_clickable(&self) -> bool {
+        !self.has_non_live_send_overlay() && self.diff_view.is_none()
+    }
+
+    /// Click on the sidebar header's web link.
     pub fn handle_web_link_click(&mut self, col: u16, row: u16) -> bool {
-        if self.has_non_live_send_overlay() || self.diff_view.is_some() {
+        if !self.web_link_clickable() {
             return false;
         }
         let hit = self
@@ -7220,15 +7226,12 @@ impl HomeView {
         let badge_changed = badge_hover != self.tips_badge_hovered;
         self.tips_badge_hovered = badge_hover;
 
-        // Gated like `handle_web_link_click`.
-        let web_link_rects = if self.has_non_live_send_overlay() || self.diff_view.is_some() {
-            None
-        } else {
-            self.web_link_rect
-        };
+        // Tracked under overlays too, so the highlight is right the instant one closes;
+        // `render_web_link` paints it only while the link is clickable.
         let web_link_changed = self
             .web_link_hover
-            .update(col, row, web_link_rects.as_slice());
+            .update(col, row, self.web_link_rect.as_slice())
+            && self.web_link_clickable();
 
         overlay_changed
             || footer_changed

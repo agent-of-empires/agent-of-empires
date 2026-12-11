@@ -1577,8 +1577,12 @@ impl HomeView {
         let rect = Rect::new(x, area.y, label_width, 1);
         let buf = frame.buffer_mut();
         buf.set_string(x - 1, area.y, " ", Style::default());
-        buf.set_string(x, area.y, LABEL, Style::default().fg(theme.hint));
-        if self.web_link_hover.current_in(&[rect]).is_some() {
+        let hovered =
+            self.web_link_clickable() && self.web_link_hover.current_in(&[rect]).is_some();
+        // Hint is too faint on some themes' selection background, so hover lifts it to text.
+        let fg = if hovered { theme.text } else { theme.hint };
+        buf.set_string(x, area.y, LABEL, Style::default().fg(fg));
+        if hovered {
             paint_hover_bg(frame, rect, theme.selection);
         }
         self.web_link_rect = Some(rect);
