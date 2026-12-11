@@ -1503,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tab_lists_its_global_only_field_under_global_scope_only() {
+    fn mcp_tab_lists_enabled_globally_and_access_per_profile() {
         let profile = ProfileConfig::default();
         assert_eq!(
             idents(&build(
@@ -1511,14 +1511,20 @@ mod tests {
                 SettingsScope::Global,
                 &profile
             )),
-            ["mcp.enabled"]
+            ["mcp.enabled", "mcp.access"]
         );
-        for scope in [SettingsScope::Profile, SettingsScope::Repo] {
-            assert!(
-                build(SettingsCategory::Mcp, scope, &profile).is_empty(),
-                "{scope:?}"
-            );
-        }
+        assert_eq!(
+            idents(&build(
+                SettingsCategory::Mcp,
+                SettingsScope::Profile,
+                &profile
+            )),
+            ["mcp.access"]
+        );
+        assert!(
+            build(SettingsCategory::Mcp, SettingsScope::Repo, &profile).is_empty(),
+            "a repo cannot set either"
+        );
     }
 
     #[test]
@@ -1901,7 +1907,7 @@ mod tests {
                     "session.agent_command_override",
                     "session.custom_agents",
                     "session.agent_detect_as",
-                    "session.agent_status_hooks",
+                    "session.agent_hooks",
                 ][..],
             ),
             (

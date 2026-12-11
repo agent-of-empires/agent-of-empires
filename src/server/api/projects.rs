@@ -502,6 +502,7 @@ pub async fn create_project(
     if let Err(message) = validate_plugin_settings(&plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let sets_access = !project.overrides.mcp_access.is_inherit();
     commit_project(
         state,
         scope,
@@ -509,7 +510,7 @@ pub async fn create_project(
         StatusCode::CREATED,
         move |profile, scope| {
             projects::add_guarded(profile, scope, project, allow_override, |effect| {
-                if elevated || effect.is_noop() {
+                if elevated || (!sets_access && effect.is_noop()) {
                     Ok(())
                 } else {
                     Err(RegistryError::Forbidden(PROJECT_OVERRIDES_ELEVATION.into()))
@@ -559,7 +560,8 @@ pub async fn delete_project(
                 anchored_path.as_deref(),
                 |entry, effect| {
                     let holds_nothing = entry.overrides.plugin_settings.is_empty()
-                        && entry.overrides.mcp_toggles.is_empty();
+                        && entry.overrides.mcp_toggles.is_empty()
+                        && entry.overrides.mcp_access.is_inherit();
                     if elevated || (holds_nothing && effect.is_noop()) {
                         Ok(())
                     } else {
@@ -578,6 +580,7 @@ struct OverridesPatch {
     smart_rename: Option<Option<bool>>,
     sandbox_enabled: Option<Option<bool>>,
     default_tool: Option<Option<String>>,
+    mcp_access: Option<aoe_daemon_client::McpAccess>,
     /// Per plugin id, per setting key: `Some(value)` sets, `None` (JSON `null`) clears.
     plugin_settings: PluginSettingsPatch,
     mcp_toggles: BTreeMap<String, Option<bool>>,
@@ -591,6 +594,7 @@ impl OverridesPatch {
             && self.smart_rename.is_none()
             && self.sandbox_enabled.is_none()
             && self.default_tool.is_none()
+            && self.mcp_access.is_none()
             && self.plugin_settings.is_empty()
             && self.mcp_toggles.is_empty()
     }
@@ -643,7 +647,7 @@ fn parse_mcp_toggles_patch(
 }
 
 const PROJECT_OVERRIDES_ELEVATION: &str =
-    "per-project plugin settings and MCP toggles need a recent passphrase";
+    "per-project plugin settings, MCP access and MCP toggles need a recent passphrase";
 
 /// Per-project plugin values and MCP toggles act like the machine-wide ones, so any set or clear
 /// needs the same elevation. So does anything that would drop, reveal or shadow stored values:
@@ -729,11 +733,25 @@ fn parse_overrides_patch(
             ))
         }
     };
+    let mcp_access = match body.get("mcp_access") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(aoe_daemon_client::McpAccess::Inherit),
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(access) => Some(access),
+            Err(_) => {
+                return Err((
+                    "bad_field",
+                    "overrides.mcp_access must be inherit, tree, profile, full or null",
+                ))
+            }
+        },
+    };
     Ok(OverridesPatch {
         worktree_enabled,
         smart_rename,
         sandbox_enabled,
         default_tool,
+        mcp_access,
         plugin_settings: parse_plugin_settings_patch(body)?,
         mcp_toggles: parse_mcp_toggles_patch(body)?,
     })
@@ -774,6 +792,7 @@ fn parse_project_patch(
         smart_rename: overrides.smart_rename,
         sandbox_enabled: overrides.sandbox_enabled,
         default_tool: overrides.default_tool,
+        mcp_access: overrides.mcp_access,
         plugin_settings: overrides.plugin_settings,
         mcp_toggles: overrides.mcp_toggles,
     })
@@ -809,7 +828,9 @@ pub async fn update_project(
     if let Some(response) = invalid_mcp_toggle_keys(patch.mcp_toggles.keys()) {
         return response;
     }
-    if (!patch.plugin_settings.values().all(BTreeMap::is_empty) || !patch.mcp_toggles.is_empty())
+    if (patch.mcp_access.is_some()
+        || !patch.plugin_settings.values().all(BTreeMap::is_empty)
+        || !patch.mcp_toggles.is_empty())
         && !handler_elevated(
             &state,
             session.as_deref(),
@@ -926,6 +947,103 @@ mod tests {
             "past the gate, the unknown plugin fails validation"
         );
         assert_eq!(error.as_deref(), Some("bad_plugin_setting"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn creating_shadowing_or_removing_a_reach_override_needs_elevation() {
+        use super::*;
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+        let repo = home.path().join("repo");
+        let other = home.path().join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        projects::add(
+            "test",
+            ProjectScope::Global,
+            Project::new("demo", repo.to_string_lossy(), ProjectScope::Global).with_overrides(
+                aoe_daemon_client::ProjectOverrides {
+                    mcp_access: aoe_daemon_client::McpAccess::Tree,
+                    ..Default::default()
+                },
+            ),
+            false,
+        )
+        .unwrap();
+        let state =
+            crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+                state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pw")));
+            });
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let session = state
+            .login_manager
+            .create_session(b"bind", "127.0.0.1", "t")
+            .await;
+        let create = |body: serde_json::Value| {
+            let state = state.clone();
+            let session = session.clone();
+            async move {
+                let resp = create_project(
+                    State(state),
+                    Some(axum::Extension(AuthenticatedBrowserSession(session))),
+                    None,
+                    Ok(Json(serde_json::from_value(body).unwrap())),
+                )
+                .await;
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let error = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned));
+                (status, error)
+            }
+        };
+        let remove = |name: &'static str| {
+            let state = state.clone();
+            let session = session.clone();
+            async move {
+                let resp = delete_project(
+                    State(state),
+                    Path(name.to_string()),
+                    Query(ProjectQuery {
+                        scope: Some("global".into()),
+                        profile: Some("test".into()),
+                        path: None,
+                    }),
+                    Some(axum::Extension(AuthenticatedBrowserSession(session))),
+                    None,
+                )
+                .await;
+                resp.status()
+            }
+        };
+        let body = |path: &std::path::Path, scope: &str, overrides: serde_json::Value| {
+            json!({
+                "path": path.to_string_lossy(),
+                "scope": scope,
+                "profile": "test",
+                "allow_override": true,
+                "overrides": overrides,
+            })
+        };
+
+        let (status, error) = create(body(&other, "global", json!({"mcp_access": "full"}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error.as_deref(), Some("elevation_required"));
+        let (status, error) = create(body(&repo, "profile", json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "shadows a stored reach");
+        assert_eq!(error.as_deref(), Some("elevation_required"));
+        assert_eq!(remove("demo").await, StatusCode::FORBIDDEN);
+
+        let (status, _) = create(body(&other, "global", json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED, "no reach set: no elevation");
+
+        state.login_manager.elevate_session(&session).await;
+        assert_eq!(remove("demo").await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1424,6 +1542,7 @@ mod tests {
                         smart_rename: Some(Some(false)),
                         sandbox_enabled: Some(Some(true)),
                         default_tool: Some(Some("codex".into())),
+                        mcp_access: None,
                         plugin_settings: std::collections::BTreeMap::new(),
                         mcp_toggles: std::collections::BTreeMap::new(),
                     })?))?,

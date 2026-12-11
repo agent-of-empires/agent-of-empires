@@ -1,5 +1,4 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { type TourAnchorId } from "../lib/tourSteps";
 import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
@@ -32,9 +31,8 @@ interface Props {
   items: OverflowItem[];
   /** Phones show the trigger as a round floating control and the menu as a larger frosted list. */
   phoneFloating?: boolean;
-  /** Tour anchor attached to the trigger button (the stable, always-rendered
-   *  element), so the tour can point at the menu without it being open. */
-  triggerDataTour?: TourAnchorId;
+  /** Marks the app's ⋯ so the symbol legend can open beside whichever one is shown. */
+  appMenu?: boolean;
   /** A window event that opens the menu. */
   openOn?: string;
 }
@@ -42,7 +40,7 @@ interface Props {
 /** How long the live region stays blank before a repeated note is restored, so it is announced again. */
 export const REPEAT_ANNOUNCE_GAP_MS = 100;
 
-export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, openOn }: Props) {
+export function OverflowMenu({ items, appMenu = false, phoneFloating = false, openOn }: Props) {
   const [open, setOpen] = useState(false);
   // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
   // its tap returned. Each later detail is compared with the last one said, so A, B, then A again announces A.
@@ -99,7 +97,7 @@ export function OverflowMenu({ items, triggerDataTour, phoneFloating = false, op
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpen((o) => !o)}
-        data-tour={triggerDataTour}
+        data-app-menu={appMenu || undefined}
         className={`w-8 h-8 flex items-center justify-center rounded-md cursor-pointer text-text-muted hover:text-text-secondary hover:bg-surface-700/50 transition-colors ${
           phoneFloating
             ? "max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:text-text-secondary"

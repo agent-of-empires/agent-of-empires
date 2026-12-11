@@ -6,11 +6,6 @@ use super::*;
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
 pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-/// A sub-session was named as a new session's parent.
-#[derive(Debug, thiserror::Error)]
-#[error("Cannot create sub-session of a sub-session (single level only)")]
-pub struct NestedSubSession;
-
 pub(crate) fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
@@ -29,6 +24,7 @@ impl Instance {
             project_path: project_path.to_string(),
             group_path: String::new(),
             parent_session_id: None,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -82,6 +78,11 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
+            extra_args_replaced: false,
+            replaced_extra_args: None,
+            command_replaced: false,
+            replaced_command: None,
+            launch_created_pane: false,
             recovered_fork_child: None,
             source_profile: String::new(),
             notify_on_waiting: None,
@@ -432,13 +433,21 @@ impl Instance {
     /// override is something else, so automatic input cannot expect the agent's
     /// input box behind it.
     pub(crate) fn launches_agent_itself(&self) -> bool {
+        self.launches_agent_itself_with(|| self.declared_agent())
+    }
+
+    /// As [`Self::launches_agent_itself`], with the caller's declaration lookup.
+    pub(crate) fn launches_agent_itself_with(
+        &self,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
         if self.command.is_empty() {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
             return self.command == agent.binary;
         }
-        self.declared_agent().is_some_and(|agent| {
+        declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
         })
     }
@@ -576,8 +585,8 @@ impl Instance {
     /// A command override names it; otherwise it is the resolved agent's own
     /// binary. Matching on this rather than on `agent.binary` is what lets the
     /// orphan scan see a renamed wrapper, which carries the pane's
-    /// `AOE_INSTANCE_ID` because [`status_hook_env_prefix`] injects the marker
-    /// on hook presence alone.
+    /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
+    /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)
@@ -981,15 +990,6 @@ impl Instance {
     }
     pub fn is_sub_session(&self) -> bool {
         self.parent_session_id.is_some()
-    }
-
-    /// Sessions nest one level deep, so a sub-session cannot parent another.
-    pub fn ensure_can_parent(&self) -> Result<(), NestedSubSession> {
-        if self.is_sub_session() {
-            Err(NestedSubSession)
-        } else {
-            Ok(())
-        }
     }
 
     pub fn is_sandboxed(&self) -> bool {

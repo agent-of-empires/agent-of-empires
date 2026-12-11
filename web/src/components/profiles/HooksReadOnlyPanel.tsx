@@ -2,9 +2,9 @@ import type { EffectiveHookGroup, HookSource } from "../../lib/profileHooks";
 
 const SOURCE_BADGE: Record<HookSource, { label: string; className: string }> = {
   override: { label: "Profile override", className: "bg-brand-600/15 text-brand-400" },
-  "override-empty": { label: "Overridden: none", className: "bg-surface-700 text-text-dim" },
+  "override-empty": { label: "Overridden: none", className: "bg-surface-700 text-text-secondary" },
   inherited: { label: "Inherited from global", className: "bg-surface-700 text-text-secondary" },
-  none: { label: "None", className: "bg-surface-700 text-text-dim" },
+  none: { label: "None", className: "bg-surface-700 text-text-secondary" },
 };
 
 /** Display-only on purpose: hooks run shell commands, so the server rejects hook
@@ -13,7 +13,7 @@ export function HooksReadOnlyPanel({ groups }: { groups: EffectiveHookGroup[] })
   return (
     <section className="rounded-lg border border-surface-700 bg-surface-900 p-4">
       <h3 className="text-sm font-semibold text-text-primary">Lifecycle hooks</h3>
-      <p className="mt-1 text-xs text-text-dim">
+      <p className="mt-1 text-meta text-text-secondary">
         Lifecycle hooks run shell commands when sessions are created, launched, and destroyed. To prevent remote code
         execution, the dashboard shows them read-only; edit hooks in your config file or the TUI settings.
       </p>
@@ -23,8 +23,8 @@ export function HooksReadOnlyPanel({ groups }: { groups: EffectiveHookGroup[] })
           return (
             <li key={group.key}>
               <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-text-secondary">{group.label}</span>
-                <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${badge.className}`}>
+                <span className="text-xs md:text-meta font-medium text-text-secondary">{group.label}</span>
+                <span className={`rounded-md px-1.5 py-0.5 text-[11px] md:text-meta font-medium ${badge.className}`}>
                   {badge.label}
                 </span>
               </div>
@@ -33,14 +33,14 @@ export function HooksReadOnlyPanel({ groups }: { groups: EffectiveHookGroup[] })
                   {group.commands.map((cmd, i) => (
                     <li
                       key={i}
-                      className="rounded-md bg-surface-850 px-2 py-1 font-mono text-xs text-text-primary break-all"
+                      className="rounded-md bg-surface-850 px-2 py-1 font-mono text-xs md:text-meta text-text-primary break-all"
                     >
                       {cmd}
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="mt-1 text-xs text-text-dim italic">No commands.</p>
+                <p className="mt-1 text-meta text-text-secondary italic">No commands.</p>
               )}
             </li>
           );

@@ -29,7 +29,8 @@ pub struct AddArgs {
     /// using `--scratch`.
     path: Option<PathBuf>,
 
-    /// Session title (defaults to a civilization name, or the worktree branch)
+    /// Session title (defaults to the worktree branch, else the first message of a
+    /// Structured session, else a civilization name)
     #[arg(short = 't', long)]
     title: Option<String>,
 
@@ -539,6 +540,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         retry_origin: None,
         // The CLI names its parent by selector in `cli.parent`, resolved on the Daemon host.
         parent_session_id: None,
+        mcp_access: None,
         cli: Some(CliCreationOptions {
             parent: args.parent,
             projects: args.projects,

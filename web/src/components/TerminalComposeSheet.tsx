@@ -4,6 +4,7 @@ import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
+  clearComposeDraftIfHeld,
   discardComposeDraft,
   markComposeDraftOpened,
   readComposeDraft,
@@ -72,7 +73,12 @@ export function TerminalComposeSheet({
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
   useFocusTrap(() => dialogRef.current);
-  const swipe = useSwipeToClose(dialogRef, () => onClose(false));
+  // Closing without Send's hardware chord drops the keyboard too; iOS can keep it up for an unmounted textarea.
+  const dismiss = () => {
+    textRef.current?.blur();
+    onClose(false);
+  };
+  const swipe = useSwipeToClose(dialogRef, dismiss);
 
   useEffect(() => markComposeDraftOpened(draftKey), [draftKey]);
 
@@ -92,7 +98,7 @@ export function TerminalComposeSheet({
       setRefused(notSentReason);
       return;
     }
-    setComposeDraft(draftKey, "");
+    clearComposeDraftIfHeld(draftKey, text);
     // A tapped Send drops the keyboard; the hardware chord keeps typing in the terminal.
     if (!keepTyping) textRef.current?.blur();
     onClose(keepTyping);
@@ -102,13 +108,13 @@ export function TerminalComposeSheet({
     discardComposeDraft(draftKey, textRef.current?.value ?? "", (undo) =>
       toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
     );
-    onClose(false);
+    dismiss();
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
-      onClose(false);
+      dismiss();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       deliver(true);
@@ -120,7 +126,7 @@ export function TerminalComposeSheet({
       className="absolute inset-x-0 top-0 z-30 flex flex-col justify-end"
       style={{ bottom: `calc(${bottomInset}px + env(safe-area-inset-bottom))` }}
     >
-      <div className={`absolute inset-0 ${BACKDROP}`} onClick={() => onClose(false)} data-compose-backdrop />
+      <div className={`absolute inset-0 ${BACKDROP}`} onClick={dismiss} data-compose-backdrop />
       <div
         ref={dialogRef}
         role="dialog"
@@ -131,20 +137,16 @@ export function TerminalComposeSheet({
       >
         <div {...swipe} className="touch-none">
           <div className={SHEET_HANDLE} aria-hidden />
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              aria-label="Minimize. Your draft is kept"
-              className={HEADER_BUTTON}
-              onClick={() => onClose(false)}
-            >
+          {/* Focus stays until the click: a keyboard dropping mid-tap slides the sheet out from under the finger. */}
+          <div className="flex items-center gap-2 pt-1" onMouseDown={(e) => e.preventDefault()}>
+            <button type="button" aria-label="Minimize. Your draft is kept" className={HEADER_BUTTON} onClick={dismiss}>
               <StrokeIcon size={20} strokeWidth="1.75" hidden>
                 <polyline points="6 9 12 15 18 9" />
               </StrokeIcon>
             </button>
             <div className="flex-1 min-w-0 flex flex-col items-center leading-tight">
               <span className="text-sm font-semibold text-text-primary">Compose</span>
-              <span className="max-w-full truncate text-xs text-text-dim">to {title}</span>
+              <span className="max-w-full truncate text-meta text-text-secondary">to {title}</span>
             </div>
             <button
               type="button"
@@ -185,7 +187,7 @@ export function TerminalComposeSheet({
         )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
-          <span className="flex-1 min-w-0 text-xs text-text-dim">
+          <span className="flex-1 min-w-0 text-meta text-text-secondary">
             {stored ? "Draft saved" : "Draft kept until you reload"} · dictate with the keyboard’s mic
           </span>
           <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(false)}>

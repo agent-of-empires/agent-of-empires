@@ -2420,3 +2420,16 @@ describe("setConfigOption", () => {
     expect(result.current.state.configOptionSwitchFailed).toBeNull();
   });
 });
+
+describe("restart callbacks", () => {
+  it("markRestartStarted and markRestartFailed reach the reducer for the current epoch only", async () => {
+    const { result } = await openSession("sess-restart-1");
+    const epoch = result.current.state.restartEpoch;
+    act(() => result.current.markRestartStarted(epoch));
+    expect(result.current.state.restartInFlight).toBe(true);
+    act(() => result.current.markRestartFailed(epoch + 1, "stale"));
+    expect(result.current.state.restartFailure).toBeNull();
+    act(() => result.current.markRestartFailed(epoch, "spawn failed"));
+    expect(result.current.state.restartFailure).toBe("spawn failed");
+  });
+});

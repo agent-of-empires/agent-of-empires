@@ -109,7 +109,7 @@ function ToStructuredDialog({
       onConfirm={handleConfirm}
       onCancel={onCancel}
     >
-      <p className="text-[13px] text-text-secondary">
+      <p className="text-[13px] md:text-body text-text-secondary">
         <span className="font-mono text-text-primary">{sessionTitle}</span>: {copy.body}
       </p>
     </Frame>
@@ -205,11 +205,14 @@ function ToTerminalDialog({
       onConfirm={handleConfirm}
       onCancel={cancel}
     >
-      <p className="text-[13px] text-text-secondary" role={check.status === "failed" ? "alert" : undefined}>
+      <p
+        className="text-[13px] md:text-body text-text-secondary"
+        role={check.status === "failed" ? "alert" : undefined}
+      >
         <span className="font-mono text-text-primary">{sessionTitle}</span>: {body}
       </p>
       {error && (
-        <p role="alert" className="mt-2 text-[13px] text-status-error">
+        <p role="alert" className="mt-2 text-[13px] md:text-body text-status-error">
           {error}
         </p>
       )}

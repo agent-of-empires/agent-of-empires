@@ -11,6 +11,7 @@ import {
   selectAgent,
   selectProject,
   setTitle,
+  showMoreOptions,
   sessionStub,
   startWizard,
   wizard,
@@ -19,14 +20,16 @@ import {
 const WORKTREE_ON = { settings: { worktree: { enabled: true } } };
 const BRANCH_PLACEHOLDER = "Uses session title if empty";
 const GROUP_LABEL = "Group";
+
 const switchNamed = (page: import("@playwright/test").Page, name: string) => wizard(page).getByRole("switch", { name });
 
 test.describe("essentials", () => {
   test("the form shows one row per field; worktree details open in a panel", async ({ page }) => {
     await startWizard(page, WORKTREE_ON);
+    await showMoreOptions(page);
     const w = wizard(page);
-    await expect(w.getByTestId("wizard-project-row")).toContainText("/tmp/example");
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toHaveValue("");
+    await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await expect(w.locator("#wizard-title")).toHaveValue("");
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
     await expect(switchNamed(page, "Yolo mode")).toHaveAttribute("aria-checked", "false");
@@ -51,6 +54,7 @@ test.describe("essentials", () => {
 
   test("structured_view = terminal selects Terminal view and creates a terminal (#3517)", async ({ page }) => {
     const created = await startWizard(page, { settings: { acp: { structured_view: "terminal" } } });
+    await showMoreOptions(page);
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "false");
     await launch(page);
     await expect.poll(() => created[0]?.view).toBe("terminal");
@@ -94,10 +98,10 @@ test.describe("essentials", () => {
     await groupHeader.getByRole("button", { name: /New session in /i }).click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     // Scoped: the sidebar row behind the modal shows the same path.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByRole("button", { name: /Launch session/ })).toBeEnabled();
-    // Like the TUI, a known project skips straight to the title.
-    await expect(wizard(page).getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    // A Structured session with its project chosen starts on the First message.
+    await expect(wizard(page).getByLabel("First message")).toBeFocused();
   });
 
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
@@ -136,7 +140,7 @@ test.describe("modal focus", () => {
       .getByRole("button", { name: /New session in /i });
     await opener.click();
     const w = wizard(page);
-    await expect(w.getByPlaceholder("Auto-generated if empty")).toBeFocused();
+    await expect(w.getByLabel("First message")).toBeFocused();
     const insideWizard = () => page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-wizard"]'));
 
     // Focus left behind the overlay enters the wizard on Tab.
@@ -216,33 +220,52 @@ test.describe("panels focus their first field", () => {
 });
 
 test.describe("create progress", () => {
-  test("a slow create shows the running hook and its output, and can continue in the background", async ({ page }) => {
+  test("a slow create opens its Session once the Daemon names it, with the running hook there", async ({ page }) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     const polledKeys: string[] = [];
     await page.route("**/api/sessions/create-progress/**", (r) => {
       polledKeys.push(decodeURIComponent(new URL(r.request().url()).pathname.split("/").pop()!));
       return r.fulfill({
-        json: { stage: "running_hooks", hook: "npm install", output: ["resolving deps", "added 12 packages"] },
+        json: {
+          stage: "running_hooks",
+          hook: "npm install",
+          output: ["resolving deps", "added 12 packages"],
+          session_id: "slow-session",
+        },
       });
     });
+    // The Daemon lists the row once the create answers, as it would have all along.
+    const sessions = [sessionStub()];
     const created = await startWizard(page, {
+      sessions,
       onCreate: async (_body, route) => {
         await held;
-        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        const session = sessionStub({ id: "slow-session", title: "slow-one" });
+        sessions.push(session);
+        await route.fulfill({ json: session });
         return true;
       },
     });
     await launch(page);
-    const w = wizard(page);
-    await expect(w.getByTestId("create-progress-hook")).toContainText("npm install");
-    await expect(w.getByTestId("create-progress-output")).toContainText("added 12 packages");
+    await expect(wizard(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    const creating = page.getByTestId("creating-session");
+    await expect(creating.getByTestId("create-progress-hook")).toContainText("npm install");
+    await expect(creating.getByTestId("create-progress-output")).toContainText("added 12 packages");
     expect(polledKeys[0]).toBe(created[0]?.idempotency_key);
 
-    await w.getByRole("button", { name: "Continue in background" }).click();
-    await expect(w).toHaveCount(0);
     release();
-    await expect(page.getByText('"slow-one" is ready')).toBeVisible();
+    await expect(creating).toHaveCount(0);
+    await expect(page.getByText('"slow-one" is ready')).toHaveCount(0);
+    // Still on the Session once the next list read reconciles it, not back on the dashboard.
+    await page.waitForResponse(/\/api\/sessions(\?.*)?$/);
+    await expect(page).toHaveURL(/\/session\/slow-session$/);
+    await expect(page.getByTestId("sidebar-session-row").filter({ hasText: "slow-one" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    await expect(page.getByTestId("dashboard-new-session")).toHaveCount(0);
   });
 });
 
@@ -258,6 +281,7 @@ test.describe("mobile", () => {
   });
 
   test("the wizard is a bottom sheet sized to its rows, with Launch right under them", async ({ page }) => {
+    // The sheet as it opens, with More options folded.
     await mockWizardApis(page);
     await page.goto("/");
     // The `n` shortcut is live once the dashboard has loaded its sessions.
@@ -273,7 +297,7 @@ test.describe("mobile", () => {
     await expect(launchBtn).toBeInViewport();
     await expect(launchBtn).not.toContainText("Enter");
     // No dead band between the last row and Launch.
-    const lastRow = (await w.getByLabel("Prompt", { exact: true }).boundingBox())!;
+    const lastRow = (await w.getByTestId("wizard-more-options").boundingBox())!;
     const launch = (await launchBtn.boundingBox())!;
     expect(launch.y - (lastRow.y + lastRow.height)).toBeLessThan(80);
   });
@@ -285,6 +309,7 @@ test.describe("mobile", () => {
     await page.goto("/");
     await expect(page.getByTestId("sidebar-session-row").first()).toBeAttached();
     await openWizard(page);
+    await openPanel(page, "Project");
     const box = (await wizard(page).boundingBox())!;
     expect(box.y).toBeGreaterThanOrEqual(0);
     await expect(wizard(page).getByRole("button", { name: "Done" })).toBeInViewport();
@@ -349,6 +374,52 @@ test.describe("worktree and branch", () => {
   });
 });
 
+test.describe("adapter install", () => {
+  const INSTALL = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
+  for (const [label, moveFocus] of [
+    ["lands on the View it turned on", false],
+    ["leaves focus that moved elsewhere", true],
+  ] as const) {
+    test(`a finished install ${label}`, async ({ page }) => {
+      let installed = false;
+      let finish!: () => void;
+      const held = new Promise<void>((resolve) => (finish = resolve));
+      await mockWizardApis(page);
+      await page.route(
+        (url) => url.pathname === "/api/agents",
+        (r) =>
+          r.fulfill({
+            json: [
+              installed
+                ? { ...CLAUDE_AGENT, acp_install_command: INSTALL }
+                : { ...CLAUDE_AGENT, acp_create_ready: false, acp_install_command: INSTALL, acp_installable: true },
+            ],
+          }),
+      );
+      await page.route("**/api/acp/agents/claude/install", async (r) => {
+        await held;
+        installed = true;
+        await r.fulfill({ json: {} });
+      });
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.goto("/");
+      await openWizard(page);
+      await selectProject(page, "/tmp/example");
+      const w = wizard(page);
+      const install = w.getByRole("button", { name: "Install it" });
+      await install.focus();
+      await page.keyboard.press("Enter");
+      const title = w.locator("#wizard-title");
+      if (moveFocus) await title.focus();
+      finish();
+      const view = w.getByRole("radio", { name: "Structured view" });
+      await expect(view).toBeEnabled();
+      await expect(view).toHaveAttribute("aria-checked", "true");
+      await expect(moveFocus ? title : view).toBeFocused();
+    });
+  }
+});
+
 test.describe("agents and presets", () => {
   test("wizard remembers the last-picked agent across reloads", async ({ page }) => {
     // A non-default tool, so a broken restore cannot pass via the claude fallback.
@@ -363,7 +434,7 @@ test.describe("agents and presets", () => {
     await page.reload();
     await openWizard(page);
     // The launched project is remembered too, so the form opens directly.
-    await expect(wizard(page).getByTestId("wizard-project-row")).toContainText("/tmp/example");
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(wizard(page).getByTestId("wizard-agent-row")).toContainText("codex");
   });
 
@@ -406,6 +477,7 @@ test.describe("agents and presets", () => {
 
   test("sandbox toggle is disabled when Docker is not running", async ({ page }) => {
     await startWizard(page);
+    await showMoreOptions(page);
     await expect(switchNamed(page, "Run in a safe container")).toBeDisabled();
     await expect(wizard(page).getByTestId("wizard-sandbox-row")).toContainText("Docker is not running");
   });
@@ -436,6 +508,7 @@ test.describe("agents and presets", () => {
       },
       profileAgents: { Alpha: [CLAUDE_AGENT, wrapper(true)], Beta: [CLAUDE_AGENT, wrapper(false)] },
     });
+    await showMoreOptions(page);
     const yoloRow = wizard(page).getByTestId("wizard-yolo-row");
     await expect(yoloRow).toContainText("always on for wrapper");
     await expect(switchNamed(page, "Yolo mode")).toBeDisabled();
@@ -464,6 +537,7 @@ test.describe("agents and presets", () => {
       settings: { session: { yolo_mode_default: false, default_tool: "own-pi" } },
       agents: [CLAUDE_AGENT, ownPi],
     });
+    await showMoreOptions(page);
     const w = wizard(page);
     const yoloRow = w.getByTestId("wizard-yolo-row");
     const yolo = switchNamed(page, "Yolo mode");
@@ -503,6 +577,7 @@ test.describe("agents and presets", () => {
         { ...CLAUDE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
       ],
     });
+    await showMoreOptions(page);
     const w = wizard(page);
     await openPanel(page, "Agent");
     await expect(w.getByText("No agents installed")).toHaveCount(0);
@@ -550,6 +625,7 @@ test.describe("confirmations before create", () => {
         return r.fulfill({ json: { has_acknowledged_volume_ignores_globs: true } });
       });
       const created = await startWizard(page, { docker: true });
+      await showMoreOptions(page);
       const sandbox = switchNamed(page, "Run in a safe container");
       await sandbox.click();
       await expect(sandbox).toHaveAttribute("aria-checked", "true");
@@ -590,6 +666,7 @@ test.describe("Group field", () => {
 
   test("arrows and Enter pick a group; Esc closes and keeps the text", async ({ page }) => {
     await startWizard(page, { groups: GROUPS });
+    await showMoreOptions(page);
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
     await field.click();
@@ -618,6 +695,7 @@ test.describe("Group field", () => {
       session_count: 1,
     }));
     await startWizard(page, { groups: many });
+    await showMoreOptions(page);
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
     await field.click();
@@ -652,6 +730,7 @@ test.describe("Group field", () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/");
     await openWizard(page);
+    await showMoreOptions(page);
     await selectProject(page, "/tmp/example");
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
@@ -677,6 +756,7 @@ test.describe("Group field", () => {
 
     test("with the keyboard up, the list fits the room left", async ({ page }) => {
       await startWizard(page, { groups: GROUPS });
+      await showMoreOptions(page);
       const w = wizard(page);
       const field = w.getByRole("combobox", { name: "Group" });
       // A short viewport stands in for the on-screen keyboard, leaving under 96px on either side.
@@ -702,6 +782,7 @@ test.describe("Group field", () => {
 
     test("the list opens upward inside the sheet, with 44px rows", async ({ page }) => {
       await startWizard(page, { groups: GROUPS });
+      await showMoreOptions(page);
       await page.setViewportSize({ width: 375, height: 812 });
       const w = wizard(page);
       const field = w.getByRole("combobox", { name: "Group" });
@@ -722,6 +803,7 @@ test.describe("Group field", () => {
 test.describe("View row", () => {
   test("arrow keys move between Structured view and Terminal view", async ({ page }) => {
     const created = await startWizard(page);
+    await showMoreOptions(page);
     const w = wizard(page);
     const group = w.getByRole("radiogroup", { name: "View" });
     const structured = group.getByRole("radio", { name: "Structured view" });
@@ -753,6 +835,7 @@ test.describe("View row", () => {
 
     test("the summary wraps under the label and segments, with nothing cut off", async ({ page }) => {
       await startWizard(page);
+      await showMoreOptions(page);
       await page.setViewportSize({ width: 375, height: 812 });
       const row = wizard(page).getByTestId("wizard-view-row");
       const label = (await row.getByText("View", { exact: true }).boundingBox())!;
@@ -802,6 +885,7 @@ test.describe("View row", () => {
 
       test("not allowed: the reason and Change in Settings fit", async ({ page }) => {
         await startWizard(page, { agents: [{ ...CLAUDE_AGENT, display_name: "Claude Code", acp_allowed: false }] });
+        await showMoreOptions(page);
         // startWizard opens at 1280px.
         await page.setViewportSize({ width, height: 812 });
         const reason = wizard(page).getByTestId("wizard-structured-reason");
@@ -847,6 +931,7 @@ test.describe("View row", () => {
             },
           ],
         });
+        await showMoreOptions(page);
         await projectAgents;
         await page.setViewportSize({ width, height: 812 });
         const reason = wizard(page).getByTestId("wizard-structured-reason");
@@ -881,6 +966,7 @@ test.describe("Sandbox row", () => {
           docker: true,
           settings: { sandbox: { enabled_by_default: true, default_image: image } },
         });
+        await showMoreOptions(page);
         await page.setViewportSize({ width: 375, height: 812 });
         const row = wizard(page).getByTestId("wizard-sandbox-row");
         const status = row.getByTestId("sandbox-image-status");
@@ -952,16 +1038,19 @@ test.describe("Sandbox row", () => {
           return true;
         },
       });
+      await showMoreOptions(page);
       await page.setViewportSize({ width, height: width === 375 ? 812 : 800 });
       const w = wizard(page);
       const box = w.getByRole("checkbox", { name: "Pull latest image first" });
       await expect(box).toBeChecked();
+      // More options can push it below a phone's fold; it only has to be reachable.
+      await box.scrollIntoViewIfNeeded();
       await expect(box).toBeInViewport();
       await launch(page);
 
-      await expect(w.getByTestId("create-progress")).toContainText("Pulling latest image");
-      await expect(w.getByText("A large image can take a few minutes to download.")).toBeVisible();
-      expect(created[0]!.pull_latest_image).toBe(true);
+      await expect(w.getByText("Creating session...")).toBeVisible();
+      // The button changes as the request starts, before it reaches the route that records it.
+      await expect.poll(() => created[0]?.pull_latest_image).toBe(true);
       release();
 
       const failure = w.getByRole("alert").filter({ hasText: "Couldn't pull the latest image" });
@@ -1058,6 +1147,7 @@ test.describe("create failure", () => {
                 .then(() => true)
             : undefined,
       });
+      await showMoreOptions(page);
       await page.setViewportSize({ width, height: width < 768 ? 812 : 900 });
       const w = wizard(page);
       await expect(switchNamed(page, "Run in a safe container")).toHaveAttribute("aria-checked", "true");
@@ -1184,9 +1274,12 @@ test.describe("create failure", () => {
         return true;
       },
     });
+    // The Daemon names the Session, so the wizard opens it and the refusal arrives after it closed.
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: null, output: [], session_id: "held-session" } }),
+    );
     await page.setViewportSize({ width: 375, height: 600 });
     await launch(page);
-    await wizard(page).getByRole("button", { name: "Continue in background" }).click();
     await expect(wizard(page)).toHaveCount(0);
     await page.evaluate(() => {
       for (let i = 1; i <= 15; i++) {

@@ -197,8 +197,29 @@ test.describe("Plugin pages (#4460)", () => {
     expect(href).not.toContain("token");
     expect(frameApiCalls).toEqual([]);
 
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/session/sess-a");
+  });
+
+  test("a phone lists the page in the session drawer, not the header", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/session/sess-a");
+    const header = page.getByRole("banner").getByRole("button", { name: "Board", exact: true });
+
+    await page.getByTestId("topbar-menu").click();
+    const row = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Board" });
+    await expect(row).toBeVisible();
+    // After the row, so the pages have rendered.
+    await expect(header).toHaveCount(0);
+    expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await row.click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL("/session/sess-a");
+    await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
   });
 
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {
@@ -211,7 +232,35 @@ test.describe("Plugin pages (#4460)", () => {
     await page.goto("/plugins/acme.kit/missing");
     await expect(page.getByText("Page not found")).toBeVisible();
     // A deep link has no in-app history, so Back lands on the dashboard.
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("/");
+  });
+
+  test("a long page title truncates in the header, leaving its controls on screen", async ({ page }) => {
+    const title = "A plugin page title long enough to crowd every control out of the header ".repeat(2).trim();
+    await mockApis(page, [{ ...PAGE, title }]);
+    await page.goto("/plugins/acme.kit/board");
+    const header = page.getByRole("banner");
+    await expect(header.getByText(title)).toBeVisible();
+    for (const control of [
+      header.getByRole("button", { name: "Split view" }),
+      header.getByRole("button", { name: title, exact: true }),
+      header.getByRole("button", { name: "More options" }),
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+  });
+
+  test("on a phone the page heads itself with Back and its title, under no app header", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApis(page, [PAGE]);
+    await page.goto("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "Board" })).toBeVisible();
+    await expect(page.getByRole("banner")).toBeHidden();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
+    // A deep link has no in-app history, so Back lands on the dashboard.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/");
   });
 

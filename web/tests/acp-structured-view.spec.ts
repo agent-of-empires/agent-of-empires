@@ -73,6 +73,38 @@ test.describe("chat bubble overflow", () => {
     // #2443: the <pre> scrolls rather than clipping.
     await expect.poll(async () => codePre.evaluate((el) => getComputedStyle(el).overflowX)).toMatch(/^(auto|scroll)$/);
   });
+
+  // #6831: a user bubble, alone or shared with an attachment, keeps a long code line inside its column.
+  test("a user message's long code line scrolls inside its bubble", async ({ page }) => {
+    const text = "Snapshot:\n\n```json\n" + LONG_CODE_LINE + "\n```";
+    const mock = await mockAcpSession(page, {
+      title: "story-user-overflow",
+      initialEvents: [
+        { UserPromptSent: { text } },
+        {
+          UserPromptSent: {
+            text,
+            attachments: [{ id: "att-doc", kind: "resource", mime_type: "text/plain", name: "notes.txt", size: 5 }],
+          },
+        },
+        stopped(),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const viewport = acpViewport(page);
+    const bubbles = viewport.getByTestId("user-message-bubble");
+    await expect(bubbles).toHaveCount(2, { timeout: 10_000 });
+    const column = (await viewport.boundingBox())!;
+    for (const bubble of await bubbles.all()) {
+      const box = (await bubble.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(column.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(column.x + column.width);
+      await expect.poll(() => overflowX(bubble.locator("pre").first())).toBeGreaterThan(0);
+    }
+    if (process.env.USER_BUBBLE_SHOTS)
+      await page.screenshot({ path: `${process.env.USER_BUBBLE_SHOTS}/user-bubble.png` });
+  });
 });
 
 test("Enter sends a multi-line message that keeps its line breaks and renders the streamed response as one message", async ({

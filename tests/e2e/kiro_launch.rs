@@ -16,7 +16,7 @@
 //! `pane_start_command` read, since it observes the command as executed.
 //!
 //! A separate test covers the other half of `--agent` support: that AoE's
-//! status hooks are installed into the agent config Kiro actually loads. Kiro
+//! agent hooks are installed into the agent config Kiro actually loads. Kiro
 //! resolves `--agent NAME` by the `name` field inside `~/.kiro/agents/*.json`,
 //! not the filename, so a generator-managed agent stored as
 //! `<prefix>-NAME.json` must still receive the hooks. This drives the full
@@ -164,7 +164,7 @@ fn test_kiro_yolo_passes_trust_all_tools_after_chat() {
     );
 }
 
-/// `--agent NAME` must install AoE's status hooks into the config file Kiro
+/// `--agent NAME` must install AoE's agent hooks into the config file Kiro
 /// actually loads. Kiro resolves the agent by the `name` field inside each
 /// `~/.kiro/agents/*.json`, not the filename, and generator-managed agents are
 /// stored as `<prefix>-NAME.json`. This seeds such a file under the harness's
@@ -210,7 +210,7 @@ fn test_kiro_agent_hooks_install_into_name_matched_file() {
     for event in ["preToolUse", "userPromptSubmit", "stop"] {
         assert!(
             hooks.contains_key(event),
-            "AoE status hook '{event}' must be installed into the name-matched file, got: {:?}",
+            "AoE agent hook '{event}' must be installed into the name-matched file, got: {:?}",
             hooks.keys().collect::<Vec<_>>()
         );
     }

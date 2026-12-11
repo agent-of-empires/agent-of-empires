@@ -268,6 +268,19 @@ describe("SuggestionsSettings", () => {
     await screen.findByRole("button", { name: "Edit Review requests" });
   });
 
+  it("does not offer a structured-only agent", async () => {
+    open();
+    api.fetchAgents.mockResolvedValue([
+      { name: "aoe-agent", display_name: "aoe-agent", kind: "builtin", installed: true, structured_only: true },
+      { name: "codex", display_name: "Codex", kind: "builtin", installed: true },
+    ]);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const picker = (await screen.findByLabelText("Agent")) as HTMLSelectElement;
+    // Only the loaded list offers codex; the stored agent shows before it lands.
+    await waitFor(() => expect([...picker.options].map((o) => o.value)).toContain("codex"));
+    expect([...picker.options].map((o) => o.value)).not.toContain("aoe-agent");
+  });
+
   it("the preview keeps the prompt's line breaks and spacing, and a save sends them unchanged", async () => {
     open();
     fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
@@ -306,19 +319,24 @@ describe("SuggestionsSettings", () => {
       expect(dialog.textContent).toContain("right away");
       expect(/YOLO mode/.test(dialog.textContent ?? "")).toBe(yolo);
       fireEvent.change(within(dialog).getByLabelText("Auto start limit per refresh"), { target: { value: "5" } });
+      fireEvent.change(within(dialog).getByLabelText("Auto start in-flight limit per Project"), {
+        target: { value: "2" },
+      });
       fireEvent.click(within(dialog).getByRole("button", { name: "Turn on auto start" }));
-      await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5));
+      await waitFor(() =>
+        expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2),
+      );
     }
   });
 
   it("a kind with auto start on says so on its row", async () => {
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 2 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
     render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
-    expect(await screen.findByText("Auto start · up to 3 per refresh")).toBeTruthy();
+    expect(await screen.findByText("Auto start · up to 3 per refresh, 2 in flight per Project")).toBeTruthy();
   });
 
   it("the Agent kind has no auto start switch", async () => {
@@ -331,7 +349,7 @@ describe("SuggestionsSettings", () => {
   it("a kind with auto start on shows its limit and turns off at once", async () => {
     api.putSuggestionAutoStart.mockResolvedValue(ok);
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 3 };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
@@ -340,8 +358,37 @@ describe("SuggestionsSettings", () => {
     const toggle = await screen.findByRole("switch", { name: "Auto start" });
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("3");
+    expect((screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement).value).toBe("3");
     fireEvent.click(toggle);
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3));
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3));
+  });
+
+  it("a kind with auto start on offers every limit and saves either one on its own", async () => {
+    const snap = snapshot();
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 4, in_flight: 7 };
+    // The server stores each save, and the refresh after it returns what is stored.
+    api.putSuggestionAutoStart.mockImplementation(async (_provider, _criterion, _enabled, cap, inFlight) => {
+      snap.providers[0]!.sources[0]!.auto_start = { cap, in_flight: inFlight };
+      return ok;
+    });
+    api.fetchSuggestions.mockImplementation(async () => JSON.parse(JSON.stringify(snap)));
+    api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
+    api.fetchAgents.mockResolvedValue([]);
+    render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const cap = (await screen.findByLabelText("Auto start limit per refresh")) as HTMLSelectElement;
+    const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
+    expect([...cap.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+    expect([...inFlight.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
+
+    fireEvent.change(cap, { target: { value: "5" } });
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 7));
+    // The refresh exposes the saved cap, so the in-flight edit keeps it.
+    await waitFor(() =>
+      expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("5"),
+    );
+    fireEvent.change(inFlight, { target: { value: "2" } });
+    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2));
   });
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {

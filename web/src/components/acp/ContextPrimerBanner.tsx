@@ -68,7 +68,7 @@ export function ContextPrimerBanner({ sessionId, available, onInsertPrimer, onDi
       actions={
         <>
           {error && (
-            <span className="text-status-error-text text-[12px] shrink-0" role="alert">
+            <span className="text-status-error-text text-[12px] md:text-meta shrink-0" role="alert">
               {error}
             </span>
           )}

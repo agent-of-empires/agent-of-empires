@@ -60,6 +60,9 @@ impl EventStore {
             Order::Asc,
             None,
         );
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
         decode_rows(session_id, rows, None).0
     }
 
@@ -68,24 +71,57 @@ impl EventStore {
         self.replay_page(session_id, since, None).events
     }
 
-    /// Events with `since < seq <= through`, oldest first.
+    /// Events with `since < seq <= through`, oldest first; none when the read fails.
     pub(crate) fn replay_through(
         &self,
         session_id: &str,
         since: u64,
         through: u64,
     ) -> Vec<(u64, Event)> {
-        let rows = events::scan(
+        self.try_replay_through(session_id, since, through)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay {session_id} through {through}: {e}");
+                Vec::new()
+            })
+    }
+
+    /// Like `replay_through`, with a failed read as an error.
+    pub(crate) fn try_replay_through(
+        &self,
+        session_id: &str,
+        since: u64,
+        through: u64,
+    ) -> rusqlite::Result<Vec<(u64, Event)>> {
+        #[cfg(test)]
+        if self.through_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let rows = events::try_scan(
             &self.reader(),
             &self.schema,
             session_id,
             SeqBound::AfterThrough(since, through),
             Order::Asc,
             None,
-        );
+        )?;
         #[cfg(test)]
         tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
-        decode_rows(session_id, rows, None).0
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        Ok(decode_rows(session_id, rows, None).0)
+    }
+
+    /// All events with `seq > since`, with a failed read as an error.
+    pub(crate) fn try_replay_from(
+        &self,
+        session_id: &str,
+        since: u64,
+    ) -> rusqlite::Result<ReplayPage> {
+        self.try_page_with(session_id, SeqBound::After(since), Order::Asc, None, |_| {
+            Ok(())
+        })
+        .map(|(page, ())| page)
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
@@ -299,6 +335,9 @@ impl EventStore {
         let rows = events::try_scan(&conn, &self.schema, session_id, bound, order, probe)?;
         let extra = extra(&conn)?;
         drop(snapshot);
+        #[cfg(test)]
+        self.rows_read
+            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
             events,

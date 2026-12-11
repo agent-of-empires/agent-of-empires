@@ -31,6 +31,7 @@ use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
@@ -64,6 +65,9 @@ pub(super) struct Session {
     /// Steers the adapter handed back unconsumed, run as ordinary turns.
     /// Kept here rather than re-sent on the bounded channel this task drains.
     pub(super) pending_prompts: VecDeque<PromptInput>,
+    /// Accepted before `cmd_rx`; stays shared until popped so a stop or a
+    /// second restart still sees what has not run.
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// A named cancel whose control write failed: the turn is still live, so the
@@ -177,8 +181,16 @@ impl Session {
                     acp_internal_error("native session is not established".into())
                 })?;
             let cancel_deadline = *shared.cancel_deadline.lock().unwrap();
-            // Fallback prompts go first so later messages cannot overtake them.
-            let cmd = match self.pending_prompts.pop_front() {
+            // Carried and fallback prompts go first. They wait while an adopted turn is
+            // outstanding, since sending now would supersede it; new prompts queue behind them.
+            let queued = if shared.adopted_turn_active.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.carried_prompts
+                    .pop_front()
+                    .or_else(|| self.pending_prompts.pop_front())
+            };
+            let cmd = match queued {
                 Some(prompt) => Some(ClientCmd::Prompt(prompt)),
                 None => tokio::select! {
                     biased;
@@ -220,6 +232,16 @@ impl Session {
             };
             match cmd {
                 Some(ClientCmd::Prompt(prompt)) => {
+                    // A replacement worker owns it now.
+                    if shared.pre_assignment.is_handed_off(prompt.token) {
+                        continue;
+                    }
+                    if shared.adopted_turn_active.load(Ordering::Relaxed)
+                        && (!self.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
+                    {
+                        self.defer_to_carrier(prompt);
+                        continue;
+                    }
                     if self.run_prompt(prompt).await? {
                         break;
                     }
@@ -343,6 +365,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Moves a prompt queued behind the adopted turn to the shared carrier, so a
+    /// second restart still sees it. Tokens are per client, so it loses its own.
+    fn defer_to_carrier(&mut self, mut prompt: PromptInput) {
+        prompt.token = 0;
+        let mut deferred: Vec<_> = self.pending_prompts.drain(..).collect();
+        deferred.push(prompt);
+        if let Err(deferred) = self.carried_prompts.try_extend(deferred) {
+            self.pending_prompts.extend(deferred);
+        }
     }
 
     /// Ends an adopted turn with the runner's reported outcome. Returns `false`

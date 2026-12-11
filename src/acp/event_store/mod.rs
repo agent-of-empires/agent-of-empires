@@ -2,6 +2,7 @@
 
 mod account_limits;
 mod attachments;
+mod checkpoint;
 #[cfg(test)]
 mod corpus;
 pub(crate) mod identity;
@@ -24,6 +25,7 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
+pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
@@ -56,8 +58,8 @@ const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
     ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
 ];
 
-/// How often (in seqs) a session's completed background work is swept, which
-/// amortizes the delete scans.
+/// How often (in seqs) a session's completed background work and superseded
+/// `TurnStarted` rows are swept, which amortizes the delete scans.
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
@@ -97,10 +99,15 @@ pub struct EventStore {
     max_events_per_session: usize,
     /// Bumped after every committed write a projection of the log can see.
     revision: AtomicU64,
+    /// Event rows the replay pages have read.
+    #[cfg(test)]
+    rows_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
     #[cfg(test)]
     floor_fails: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -154,6 +161,7 @@ impl EventStore {
         let mut conn = events::open(db_path, &schema)?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
+        checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -179,9 +187,13 @@ impl EventStore {
             max_events_per_session,
             revision: AtomicU64::new(0),
             #[cfg(test)]
+            rows_read: AtomicU64::new(0),
+            #[cfg(test)]
             retained_read_gate: Mutex::new(None),
             #[cfg(test)]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            through_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -201,6 +213,11 @@ impl EventStore {
     /// Changes whenever a write commits that a read of the log could observe.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows_read(&self) -> u64 {
+        self.rows_read.load(Ordering::SeqCst)
     }
 
     pub(super) fn bump_revision(&self) {
@@ -250,6 +267,25 @@ impl EventStore {
     #[cfg(test)]
     pub(crate) fn test_fail_floor_reads(&self) {
         self.floor_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make every append fail while reads keep working, or restore appends.
+    #[cfg(test)]
+    pub(crate) fn test_set_writes_failing(&self, failing: bool) {
+        let sql = if failing {
+            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        } else {
+            "DROP TRIGGER fail_writes"
+        };
+        self.conn().execute_batch(sql).unwrap();
+    }
+
+    /// Make bounded replays (`replay_through`) fail while other reads keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_through_reads(&self) {
+        self.through_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -328,12 +364,15 @@ impl EventStore {
             RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
         if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
-            prune_completed_background_work(
+            if let Some(cutoff) = events::retention_cutoff(
                 &conn,
                 &self.schema,
                 session_id,
                 self.max_events_per_session,
-            );
+            ) {
+                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
+            }
         }
         Ok(())
     }
@@ -437,6 +476,7 @@ impl EventStore {
             self.schema.attachments_table(),
             self.schema.pending_attachments_table(),
             self.schema.rate_limit_budgets_table(),
+            checkpoint::CHECKPOINT_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -469,7 +509,11 @@ impl EventStore {
     }
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
-        let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        let deleted = {
+            let conn = self.conn();
+            checkpoint::delete(&conn, session_id);
+            events::delete_topic(&conn, &self.schema, session_id)
+        };
         self.bump_revision();
         debug!(
             target: "acp.event_store",
@@ -504,6 +548,27 @@ fn replace_run_progress(
     Ok(())
 }
 
+/// Deletes every `TurnStarted` past the retention cutoff except the newest,
+/// which the cold fold keeps as the live turn token.
+fn prune_superseded_turn_starts(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    cutoff: i64,
+) {
+    let sql = format!(
+        "DELETE FROM {t} WHERE session_id = ?1
+           AND discriminant = 'TurnStarted'
+           AND seq <= ?2
+           AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+             AND discriminant = 'TurnStarted')",
+        t = schema.events_table()
+    );
+    if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune superseded turn starts {session_id}: {e}");
+    }
+}
+
 /// Deletes background work that has ended and fell past the retention cutoff,
 /// leaving open work pinned. Starts go first, so an end is never removed while
 /// its start survives (that start would then read as open).
@@ -511,24 +576,9 @@ fn prune_completed_background_work(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
-    max_events: usize,
+    cutoff: i64,
 ) {
     let events = schema.events_table();
-    // The same cutoff `events::prune_retention` uses.
-    let cutoff: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT seq FROM {events} WHERE session_id = ?1
-                 ORDER BY seq DESC LIMIT 1 OFFSET ?2"
-            ),
-            rusqlite::params![session_id, max_events as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    let Some(cutoff) = cutoff else {
-        return;
-    };
     // Pinned progress of an ended run goes before its end can be deleted.
     let delete_progress = format!(
         "DELETE FROM {events} AS progress
