@@ -6,7 +6,6 @@ mod adapter;
 mod declared;
 mod input_line;
 mod manifest;
-mod omp;
 mod region;
 
 pub use declared::DeclaredRule;
@@ -16,7 +15,7 @@ use std::sync::LazyLock;
 
 use crate::session::Status;
 use adapter::Adapter;
-pub use adapter::{CapturePolicy, CaptureScope};
+pub use adapter::CapturePolicy;
 pub use input_line::{InputLine, InputLineWait};
 pub use manifest::HookObservation;
 use manifest::Manifest;
@@ -71,7 +70,6 @@ const MANIFEST_SOURCES: &[(&str, &str, &Adapter)] = &[
         include_str!("manifests/codex.toml"),
         &adapter::PLAIN,
     ),
-    ("omp", include_str!("manifests/omp.toml"), &omp::ADAPTER),
 ];
 
 /// What one capture says about a session.
@@ -104,16 +102,11 @@ impl Detection<'_> {
 pub struct Observation<'a> {
     title: &'a str,
     hook: Option<HookObservation>,
-    live_owned: bool,
 }
 
 impl<'a> Observation<'a> {
-    pub fn new(title: &'a str, hook: Option<HookObservation>, live_owned: bool) -> Self {
-        Self {
-            title,
-            hook,
-            live_owned,
-        }
+    pub fn new(title: &'a str, hook: Option<HookObservation>) -> Self {
+        Self { title, hook }
     }
 }
 
@@ -218,7 +211,7 @@ pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)
 /// none, so a caller can keep its own detector for every other agent.
 pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
     let detector = declared::detector(agent)?;
-    Some(detector.detect(screen, &Observation::new("", None, true)))
+    Some(detector.detect(screen, &Observation::new("", None)))
 }
 
 pub(super) fn plain_capture_policy() -> CapturePolicy {
@@ -329,7 +322,7 @@ pub(crate) fn rule_matches(
     hook: Option<HookObservation>,
 ) -> bool {
     let detector = detector(agent).expect("agent has a manifest");
-    let observation = Observation::new(osc_title, hook, true);
+    let observation = Observation::new(osc_title, hook);
     (detector.adapter.rule_matches)(&detector.manifest, rule_id, Rows::new(screen), &observation)
 }
 
@@ -345,6 +338,7 @@ pub(crate) fn rule_max_age(agent: &str, rule_id: &str) -> Option<std::time::Dura
 
 #[cfg(test)]
 mod tests {
+    use super::adapter::CaptureScope;
     use super::*;
 
     #[test]
@@ -370,7 +364,7 @@ region = "prompt_box_body"
 contains = ["draft"]
 "#;
         let winner = |pane: &str| {
-            detect_with_manifest_source(source, pane, &Observation::new("", None, true))
+            detect_with_manifest_source(source, pane, &Observation::new("", None))
                 .expect("manifest compiles")
                 .detection
                 .map(|d| d.rule)
@@ -493,7 +487,7 @@ contains = ["viewer"]
             ("first error\nother error", Some(Status::Error), None),
             ("first error\nviewer", None, None),
         ] {
-            let detection = DETECTOR.detect(pane, &Observation::new("", None, true));
+            let detection = DETECTOR.detect(pane, &Observation::new("", None));
             assert_eq!(detection.status, status, "{pane}");
             assert_eq!(detection.diagnostic, diagnostic, "{pane}");
         }
