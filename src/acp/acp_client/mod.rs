@@ -54,6 +54,8 @@ pub use list::{list_native_sessions, ListSessionsError};
 pub(crate) use pre_assignment::CarriedPrompts;
 pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
+#[cfg(test)]
+pub(crate) use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };

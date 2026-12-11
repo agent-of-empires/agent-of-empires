@@ -6438,8 +6438,10 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
     })
     .unwrap();
     let project = tempfile::tempdir().unwrap();
-    // A probe for `aoe-agent` on PATH would resolve an adapter and outlast this test.
+    // An installed `aoe-agent` would answer the adapter probe, so hide both PATH and the
+    // fixed directories the resolver scans past it.
     let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    let _fixed_dirs = crate::acp::acp_client::skip_fixed_search_dirs();
     let state = crate::server::test_support::build_test_app_state(Vec::new());
     let request = |extra: serde_json::Value| {
         let mut body = serde_json::json!({
