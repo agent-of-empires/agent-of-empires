@@ -32,8 +32,8 @@ function subscribe(cb: () => void): () => void {
 const SEP = "\u001f";
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
-// the value storage held at the refusal.
-const unstored = new Map<string, { text: string; over: string | null }>();
+// the values storage held at the refusal under both prefixes.
+const unstored = new Map<string, { text: string; over: string | null; overOld: string | null }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
@@ -60,8 +60,14 @@ function storedText(key: string): string {
   return stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
 }
 
+// The refused copy, unless an older page has written the old key since the refusal while that key is read.
+function held(key: string): string | undefined {
+  const refused = unstored.get(key);
+  if (refused && (storedText(key) || safeGetItem(oldKey(key)) === refused.overOld)) return refused.text;
+}
+
 export function getComposeDraft(key: string): string {
-  return unstored.get(key)?.text ?? (storedText(key) || (safeGetItem(oldKey(key)) ?? ""));
+  return held(key) ?? (storedText(key) || (safeGetItem(oldKey(key)) ?? ""));
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
@@ -76,7 +82,7 @@ export function setComposeDraft(key: string, text: string): boolean {
   if (stored) {
     unstored.delete(key);
     if (oldShown) safeRemoveItem(oldKey(key));
-  } else unstored.set(key, { text: kept, over: safeGetItem(key) });
+  } else unstored.set(key, { text: kept, over: safeGetItem(key), overOld: safeGetItem(oldKey(key)) });
   for (const cb of listeners) cb();
   return stored;
 }
@@ -91,7 +97,7 @@ export function clearComposeDraftIfHeld(key: string, text: string): boolean {
 
 /** The draft and whether storage holds it, read without side effects so a render can call it. */
 export function readComposeDraft(key: string): { text: string; stored: boolean } {
-  return { text: getComposeDraft(key), stored: !unstored.has(key) };
+  return { text: getComposeDraft(key), stored: held(key) === undefined };
 }
 
 /** Marks the draft as opened in the sheet, so an Undo from before then no longer applies. Dismisses that Undo's toast,

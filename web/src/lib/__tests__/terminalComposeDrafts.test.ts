@@ -6,6 +6,7 @@ import {
   composeDraftKey,
   discardComposeDraft,
   getComposeDraft,
+  readComposeDraft,
   setComposeDraft,
   sweepOrphanComposeDrafts,
   useComposeDraftSaved,
@@ -210,6 +211,43 @@ describe("terminalComposeDrafts", () => {
     window.localStorage.setItem(old, "B");
     setComposeDraft(key, "A2");
     expect([window.localStorage.getItem(old), getComposeDraft(key)], "behind text").toEqual(["B", "A2"]);
+  });
+
+  it("gives a refused draft up to an older page's later write under the old key, only where that key is read", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const old = "terminal:compose-draft:a:agent:0";
+    const olderPageWrites = (text: string) => {
+      window.localStorage.setItem(old, text);
+      window.dispatchEvent(new StorageEvent("storage", { key: old, newValue: text }));
+    };
+    window.localStorage.setItem(old, "earlier");
+    let spy = refuseWrites();
+    setComposeDraft(key, "A");
+    spy.mockRestore();
+    expect(readComposeDraft(key), "over the earlier old-key draft").toEqual({ text: "A", stored: false });
+    olderPageWrites("B");
+    expect(readComposeDraft(key), "after the older page's write").toEqual({ text: "B", stored: true });
+    expect(clearComposeDraftIfHeld(key, "A"), "sending the refused copy").toBe(false);
+    expect(window.localStorage.getItem(old), "keeps that write").toBe("B");
+
+    window.localStorage.clear();
+    setComposeDraft(key, "X");
+    spy = refuseWrites();
+    setComposeDraft(key, "A");
+    spy.mockRestore();
+    olderPageWrites("B");
+    expect(getComposeDraft(key), "behind stored text, the old key is not read").toBe("A");
+  });
+
+  it("doesn't bring back a draft stored before ids once one typed over it while refused is sent", () => {
+    const key = composeDraftKey("a", "agent", 0);
+    window.localStorage.setItem("terminal:compose-draft:a:agent:0", "L");
+    const spy = refuseWrites();
+    setComposeDraft(key, "L typed on");
+    spy.mockRestore();
+    setComposeDraft(key, "L typed on more");
+    clearComposeDraftIfHeld(key, "L typed on more");
+    expect(getComposeDraft(key)).toBe("");
   });
 
   it("clears a draft by removing it when storage is too full for the empty record", () => {
