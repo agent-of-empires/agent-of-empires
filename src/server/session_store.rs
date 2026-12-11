@@ -583,6 +583,22 @@ impl SessionStore for NativeSessionStore {
         generation: u64,
         lifecycle: Option<crate::session::StorageFlock>,
     ) -> Result<()> {
+        if matches!(
+            release,
+            crate::session::LifecycleRelease::IndeterminateLaunch(_)
+        ) {
+            self.storage.verify_bound_profile()?;
+            let (rows, _) = self.storage.load_complete_with_groups()?;
+            if !rows.iter().any(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(
+                        crate::session::LifecycleOperation::Launch,
+                        generation,
+                    )
+            }) {
+                return Ok(());
+            }
+        }
         let birth_proven = release.probe_birth()?;
         self.settle_lifecycle_reservation(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);

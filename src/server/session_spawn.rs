@@ -2714,8 +2714,13 @@ mod tests {
         let proceed = root.path().join("resume-deferred-probe");
         let quote = crate::session::environment::shell_escape_script_word;
         let shim = bin.join("tmux");
+        let probe_after_pause = if supersede {
+            "printf '%s\\n' 'owned pane observation remains inaccessible' >&2; exit 1"
+        } else {
+            ":"
+        };
         std::fs::write(&shim, format!(
-            "#!/bin/sh\nOWNED=; for arg do\ncase \"$arg\" in\nnew-session) printf 'birth\\n' >> {};;\nsend-keys|paste-buffer) printf 'input\\n' >> {};;\n*'#{{window_linked}}'*) OWNED=1;;\nesac\ndone\nif [ -n \"$OWNED\" ] && [ ! -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nprintf '%s\\n' 'owned pane observation temporarily inaccessible' >&2; exit 1\nfi\nif [ -n \"$OWNED\" ] && [ -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nfi\nexec {} \"$@\"\n",
+            "#!/bin/sh\nOWNED=; for arg do\ncase \"$arg\" in\nnew-session) printf 'birth\\n' >> {};;\nsend-keys|paste-buffer) printf 'input\\n' >> {};;\n*'#{{window_linked}}'*) OWNED=1;;\nesac\ndone\nif [ -n \"$OWNED\" ] && [ ! -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\nprintf '%s\\n' 'owned pane observation temporarily inaccessible' >&2; exit 1\nfi\nif [ -n \"$OWNED\" ] && [ -e {} ]; then\n: > {}; while [ ! -e {} ]; do sleep 0.01; done\n{probe_after_pause}\nfi\nexec {} \"$@\"\n",
             quote(&creations.to_string_lossy()), quote(&sends.to_string_lossy()),
             quote(&probe.to_string_lossy()), quote(&probe.to_string_lossy()),
             quote(&release.to_string_lossy()), quote(&pause.to_string_lossy()),
@@ -2913,7 +2918,12 @@ mod tests {
         let replacement = concurrent
             .expect("probe held a publication or storage lock")
             .unwrap();
-        state.runtime.work.drain().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("a failed probe must not keep retrying a superseded reservation");
         let finalized = storage
             .load()
             .unwrap()
