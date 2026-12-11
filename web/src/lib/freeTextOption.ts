@@ -7,7 +7,7 @@ const OPTION_NUMBER = /^\d+\./;
 const BORDERED = /^\s*│.*│\s*$/;
 const FRAME_EDGE = /^\s*[╭┌╰└├].*[╮┐╯┘┤]\s*$/;
 
-/** Where a row's drawing starts and ends, in terminal cells: a keycap or flag emoji takes two. */
+/** A row's start, one column per leading whitespace character, and its end in terminal cells. */
 function edges(row: string): string {
   const drawn = row.trimEnd();
   return `${drawn.length - drawn.trimStart().length}:${textWidth(drawn)}`;
@@ -47,7 +47,7 @@ function unboxed(row: string, boxed: boolean): { text: string; indent: number } 
   return { text, indent: inner.length - text.length };
 }
 
-/** Where a marked row's option number starts (if it has one) and where its text starts, in terminal cells. */
+/** Where a marked row's number and text start: the marker in cells, whitespace one column a character. */
 function markedColumns(text: string, indent: number, marker: string): { number?: number; text: number } | null {
   if (!startsWithMarker(text, marker)) return null;
   const rest = text.slice(marker.length);
