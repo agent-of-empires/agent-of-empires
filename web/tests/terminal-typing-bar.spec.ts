@@ -188,24 +188,29 @@ test("at a password prompt Compose isn't offered, and nothing typed there stays 
   expect(values.join("")).not.toContain("hunter2");
 });
 
-// Below 390px the joystick leaves the label too little room beside a worded Compose, so Compose keeps only its icon.
-// The word stays for the accessible name, visually hidden in a 1px box rather than clipped in the square.
+// Below 390px, or 360px with the joystick off, the labels have too little room beside a worded Compose, so Compose
+// keeps only its icon. The word stays for the accessible name, visually hidden in a 1px box rather than clipped.
 const wordHidden = (button: Locator) =>
   button.locator("span:not([aria-hidden])").evaluate((el) => {
     const r = el.getBoundingClientRect();
     return r.width <= 1 && r.height <= 1;
   });
 
-for (const { width, waiting } of [320, 360, 375, 390].flatMap((width) =>
-  [false, true].map((waiting) => ({ width, waiting })),
-)) {
-  test(`at ${width}px the ${waiting ? "Reply" : "Type"} and Typing labels fit beside Compose and the joystick`, async ({
+for (const { width, waiting, joystick } of [
+  ...[320, 360, 375, 390].flatMap((width) => [false, true].map((waiting) => ({ width, waiting, joystick: true }))),
+  ...[320, 360, 375].map((width) => ({ width, waiting: false, joystick: false })),
+]) {
+  const iconOnly = width < (joystick ? 390 : 360);
+  test(`at ${width}px the ${waiting ? "Reply" : "Type"} and Typing labels fit beside Compose${joystick ? " and the joystick" : ", joystick off"}`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 844 });
     const handle = await mockTerminalApis(page, waiting ? { sessionFields: { status: "Waiting" } } : {});
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
-    await openLiveSession(page, handle, { mobile: true, settings: { autoOpenKeyboard: false } });
+    await openLiveSession(page, handle, {
+      mobile: true,
+      settings: { autoOpenKeyboard: false, showArrowJoystick: joystick },
+    });
 
     const row = page.locator("[data-terminal-typing-bar]");
     const compose = row.getByRole("button", { name: "Compose", exact: true });
@@ -213,11 +218,11 @@ for (const { width, waiting } of [320, 360, 375, 390].flatMap((width) =>
       await expect(row.locator(".truncate")).toHaveText(label);
       const fits = await row.locator(".truncate").evaluate((el) => el.scrollWidth <= el.clientWidth);
       expect(fits, `${label} untruncated`).toBe(true);
-      expect((await compose.boundingBox())!.width, "Compose's width").toBe(width < 390 ? 48 : 118);
+      expect((await compose.boundingBox())!.width, "Compose's width").toBe(iconOnly ? 48 : 118);
       expect(await compose.evaluate((el) => el.scrollWidth <= el.clientWidth), "Compose's content fits").toBe(true);
-      expect(await wordHidden(compose), "Compose's word hidden").toBe(width < 390);
+      expect(await wordHidden(compose), "Compose's word hidden").toBe(iconOnly);
     };
-    await expect(row.locator("[data-arrow-joystick]")).toBeVisible();
+    await expect(row.locator("[data-arrow-joystick]")).toHaveCount(joystick ? 1 : 0);
     await check(waiting ? "Reply in terminal" : "Type in terminal");
     await row.getByRole("button", { name: /^(Type|Reply) in terminal/ }).tap();
     await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
