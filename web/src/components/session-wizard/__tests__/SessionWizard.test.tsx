@@ -2,9 +2,10 @@
 
 import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
 
-import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUnfolded";
 import { initialData } from "../wizardReducer";
 import {
   fetchProfileAgents,
@@ -103,7 +104,7 @@ beforeEach(() => {
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
   localStorage.clear();
   // Most cases drive the folded rows; the More options cases start folded.
-  localStorage.setItem(MORE_OPTIONS_KEY, "1");
+  unfoldOnRender();
   createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
   reviewCreationTrust.mockResolvedValue({
     ok: true,
@@ -580,8 +581,8 @@ describe("SessionWizard rows", () => {
         }),
       ])
       .mockResolvedValueOnce([agent("claude", { display_name: "Claude Code", acp_install_command: npm })]);
-    // Folded, as on a first visit: the offer unfolds More options by itself.
-    localStorage.removeItem(MORE_OPTIONS_KEY);
+    // Folded: the offer unfolds More options by itself.
+    keepFolded();
     // Terminal remembered: only the install itself turns Structured on.
     renderWizard({ path: "/tmp/proj", tool: "claude", useStructuredView: false }, "default", true);
     const install = await screen.findByRole("button", { name: "Install it" });
@@ -592,7 +593,7 @@ describe("SessionWizard rows", () => {
     expect(viewSwitch().getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByTestId("wizard-structured-reason")).toBeNull();
     // Install it is gone, so keyboard focus lands on the View it changed.
-    expect(document.activeElement).toBe(viewSwitch());
+    await waitFor(() => expect(document.activeElement).toBe(viewSwitch()));
   });
 
   const pickAgent = (name: RegExp) => {
@@ -780,7 +781,7 @@ describe("SessionWizard rows", () => {
           .mockReset()
           .mockResolvedValue({} as never),
     );
-    localStorage.removeItem(MORE_OPTIONS_KEY);
+    keepFolded();
     vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "off" } } as never);
     vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
@@ -3796,9 +3797,9 @@ describe("SessionWizard suggestion source", () => {
 describe("SessionWizard More options", () => {
   const toggle = () => screen.getByTestId("wizard-more-options");
   const unfolded = () => toggle().getAttribute("aria-expanded") === "true";
-  beforeEach(() => localStorage.removeItem(MORE_OPTIONS_KEY));
+  beforeEach(() => keepFolded());
 
-  it("folds the advanced rows on first use and keeps them unfolded once opened", async () => {
+  it("opens folded every time, even after the user unfolded it", async () => {
     renderWizard();
     expect(unfolded()).toBe(false);
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
@@ -3808,21 +3809,23 @@ describe("SessionWizard More options", () => {
     cleanup();
 
     renderWizard();
-    expect(unfolded()).toBe(true);
-    expect(screen.getByRole("switch", { name: "Yolo mode" })).toBeTruthy();
+    expect(unfolded()).toBe(false);
+    expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
   });
 
   it("sends the folded rows' values", async () => {
     renderWizard();
     fireEvent.click(toggle());
     fireEvent.click(await screen.findByRole("switch", { name: "Yolo mode" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "night shift" } });
+    fireEvent.click(screen.getByRole("radio", { name: "Own tree" }));
     fireEvent.change(screen.getByLabelText("Group"), { target: { value: "work" } });
     fireEvent.click(toggle());
     expect(screen.queryByRole("switch", { name: "Yolo mode" })).toBeNull();
-    expect(toggle().textContent).toContain("yolo, group work");
+    expect(toggle().textContent).toContain("yolo, aoe tools tree, group work, title night shift");
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
-    expect(payload()).toMatchObject({ yolo_mode: true, group: "work" });
+    expect(payload()).toMatchObject({ title: "night shift", yolo_mode: true, mcp_access: "tree", group: "work" });
   });
 
   it("folded, the bundled agent chosen after Terminal view reads and launches as Structured", async () => {
