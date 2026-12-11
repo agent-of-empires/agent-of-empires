@@ -1019,7 +1019,7 @@
       "kind": "deferred",
       "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6848",
       "risk": "low",
-      "reason": "Styling only: labels on a solid brand-600 fill use the text-on-brand token, mostly through BUTTON_PRIMARY in web/src/lib/surfaces.ts. Contrast is pinned by brandLabels.test.ts and resolved.rs.",
+      "reason": "Styling only: labels on a solid brand-600 fill use the text-on-brand token, mostly through BUTTON_PRIMARY in web/src/lib/surfaces.ts. Contrast is pinned by brandLabels.test.ts and resolved.rs, and the label-less checkbox checkmark by ConfirmCreateDialogs.test.tsx.",
       "components": [
         "web/src/components/NotificationSettings.tsx",
         "web/src/components/settings/FormFields.tsx",
