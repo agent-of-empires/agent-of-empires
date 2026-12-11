@@ -2751,6 +2751,7 @@ function AppContent({
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
+          banner={singlePane ? bannerStack : undefined}
         />
       );
     }
@@ -3084,7 +3085,7 @@ function AppContent({
   const phoneDrawer = singlePane && !fullPageView && !focusMode;
   const phoneHome = phoneDrawer && !activeSession;
   const drawerPushed = phoneDrawer && sidebarOpen;
-  const phonePagesHostBanners = phoneDrawer || (singlePane && showSettings);
+  const phonePagesHostBanners = phoneDrawer || (singlePane && (showSettings || pluginPageMatch !== null));
 
   const bannerStack = (
     <BannerStack
@@ -3093,6 +3094,15 @@ function AppContent({
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
     />
   );
+  const pluginPageTitle =
+    pluginPageMatch &&
+    (pluginPages?.find((p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId)
+      ?.title ??
+      pluginPageMatch.params.pageId ??
+      "");
+  let headerPage: { title: string; onBack: () => void } | undefined;
+  if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
+  else if (isMdUp && pluginPageTitle !== null) headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
@@ -3101,7 +3111,7 @@ function AppContent({
       onOpenPalette={() => setShowPalette(true)}
       terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
       phoneFloating={singlePane && !fullPageView && !focusMode}
-      page={showSettings && isMdUp ? { title: "Settings", onBack: handleCloseSettings } : undefined}
+      page={headerPage}
       sessionItems={phoneSessionItems}
       onOpenSessionMenu={
         singlePane && activeSession
@@ -3183,8 +3193,8 @@ function AppContent({
                 />
               )}
               {!phoneDrawer && (
-                // A phone's Settings heads its own page; a wide one puts Back and its search in this header.
-                <div className={showSettings ? "max-md:hidden" : undefined}>{topBar}</div>
+                // A phone's Settings and plugin pages head themselves; a wide one puts Back and its title in this header.
+                <div className={showSettings || pluginPageMatch ? "max-md:hidden" : undefined}>{topBar}</div>
               )}
               {/* A phone's pages host the banners under their own top controls. */}
               {!phonePagesHostBanners && bannerStack}

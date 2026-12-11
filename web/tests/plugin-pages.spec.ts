@@ -197,7 +197,7 @@ test.describe("Plugin pages (#4460)", () => {
     expect(href).not.toContain("token");
     expect(frameApiCalls).toEqual([]);
 
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/session/sess-a");
   });
 
@@ -211,7 +211,7 @@ test.describe("Plugin pages (#4460)", () => {
     await page.goto("/plugins/acme.kit/missing");
     await expect(page.getByText("Page not found")).toBeVisible();
     // A deep link has no in-app history, so Back lands on the dashboard.
-    await page.getByRole("button", { name: "← Back" }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/");
   });
 
