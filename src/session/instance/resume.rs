@@ -54,9 +54,15 @@ pub(crate) struct LaunchFinalizationPending {
     pub(crate) generation: u64,
     pub(crate) cause: LaunchIndeterminateCause,
     evidence: std::sync::Arc<(Instance, LaunchProbe, Option<LaunchSandboxSnapshot>)>,
+    restart_rollback: Option<std::sync::Arc<(Instance, Instance)>>,
 }
 
 impl LaunchFinalizationPending {
+    pub(crate) fn with_restart_rollback(mut self, before: Instance, admitted: Instance) -> Self {
+        self.restart_rollback = Some(std::sync::Arc::new((before, admitted)));
+        self
+    }
+
     pub(crate) fn probe_birth(&self) -> Result<bool> {
         self.evidence.1.probe_birth()
     }
@@ -73,6 +79,9 @@ impl LaunchFinalizationPending {
             sandbox_prior.as_ref(),
             birth_proven,
         );
+        if let Some((before, admitted)) = self.restart_rollback.as_deref() {
+            row.restore_refused_restart_fields(before, admitted, Status::Starting);
+        }
     }
 }
 /// Finite launch observations safe to expose without tmux diagnostics.
@@ -694,6 +703,7 @@ impl Instance {
                         probe.clone(),
                         sandbox_prior.cloned(),
                     )),
+                    restart_rollback: None,
                 })
             })?;
         Ok(StartOutcome::Indeterminate { cause })
@@ -904,11 +914,16 @@ impl Instance {
                         &probe,
                         sandbox_prior.as_ref(),
                         cause,
-                    )?;
+                    );
                     if error.is::<super::kill::RevivalStateChangedBeforeRemoval>() {
-                        return Err(error);
+                        return match outcome {
+                            Ok(_) => Err(error),
+                            Err(pending) => {
+                                Err(pending.context(super::kill::RevivalStateChangedBeforeRemoval))
+                            }
+                        };
                     }
-                    return Ok(outcome);
+                    return outcome;
                 }
                 let (probe, prior) = born
                     .as_ref()

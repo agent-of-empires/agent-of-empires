@@ -2822,55 +2822,9 @@ fn restore_refused_restart(
         let Some(row) = rows.iter_mut().find(|row| row.id == admitted.id) else {
             return Ok(None);
         };
-        if row.created_at != admitted.created_at
-            || row.lifecycle_generation != admitted.lifecycle_generation
-            || row.lifecycle_reservation.is_some()
-        {
-            return Ok(None);
-        }
-
-        // A tool and its conversation, account and capture settings belong to one namespace.
-        // Restore that group only if a writer has not changed it since admission.
-        macro_rules! restore_group {
-            ($($field:ident),+ $(,)?) => {
-                if $(row.$field == admitted.$field)&&+ {
-                    $(row.$field.clone_from(&before.$field);)+
-                }
-            };
-        }
-        restore_group!(
-            tool,
-            detect_as,
-            agent_session_id,
-            agent_session_binding,
-            pi_session_path,
-            acp_session_id,
-            prior_tool_session_ids,
-            resume_intent,
-            resume_binding,
-            acp_load_session_capable,
-            resume_probe_failed_sid,
-            active_execution,
-            sandbox_launch,
-            acp_effort,
-            acp_model_config,
-            agent_model,
-            agent_provider,
-            import_pending,
-            fork_pending,
-            agent_name,
-        );
-        restore_group!(command);
-        restore_group!(extra_args);
-        restore_group!(last_accessed_at);
-        restore_group!(archived_at);
-        restore_group!(ignored_at);
-        restore_group!(snoozed_until);
-        if row.status == refused_status {
-            row.status = before.status;
-            restore_group!(idle_entered_at, idle_dormant_since);
-        }
-        Ok(Some(row.clone()))
+        Ok(row
+            .restore_refused_restart_fields(before, admitted, refused_status)
+            .then(|| row.clone()))
     })
 }
 
@@ -4485,9 +4439,17 @@ async fn prepare_agent_session_inner(
                 reservation,
                 hooks,
             );
+                let pending = outcome.as_ref().err().and_then(
+                    |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
+                );
                 let refused_before_removal = outcome.as_ref().is_err_and(|error| {
                     error.is::<crate::session::RevivalStateChangedBeforeRemoval>()
-                });
+                }) || pending.is_some_and(|pending| {
+                    pending.cause == crate::session::LaunchIndeterminateCause::NonExclusivePane
+                }) || matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
+                    cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
+                }));
+                let mut restart_admission = conversation_carry.3;
                 if outcome.is_err() && !refused_before_removal && !started.launch_created_pane {
                     let replaced_extra_args = started
                         .replaced_extra_args
@@ -4516,10 +4478,8 @@ async fn prepare_agent_session_inner(
                 }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
-                if refused_before_removal || matches!(&outcome, Ok(crate::session::StartOutcome::Indeterminate {
-                    cause: crate::session::LaunchIndeterminateCause::NonExclusivePane
-                })) {
-                    if let Some((before, admitted)) = conversation_carry.3 {
+                if refused_before_removal && pending.is_none() {
+                    if let Some((before, admitted)) = restart_admission.take() {
                         if let Some(mut restored) = restore_refused_restart(&native, &before, &admitted, Status::Starting)? {
                             crate::server::reload::merge_runtime_fields(started, &mut restored);
                             started = restored;
@@ -4533,12 +4493,16 @@ async fn prepare_agent_session_inner(
                         None
                     }
                 };
-                if let Some(pending) = outcome.as_ref().err().and_then(
-                    |error| error.downcast_ref::<crate::session::LaunchFinalizationPending>(),
-                ) {
+                if let Some(pending) = pending {
+                    let mut pending = pending.clone();
+                    if refused_before_removal {
+                        if let Some((before, admitted)) = restart_admission {
+                            pending = pending.with_restart_rollback(*before, *admitted);
+                        }
+                    }
                     native.defer_lifecycle_release(
                         started.id.clone(),
-                        crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone()),
+                        crate::session::LifecycleRelease::IndeterminateLaunch(pending),
                         generation,
                         None,
                     );

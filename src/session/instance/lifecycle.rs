@@ -336,6 +336,63 @@ impl Instance {
         Ok(())
     }
 
+    pub(crate) fn restore_refused_restart_fields(
+        &mut self,
+        before: &Instance,
+        admitted: &Instance,
+        refused_status: Status,
+    ) -> bool {
+        if self.created_at != admitted.created_at
+            || self.lifecycle_generation != admitted.lifecycle_generation
+            || self.lifecycle_reservation.is_some()
+        {
+            return false;
+        }
+
+        // Tool and conversation settings share one namespace. Restore the group
+        // only if no writer changed any of it since restart admission.
+        macro_rules! restore_group {
+            ($($field:ident),+ $(,)?) => {
+                if $(self.$field == admitted.$field)&&+ {
+                    $(self.$field.clone_from(&before.$field);)+
+                }
+            };
+        }
+        restore_group!(
+            tool,
+            detect_as,
+            agent_session_id,
+            agent_session_binding,
+            pi_session_path,
+            acp_session_id,
+            prior_tool_session_ids,
+            resume_intent,
+            resume_binding,
+            acp_load_session_capable,
+            resume_probe_failed_sid,
+            active_execution,
+            sandbox_launch,
+            acp_effort,
+            acp_model_config,
+            agent_model,
+            agent_provider,
+            import_pending,
+            fork_pending,
+            agent_name,
+        );
+        restore_group!(command);
+        restore_group!(extra_args);
+        restore_group!(last_accessed_at);
+        restore_group!(archived_at);
+        restore_group!(ignored_at);
+        restore_group!(snoozed_until);
+        if self.status == refused_status {
+            self.status = before.status;
+            restore_group!(idle_entered_at, idle_dormant_since);
+        }
+        true
+    }
+
     pub(super) fn apply_indeterminate_launch(
         &self,
         row: &mut Instance,
