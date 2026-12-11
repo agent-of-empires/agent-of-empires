@@ -10,13 +10,9 @@ Install Node.js 22 or newer (`brew install node`, `apt install nodejs`, `nvm ins
 
 ### An adapter is missing or too old
 
-aoe refuses to start a session whose adapter is below the version floor and reports the exact requirement. Install the official adapter (`npm install -g @agentclientprotocol/claude-agent-acp@latest`), then `claude auth login` if you have not.
+For the adapters aoe pins (Claude, Codex, Pi and `aoe-agent`), a Session start installs aoe's own copy when it is missing or predates this `aoe` build. If that fails, the session stops with "Couldn't set up `<adapter>`" and the reason: no network, a proxy npm can't reach, or the `claude` or `codex` CLI missing from `PATH`. Fix the cause and **Retry**, or run `aoe acp doctor --fix --adapter <adapter>`. With `acp.auto_install_adapters` off, the session asks for that command instead.
 
-`aoe-agent` ships inside the `aoe` binary and installs into the data dir on demand: `aoe acp doctor --fix --adapter aoe-agent`. It needs Node 22.6+. An `aoe` upgrade that changes its bundled sources makes an installed copy stale, and sessions refuse it until `doctor --fix` reinstalls it.
-
-When you pick an Agent whose adapter aoe pins (Claude, Codex or Pi) and it isn't installed, the New Session form offers **Install it**. Like `aoe acp doctor --fix --adapter`, it installs the pinned version into aoe's data directory, downloading Node first if needed, and changes nothing global, so it doesn't need `acp.allow_agent_install`. A successful install queues every session blocked on that adapter for a respawn. A dashboard with a passphrase asks for it first.
-
-For a session that already exists, the dashboard shows the same thing inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
+aoe refuses to start a session whose adapter is below the version floor: one in a sandbox image, or one `session.agent_acp_cmd` points at. The dashboard shows this inline, as a screen that names the Agent, the installed and required versions, and numbered steps that follow what this dashboard can do:
 
 - **An npm adapter, with installs allowed:** **Update & restart** runs the agent's `npm install -g` on the host as the daemon user and respawns, queueing every other session blocked on that adapter for a respawn too. In a sandboxed session the same button installs inside the session's container instead. That fixes this session only; refresh the sandbox image so new sessions don't hit it. If the install fails, the screen shows npm's exit code, or why there is none, with **Try again**, the command to run by hand, and npm's output under **Details**.
 - **Installs not allowed yet:** step 1 is to turn on `acp.allow_agent_install`, and the button stays disabled until it's on. The setting is **off by default**, because a global install runs the package's lifecycle scripts as the daemon user. It is `local_only`, so the dashboard can't turn it on: enable it from the TUI settings (Advanced) or the config file. The screen notices the change when you come back to the tab.

@@ -1528,23 +1528,6 @@ pub mod structured {
         Ok(spec.command)
     }
 
-    /// The adapter command a create with `agent` and no command override launches, for an
-    /// install offer that must fix the same binary the create checks.
-    pub fn launched_adapter_command(
-        agent: &str,
-        config: &crate::session::Config,
-    ) -> Option<String> {
-        let choice = StructuredChoice {
-            tool: agent,
-            agent_name: None,
-            command_override: "",
-            sandboxed: false,
-            project_path: None,
-            preparation_hooks: &|| false,
-        };
-        launched_adapter(&choice, agent, config).ok()
-    }
-
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
     /// list. No launch directory is searched, so relative PATH entries pass and the list is
     /// never stricter than a create. `preparation_hooks` is the create's hook question.
@@ -1609,6 +1592,10 @@ pub mod structured {
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
+        }
+        // aoe installs its own copy at the first start.
+        if crate::acp::adapters::is_bundled(command) {
+            return true;
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {

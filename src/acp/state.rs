@@ -367,6 +367,8 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// aoe could not install its pinned copy of the adapter, or the agent CLI it drives is missing.
+    AdapterSetupFailed { adapter: String },
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,

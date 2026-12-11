@@ -15,6 +15,16 @@ pub struct BundledAdapter {
     /// `(relative path, bytes)`.
     sources: &'static [(&'static str, &'static [u8])],
     entry: Option<&'static str>,
+    /// The user's own agent CLI the adapter drives in place of the copy its
+    /// optional dependencies would bundle.
+    agent_cli: Option<AgentCli>,
+}
+
+pub struct AgentCli {
+    pub binary: &'static str,
+    /// The variable that points the adapter at the CLI.
+    pub env: &'static str,
+    pub display_name: &'static str,
 }
 
 pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
@@ -26,6 +36,11 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         ),
         sources: &[],
         entry: None,
+        agent_cli: Some(AgentCli {
+            binary: "claude",
+            env: "CLAUDE_CODE_EXECUTABLE",
+            display_name: "Claude Code",
+        }),
     },
     BundledAdapter {
         binary: "codex-acp",
@@ -33,6 +48,11 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         package_lock: include_bytes!("../../acp-worker/adapters/codex-acp/package-lock.json"),
         sources: &[],
         entry: None,
+        agent_cli: Some(AgentCli {
+            binary: "codex",
+            env: "CODEX_PATH",
+            display_name: "Codex CLI",
+        }),
     },
     BundledAdapter {
         binary: "pi-acp",
@@ -40,6 +60,7 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         package_lock: include_bytes!("../../acp-worker/adapters/pi-acp/package-lock.json"),
         sources: &[],
         entry: None,
+        agent_cli: None,
     },
     BundledAdapter {
         binary: crate::acp::install_hints::AOE_AGENT_BINARY,
@@ -80,6 +101,7 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
             ),
         ],
         entry: Some("src/index.ts"),
+        agent_cli: None,
     },
 ];
 
@@ -110,6 +132,13 @@ pub enum AdapterError {
         major: u32,
         minor: u32,
         found: String,
+    },
+    #[error("{0}")]
+    Node(#[from] crate::acp::node::NodeError),
+    #[error("{display_name} isn't installed: `{binary}` is not on PATH. Install it, then retry")]
+    AgentCliMissing {
+        display_name: &'static str,
+        binary: &'static str,
     },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -176,6 +205,9 @@ pub fn bundled_adapter_bin(app_dir: &Path, binary: &str) -> Option<PathBuf> {
 fn install_digest(adapter: &BundledAdapter) -> String {
     let mut bytes: Vec<u8> = Vec::with_capacity(adapter.package_lock.len());
     bytes.extend_from_slice(adapter.package_lock);
+    if adapter.agent_cli.is_some() {
+        bytes.extend_from_slice(b"omit=optional\0");
+    }
     for (path, contents) in adapter.sources {
         bytes.extend_from_slice(path.as_bytes());
         bytes.push(0);
@@ -216,25 +248,9 @@ pub fn runtime_is_ready(app_dir: &Path, binary: &str) -> bool {
     }
 }
 
-/// The Node an in-tree adapter would launch with, when it cannot run the
-/// adapter's sources: the version string, for the refusal message.
-pub fn runtime_too_old_for(app_dir: &Path, binary: &str) -> Option<String> {
-    ships_sources(binary).then_some(())?;
-    let node = crate::acp::node::resolve_for("", app_dir, true).ok()?;
-    (!crate::acp::node::supports_strip_types(&node.version)).then_some(node.version)
-}
-
 /// Whether `binary` is an in-tree adapter that runs from TypeScript sources.
 pub fn ships_sources(binary: &str) -> bool {
     lookup(binary).is_some_and(|a| !a.sources.is_empty())
-}
-
-pub fn installed_copy_is_stale(app_dir: &Path, binary: &str) -> bool {
-    lookup(binary).is_some_and(|adapter| {
-        !adapter.sources.is_empty()
-            && bundled_adapter_bin(app_dir, binary).is_some()
-            && !installation_is_current(app_dir, binary)
-    })
 }
 
 /// True when a complete, current install of `binary` is present: the digest
@@ -294,8 +310,8 @@ pub fn install(
         std::fs::write(target, contents)?;
     }
 
-    let (program, args) =
-        npm_ci_argv(node).ok_or_else(|| AdapterError::NpmUnavailable(node.path.clone()))?;
+    let (program, args) = npm_ci_argv(node, adapter.agent_cli.is_some())
+        .ok_or_else(|| AdapterError::NpmUnavailable(node.path.clone()))?;
     info!(
         target: "acp.adapters",
         adapter = binary,
@@ -357,6 +373,55 @@ pub fn install(
     Ok(())
 }
 
+/// Make `binary`'s pinned copy ready to launch, downloading Node first when
+/// none can run it. The one install path: spawn, `doctor --fix` and `aoe
+/// setup` all call it. Network steps are bounded by `timeout`.
+pub async fn ensure(
+    app_dir: &Path,
+    binary: &'static str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), AdapterError> {
+    static ENSURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serialized = ENSURING.lock().await;
+    if runtime_is_ready(app_dir, binary) {
+        return Ok(());
+    }
+    let sources = ships_sources(binary);
+    let dir = app_dir.to_path_buf();
+    let resolved =
+        tokio::task::spawn_blocking(move || crate::acp::node::resolve_for("", &dir, sources))
+            .await
+            .map_err(std::io::Error::other)?;
+    let node = match resolved {
+        Ok(node) => node,
+        // Startup resolves the override first too, so a download would not reach it.
+        Err(
+            crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
+        ) if std::env::var_os("AOE_ACP_NODE").is_none_or(|v| v.is_empty()) => {
+            crate::acp::node::download(app_dir, timeout).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let dir = app_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || install(&dir, &node, binary, timeout))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// The `(variable, path)` that points `binary` at the user's agent CLI, or
+/// `None` for an adapter that drives no external CLI.
+pub fn agent_cli_env(binary: &str) -> Result<Option<(&'static str, PathBuf)>, AdapterError> {
+    let Some(cli) = lookup(binary).and_then(|a| a.agent_cli.as_ref()) else {
+        return Ok(None);
+    };
+    crate::acp::acp_client::find_agent_binary(cli.binary)
+        .map(|path| Some((cli.env, path)))
+        .ok_or(AdapterError::AgentCliMissing {
+            display_name: cli.display_name,
+            binary: cli.binary,
+        })
+}
+
 /// The launcher for an in-tree agent: `node --experimental-strip-types`
 /// on the entry script, with `node` taken from `PATH`, which the spawn
 /// prepends the resolved Node's directory to (`bundled_resolution`).
@@ -384,14 +449,15 @@ fn write_entry_wrapper(install_dir: &Path, binary: &str, entry: &str) -> std::io
     Ok(())
 }
 
-/// Build the argv for `npm ci`, run from the target dir.
-pub fn npm_ci_argv(node: &ResolvedNode) -> Option<(PathBuf, Vec<String>)> {
+/// Build the argv for `npm ci`, run from the target dir. `omit_optional`
+/// skips the agent CLI an adapter's optional dependencies would bundle.
+fn npm_ci_argv(node: &ResolvedNode, omit_optional: bool) -> Option<(PathBuf, Vec<String>)> {
     let ci_flags = || {
-        vec![
-            "ci".to_string(),
-            "--no-audit".to_string(),
-            "--no-fund".to_string(),
-        ]
+        let mut flags: Vec<String> = ["ci", "--no-audit", "--no-fund"].map(Into::into).into();
+        if omit_optional {
+            flags.push("--omit=optional".into());
+        }
+        flags
     };
     if matches!(node.source, NodeSource::Bundled) {
         // `<root>/bin/node` -> `<root>`.
@@ -575,10 +641,13 @@ mod tests {
             version: "v22.21.0".to_string(),
             source: NodeSource::Bundled,
         };
-        let (program, args) = npm_ci_argv(&node).unwrap();
+        let (program, args) = npm_ci_argv(&node, true).unwrap();
         assert_eq!(program, node_bin);
         assert_eq!(args[0], npm_cli.to_string_lossy());
-        assert_eq!(&args[1..], &["ci", "--no-audit", "--no-fund"]);
+        assert_eq!(
+            &args[1..],
+            &["ci", "--no-audit", "--no-fund", "--omit=optional"]
+        );
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -778,6 +847,24 @@ mod tests {
                 "{}: entry {entry} is not among its own sources",
                 adapter.binary
             );
+        }
+    }
+
+    /// Without `libc`, `npm ci` installs the glibc and musl agent builds side by side.
+    #[test]
+    fn musl_lock_entries_keep_their_libc() {
+        for adapter in BUNDLED_ADAPTERS {
+            let lock: serde_json::Value = serde_json::from_slice(adapter.package_lock).unwrap();
+            let packages = lock["packages"].as_object().unwrap();
+            for (key, entry) in packages {
+                let Some(glibc_key) = key.strip_suffix("-musl") else {
+                    continue;
+                };
+                assert_eq!(entry["libc"], serde_json::json!(["musl"]), "{key}");
+                if let Some(glibc) = packages.get(glibc_key) {
+                    assert_eq!(glibc["libc"], serde_json::json!(["glibc"]), "{glibc_key}");
+                }
+            }
         }
     }
 

@@ -35,8 +35,7 @@
             # src/acp/adapters.rs reads with include_bytes! (#3204), and
             # assets/session, the identity extension that lets supported agents
             # publish their own conversation id, and
-            # docker/Dockerfile, which the agent_compat test embeds to pin the
-            # sandbox npm floor, and acp-worker/aoe-agent (manifest, lock and
+            # acp-worker/aoe-agent (manifest, lock and
             # sources), which src/acp/adapters.rs embeds to install the
             # in-tree agent and the acp::node test reads to pin `engines.node`
             # to the Node floor (the aoe-test and aoe-clippy checks compile
@@ -55,7 +54,6 @@
                 ./acp-worker/test-shim/shim.mjs
                 ./assets
                 ./bundled_sounds
-                ./docker
                 ./tests/fixtures/acp-events.jsonl
                 ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read

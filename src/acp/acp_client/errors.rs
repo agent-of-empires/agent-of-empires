@@ -98,8 +98,7 @@ impl AcpError {
         AcpError::Spawn(format!("{err} (command `{spawn_command}`)"))
     }
 
-    /// Why a bare adapter name could not launch. A bundled copy aoe refuses
-    /// needs a reinstall or a newer Node, not the adapter's install command.
+    /// Why a bare adapter name could not launch.
     pub(super) fn unresolved_adapter_spawn_error(
         err: &std::io::Error,
         config: &super::SpawnConfig,
@@ -111,22 +110,10 @@ impl AcpError {
             Unresolved::NotBare | Unresolved::NotFound => {
                 Self::missing_binary_spawn_error(err, command, configured_path_source(config))
             }
-            Unresolved::StaleBundle => AcpError::Spawn(format!(
-                "aoe's bundled ACP adapter `{command}` predates this aoe build, so it is \
-                 refused until it is reinstalled. Reinstall it with: \
-                 aoe acp doctor --fix --adapter {command}"
+            Unresolved::NotInstalled => AcpError::Spawn(format!(
+                "aoe's copy of `{command}` isn't installed, and acp.auto_install_adapters \
+                 is off. Install it with: aoe acp doctor --fix --adapter {command}"
             )),
-            Unresolved::NodeTooOld(found) => {
-                let too_old = crate::acp::adapters::AdapterError::NodeTooOld {
-                    adapter: command.to_string(),
-                    major: crate::acp::node::MIN_NODE_MAJOR,
-                    minor: crate::acp::node::MIN_NODE_MINOR,
-                    found: found.clone(),
-                };
-                AcpError::Spawn(format!(
-                    "{too_old}. Upgrade Node, or point AOE_ACP_NODE at a newer one, then retry"
-                ))
-            }
         }
     }
 

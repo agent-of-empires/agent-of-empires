@@ -18,12 +18,12 @@ aoe ships an ACP registry entry for each tool whose ACP server we've verified. F
 
 | Agent | ACP adapter | Install | Auth |
 |-------|-------------|---------|------|
-| `claude` | `claude-agent-acp` (Zed, recent version required) | `npm install -g @agentclientprotocol/claude-agent-acp@latest` | `claude auth login`, or `ANTHROPIC_API_KEY` |
-| `codex` | `codex-acp` (ACP) | `npm install -g @agentclientprotocol/codex-acp@latest` | `OPENAI_API_KEY`, or `codex login` (`codex login --device-auth` in a Container) |
+| `claude` | `claude-agent-acp` (aoe installs it) | Claude Code (`claude` on `PATH`) | `claude auth login`, or `ANTHROPIC_API_KEY` |
+| `codex` | `codex-acp` (aoe installs it) | Codex CLI (`codex` on `PATH`) | `OPENAI_API_KEY`, or `codex login` (`codex login --device-auth` in a Container) |
 | `opencode` | `opencode acp` (native, ≥1.16.0 recommended) | `curl -fsSL https://opencode.ai/install \| bash` | `opencode auth` / provider env |
 | `gemini` (deprecated) | `gemini --acp` (native) | `npm install -g @google/gemini-cli` | `GEMINI_API_KEY`, OAuth, or Vertex |
 | `vibe` | `vibe-acp` (native) | see [mistral-vibe](https://github.com/mistralai/mistral-vibe) | Mistral API key |
-| `pi` | `pi-acp` (adapter) | `npm install -g pi-acp` (plus `@earendil-works/pi-coding-agent`) | `pi-acp --terminal-login`, or provider env |
+| `pi` | `pi-acp` (aoe installs it) | `@earendil-works/pi-coding-agent` | `pi-acp --terminal-login`, or provider env |
 | `omp` | `omp acp` (native) | `curl -fsSL https://omp.sh/install \| sh` | provider environment or OMP login |
 | `kimi` | `kimi acp` (native) | `curl -fsSL https://code.kimi.com/kimi-code/install.sh \| bash` | `kimi login`, or provider env |
 | `prime-agent` | `prime-agent --mode acp` (native 0.10.x) | `curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh \| sh` | `/login` once, or provider env |
@@ -32,7 +32,7 @@ aoe ships an ACP registry entry for each tool whose ACP server we've verified. F
 
 Gemini CLI is deprecated upstream for individual accounts since 2026-06-18. Enterprise and API-key authentication remain valid; Antigravity CLI is the replacement for consumer accounts.
 
-The global npm installs above are optional. `aoe acp doctor --fix` can install Claude, Codex, Pi and `aoe-agent` adapters into the data directory; use `--adapter <name>` or `--all-adapters` to choose. See [Requirements](#requirements).
+aoe pins the Claude, Codex, Pi and `aoe-agent` adapters and installs its own copy into the data directory the first time a Session needs one, downloading Node when none fits. It never runs a copy from your `PATH`; to run your own build, point `session.agent_acp_cmd` at its path. The Claude and Codex adapters drive the `claude` and `codex` CLIs you already have. Set `acp.auto_install_adapters = false` on an offline host and install with `aoe acp doctor --fix` instead. See [Requirements](#requirements).
 
 Tools outside the registry (cursor, copilot, droid, hermes, kiro, qwen, antigravity and settl) use terminal view. Custom agents opt in with `agent_acp_cmd`, or inherit a supported base adapter through `agent_detect_as`. The inherited adapter does not execute the wrapper; pass account overrides explicitly. See [Configuration](guides/configuration.md#running-a-custom-agent-in-the-structured-view).
 
@@ -140,14 +140,12 @@ If Node is missing or too old, the session falls back to the terminal view with 
 
 ```bash
 aoe acp doctor                                  # reports Node + each configured agent's reachability
-aoe acp doctor --fix                            # download bundled Node if missing, then install claude-agent-acp
+aoe acp doctor --fix                            # install claude-agent-acp now, not at the first Session
 aoe acp doctor --fix --adapter codex-acp        # install a specific adapter instead
 aoe acp doctor --fix --all-adapters            # install every bundled adapter
 ```
 
-`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapters/<adapter>/` using bundled Node's npm, without sudo or a global npm install. It installs only `claude-agent-acp` by default; use `--adapter` or `--all-adapters` for others. `aoe-agent` sources ship in the binary and its dependencies install the same way.
-
-An adapter already on your `PATH` normally wins, so a manual global install keeps working. The exception is a `PATH` copy below the version floor aoe requires: rather than spawn a binary the agent handshake would reject, aoe uses the pinned bundled copy and logs the substitution. `doctor --fix` tells you when your `PATH` copy is the stale one.
+`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapters/<adapter>/`, the same install a Session start runs, without sudo or a global npm install.
 
 It exits 1 if Node is missing, 2 if some agents are unreachable, else 0. Pass `--json` for machine-readable output. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
