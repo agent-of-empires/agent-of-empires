@@ -2200,3 +2200,52 @@ fn web_link_click_and_palette_entry_open_the_dashboard() {
     let screen = render_home_to_string(&mut env.view, 160, 30);
     assert!(!screen.contains("Open web dashboard"), "{screen}");
 }
+
+/// At rest the link wears the collapse button's foreground on the border's own background,
+/// never reversed or filled; under the pointer it takes the shared hover background.
+#[test]
+#[serial]
+fn web_link_is_a_quiet_hint_that_highlights_only_on_hover() {
+    use crate::tui::session_feed::SidebarSource;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Modifier;
+    use ratatui::Terminal;
+
+    let mut env = create_test_env_with_sessions(1);
+    let _runtime = env.view.session_feed.terminal_driver_for_test();
+    env.view.set_sidebar_source(SidebarSource::Daemon, None);
+    env.view.serve_running = true;
+    env.view.serve_url = Some("http://127.0.0.1:8080/".to_owned());
+    for name in ["zinc", "empire", "light"] {
+        let theme = crate::tui::styles::load_theme(name);
+        let draw = |view: &mut HomeView| -> Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(160, 12)).unwrap();
+            terminal
+                .draw(|f| view.render(f, f.area(), &theme, None))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        let buf = draw(&mut env.view);
+        let link = env.view.web_link_rect.expect("link drawn");
+        let collapse = env.view.collapse_button_area;
+        let border = &buf[(link.x - 2, link.y)];
+        for x in link.left()..link.right() {
+            let cell = &buf[(x, link.y)];
+            assert!(
+                !cell.modifier.contains(Modifier::REVERSED),
+                "{name}: reversed"
+            );
+            assert_eq!(cell.bg, border.bg, "{name}: filled at rest");
+            assert_eq!(cell.fg, buf[(collapse.x + 1, collapse.y)].fg, "{name}");
+        }
+
+        assert!(env.view.handle_hover(link.x, link.y));
+        let buf = draw(&mut env.view);
+        for x in link.left()..link.right() {
+            assert_eq!(buf[(x, link.y)].bg, theme.selection, "{name}: hover");
+        }
+        assert!(env.view.handle_hover(link.x - 2, link.y));
+    }
+}

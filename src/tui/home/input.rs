@@ -7220,10 +7220,21 @@ impl HomeView {
         let badge_changed = badge_hover != self.tips_badge_hovered;
         self.tips_badge_hovered = badge_hover;
 
+        // Gated like `handle_web_link_click`.
+        let web_link_rects = if self.has_non_live_send_overlay() || self.diff_view.is_some() {
+            None
+        } else {
+            self.web_link_rect
+        };
+        let web_link_changed = self
+            .web_link_hover
+            .update(col, row, web_link_rects.as_slice());
+
         overlay_changed
             || footer_changed
             || diagnostics_changed
             || badge_changed
+            || web_link_changed
             || prev_idx != new_idx
     }
 
