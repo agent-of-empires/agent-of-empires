@@ -150,6 +150,25 @@ pub fn prefix_within_width(text: &str, max_width: usize) -> &str {
     &text[..end]
 }
 
+/// The longest suffix of `text` that fits in `max_width` display cells, cut at a cluster boundary
+/// and measured like [`prefix_within_width`].
+pub fn suffix_within_width(text: &str, max_width: usize) -> &str {
+    use ratatui::buffer::CellWidth;
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut cells = 0usize;
+    let mut start = text.len();
+    for (at, g) in text.grapheme_indices(true).rev() {
+        if !g.contains(char::is_control) {
+            cells += g.cell_width() as usize;
+            if cells > max_width {
+                break;
+            }
+        }
+        start = at;
+    }
+    &text[start..]
+}
+
 /// `text` fitted to a `max_width` column of a multi-span
 /// [`ratatui::text::Line`].
 ///

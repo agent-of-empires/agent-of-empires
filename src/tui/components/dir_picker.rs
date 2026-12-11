@@ -10,6 +10,7 @@ use tui_input::Input;
 
 use super::hint_buttons::{Hint, HintButtons};
 use super::scroll::calculate_scroll;
+use super::text::{rendered_width, suffix_within_width};
 use super::text_input::set_prefixed_input_cursor_position;
 use crate::tui::dialogs::{contains, hover_select, row_index};
 use crate::tui::styles::Theme;
@@ -311,26 +312,18 @@ impl DirPicker {
         }
     }
 
-    /// Truncate a path display string from the left to fit within max_len characters,
-    /// prefixing with "..." when truncated.
-    fn truncate_path(path: &str, max_len: usize) -> String {
-        let char_count = path.chars().count();
-        if char_count <= max_len {
+    /// Cut a path from the left to fit `max_width` display cells, prefixing "..." when cut.
+    fn truncate_path(path: &str, max_width: usize) -> String {
+        if rendered_width(path) <= max_width {
             return path.to_string();
         }
-        let ellipsis = "...";
-        let ellipsis_len = ellipsis.len(); // 3, all ASCII
-        let available = max_len.saturating_sub(ellipsis_len);
-        if available == 0 {
-            return ellipsis.chars().take(max_len).collect();
+        if max_width <= 3 {
+            return ".".repeat(max_width);
         }
-        // Take `available` characters from the right end of the path
-        let skip = char_count - available;
-        let tail: String = path.chars().skip(skip).collect();
-        format!("{}{}", ellipsis, tail)
+        format!("...{}", suffix_within_width(path, max_width - 3))
     }
 
-    /// "Browse: <path>", the path cut from the left to fit `max_len` characters in all.
+    /// "Browse: <path>", the path cut from the left to fit `max_len` cells in all.
     pub fn browse_title(&self, max_len: usize) -> String {
         let path_budget = max_len.saturating_sub("Browse: ".len());
         format!(
@@ -872,8 +865,8 @@ mod tests {
         assert_eq!(picker.selected, picker.scroll_offset - 1);
     }
 
-    /// Long paths are cut from the left, keeping the tail, and never split a
-    /// multi-byte character.
+    /// Long paths are cut from the left to the budget's display cells, keeping the tail, and never
+    /// split a multi-byte character.
     #[test]
     fn truncate_path_keeps_the_tail_within_the_budget() {
         assert_eq!(DirPicker::truncate_path("/short", 20), "/short");
@@ -891,10 +884,14 @@ mod tests {
                 "/home/\u{00e9}\u{00e8}\u{00ea}/\u{00fc}\u{00f6}\u{00e4}/dir",
                 10,
             ),
+            (
+                "/tmp/\u{6587}\u{6587}\u{6587}\u{6587}\u{6587}\u{6587}\u{6587}",
+                10,
+            ),
         ] {
             let cut = DirPicker::truncate_path(path, budget);
             assert!(cut.starts_with("..."), "{path}");
-            assert!(cut.chars().count() <= budget, "{path}");
+            assert!(rendered_width(&cut) <= budget, "{path}: {cut}");
         }
     }
 }

@@ -8,8 +8,9 @@ use unicode_width::UnicodeWidthChar;
 use super::{NewSessionDialog, FIELD_HELP, HELP_DIALOG_WIDTH, WT_WORKSPACE_FIELD};
 use crate::tui::components::{
     focused_input_spans, input_scroll, profile_cycler_spans, render_text_field,
-    render_text_field_with_ghost, render_tool_config_overlay, set_prefixed_input_cursor_position,
-    tool_cycler_spans, tool_row_suffix_spans, visible_slice, ListPicker,
+    render_text_field_with_ghost, render_tool_config_overlay, rendered_width,
+    set_prefixed_input_cursor_position, tool_cycler_spans, tool_row_suffix_spans,
+    truncate_to_width, visible_slice, ListPicker,
 };
 use crate::tui::styles::Theme;
 
@@ -674,7 +675,8 @@ impl NewSessionDialog {
     }
 
     /// While a picker is open it takes the form's place inside the dialog's own frame, titled
-    /// "<dialog> › <picker>": the form's width and top edge, grown down to fit the picker's rows.
+    /// "<dialog> › <picker>" (just "<picker>" when the frame is too narrow for both): the form's
+    /// width and top edge, grown down to fit the picker's rows.
     /// Returns whether one was drawn.
     fn render_open_picker(
         &mut self,
@@ -685,18 +687,32 @@ impl NewSessionDialog {
         dialog: &str,
         theme: &Theme,
     ) -> bool {
-        let prefix = format!("{dialog} \u{203a} ");
         let form = crate::tui::dialogs::centered_rect(area, width, form_height);
-        // The frame is drawn at the form's width, which a narrow terminal cuts below `width`. The
-        // border takes 2 columns and the title's padding spaces 2 more.
-        let title_room = (form.width as usize).saturating_sub(4 + prefix.chars().count());
+        // The frame takes the form's width, which a narrow terminal cuts below `width`; the border
+        // and the title's padding take 4 columns.
+        let room = (form.width as usize).saturating_sub(4);
+        let own = if self.dir_picker.is_active() {
+            "Browse: ...".len()
+        } else if let Some(picker) = self.open_list_picker() {
+            rendered_width(picker.title())
+        } else {
+            return false;
+        };
+        let mut prefix = format!("{dialog} \u{203a} ");
+        if rendered_width(&prefix) + own > room {
+            prefix.clear();
+        }
+        let title_room = room.saturating_sub(rendered_width(&prefix));
         let (title, body_height) = if self.dir_picker.is_active() {
             (
                 self.dir_picker.browse_title(title_room),
                 self.dir_picker.body_height(),
             )
         } else if let Some(picker) = self.open_list_picker() {
-            (picker.title().to_string(), picker.body_height())
+            (
+                truncate_to_width(picker.title(), title_room),
+                picker.body_height(),
+            )
         } else {
             return false;
         };

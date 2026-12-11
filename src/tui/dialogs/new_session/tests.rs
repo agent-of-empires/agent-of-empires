@@ -3865,36 +3865,67 @@ fn esc_steps_back_from_browse_to_recent_to_the_form_in_one_box() {
     assert_eq!(boxes, 1);
 }
 
-/// In a terminal narrower than the form, the Browse title is cut to the frame actually drawn, so the
-/// folder's name at the end of the path stays visible in both hosts.
+/// The frame's title keeps the picker's own name when room runs short: Browse's folder in a
+/// terminal narrower than the form or under a path of wide characters, and at 30 columns, where the
+/// dialog's name gives way, Browse's label and a list picker's whole name.
 #[test]
-fn browse_title_keeps_the_folder_name_in_a_terminal_narrower_than_the_form() {
+fn picker_titles_keep_their_own_name_when_the_frame_is_short_of_room() {
     let tree = tempfile::tempdir().expect("tree");
-    let leaf = "a-folder-name-long-enough-to-be-cut-from-the-left";
-    let browsed = tree.path().join(leaf);
-    fs::create_dir_all(browsed.join("alpha")).expect("subdir");
-    let root = browsed.display().to_string();
-    let tail = &leaf[leaf.len() - 20..];
-    let mut wrong = Vec::new();
+    let browse = |leaf: &str| {
+        let path = tree.path().join(leaf);
+        fs::create_dir_all(path.join("alpha")).expect("subdir");
+        path.display().to_string()
+    };
+    let ascii = "a-folder-name-long-enough-to-be-cut-from-the-left";
+    // Double-width characters, which overflow a budget counted in characters.
+    let wide = format!("{}-end", "\u{6587}".repeat(20));
+    let (ascii_root, wide_root) = (browse(ascii), browse(&wide));
+    type Open = Box<dyn Fn(&mut NewSessionDialog)>;
+    let browse_at = |root: &str| -> Open {
+        let root = root.to_string();
+        Box::new(move |d| d.dir_picker.activate(&root))
+    };
+    // (terminal width, worktree view, open, what the title row must show)
+    let mut cases: Vec<(u16, bool, Open, String)> = Vec::new();
     for width in [60u16, 70] {
         for worktree in [false, true] {
-            let mut dialog = single_tool_dialog();
-            dialog.worktree_config_mode = worktree;
-            dialog.dir_picker.activate(&root);
-            let buf = crate::tui::dialogs::test_render::draw(width, 30, |f, theme| {
-                dialog.render(f, f.area(), theme)
-            });
-            let text = crate::tui::dialogs::test_render::text(&buf);
-            let row = text
-                .lines()
-                .find(|row| row.contains("Browse: "))
-                .unwrap_or_default();
-            if !row.contains(&format!("{tail} ")) {
-                wrong.push(format!("{width} cols, worktree={worktree}: {row:?}"));
-            }
+            let tail = format!("{} ", &ascii[ascii.len() - 20..]);
+            cases.push((width, worktree, browse_at(&ascii_root), tail));
         }
     }
-    assert!(wrong.is_empty(), "folder name cut off: {wrong:#?}");
+    for worktree in [false, true] {
+        cases.push((100, worktree, browse_at(&wide_root), "-end ".into()));
+    }
+    cases.push((30, true, browse_at(&ascii_root), " Browse: ...".into()));
+    cases.push((
+        30,
+        true,
+        Box::new(|d| d.branch_picker.activate(vec!["main".into()])),
+        " Select Branch ".into(),
+    ));
+    cases.push((
+        30,
+        true,
+        Box::new(|d| d.projects_picker.activate(vec!["aoe".into()])),
+        " Add registered project ".into(),
+    ));
+    let mut wrong = Vec::new();
+    for (width, worktree, open, want) in &cases {
+        let mut dialog = single_tool_dialog();
+        dialog.worktree_config_mode = *worktree;
+        open(&mut dialog);
+        let buf = crate::tui::dialogs::test_render::draw(*width, 30, |f, theme| {
+            dialog.render(f, f.area(), theme)
+        });
+        let text = crate::tui::dialogs::test_render::text(&buf);
+        let row = text.lines().nth(frame_rows(&buf).0).unwrap_or_default();
+        if !row.contains(want.as_str()) {
+            wrong.push(format!(
+                "{width} cols, worktree={worktree}, want {want:?}: {row:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "picker name cut off: {wrong:#?}");
 }
 
 /// The `?` help sizes the box itself, so every line shows when no entry is listed and the form is short.
