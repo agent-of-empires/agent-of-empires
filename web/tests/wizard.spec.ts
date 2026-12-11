@@ -1152,7 +1152,7 @@ test.describe("create failure", () => {
     await expect(terminal).toBeFocused();
     await expect(terminal).toBeInViewport();
     await expect(w.getByTestId("wizard-structured-reason")).toContainText(
-      "ACP adapter isn't installed where the Daemon runs.",
+      "isn't ready for Structured view where the Daemon runs.",
     );
     await expect(switchNamed(page, "Run in a safe container")).toHaveAttribute("aria-checked", "false");
     expect(created).toHaveLength(1);

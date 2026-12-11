@@ -515,7 +515,7 @@ describe("SessionWizard rows", () => {
 
   const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
   const cards = /plan, tool calls and diffs as cards/;
-  const notInstalled = /^Claude Code's ACP adapter isn't installed where the Daemon runs\./;
+  const notInstalled = /^Claude Code isn't ready for Structured view where the Daemon runs\. Run aoe acp doctor/;
   const viewGates: [
     string,
     string,
@@ -2555,7 +2555,7 @@ describe("SessionWizard create failures", () => {
     expect(createSession).toHaveBeenCalledOnce();
     expect(screen.queryByTestId("create-failure")).toBeNull();
     expect(screen.getByRole("switch", { name: "Run in a safe container" }).getAttribute("aria-checked")).toBe("false");
-    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("ACP adapter isn't installed");
+    expect(screen.getByTestId("wizard-structured-reason").textContent).toContain("isn't ready for Structured view");
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Terminal view" })));
   });
 

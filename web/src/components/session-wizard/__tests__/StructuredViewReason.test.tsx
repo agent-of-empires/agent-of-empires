@@ -22,4 +22,10 @@ describe("StructuredViewReason", () => {
       "the install command stayed under another reason",
     ).toBeNull();
   });
+
+  it("points at doctor when aoe installs the adapter itself", () => {
+    render(<StructuredViewReason block="adapter_missing" name="Claude" canFix onOpenSettings={vi.fn()} />);
+    expect(screen.getByText(/Run aoe acp doctor there to see why\./)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show install command" })).toBeNull();
+  });
 });

@@ -45,7 +45,10 @@ export function StructuredViewReason({
     not_allowed: `Structured view isn't allowed for ${name} on this machine.`,
     no_command: `${name} has no Structured view command.`,
     no_adapter: `${name} has no ACP adapter, so it runs in Terminal view.`,
-    adapter_missing: `${name}'s ACP adapter isn't installed where the Daemon runs.`,
+    // No command means aoe installs the adapter itself, so what's missing is the agent's CLI or setup.
+    adapter_missing: installCommand
+      ? `${name}'s ACP adapter isn't installed where the Daemon runs.`
+      : `${name} isn't ready for Structured view where the Daemon runs. Run aoe acp doctor there to see why.`,
   }[block];
   return (
     <div data-testid="wizard-structured-reason">
