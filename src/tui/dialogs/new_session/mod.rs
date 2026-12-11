@@ -846,6 +846,15 @@ impl NewSessionDialog {
         self.group = Input::new(group);
     }
 
+    #[cfg(test)]
+    pub fn title_focused(&self) -> bool {
+        self.focused_field == self.field_indices().title
+    }
+
+    pub fn focus_title(&mut self) {
+        self.focused_field = self.field_indices().title;
+    }
+
     pub fn set_title(&mut self, title: String) {
         self.title = Input::new(title.clone());
         self.suggested_title = title;
