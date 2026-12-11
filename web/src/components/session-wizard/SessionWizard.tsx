@@ -103,9 +103,6 @@ const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
 const LAST_PROJECT_SCRATCH = "scratch";
 
-// Per-browser view state: once unfolded, the advanced rows stay unfolded on later opens.
-export const MORE_OPTIONS_KEY = "aoe-new-session-more-options";
-
 /** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
 function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
   if (!prefill) return false;
@@ -472,13 +469,8 @@ export function SessionWizard({
   });
 
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [moreOpen, setMoreOpen] = useState(
-    () => safeGetItem(MORE_OPTIONS_KEY) === "1" || (!restore && prefillSetsHiddenRow(prefill)),
-  );
-  const toggleMore = () => {
-    safeSetItem(MORE_OPTIONS_KEY, moreOpen ? "0" : "1");
-    setMoreOpen(!moreOpen);
-  };
+  const [moreOpen, setMoreOpen] = useState(() => !restore && prefillSetsHiddenRow(prefill));
+  const toggleMore = () => setMoreOpen(!moreOpen);
   const [hiddenRowNeeded, setHiddenRowNeeded] = useState(false);
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
