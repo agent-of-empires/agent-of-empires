@@ -8,7 +8,7 @@ use tui_input::Input;
 
 use unicode_width::UnicodeWidthChar;
 
-use super::hint_buttons::HintButtons;
+use super::hint_buttons::{Hint, HintButtons};
 use super::text_input::set_prefixed_input_cursor_position;
 use crate::tui::styles::Theme;
 
@@ -237,24 +237,33 @@ impl ListPicker {
         }
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // Compute the dialog rect first (only needs the filtered count)
-        // and stash it before calling `filtered_items()` again below.
-        // The cached `filtered_items()` borrow holds self immutably for
-        // its whole lifetime, which conflicts with the `&mut self`
-        // assignment to `dialog_area` if we keep one Vec around.
-        let max_visible: usize = 8;
-        let filtered_count = self.filtered_items().len();
-        let list_height = filtered_count.min(max_visible) as u16;
-        // filter input (1) + border gap (1) + list + hint (1) + borders (2) + margin (2)
-        let dialog_height = (list_height + 7).min(area.height);
+    /// The picker's title, for a parent that frames [`Self::render_in`] itself.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The footer hints, which also set the narrowest width that fits them.
+    fn hints(&self) -> Vec<Hint<'static>> {
         let mut hints = vec![
             ("Type", "filter", KeyCode::Null),
             ("Enter", "select", KeyCode::Null),
         ];
         hints.extend(self.action);
         hints.push(("Esc", "cancel", KeyCode::Esc));
+        hints
+    }
+
+    /// Rows a frame needs around the body to show up to 8 items: filter, spacer, list, hint, margins.
+    pub fn body_height(&self) -> u16 {
+        self.filtered_items().len().min(8) as u16 + 5
+    }
+
+    /// A centred box of its own, titled, over `area`.
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        // borders (2) around the body
+        let dialog_height = (self.body_height() + 2).min(area.height);
         // Wide enough for every hint: borders and margins take 4 columns.
+        let hints = self.hints();
         let hints_width: usize = hints
             .iter()
             .map(|(key, label, _)| key.chars().count() + 1 + label.chars().count())
@@ -263,23 +272,26 @@ impl ListPicker {
         let dialog_width = 50.max(hints_width as u16 + 4);
 
         let dialog_area = crate::tui::dialogs::centered_rect(area, dialog_width, dialog_height);
-        self.dialog_area = dialog_area;
-        // Own the filtered list (Vec<String>) instead of borrowing
-        // (Vec<&String>) so subsequent `&mut self` writes below don't
-        // conflict with the borrow.
-        let filtered: Vec<String> = self.filtered_items().into_iter().cloned().collect();
         frame.render_widget(Clear, dialog_area);
-
-        let title = format!(" {} ", self.title);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent))
-            .title(title)
+            .title(format!(" {} ", self.title))
             .title_style(Style::default().fg(theme.title).bold());
-
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
+        self.render_in(frame, inner, theme);
+        // A click on the border keeps the picker open; one outside it cancels.
+        self.dialog_area = dialog_area;
+    }
+
+    /// The filter, list and hints inside `area`, with no border: the parent frames and titles it.
+    pub fn render_in(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.dialog_area = area;
+        let hints = self.hints();
+        // Owned, so the `&mut self` writes below don't conflict with the borrow.
+        let filtered: Vec<String> = self.filtered_items().into_iter().cloned().collect();
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -290,7 +302,7 @@ impl ListPicker {
                 Constraint::Min(1),    // list
                 Constraint::Length(1), // hint
             ])
-            .split(inner);
+            .split(area);
 
         // Filter input
         let filter_value = self.filter.value();

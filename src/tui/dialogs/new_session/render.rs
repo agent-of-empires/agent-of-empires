@@ -8,8 +8,9 @@ use unicode_width::UnicodeWidthChar;
 use super::{NewSessionDialog, FIELD_HELP, HELP_DIALOG_WIDTH, WT_WORKSPACE_FIELD};
 use crate::tui::components::{
     focused_input_spans, input_scroll, profile_cycler_spans, render_text_field,
-    render_text_field_with_ghost, render_tool_config_overlay, set_prefixed_input_cursor_position,
-    tool_cycler_spans, tool_row_suffix_spans, visible_slice,
+    render_text_field_with_ghost, render_tool_config_overlay, rendered_width,
+    set_prefixed_input_cursor_position, tool_cycler_spans, tool_row_suffix_spans,
+    truncate_to_width, visible_slice, ListPicker,
 };
 use crate::tui::styles::Theme;
 
@@ -248,6 +249,16 @@ impl NewSessionDialog {
             .sum();
         let dialog_height = fields_height + 4; // +2 border, +2 margin
 
+        if self.render_open_picker(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            "New Session",
+            theme,
+        ) {
+            return;
+        }
         let block = crate::tui::dialogs::dialog_block(" New Session ", theme);
         let (_, inner) = crate::tui::dialogs::render_dialog_frame(
             frame,
@@ -658,26 +669,87 @@ impl NewSessionDialog {
         if self.prompt_editor {
             self.render_prompt_editor(frame, full_area, theme);
         }
+    }
 
-        if self.group_picker.is_active() {
-            self.group_picker.render(frame, full_area, theme);
+    /// While a picker is open it takes the form's place inside the dialog's own frame, titled
+    /// "<dialog> › <picker>" (just "<picker>" when the frame is too narrow for both): the form's
+    /// width and top edge, grown down to fit the picker's rows.
+    /// Returns whether one was drawn.
+    fn render_open_picker(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        width: u16,
+        form_height: u16,
+        dialog: &str,
+        theme: &Theme,
+    ) -> bool {
+        let form = crate::tui::dialogs::centered_rect(area, width, form_height);
+        // The frame takes the form's width, which a narrow terminal cuts below `width`; the border
+        // and the title's padding take 4 columns.
+        let room = (form.width as usize).saturating_sub(4);
+        let own = if self.dir_picker.is_active() {
+            "Browse: ...".len()
+        } else if let Some(picker) = self.open_list_picker() {
+            rendered_width(picker.title())
+        } else {
+            return false;
+        };
+        let mut prefix = format!("{dialog} \u{203a} ");
+        if rendered_width(&prefix) + own > room {
+            prefix.clear();
         }
-
-        if self.branch_picker.is_active() {
-            self.branch_picker.render(frame, full_area, theme);
-        }
-
-        if self.projects_picker.is_active() {
-            self.projects_picker.render(frame, full_area, theme);
-        }
-
-        if self.recent_picker.is_active() {
-            self.recent_picker.render(frame, full_area, theme);
-        }
-
+        let title_room = room.saturating_sub(rendered_width(&prefix));
+        let (title, body_height) = if self.dir_picker.is_active() {
+            (
+                self.dir_picker.browse_title(title_room),
+                self.dir_picker.body_height(),
+            )
+        } else if let Some(picker) = self.open_list_picker() {
+            (
+                truncate_to_width(picker.title(), title_room),
+                picker.body_height(),
+            )
+        } else {
+            return false;
+        };
+        let height = form_height.max(body_height + 2).min(area.height);
+        // Down from the form's top edge, moved up only as far as the screen's bottom needs.
+        let y = form.y.min(area.bottom().saturating_sub(height));
+        let rect = Rect::new(form.x, y, form.width, height);
+        frame.render_widget(Clear, rect);
+        let block = crate::tui::dialogs::dialog_block(format!(" {prefix}{title} "), theme);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
         if self.dir_picker.is_active() {
-            self.dir_picker.render(frame, full_area, theme);
+            self.dir_picker.render_in(frame, inner, theme);
+        } else if let Some(picker) = self.open_list_picker_mut() {
+            picker.render_in(frame, inner, theme);
         }
+        true
+    }
+
+    /// The list picker on top when several are open, in the order they used to stack.
+    fn open_list_picker(&self) -> Option<&ListPicker> {
+        [
+            &self.recent_picker,
+            &self.projects_picker,
+            &self.branch_picker,
+            &self.group_picker,
+        ]
+        .into_iter()
+        .find(|picker| picker.is_active())
+    }
+
+    fn open_list_picker_mut(&mut self) -> Option<&mut ListPicker> {
+        [
+            &mut self.recent_picker,
+            &mut self.projects_picker,
+            &mut self.branch_picker,
+            &mut self.group_picker,
+        ]
+        .into_iter()
+        .find(|picker| picker.is_active())
     }
 
     /// Under the From line: whose prompt this is, and the Ctrl+O editor that shows its source.
@@ -1080,6 +1152,16 @@ impl NewSessionDialog {
             .sum();
         let dialog_height = fields_height + 4;
 
+        if self.render_open_picker(
+            frame,
+            area,
+            dialog_width,
+            dialog_height,
+            "Worktree Configuration",
+            theme,
+        ) {
+            return;
+        }
         let title = " Worktree Configuration ";
 
         let block = crate::tui::dialogs::dialog_block(title, theme);
@@ -1274,18 +1356,6 @@ impl NewSessionDialog {
 
         if self.show_help {
             self.render_help_overlay(frame, area, theme);
-        }
-
-        if self.branch_picker.is_active() {
-            self.branch_picker.render(frame, area, theme);
-        }
-
-        if self.projects_picker.is_active() {
-            self.projects_picker.render(frame, area, theme);
-        }
-
-        if self.dir_picker.is_active() {
-            self.dir_picker.render(frame, area, theme);
         }
     }
 

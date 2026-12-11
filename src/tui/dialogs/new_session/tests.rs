@@ -3693,3 +3693,268 @@ fn ctrl_p_clears_only_the_registry_error_once_it_reads_again() {
     dialog.handle_key(ctrl_key(KeyCode::Char('p')));
     assert_eq!(dialog.error_message, Some(unrelated));
 }
+
+/// Where the dialog's frame sits: its top and bottom rows, by its rounded corners, and how many
+/// boxes are drawn at all.
+fn frame_rows(buf: &ratatui::buffer::Buffer) -> (usize, usize, usize) {
+    let text = crate::tui::dialogs::test_render::text(buf);
+    let rows: Vec<&str> = text.lines().collect();
+    let tops: Vec<usize> = (0..rows.len()).filter(|&y| rows[y].contains('╭')).collect();
+    let bottoms: Vec<usize> = (0..rows.len()).filter(|&y| rows[y].contains('╰')).collect();
+    let boxes = text.matches('╭').count();
+    (
+        tops.first().copied().unwrap_or(usize::MAX),
+        bottoms.last().copied().unwrap_or(usize::MAX),
+        boxes,
+    )
+}
+
+#[test]
+fn each_picker_draws_inside_the_dialogs_own_frame() {
+    let tree = tempfile::tempdir().expect("tree");
+    // Longer than either frame leaves for the path on any host, so both Browse titles show it cut from the left.
+    let leaf = "a-folder-name-long-enough-to-be-cut-from-the-left";
+    let browsed = tree.path().join(leaf);
+    for name in ["alpha", "beta", "gamma"] {
+        fs::create_dir_all(browsed.join(name)).expect("subdir");
+    }
+    let root = browsed.display().to_string();
+    let cut = (
+        "Browse: ...".to_string(),
+        leaf[leaf.len() - 20..].to_string(),
+    );
+    let whole = |title: &str| (title.to_string(), title.to_string());
+    let many: Vec<String> = (1..=9).map(|n| format!("/projects/p{n}")).collect();
+    // (case, worktree view, how the title after "›" starts and ends, open)
+    type Open = Box<dyn Fn(&mut NewSessionDialog)>;
+    let cases: Vec<(&str, bool, (String, String), Open)> = vec![
+        ("recent", false, whole("Recent projects"), {
+            let many = many.clone();
+            Box::new(move |d| d.recent_picker.activate(many.clone()))
+        }),
+        ("browse", false, cut.clone(), {
+            let root = root.clone();
+            Box::new(move |d| d.dir_picker.activate(&root))
+        }),
+        (
+            "group",
+            false,
+            whole("Select Group"),
+            Box::new(|d| d.group_picker.activate(vec!["work".into(), "home".into()])),
+        ),
+        (
+            "branch",
+            true,
+            whole("Select Branch"),
+            Box::new(|d| d.branch_picker.activate(vec!["main".into(), "dev".into()])),
+        ),
+        (
+            "projects",
+            true,
+            whole("Add registered project"),
+            Box::new(|d| d.projects_picker.activate(vec!["aoe".into()])),
+        ),
+        ("worktree browse", true, cut.clone(), {
+            let root = root.clone();
+            Box::new(move |d| d.dir_picker.activate(&root))
+        }),
+    ];
+    let mut failures = Vec::new();
+    for (case, worktree, title, open) in &cases {
+        let mut dialog = single_tool_dialog();
+        dialog.worktree_config_mode = *worktree;
+        let (form_top, form_bottom, _) = frame_rows(&draw(&mut dialog));
+        open(&mut dialog);
+        let buf = draw(&mut dialog);
+        let text = crate::tui::dialogs::test_render::text(&buf);
+        let (top, bottom, boxes) = frame_rows(&buf);
+        let dialog_name = if *worktree {
+            "Worktree Configuration"
+        } else {
+            "New Session"
+        };
+        let (starts, ends) = (
+            format!(" {dialog_name} \u{203a} {}", title.0),
+            format!("{} ", title.1),
+        );
+        let form_row = if *worktree {
+            "Base Branch"
+        } else {
+            "More options"
+        };
+        let mut wrong = Vec::new();
+        if boxes != 1 {
+            wrong.push(format!("{boxes} boxes drawn"));
+        }
+        let row = text.lines().nth(top).unwrap_or_default();
+        let titled = row
+            .find(&starts)
+            .is_some_and(|at| row[at + starts.len() - title.0.len()..].contains(&ends));
+        if !titled {
+            wrong.push(format!("top border lacks {starts:?} ... {ends:?}: {row}"));
+        }
+        if top != form_top {
+            wrong.push(format!("top edge moved from row {form_top} to {top}"));
+        }
+        if bottom < form_bottom {
+            wrong.push(format!("shorter than the form ({bottom} < {form_bottom})"));
+        }
+        if text.contains(form_row) {
+            wrong.push(format!(
+                "the form's {form_row:?} row shows behind the picker"
+            ));
+        }
+        if !wrong.is_empty() {
+            failures.push(format!("{case}: {}", wrong.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Nine recent projects grow the short form downward to the picker's usual eight rows.
+    let mut dialog = single_tool_dialog();
+    let (form_top, form_bottom, _) = frame_rows(&draw(&mut dialog));
+    dialog.recent_picker.activate(many.clone());
+    let buf = draw(&mut dialog);
+    let (top, bottom, _) = frame_rows(&buf);
+    assert_eq!(top, form_top);
+    assert!(bottom > form_bottom, "{bottom} <= {form_bottom}");
+    let text = crate::tui::dialogs::test_render::text(&buf);
+    let shown = many.iter().filter(|p| text.contains(p.as_str())).count();
+    assert_eq!(shown, 8, "{text}");
+}
+
+#[test]
+#[serial_test::serial]
+fn esc_steps_back_from_browse_to_recent_to_the_form_in_one_box() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let picked = temp_home.path().to_string_lossy().to_string();
+    let mut dialog = NewSessionDialog::new_with_tools(vec!["claude"], TEST_PATH.to_string());
+    dialog.set_recent_sessions(&[Instance::new("s", &picked)]);
+    dialog.focused_field = dialog.path_field();
+    let heading = |dialog: &mut NewSessionDialog| {
+        let buf = draw(dialog);
+        let (top, _, boxes) = frame_rows(&buf);
+        let text = crate::tui::dialogs::test_render::text(&buf);
+        let row = text.lines().nth(top).unwrap_or_default().to_string();
+        (row, boxes)
+    };
+    dialog.handle_key(ctrl_key(KeyCode::Char('p')));
+    let (row, boxes) = heading(&mut dialog);
+    assert!(
+        row.contains(" New Session \u{203a} Recent projects "),
+        "{row}"
+    );
+    assert_eq!(boxes, 1);
+    dialog.handle_key(key(KeyCode::Tab));
+    let (row, boxes) = heading(&mut dialog);
+    assert!(row.contains(" New Session \u{203a} Browse: "), "{row}");
+    assert_eq!(boxes, 1);
+    // The help replaces the entries in the same box.
+    dialog.handle_key(key(KeyCode::Char('?')));
+    let buf = draw(&mut dialog);
+    assert_eq!(frame_rows(&buf).2, 1);
+    find(&buf, "Go to parent directory");
+    dialog.handle_key(key(KeyCode::Esc));
+    dialog.handle_key(key(KeyCode::Esc));
+    let (row, _) = heading(&mut dialog);
+    assert!(
+        row.contains(" New Session \u{203a} Recent projects "),
+        "{row}"
+    );
+    dialog.handle_key(key(KeyCode::Esc));
+    let (row, boxes) = heading(&mut dialog);
+    assert!(
+        row.contains(" New Session ") && !row.contains('\u{203a}'),
+        "{row}"
+    );
+    assert_eq!(boxes, 1);
+}
+
+/// The frame's title keeps the picker's own name when room runs short: Browse's folder in a
+/// terminal narrower than the form or under a path of wide characters, and at 30 columns, where the
+/// dialog's name gives way, Browse's label and a list picker's whole name.
+#[test]
+fn picker_titles_keep_their_own_name_when_the_frame_is_short_of_room() {
+    let tree = tempfile::tempdir().expect("tree");
+    let browse = |leaf: &str| {
+        let path = tree.path().join(leaf);
+        fs::create_dir_all(path.join("alpha")).expect("subdir");
+        path.display().to_string()
+    };
+    let ascii = "a-folder-name-long-enough-to-be-cut-from-the-left";
+    // Double-width characters, which overflow a budget counted in characters.
+    let wide = format!("{}-end", "\u{6587}".repeat(20));
+    let (ascii_root, wide_root) = (browse(ascii), browse(&wide));
+    type Open = Box<dyn Fn(&mut NewSessionDialog)>;
+    let browse_at = |root: &str| -> Open {
+        let root = root.to_string();
+        Box::new(move |d| d.dir_picker.activate(&root))
+    };
+    // (terminal width, worktree view, open, what the title row must show)
+    let mut cases: Vec<(u16, bool, Open, String)> = Vec::new();
+    for width in [60u16, 70] {
+        for worktree in [false, true] {
+            let tail = format!("{} ", &ascii[ascii.len() - 20..]);
+            cases.push((width, worktree, browse_at(&ascii_root), tail));
+        }
+    }
+    for worktree in [false, true] {
+        cases.push((100, worktree, browse_at(&wide_root), "-end ".into()));
+    }
+    cases.push((30, true, browse_at(&ascii_root), " Browse: ...".into()));
+    cases.push((
+        30,
+        true,
+        Box::new(|d| d.branch_picker.activate(vec!["main".into()])),
+        " Select Branch ".into(),
+    ));
+    cases.push((
+        30,
+        true,
+        Box::new(|d| d.projects_picker.activate(vec!["aoe".into()])),
+        " Add registered project ".into(),
+    ));
+    let mut wrong = Vec::new();
+    for (width, worktree, open, want) in &cases {
+        let mut dialog = single_tool_dialog();
+        dialog.worktree_config_mode = *worktree;
+        open(&mut dialog);
+        let buf = crate::tui::dialogs::test_render::draw(*width, 30, |f, theme| {
+            dialog.render(f, f.area(), theme)
+        });
+        let text = crate::tui::dialogs::test_render::text(&buf);
+        let row = text.lines().nth(frame_rows(&buf).0).unwrap_or_default();
+        if !row.contains(want.as_str()) {
+            wrong.push(format!(
+                "{width} cols, worktree={worktree}, want {want:?}: {row:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "picker name cut off: {wrong:#?}");
+}
+
+/// The `?` help sizes the box itself, so every line shows when no entry is listed and the form is short.
+#[test]
+fn browse_help_shows_every_line_when_no_entry_is_listed() {
+    let empty = tempfile::tempdir().expect("empty dir");
+    let full = tempfile::tempdir().expect("dir");
+    fs::create_dir(full.path().join("alpha")).expect("subdir");
+    for (case, dir, filter) in [
+        ("empty directory", empty.path(), ""),
+        ("no match", full.path(), "zzz"),
+    ] {
+        let mut dialog = single_tool_dialog();
+        dialog.dir_picker.activate(&dir.display().to_string());
+        for c in filter.chars() {
+            dialog.handle_key(key(KeyCode::Char(c)));
+        }
+        dialog.handle_key(key(KeyCode::Char('?')));
+        let text = crate::tui::dialogs::test_render::text(&draw(&mut dialog));
+        let hidden: Vec<&str> = ["Open directory", "Show dotfiles", "Cancel", "to close"]
+            .into_iter()
+            .filter(|line| !text.contains(line))
+            .collect();
+        assert!(hidden.is_empty(), "{case}: {hidden:?} hidden\n{text}");
+    }
+}
