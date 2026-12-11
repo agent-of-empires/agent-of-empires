@@ -428,7 +428,8 @@ impl AcpTranscript {
                 .background_tasks
                 .iter()
                 .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
-            || !state.lifecycle_runs.is_empty();
+            || !state.lifecycle_runs.is_empty()
+            || state.subagents.iter().any(|s| s.state.is_active());
         self.background_task_count = state
             .background_tasks
             .iter()
@@ -997,6 +998,31 @@ mod tests {
             !transcript.background_agent_active,
             "a retained finished task is not activity"
         );
+    }
+
+    /// A child running again after the cap dropped its background agent record
+    /// still counts, as the daemon's activity check does.
+    #[test]
+    fn an_active_subagent_counts_as_background_activity() {
+        let mut busy = reduced(&[]);
+        busy.subagents.push(crate::acp::state::SubagentRecord {
+            session_id: "child".into(),
+            parent_session_id: "s-1".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state: crate::acp::state::SubagentState::Running,
+            stop_reason: None,
+            error: None,
+            cancel_capable: false,
+            model: None,
+            background: true,
+            runs: 2,
+        });
+        assert!(busy.has_active_background_agent());
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(1, busy, &[]);
+        assert!(t.background_agent_active);
     }
 
     #[test]
