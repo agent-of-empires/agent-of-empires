@@ -65,6 +65,11 @@ describe("highlightsFreeTextOption", () => {
       rows: ["❯ 1. earlier", "", "  ❯ 2. Type something"],
       match: true,
     },
+    {
+      case: "a highlight at an earlier option's text column after a row that ends that option",
+      rows: ["❯ 1. Old", "Question?", "     ❯ 1. Type something"],
+      match: true,
+    },
   ])("$case", ({ rows, match }) => {
     expect(highlightsFreeTextOption(rows, CLAUDE)).toBe(match);
   });

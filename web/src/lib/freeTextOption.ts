@@ -92,6 +92,18 @@ export function highlightsFreeTextOption(
     const { text, indent } = unboxed(row, boxed.has(i));
     return { text, indent, marked: markedColumns(text, indent, marker) };
   });
+  // The row after marked row `j`'s option: its continuation sits deeper and starts no option of its own; a row at the
+  // option's text column continues it even when it starts with the marker's characters or a number.
+  const optionEnd = (j: number) => {
+    const { indent, marked } = rows[j]!;
+    let end = j + 1;
+    for (; end < rows.length; end++) {
+      const row = rows[end]!;
+      const startsOption = row.indent !== marked!.text && (row.marked || NUMBER.test(row.text));
+      if (!row.text || row.indent <= indent || startsOption) break;
+    }
+    return end;
+  };
   for (let i = rows.length - 1; i >= 0; i--) {
     const { text, indent, marked } = rows[i]!;
     if (!marked) continue;
@@ -101,22 +113,14 @@ export function highlightsFreeTextOption(
     let end = i + 1;
     while (end < rows.length && rows[end]!.text) end++;
     // A marker as long as an option number ("2." over "2. Yes") also starts an unhighlighted option, whose number sits
-    // in another marked row's number column; a row indented to an earlier option's text column continues that option.
+    // in another marked row's number column; a row inside an earlier option continues it.
     const notMarker = rows.slice(top, end).some(({ marked: other }, k) => {
       const j = top + k;
-      return j !== i && other && (other.number === indent || (j < i && other.text === indent));
+      return j !== i && other && (other.number === indent || (j < i && optionEnd(j) > i));
     });
     if (notMarker) continue;
-    const parts = [text.slice(marker.length).trimStart().replace(NUMBER, "")];
-    // A continuation row sits deeper than the marker and starts no option of its own; one at this option's text column
-    // continues it even when it starts with the marker's characters or a number.
-    for (let j = i + 1; j < rows.length; j++) {
-      const row = rows[j]!;
-      const startsOption = row.indent !== marked.text && (row.marked || NUMBER.test(row.text));
-      if (!row.text || row.indent <= indent || startsOption) break;
-      parts.push(row.text);
-    }
-    const option = parts.join(" ");
+    const continuation = rows.slice(i + 1, optionEnd(i)).map((row) => row.text);
+    const option = [text.slice(marker.length).trimStart().replace(NUMBER, ""), ...continuation].join(" ");
     return spec.labels.some((label) => option.startsWith(label));
   }
   return false;
