@@ -115,7 +115,7 @@ function viewportDebugLine(): string {
   const html = document.documentElement;
   const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
   const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
-  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
   return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
@@ -248,8 +248,8 @@ export function MobileLiveTerminal({
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -843,7 +843,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -853,7 +854,7 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && (
         <div
           aria-hidden="true"
-          className="absolute top-1 left-1 z-20 font-mono text-[10px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
           data-live-debug
         >
           {[

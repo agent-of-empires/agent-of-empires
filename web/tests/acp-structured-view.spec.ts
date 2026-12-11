@@ -73,6 +73,38 @@ test.describe("chat bubble overflow", () => {
     // #2443: the <pre> scrolls rather than clipping.
     await expect.poll(async () => codePre.evaluate((el) => getComputedStyle(el).overflowX)).toMatch(/^(auto|scroll)$/);
   });
+
+  // #6831: a user bubble, alone or shared with an attachment, keeps a long code line inside its column.
+  test("a user message's long code line scrolls inside its bubble", async ({ page }) => {
+    const text = "Snapshot:\n\n```json\n" + LONG_CODE_LINE + "\n```";
+    const mock = await mockAcpSession(page, {
+      title: "story-user-overflow",
+      initialEvents: [
+        { UserPromptSent: { text } },
+        {
+          UserPromptSent: {
+            text,
+            attachments: [{ id: "att-doc", kind: "resource", mime_type: "text/plain", name: "notes.txt", size: 5 }],
+          },
+        },
+        stopped(),
+      ],
+    });
+    await openStructuredSession(page, mock);
+
+    const viewport = acpViewport(page);
+    const bubbles = viewport.getByTestId("user-message-bubble");
+    await expect(bubbles).toHaveCount(2, { timeout: 10_000 });
+    const column = (await viewport.boundingBox())!;
+    for (const bubble of await bubbles.all()) {
+      const box = (await bubble.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(column.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(column.x + column.width);
+      await expect.poll(() => overflowX(bubble.locator("pre").first())).toBeGreaterThan(0);
+    }
+    if (process.env.USER_BUBBLE_SHOTS)
+      await page.screenshot({ path: `${process.env.USER_BUBBLE_SHOTS}/user-bubble.png` });
+  });
 });
 
 test("Enter sends a multi-line message that keeps its line breaks and renders the streamed response as one message", async ({
@@ -752,9 +784,9 @@ test.describe("tool run folding", () => {
       .toBeLessThanOrEqual(1);
   });
 
-  // 13 calls fold into chunks of 10 and 3. The first visible card is a header the
-  // fold swallows; the reader's open card sits in the other chunk and must hold.
-  test("an opened card holds its place when a run spanning two chunks folds", async ({ page }) => {
+  // 13 calls fold into one group. The first visible card is swallowed by the
+  // fold; the reader's open card sits further down the run and must hold.
+  test("an opened card holds its place when a long run folds", async ({ page }) => {
     const output = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
     const calls = Array.from({ length: 13 }, (_, i) => i + 1);
     const mock = await mockAcpSession(page, {
@@ -789,8 +821,7 @@ test.describe("tool run folding", () => {
 
     // Enough text that the transcript can still scroll after the fold.
     mock.pushEvents([agentMessageChunk(Array.from({ length: 60 }, (_, i) => `After ${i + 1}.`).join("\n\n"))]);
-    await expect(page.getByText("10 actions")).toBeVisible();
-    await expect(page.getByText("3 actions")).toBeVisible();
+    await expect(page.getByText("13 actions")).toBeVisible();
 
     await expect(opened).toContainText("line 1");
     const after = await settledY(opened);

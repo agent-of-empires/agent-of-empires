@@ -5,6 +5,7 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
+import { hiddenLongEnough, listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
@@ -48,9 +49,11 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
+    let dialedAt = 0;
 
     const connect = () => {
       timer = undefined;
+      dialedAt = Date.now();
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
       const socket = new WebSocket(
         `${protocol}://${window.location.host}/api/sessions/status/ws`,
@@ -119,9 +122,37 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       if (timer !== undefined) redial();
     };
 
+    let hiddenAt = 0;
+    // A socket the browser still reports open can be dead after a suspend, so a suspend-length resume
+    // redials it. The events of one wake arrive together, so the redial they cause is the only one.
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      if (hiddenAt === 0) return;
+      const suspended = hiddenLongEnough(hiddenAt);
+      // Consume the hide even when the grace absorbs this resume, so a later network event cannot answer it.
+      hiddenAt = 0;
+      if (!suspended) return;
+      if (Date.now() - dialedAt < RESUME_DIAL_GRACE_MS) return;
+      redial();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState !== "visible") return;
+      resume();
+    };
+    const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
+    // A page back from the bfcache can show a pageshow or an online without a visibilitychange, so both
+    // reach the same resume decision.
+    const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
+
     connect();
     return () => {
       stopped = true;
+      stopVisibility();
+      stopNetwork();
       clearTimeout(timer);
       ws?.close();
     };

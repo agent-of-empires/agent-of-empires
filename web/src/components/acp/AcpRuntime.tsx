@@ -54,6 +54,8 @@ export interface AcpContext {
   hasEverOpened: boolean;
   /** A replay delivered events while the socket was down. */
   replayedWhileDown: boolean;
+  /** The current connection has delivered its first authoritative state snapshot. */
+  snapshotSeen: boolean;
   /** The auto-reconnect backoff is armed between a close and the next dial. */
   reconnecting: boolean;
   retryCount: number;
@@ -76,9 +78,9 @@ export interface AcpContext {
   dismissError: () => void;
   dismissPrimer: () => void;
   /** After this dashboard's restart of a start in progress succeeds. */
-  markRestartStarted: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
+  markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string, stoppedSent: boolean) => void;
+  markRestartFailed: (epoch: number, message: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
   editQueuedPrompt: (id: string, text: string) => void;
@@ -242,6 +244,7 @@ export function AcpRuntime({
         status: acp.status,
         hasEverOpened: acp.hasEverOpened,
         replayedWhileDown: acp.replayedWhileDown,
+        snapshotSeen: acp.snapshotSeen,
         reconnecting: acp.reconnecting,
         retryCount: acp.retryCount,
         maxRetries: acp.maxRetries,

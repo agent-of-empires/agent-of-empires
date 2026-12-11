@@ -359,6 +359,24 @@ fn restart_purge_conflict() -> Response {
         .into_response()
 }
 
+/// Ends the turns of carried prompts that no replacement worker received.
+struct AbandonCarried {
+    state: Arc<AppState>,
+    id: String,
+    carried: crate::acp::acp_client::CarriedPrompts,
+    armed: bool,
+}
+
+impl Drop for AbandonCarried {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .acp_supervisor
+                .abandon_carried_prompts(&self.id, &self.carried);
+        }
+    }
+}
+
 async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpRequest) -> Response {
     let restart = match state
         .acp_supervisor
@@ -383,6 +401,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(crate::acp::supervisor::RestartClaimConflict::Purge) => {
             return restart_purge_conflict();
         }
+    };
+    let mut abandon = AbandonCarried {
+        state: state.clone(),
+        id: id.clone(),
+        carried: restart.carried().clone(),
+        armed: true,
     };
     let Some(preflight_instance) = find_instance(&state, &id).await else {
         return session_not_found();
@@ -423,7 +447,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
 
     let stop_request = state
         .acp_supervisor
-        .begin_stop_request(&id, "user_stopped", None, false)
+        .begin_restart_stop_request(&id, &restart)
         .await;
     let was_resuming = stop_request.cancelled_launch();
     // A running worker must finish its current submission before restart
@@ -446,7 +470,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     if was_resuming {
         if let Err(e) = state
             .acp_supervisor
-            .shutdown_and_wait_for_restart(&id, std::time::Duration::from_secs(5), &restart)
+            .shutdown_and_wait_for_restart(
+                &id,
+                std::time::Duration::from_secs(5),
+                &restart,
+                stop_request.terminal(),
+            )
             .await
         {
             return supervisor_error_response("restart shutdown failed", &e);
@@ -505,9 +534,24 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     // Running workers are stopped only after the submission barrier is held.
     if !was_resuming {
+        // The barrier is held, so no prompt joins the list after this read.
+        let (carried, assigned) = state.acp_supervisor.take_unconsumed_prompts(&id).await;
+        // An assigned worker may be mid-turn, and that turn's Stopped is its own.
+        let handoff = !carried.is_empty() && !assigned;
+        let terminal = if handoff {
+            crate::acp::runner_lifecycle::StopTerminal::Handoff
+        } else {
+            crate::acp::runner_lifecycle::StopTerminal::Publish
+        };
+        restart.carried().extend(carried);
         if let Err(e) = state
             .acp_supervisor
-            .shutdown_and_wait_for_restart(&id, std::time::Duration::from_secs(5), &restart)
+            .shutdown_and_wait_for_restart(
+                &id,
+                std::time::Duration::from_secs(5),
+                &restart,
+                terminal,
+            )
             .await
         {
             return supervisor_error_response("restart shutdown failed", &e);
@@ -656,6 +700,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     drop(exclusion);
     match state.acp_supervisor.spawn_inner(request, reservation).await {
         Ok(()) => {
+            abandon.armed = false;
             if let Some(starting) = starting {
                 starting.disarm();
             }
@@ -2100,7 +2145,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            crate::server::acp_events::seed_acp_statuses(state.clone()).await;
+            crate::server::acp_events::seed_acp_statuses(state.clone())
+                .await
+                .await
+                .unwrap();
             assert_eq!(
                 Storage::open_unwatched("default").unwrap().load().unwrap()[0].status,
                 native_status
@@ -2859,6 +2907,317 @@ mod tests {
             assert!(
                 commands.lock().unwrap().is_empty(),
                 "invalid target must not send shutdown to the worker"
+            );
+        }
+    }
+
+    /// A prompt accepted before the worker's session was assigned
+    /// reaches the replacement exactly once and does not end Stopped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restart_carries_prompts_accepted_before_assignment() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Replacement {
+            /// Establishes a session, taking its carried prompts.
+            Takes,
+            /// Fails before any session exists.
+            Fails,
+            /// Waits for a force stop, then takes what is left.
+            ForceStopped,
+            /// Waits for a user stop, then takes what is left.
+            UserStopped,
+        }
+        struct Case {
+            name: &'static str,
+            /// Carried to the old worker by an earlier restart, still undelivered.
+            carried: &'static [&'static str],
+            prompts: &'static [&'static str],
+            assigned_first: bool,
+            /// A force stop lands on the old worker before the restart.
+            force_stop_first: bool,
+            replacement: Replacement,
+            delivered: &'static [&'static str],
+            /// Whether the old worker's stop owes a published `Stopped`; test
+            /// workers never publish it, so the debt is what shows the policy.
+            old_stop_publishes: bool,
+            /// `Stopped` events with these reasons end up published.
+            stopped: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                name: "one carried",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "two carried in order",
+                carried: &[],
+                prompts: &["a", "b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a", "b"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "no replay after assignment",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: true,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart of an assigned worker keeps its Stopped",
+                carried: &["b"],
+                prompts: &[],
+                assigned_first: true,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["b"],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "nothing carried",
+                carried: &[],
+                prompts: &[],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &[],
+            },
+            Case {
+                name: "replacement fails to start",
+                carried: &[],
+                prompts: &["a", "b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Fails,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+            Case {
+                name: "force stop during handoff",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::ForceStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_forced"],
+            },
+            Case {
+                name: "user stop during handoff",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+            Case {
+                name: "second restart carries the earlier carried prompt first",
+                carried: &["a"],
+                prompts: &["b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a", "b"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "second restart with nothing newly typed",
+                carried: &["a"],
+                prompts: &[],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::Takes,
+                delivered: &["a"],
+                old_stop_publishes: false,
+                stopped: &[],
+            },
+            Case {
+                name: "force stop before the restart",
+                carried: &[],
+                prompts: &["a"],
+                assigned_first: false,
+                force_stop_first: true,
+                replacement: Replacement::Takes,
+                delivered: &[],
+                old_stop_publishes: true,
+                stopped: &["user_forced"],
+            },
+            Case {
+                name: "user stop after the second restart",
+                carried: &["a"],
+                prompts: &["b"],
+                assigned_first: false,
+                force_stop_first: false,
+                replacement: Replacement::UserStopped,
+                delivered: &[],
+                old_stop_publishes: false,
+                stopped: &["user_stopped"],
+            },
+        ];
+        for case in cases {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut instance = crate::session::Instance::new("carry", "/tmp/aoe-restart-carry");
+            instance.view = crate::session::View::Structured;
+            instance.agent_name = Some("claude".into());
+            instance.source_profile = "default".into();
+            let id = instance.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![instance.clone()],
+            );
+
+            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+            let resume_rx = Arc::new(std::sync::Mutex::new(Some(resume_rx)));
+            let replacement = case.replacement;
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _| {
+                let (seen, started) = (seen_tx.clone(), started_tx.clone());
+                let resume = resume_rx.lock().unwrap().take();
+                Box::pin(async move {
+                    let carried = config
+                        .launch_lease
+                        .and_then(|lease| lease.carried_prompts())
+                        .expect("a restart launch owns the carried prompts");
+                    started.send(()).expect("test receiver remains open");
+                    if matches!(
+                        replacement,
+                        Replacement::ForceStopped | Replacement::UserStopped
+                    ) {
+                        resume
+                            .expect("one launch")
+                            .await
+                            .expect("test releases launch");
+                    }
+                    if replacement != Replacement::Fails {
+                        seen.send(carried.take_texts_for_test())
+                            .expect("test receiver remains open");
+                    }
+                    Err(crate::acp::acp_client::AcpError::Spawn(
+                        "replacement ends the launch".into(),
+                    ))
+                })
+            });
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![instance],
+                launcher,
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            state
+                .acp_supervisor
+                .test_insert_unassigned_worker(&id)
+                .await;
+            let old_lease = state
+                .acp_supervisor
+                .test_current_lease(&id)
+                .expect("worker installed");
+            old_lease.set_carried_prompts(crate::acp::acp_client::CarriedPrompts::for_test(
+                case.carried,
+            ));
+            for text in case.prompts {
+                state
+                    .acp_supervisor
+                    .send_prompt(&id, text, text, &[])
+                    .await
+                    .expect("worker accepts the prompt");
+            }
+            state.acp_supervisor.test_flush_worker_commands(&id).await;
+            if case.assigned_first {
+                state.acp_supervisor.test_mark_worker_assigned(&id).await;
+            }
+
+            if case.force_stop_first {
+                state.acp_supervisor.force_end_turn(&id).await;
+            }
+            let restarting = {
+                let state = Arc::clone(&state);
+                let id = id.clone();
+                tokio::spawn(async move {
+                    restart_acp(
+                        State(state),
+                        Path(id),
+                        Ok(Json(SpawnAcpRequest {
+                            agent: None,
+                            model: None,
+                            additional_dirs: Vec::new(),
+                            provider_env: Vec::new(),
+                        })),
+                    )
+                    .await
+                    .into_response()
+                })
+            };
+            if matches!(
+                case.replacement,
+                Replacement::ForceStopped | Replacement::UserStopped
+            ) {
+                tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .expect("the replacement launch starts")
+                    .expect("launcher alive");
+                if case.replacement == Replacement::ForceStopped {
+                    state.acp_supervisor.force_end_turn(&id).await;
+                } else {
+                    state
+                        .acp_supervisor
+                        .shutdown(&id)
+                        .await
+                        .expect("user stop of the starting replacement");
+                }
+                resume_tx.send(()).expect("launch waits for the force stop");
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), restarting)
+                .await
+                .unwrap_or_else(|_| panic!("{}: restart finishes", case.name))
+                .expect("restart task panicked");
+
+            let delivered = if case.replacement == Replacement::Fails {
+                Vec::new()
+            } else {
+                seen_rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| panic!("{}: replacement launched", case.name))
+            };
+            assert_eq!(delivered, case.delivered, "{}", case.name);
+            let stopped: Vec<String> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::Stopped { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stopped, case.stopped, "{}", case.name);
+            assert_eq!(
+                old_lease.test_stop_publishes(),
+                Some(case.old_stop_publishes),
+                "{}",
+                case.name
             );
         }
     }

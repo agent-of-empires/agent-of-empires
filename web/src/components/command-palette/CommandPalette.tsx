@@ -9,9 +9,10 @@ import { reportInfo } from "../../lib/toastBus";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { BACKDROP, DIALOG } from "../../lib/surfaces";
 
-const KBD = "font-mono text-[10px] px-1.5 py-0.5 rounded-md bg-surface-900 border border-surface-700 text-text-muted";
+const KBD =
+  "font-mono text-[10px] md:text-meta px-1.5 py-0.5 rounded-md bg-surface-900 border border-surface-700 text-text-muted";
 // MENU_ITEM's rows, as cmdk items: cmdk marks the highlighted one with data-selected.
-const ITEM = "flex items-center gap-2 px-3 h-9 max-md:h-11 rounded-lg text-[13px] max-md:text-[15px]";
+const ITEM = "flex items-center gap-2 px-3 h-9 max-md:h-11 rounded-lg md:text-body max-md:text-[15px]";
 
 // The cmdk item value; the pre-filter and <Command.Item> must use the same string.
 function actionValue(a: CommandAction): string {
@@ -192,7 +193,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                 role="tab"
                 aria-selected={activeTab === tab}
                 onClick={() => setActiveTab(tab)}
-                className={`shrink-0 px-2.5 py-1 max-md:py-2 rounded-md text-xs max-md:text-[13px] font-medium transition-colors ${
+                className={`shrink-0 px-2.5 py-1 max-md:py-2 rounded-md text-meta font-medium transition-colors ${
                   activeTab === tab
                     ? "bg-surface-700 text-text-bright"
                     : "text-text-muted hover:text-text-primary hover:bg-surface-700/50"
@@ -218,7 +219,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                 key={groupName}
                 heading={groupName}
                 // MENU_HEADING, applied to cmdk's own heading element.
-                className="mb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.06em] [&_[cmdk-group-heading]]:text-text-dim"
+                className="mb-1 [&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:text-[11px] md:[&_[cmdk-group-heading]]:text-meta [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-[0.06em] [&_[cmdk-group-heading]]:text-text-dim"
               >
                 {showSpinner && (
                   <Command.Item value="conversation:__loading__" disabled className={`${ITEM} text-text-muted`}>
@@ -240,7 +241,9 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
                     )}
                     {action.icon && <span className="shrink-0 text-text-muted">{action.icon}</span>}
                     <span className="truncate">{action.title}</span>
-                    {action.subtitle && <span className="truncate text-text-muted text-xs">{action.subtitle}</span>}
+                    {action.subtitle && (
+                      <span className="truncate text-meta text-text-secondary">{action.subtitle}</span>
+                    )}
                     <span className="flex-1" />
                     {action.shortcut && <kbd className={`${KBD} max-md:hidden`}>{action.shortcut}</kbd>}
                   </Command.Item>
@@ -250,7 +253,7 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
           })}
         </Command.List>
 
-        <div className="flex items-center justify-between px-4 h-8 border-t border-surface-700/50 text-[11px] font-mono text-text-dim max-md:hidden">
+        <div className="flex items-center justify-between px-4 h-8 border-t border-surface-700/50 text-[11px] md:text-meta font-mono text-text-dim max-md:hidden">
           <span>↑↓ navigate · ↵ select · esc close</span>
           <span>
             {visibleCount} action{visibleCount === 1 ? "" : "s"}

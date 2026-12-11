@@ -57,6 +57,13 @@ describe("isSecretPromptAt", () => {
         2,
         true,
       ],
+      [
+        "a prompt drawn inside a hyperlink",
+        ["\x1b]8;;https://example.com\x1b\\[sudo] password for dev:\x1b]8;;\x1b\\"],
+        [],
+        0,
+        true,
+      ],
       ["a row above the cursor line", ["Password:", "$ "], [], 1, false],
       ["a command echoed at the cursor ending in password:", ["$ echo password:"], [], 0, true],
       ["the same command once more is typed", ["$ echo password: x"], [], 0, false],

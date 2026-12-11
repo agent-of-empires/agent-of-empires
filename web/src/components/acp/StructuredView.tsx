@@ -10,7 +10,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
-import { visibleSessionNotices } from "../../lib/acpTypes";
+import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
@@ -23,6 +23,7 @@ import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
+import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
@@ -353,7 +354,7 @@ function AcpChrome({
                     onClick={requestEarlierHistory}
                     disabled={ctx.loadingEarlierHistory}
                     data-testid="acp-load-earlier"
-                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
+                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
                   >
                     {ctx.loadingEarlierHistory ? "Loading…" : "Load earlier messages"}
                   </button>
@@ -387,13 +388,25 @@ function AcpChrome({
                 />
               ))}
 
-              {state.pendingElicitations.map((elicitation) => (
-                <AskUserQuestionCard
-                  key={elicitation.nonce}
-                  elicitation={elicitation}
-                  onResolve={(resolution) => ctx.resolveElicitation(elicitation.nonce, resolution)}
-                />
-              ))}
+              {state.pendingElicitations.map((elicitation) => {
+                const onResolve = (resolution: ElicitationResolution) =>
+                  ctx.resolveElicitation(elicitation.nonce, resolution);
+                switch (elicitation.mode) {
+                  case "form":
+                    return (
+                      <AskUserQuestionCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                    );
+                  case "url":
+                    return (
+                      <UrlElicitationCard
+                        key={elicitation.nonce}
+                        elicitation={elicitation}
+                        stale={!ctx.snapshotSeen}
+                        onResolve={onResolve}
+                      />
+                    );
+                }
+              })}
             </div>
           </ThreadPrimitive.Viewport>
           {isCoarse && !atBottom && (
@@ -636,7 +649,7 @@ function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<
             key={p}
             type="button"
             onClick={() => void onPick(p)}
-            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
+            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs md:text-meta text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
           >
             {p}
           </button>
@@ -670,7 +683,7 @@ function ClearedTurnsBanner({
       <span className="flex-1 text-left">
         {expanded ? "Hide" : "Show"} {hiddenCount} earlier turn
         {hiddenCount === 1 ? "" : "s"}
-        <span className="text-text-dim"> (cleared, not in the model's memory)</span>
+        <span className="text-meta text-text-secondary"> (cleared, not in the model's memory)</span>
       </span>
     </button>
   );

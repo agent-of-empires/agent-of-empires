@@ -816,7 +816,7 @@ fn default_replay_events() -> u32 {
     0
 }
 
-pub use aoe_daemon_client::{ClientKind, GroupByMode, SidebarView, SortOrder};
+pub use aoe_daemon_client::{ClientKind, GroupByMode, McpAccess, SidebarView, SortOrder};
 
 /// Decodes an optional value, reading one this build cannot decode (such as a removed enum
 /// variant) as `None`.
@@ -844,14 +844,6 @@ impl AppStateConfig {
 pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_welcome: bool,
-
-    /// Whether the user has completed or skipped the web dashboard's
-    /// first-run interactive tour. Stored server-side (rather than in
-    /// per-browser localStorage) so a new browser or device does not
-    /// re-show the tour. Distinct from `has_seen_welcome`, which gates
-    /// the native TUI intro.
-    #[serde(default)]
-    pub has_seen_web_tour: bool,
 
     #[serde(default)]
     pub last_seen_version: Option<String>,
@@ -898,10 +890,8 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_split_terminal: Option<bool>,
 
-    /// True once the user has answered the telemetry opt-in prompt (in any
-    /// surface, either by enabling or declining). Gates the one-time
-    /// standalone consent popup shown to users who completed the walkthrough
-    /// before telemetry existed, so it appears once and never again.
+    /// True once the user has answered the telemetry opt-in on any surface, either
+    /// way. Gates the usage-counts line on Home.
     #[serde(default)]
     pub has_responded_to_telemetry: bool,
 
@@ -913,6 +903,11 @@ pub struct AppStateConfig {
     /// git features being unavailable does not repeat on every non-git add.
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
+
+    /// The TUI Projects add form's More options was left open. Missing means folded, so older
+    /// state files need no rewrite.
+    #[serde(default)]
+    pub projects_more_options_open: bool,
 
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
@@ -952,6 +947,19 @@ pub struct AppStateConfig {
     /// Restored on subsequent opens so users don't re-navigate every time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_browse_dir: Option<PathBuf>,
+
+    /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_more_options: Option<bool>,
+
+    /// The agent last launched from the TUI New Session dialog, which it preselects next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_tool: Option<String>,
+
+    /// The project path last launched from the TUI New Session dialog, which it opens on
+    /// next time unless the working directory is in a git repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session_last_path: Option<PathBuf>,
 
     /// Collapsed state for the synthetic "Archived" sidebar section.
     /// Defaults to collapsed when absent. Archived sessions are pulled out
@@ -1008,21 +1016,13 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub used_system_health: bool,
 
-    /// Web setup wizard steps the user chose to skip. See `GET /api/setup`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_skipped_steps: Vec<String>,
-    /// Optional web setup steps whose defaults the user kept.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub setup_confirmed_steps: Vec<String>,
-    /// The user finished the web setup wizard.
+    /// First run is over: the dashboard opened its New Session form, or the TUI welcome
+    /// started a session. See `GET /api/setup`.
     #[serde(default)]
     pub setup_finished: bool,
-    /// The user left the wizard for the dashboard, so `/` stops redirecting.
+    /// First run was skipped from the TUI welcome.
     #[serde(default)]
     pub setup_deferred: bool,
-    /// The user closed the dashboard's "Finish setting up" banner.
-    #[serde(default)]
-    pub setup_banner_dismissed: bool,
     /// Where the first session starts, from either first-run surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_project_path: Option<String>,
@@ -1802,10 +1802,9 @@ pub struct SessionConfig {
     pub live_send_leader: String,
 
     /// How the TUI activates an existing terminal-mode session when you press
-    /// Enter or double-click its row. `Tmux` (default) opens the tmux attach
-    /// view. `LiveSend` enters live-send mode, so the home list stays visible
-    /// and keystrokes go to the agent. Terminal/Tool views and acp sessions
-    /// ignore this setting.
+    /// Enter or double-click its row; Tab does the other. `LiveSend` (default)
+    /// keeps the home list visible and sends keystrokes to the agent. `Tmux`
+    /// opens the tmux attach view. Acp sessions ignore this setting.
     #[serde(default)]
     #[setting(
         label = "Open a Session with",
@@ -2226,14 +2225,11 @@ impl NoticePolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachMode {
-    /// Attach to the session's tmux pane (the historical behavior; the
-    /// user lands inside tmux with the agent running).
-    #[default]
+    /// Attach to the session's tmux pane; the user lands inside tmux.
     Tmux,
-    /// Enter live-send mode against the session's pane: the agent runs
-    /// in the background, the TUI stays on the home view, and
-    /// keystrokes pipe straight to the agent. Users who never want to
-    /// see a raw tmux session pick this.
+    /// Enter live-send mode against the session's pane: the TUI stays on the
+    /// home view and keystrokes pipe straight to the agent.
+    #[default]
     LiveSend,
 }
 
@@ -2809,9 +2805,28 @@ pub struct McpConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, limited to itself and the Sessions it started."
+        summary = "Apps like Claude Code can list, create and send to your Sessions, read their output, wait on them and approve requests. Every Session AoE launches also gets the aoe tools, reaching as far as its access level allows (its own tree by default)."
     )]
     pub enabled: bool,
+
+    /// How far the `aoe` tools of a Session AoE launches reach. `tree` is the Session,
+    /// the Sessions it started and, to send, read and wait, its siblings; `profile` is
+    /// every live Session in its profile; `full` has no limit and also skips the
+    /// passphrase login. A project and a Session can override it, `inherit` defers to the
+    /// next layer up, and a sandboxed Session never exceeds `tree`.
+    #[serde(default)]
+    #[setting(
+        label = "How far a Session's aoe tools reach",
+        widget = "select",
+        options = "inherit:Inherit (own tree if nothing above sets it),tree:Own tree,profile:Whole profile,full:Everything",
+        repo = "deny",
+        web = "elevation:widens what a Session's credential can do to other Sessions",
+        summary = "Own tree is the Session, the Sessions it started and its siblings. Whole profile reaches every live Session in its profile. Everything has no limit."
+    )]
+    pub access: McpAccess,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[setting(skip)]
+    pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -4501,6 +4516,30 @@ impl Config {
         Self::load_via(&read_file)
     }
 
+    /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
+    pub fn load_mcp_toggles() -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+        let table = Self::load_raw_table()?;
+        let Some(mcp) = table.get("mcp") else {
+            return Ok(Default::default());
+        };
+        let Some(mcp) = mcp.as_table() else {
+            anyhow::bail!("[mcp] in config.toml is not a table");
+        };
+        match mcp.get("toggles") {
+            None => Ok(Default::default()),
+            Some(toggles) => toggles
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| {
+                    let error = anyhow::Error::new(error);
+                    match config_path() {
+                        Ok(path) => error.context(crate::session::LoadSource(path)),
+                        Err(_) => error,
+                    }
+                }),
+        }
+    }
+
     pub(crate) fn load_via(read: ReadFile) -> Result<Self> {
         let table = Self::load_raw_table_via(read)?;
         let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
@@ -6154,6 +6193,33 @@ mod tests {
         assert_eq!(saved_image().as_deref(), Some("my/img:1"));
         update_config(|config| config.sandbox.default_image = None).unwrap();
         assert_eq!(saved_image(), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_toggles_survive_load_and_save() {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        fs::create_dir_all(get_app_dir().unwrap()).unwrap();
+        fs::write(
+            config_path().unwrap(),
+            "[mcp.toggles]\ndocs = false\n\"plugin:acme.tools/docs\" = false\n",
+        )
+        .unwrap();
+        let expected: crate::session::mcp::mcp_toggle::McpToggles = [
+            ("docs".to_string(), false),
+            ("plugin:acme.tools/docs".to_string(), false),
+        ]
+        .into();
+
+        update_config(|config| config.default_profile = "x".to_string()).unwrap();
+        assert_eq!(Config::load().unwrap().mcp.toggles, expected);
+
+        update_config(|config| config.mcp.toggles.clear()).unwrap();
+        let raw: toml::Table = fs::read_to_string(config_path().unwrap())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!raw["mcp"].as_table().unwrap().contains_key("toggles"));
     }
 
     #[test]

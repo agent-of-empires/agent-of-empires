@@ -66,7 +66,7 @@ export function SystemHealthStrip({
 
   return (
     // Not positioned: the drill-down opens across the whole footer row above, not just this strip's width.
-    <div ref={ref} className="flex-1 min-w-0 text-[11px]" data-testid="system-health-strip">
+    <div ref={ref} className="flex-1 min-w-0 text-[11px] md:text-meta" data-testid="system-health-strip">
       <button
         onClick={() => onToggle()}
         aria-expanded={expanded}

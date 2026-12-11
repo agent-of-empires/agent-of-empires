@@ -77,13 +77,7 @@ async fn assert_cityhall_blocked(method: Method, uri: &str, body: Body) {
 #[serial_test::parallel]
 async fn sensitive_routes_are_blocked() {
     let cases: &[(Method, &str, &str)] = &[
-        // Git clone plus the path probes: write $HOME, fetch the network,
-        // probe the filesystem.
-        (
-            Method::POST,
-            "/api/git/clone",
-            r#"{"url":"https://example.com/x.git"}"#,
-        ),
+        // Git path probes: probe the filesystem.
         (Method::GET, "/api/git/branches?path=/tmp", ""),
         (Method::GET, "/api/git/worktrees?path=/tmp", ""),
         (Method::GET, "/api/git/is-repo?path=/tmp", ""),
@@ -133,6 +127,11 @@ async fn sensitive_routes_are_blocked() {
             r#"{"transport":"stdio","command":"c"}"#,
         ),
         (Method::DELETE, "/api/mcp/servers/x", ""),
+        (
+            Method::PUT,
+            "/api/mcp/toggles/global",
+            r#"{"key":"x","enabled":false}"#,
+        ),
         (Method::POST, "/api/skills", r#"{"directory":"review"}"#),
         (
             Method::PUT,
@@ -288,6 +287,7 @@ async fn sensitive_routes_are_blocked() {
         (Method::GET, "/api/skills", ""),
         (Method::GET, "/api/skills/claude-user/review", ""),
         (Method::GET, "/api/mcp/servers?agent=claude", ""),
+        (Method::GET, "/api/mcp/toggles", ""),
         (Method::GET, "/api/plugins", ""),
         (Method::GET, "/plugin-icons/x", ""),
         (Method::GET, "/api/plugins/commands", ""),

@@ -1,7 +1,7 @@
 /* eslint-disable react-refresh/only-export-components */
 // Cards that fold several tool calls: action runs and sub-agent tasks.
 
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { Layers } from "lucide-react";
 
 import type { ToolCall } from "../../lib/acpTypes";
@@ -49,18 +49,36 @@ function summariseKinds(items: { kind: string }[], errorCount: number): string |
   return errorCount > 0 ? `${kinds} · ${errorCount} error${errorCount === 1 ? "" : "s"}` : kinds;
 }
 
-function ChildCards({ items, nested }: { items: ToolCardProps[]; nested?: boolean }) {
+function ChildCards({
+  items,
+  nested,
+  thinkingBefore,
+}: {
+  items: ToolCardProps[];
+  nested?: boolean;
+  thinkingBefore?: ReadonlyMap<number, ReactNode>;
+}) {
   return (
     <div className="border-t border-surface-800 bg-surface-900/30 px-2 py-1">
-      {items.map((c) => (
-        <ToolCard key={c.tool.id} tool={c.tool} result={c.result} nested={nested} />
+      {items.map((c, i) => (
+        <Fragment key={c.tool.id}>
+          {thinkingBefore?.get(i)}
+          <ToolCard tool={c.tool} result={c.result} nested={nested} />
+        </Fragment>
       ))}
+      {thinkingBefore?.get(items.length)}
     </div>
   );
 }
 
 /** A run of tool calls between agent text, condensed. A failed child does not fail the group. */
-export function ToolGroupCard({ items }: { items: (ToolCardProps & { kind: string })[] }) {
+export function ToolGroupCard({
+  items,
+  thinkingBefore,
+}: {
+  items: (ToolCardProps & { kind: string })[];
+  thinkingBefore?: ReadonlyMap<number, ReactNode>;
+}) {
   const errorCount = items.filter((i) => i.result && i.result.kind === "tool_error").length;
   const status: Status = items.some((i) => !i.result) ? "running" : "ok";
   // A run folds under the reader: start open if any of its cards showed open.
@@ -94,7 +112,7 @@ export function ToolGroupCard({ items }: { items: (ToolCardProps & { kind: strin
       }
       expanded={open}
       onToggle={() => setOpen((v) => !v)}
-      body={open && <ChildCards items={items} />}
+      body={open && <ChildCards items={items} thinkingBefore={thinkingBefore} />}
     />
   );
 }
@@ -119,7 +137,7 @@ export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
           <button
             type="button"
             onClick={() => openPane(agent?.agentId ?? roster?.session_id)}
-            className="text-[11px] text-text-dim hover:text-text-secondary"
+            className="text-meta text-text-secondary hover:text-text-primary"
           >
             Open in side pane
           </button>

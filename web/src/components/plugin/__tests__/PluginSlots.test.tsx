@@ -694,7 +694,7 @@ describe("pane blocks", () => {
       expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).toContain(
         "text-status-waiting",
       );
-      // The conversation-sized `acp-markdown-body` would override the pane's compact `text-xs`.
+      // The conversation-sized `acp-markdown-body` would override the pane's compact `text-meta`.
       expect(container.querySelector("[data-testid='plugin-pane-markdown']")?.className).not.toContain(
         "acp-markdown-body",
       );

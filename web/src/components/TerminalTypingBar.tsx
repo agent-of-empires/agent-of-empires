@@ -16,6 +16,8 @@ interface Props {
   onClose: () => void;
   /** Opens the compose sheet; omitted while a shown key row has a Compose key. */
   onCompose?: () => void;
+  /** This terminal has a Compose draft: the button reads "Draft" with a dot. */
+  hasDraft?: boolean;
   /** The arrow joystick, last in the row; it sizes itself. */
   joystick?: ReactNode;
   /** No key row below: the row keeps the key row's gap and owns the home-indicator clearance. */
@@ -25,8 +27,9 @@ interface Props {
 // A button steals focus on pointer-down, which would blur the terminal input before onClick runs.
 const keepFocus = (e: MouseEvent) => e.preventDefault();
 
-const ROW_BUTTON =
-  "shrink-0 h-12 rounded-[10px] border border-surface-600 bg-surface-800 flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
+const ROW_SHAPE =
+  "shrink-0 h-12 rounded-[10px] border flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500";
+const ROW_BUTTON = `${ROW_SHAPE} border-surface-600 bg-surface-800`;
 
 /** A phone terminal's bottom row. Keys go straight into the agent's own prompt: "Type in terminal" opens the
  *  keyboard on the terminal's hidden input, and while it's open the row says so and offers Hide keyboard. */
@@ -39,6 +42,7 @@ export function TerminalTypingBar({
   onOpen,
   onClose,
   onCompose,
+  hasDraft,
   joystick,
   bottomEdge,
 }: Props) {
@@ -65,7 +69,7 @@ export function TerminalTypingBar({
               <polyline points="6 9 12 15 18 9" />
             </StrokeIcon>
           </button>
-          <span className="flex-1 min-w-0 flex items-center gap-2 text-[13px] text-text-secondary">
+          <span className="flex-1 min-w-0 flex items-center gap-2 text-[13px] md:text-body text-text-secondary">
             <span aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-status-waiting" />
             <span className="truncate">Typing in terminal</span>
           </span>
@@ -91,15 +95,17 @@ export function TerminalTypingBar({
         <button
           type="button"
           aria-haspopup="dialog"
+          aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : undefined}
           onClick={onCompose}
           onMouseDown={keepFocus}
-          className={`${ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary`}
+          className={`${hasDraft ? `${ROW_SHAPE} border-surface-500 bg-surface-700` : ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary`}
         >
           <StrokeIcon size={18} strokeWidth="1.75" hidden>
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
           </StrokeIcon>
-          Compose
+          {hasDraft ? "Draft" : "Compose"}
+          {hasDraft && <span aria-hidden="true" className="size-[7px] rounded-full bg-status-waiting" />}
         </button>
       )}
       {joystick}

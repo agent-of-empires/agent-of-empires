@@ -9,6 +9,7 @@ import type { SessionResponse } from "../../lib/types";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
+import { JOYSTICK_FIRST_REPEAT_MS } from "../../lib/arrowJoystick";
 import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
@@ -248,13 +249,42 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
       setVisibility("visible");
       vi.advanceTimersByTime(400);
     });
-    act(() => screen.getByRole("button", { name: "Hide keyboard" }).click());
     act(() => screen.getByRole("button", { name: TYPE }).click());
     act(() => {
       vi.advanceTimersByTime(1000);
     });
 
     expect(document.activeElement).toBe(input);
+  });
+
+  it("offers Type in one tap when iOS drops the keyboard but keeps App's proxy focused", async () => {
+    const vv = stubViewport();
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    try {
+      const input = await openTerminal();
+      act(() => {
+        proxy.focus();
+        terminal.onProxyFocusChange(true);
+        vv.height = KEYBOARD_UP_HEIGHT;
+        vv.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(1000);
+      });
+
+      act(() => {
+        setVisibility("hidden");
+        vv.height = FULL_HEIGHT;
+        setVisibility("visible");
+        vi.advanceTimersByTime(1000);
+      });
+
+      expect(document.activeElement).toBe(proxy);
+      act(() => screen.getByRole("button", { name: TYPE }).click());
+      expect(document.activeElement).toBe(input);
+    } finally {
+      proxy.remove();
+    }
   });
 
   // A hardware keyboard never occludes the viewport, so absence of occlusion says nothing about it.
@@ -560,6 +590,69 @@ describe("LiveTerminalView key row before the socket opens", () => {
     } finally {
       vi.useRealTimers();
       localStorage.removeItem("aoe-web-settings");
+    }
+  });
+});
+
+describe("LiveTerminalView arrow joystick in the bottom row", () => {
+  const pads = () => [...document.querySelectorAll("[data-arrow-joystick]")];
+  const rowEnd = () => document.querySelector("[data-terminal-typing-bar]")!.lastElementChild!;
+
+  it("is the bottom row's last control with the keyboard closed and open, and nothing floats over the terminal", async () => {
+    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+    await screen.findByRole("button", { name: TYPE });
+    expect(pads()).toHaveLength(1);
+    expect(rowEnd().contains(pads()[0]!), "last with the keyboard closed").toBe(true);
+    act(() => screen.getByRole("button", { name: TYPE }).click());
+    screen.getByRole("button", { name: "Hide keyboard" });
+    expect(pads()).toHaveLength(1);
+    expect(rowEnd().contains(pads()[0]!), "last with the keyboard open").toBe(true);
+    expect(within(rowEnd() as HTMLElement).getByRole("group", { name: "Arrow keys" })).toBeTruthy();
+  });
+
+  it("with the setting off, shows neither the pad nor its arrow buttons", async () => {
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ showArrowJoystick: false }));
+    try {
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      await screen.findByRole("button", { name: TYPE });
+      expect(pads()).toHaveLength(0);
+      expect(screen.queryByRole("group", { name: "Arrow keys" })).toBeNull();
+    } finally {
+      localStorage.removeItem("aoe-web-settings");
+    }
+  });
+
+  it("keeps its slot before the socket opens, with the arrow buttons disabled", async () => {
+    live.connected = false;
+    try {
+      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+      await screen.findByRole("button", { name: TYPE });
+      expect(pads()).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Up" }).getAttribute("aria-disabled")).toBe("true");
+    } finally {
+      live.connected = true;
+    }
+  });
+
+  it("a drag held on a terminal that goes inactive stops repeating", async () => {
+    const view = (active: boolean) => (
+      <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} active={active} />
+    );
+    const { rerender } = render(view(true));
+    await screen.findByRole("button", { name: TYPE });
+    const pad = pads()[0]!;
+    live.sent.length = 0;
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(pad, { pointerId: 1, isPrimary: true, clientX: 100, clientY: 100 });
+      fireEvent.pointerMove(pad, { pointerId: 1, isPrimary: true, clientX: 130, clientY: 100 });
+      act(() => vi.advanceTimersByTime(JOYSTICK_FIRST_REPEAT_MS));
+      expect(live.sent, "the drag repeats while active").toEqual(["\x1b[C", "\x1b[C"]);
+      rerender(view(false));
+      act(() => vi.advanceTimersByTime(2000));
+      expect(live.sent, "nothing after the terminal went inactive").toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

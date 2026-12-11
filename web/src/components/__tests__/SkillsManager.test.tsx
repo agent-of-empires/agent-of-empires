@@ -229,7 +229,11 @@ describe("SkillsManager", () => {
     fireEvent.click(await screen.findByText("Share with all agents"));
     await waitFor(() => expect(syncSkills).toHaveBeenCalledWith(undefined));
     expect(await screen.findByText("1 shared, 1 unchanged, 1 conflict")).toBeTruthy();
-    expect(screen.getByText(/conflict claude-user\/mine: user edited the propagated copy/)).toBeTruthy();
+    expect(
+      screen
+        .getAllByRole("listitem")
+        .some((li) => /conflict claude-user\/mine: user edited the propagated copy/.test(li.textContent ?? "")),
+    ).toBe(true);
     expect(screen.queryByText(/codex-user\/review/)).toBeNull();
     // load() re-runs after a successful sync.
     await waitFor(() => expect(fetchSkills).toHaveBeenCalledTimes(2));

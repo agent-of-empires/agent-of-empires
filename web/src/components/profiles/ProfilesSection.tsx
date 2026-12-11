@@ -13,6 +13,7 @@ import {
 import type { HooksOverride, ProfileInfo, ProfileSettingsResponse } from "../../lib/types";
 import { buildEffectiveHooks } from "../../lib/profileHooks";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
+import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
 
@@ -30,8 +31,8 @@ const EDIT_SECTIONS: ReadonlyArray<{ tab: string; label: string }> = [
 ];
 
 const SECONDARY_BUTTON =
-  "px-3 py-1.5 rounded-md border border-surface-700 text-xs text-text-secondary hover:bg-surface-800 cursor-pointer";
-const LINK_BUTTON = "text-xs text-text-dim hover:text-text-primary cursor-pointer";
+  "px-3 py-1.5 rounded-md border border-surface-700 text-xs md:text-meta text-text-secondary hover:bg-surface-800 cursor-pointer";
+const LINK_BUTTON = "text-meta text-text-secondary hover:text-text-primary cursor-pointer";
 
 export function ProfilesSection({ readOnly, onRenamed }: Props) {
   const navigate = useNavigate();
@@ -144,7 +145,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
 
   return (
     <div className="space-y-3" data-testid="profiles-section">
-      <p className="text-xs text-text-dim">Manage configuration profiles and inspect their lifecycle hooks.</p>
+      <p className="text-meta text-text-secondary">Manage configuration profiles and inspect their lifecycle hooks.</p>
 
       {!readOnly && !nameInput && (
         <button
@@ -182,7 +183,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
           <button
             type="button"
             onClick={submitName}
-            className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-xs font-medium text-surface-950 cursor-pointer"
+            className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-xs md:text-meta font-medium text-surface-950 cursor-pointer"
           >
             {creating ? "Create" : "Rename"}
           </button>
@@ -205,7 +206,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
             >
               <span className="truncate">{p.name}</span>
               {p.is_default && (
-                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] font-medium text-brand-400">
+                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] md:text-meta font-medium text-brand-400">
                   default
                 </span>
               )}
@@ -236,7 +237,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
                       <button
                         type="button"
                         onClick={() => handleDelete(selectedInfo.name)}
-                        className="text-xs text-text-dim hover:text-red-400 cursor-pointer"
+                        className="text-meta text-text-secondary hover:text-red-400 cursor-pointer"
                       >
                         Delete
                       </button>
@@ -246,7 +247,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs text-text-dim mb-1">Description</label>
+                <label className="block text-meta text-text-secondary mb-1">Description</label>
                 <div className="flex gap-2">
                   <input
                     type="text"
@@ -284,9 +285,15 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
               </div>
 
               <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />
+
+              <McpToggles
+                key={selectedInfo.name}
+                scope={{ layer: "profile", profile: selectedInfo.name }}
+                readOnly={readOnly}
+              />
             </div>
           ) : (
-            <p className="text-sm text-text-dim">
+            <p className="text-sm text-text-secondary">
               {profiles.length === 0 ? "No profiles yet." : "Select a profile to view its details."}
             </p>
           )}

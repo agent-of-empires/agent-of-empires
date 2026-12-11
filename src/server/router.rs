@@ -42,6 +42,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/creation", get(api::creation_outcome))
         .route(
             "/api/sessions/{id}/creation/cancel",
             post(api::cancel_creation).layer(read_only.clone()),
@@ -88,6 +89,31 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/mcp/servers/{name}/drop",
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
+        .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route(
+            "/api/mcp/toggles/{layer}",
+            put(api::put_mcp_toggle).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth", get(api::list_mcp_logins))
+        .route(
+            "/api/mcp/auth/start",
+            post(api::start_mcp_login).layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/complete",
+            post(api::complete_mcp_login).layer(read_only.clone()),
+        )
+        .route("/api/mcp/auth/callback", get(api::mcp_login_callback))
+        .route(
+            "/api/mcp/auth/attempts/{attempt_id}",
+            get(api::mcp_login_attempt)
+                .delete(api::cancel_mcp_login_attempt)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/mcp/auth/{id}",
+            delete(api::delete_mcp_login).layer(read_only.clone()),
+        )
         // Unified skills management surface (#3050).
         .route("/api/skills", get(api::list_skills).post(api::create_skill))
         // Static, so it wins over `/api/skills/{directory}` and a managed skill
@@ -115,6 +141,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-access",
+            patch(api::update_session_mcp_access).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -293,10 +323,6 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/git/branches", get(api::list_branches))
         .route("/api/git/worktrees", get(api::list_worktrees))
         .route("/api/git/is-repo", get(api::is_git_repo))
-        .route(
-            "/api/git/clone",
-            post(api::clone_repo).layer(read_only.clone()),
-        )
         .route(
             "/api/groups",
             get(api::list_groups)
@@ -496,16 +522,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::dismiss_plugin_update).layer(read_only.clone()),
         )
         .route(
-            "/api/app-state/web-tour-seen",
-            post(api::mark_web_tour_seen),
-        )
-        .route(
             "/api/setup",
             get(api::get_setup)
                 .patch(api::patch_setup)
                 .layer(read_only.clone()),
         )
-        .route("/api/setup/runtimes", get(api::get_setup_runtimes))
+        .route("/api/hooks/approve", post(api::approve_agent_hooks))
         .route(
             "/api/app-state/dismiss-update",
             post(api::dismiss_update).layer(read_only.clone()),
@@ -659,6 +681,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::restart_acp).layer(read_only.clone()),
         )
         .route(
+            "/api/acp/agents/{agent}/install",
+            post(api::install_adapter),
+        )
+        .route(
             "/api/sessions/{id}/acp/install-agent",
             post(api::install_agent),
         )
@@ -780,6 +806,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         app.route_service(
             "/mcp/plugins/{plugin}/{server}",
             super::mcp_plugins::service(state.clone()),
+        )
+    } else {
+        app
+    };
+    let app = if state.mcp_oauth_proxy_secret.is_some() {
+        app.route_service(
+            "/mcp/oauth/{key_id}",
+            super::mcp_oauth_proxy::service(state.clone()),
         )
     } else {
         app

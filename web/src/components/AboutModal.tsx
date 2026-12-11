@@ -9,7 +9,7 @@ import { INSET_CARD } from "../lib/surfaces";
 
 const LINK_ROW =
   "group flex items-center justify-between gap-3 min-h-11 px-3 py-2 hover:bg-surface-800 transition-colors";
-const LINK_LABEL = "font-mono text-[11px] uppercase tracking-wider text-text-muted";
+const LINK_LABEL = "font-mono text-[11px] md:text-meta uppercase tracking-wider text-text-muted";
 
 interface Props {
   onClose: () => void;
@@ -96,7 +96,10 @@ export function AboutModal({ onClose, sessionId, opener }: Props) {
       headerEnd={
         <>
           {version && (
-            <span className="font-mono text-[11px] text-text-muted shrink-0" aria-label={`Version ${version}`}>
+            <span
+              className="font-mono text-[11px] md:text-meta text-text-muted shrink-0"
+              aria-label={`Version ${version}`}
+            >
               v{version}
             </span>
           )}
@@ -104,7 +107,7 @@ export function AboutModal({ onClose, sessionId, opener }: Props) {
         </>
       }
       footer={
-        <p className="mr-auto font-mono text-[11px] text-text-dim">Built for developers running many agents at once.</p>
+        <p className="mr-auto text-meta text-text-secondary">Built for developers running many agents at once.</p>
       }
     >
       <p className="text-[15px] md:text-sm text-text-secondary">
