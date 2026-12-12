@@ -6345,10 +6345,20 @@ mod tests {
     /// A switch owed with the command's own selector beside AoE's id ends, whether or not a launch
     /// was already refused, and a restart without the selector launches. A pane an earlier attempt
     /// kept is adopted instead.
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
+    fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
     ) -> anyhow::Result<()> {
+        // The launch path this drives nearly fills a test thread's stack, so the body gets its own.
+        crate::session::test_support::on_large_stack(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(owed_switch_body())
+        })
+    }
+
+    async fn owed_switch_body() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let _store = crate::session::test_support::EnvGuard::set(&[(
