@@ -50,10 +50,14 @@ const CAP_SESSION_MESSAGE: &str = "session.message";
 const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
 const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
-/// Bounds on one appended turn, so a plugin cannot fill the log in a single call.
-const MAX_TRANSCRIPT_ENTRIES: usize = 256;
+/// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
+/// entry emits two events and every call ends the turn with one more, so the entry cap keeps
+/// one call's frames under the channel every streaming Client drains.
+const MAX_TRANSCRIPT_ENTRIES: usize = (crate::server::state::ACP_CHANNEL_CAPACITY - 1) / 2;
 const MAX_TRANSCRIPT_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPT_ARGS_BYTES: usize = 16 * 1024;
+/// Total entry bytes one call may carry, so the per-entry caps cannot add up to a huge write.
+const MAX_TRANSCRIPT_CALL_BYTES: usize = 1024 * 1024;
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Most agent text `sessions.last_turn.get` returns; the end of the turn is kept.
@@ -1091,6 +1095,7 @@ fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(),
             format!("entries must be 1 to {MAX_TRANSCRIPT_ENTRIES}"),
         ));
     }
+    let mut bytes = 0usize;
     for entry in entries {
         match entry {
             TranscriptEntry::Agent { text } => {
@@ -1100,6 +1105,7 @@ fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(),
                         format!("agent text must be 1 to {MAX_TRANSCRIPT_TEXT_BYTES} bytes"),
                     ));
                 }
+                bytes += text.len();
             }
             TranscriptEntry::Tool {
                 id,
@@ -1126,8 +1132,15 @@ fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(),
                         "tool arguments or result exceed the size cap".to_string(),
                     ));
                 }
+                bytes += args_preview.len() + content.len();
             }
         }
+    }
+    if bytes > MAX_TRANSCRIPT_CALL_BYTES {
+        return Err(invalid(
+            "invalid_size",
+            format!("entries must hold at most {MAX_TRANSCRIPT_CALL_BYTES} bytes"),
+        ));
     }
     Ok(())
 }
@@ -1146,15 +1159,18 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                 message_id: Some(format!("{}#{index}", req.turn_id)),
             }),
             TranscriptEntry::Tool {
-                id,
                 name,
                 args_preview,
                 content,
                 failed,
+                ..
             } => {
+                // Providers reuse a tool id per turn, so the recorded id names the turn and the
+                // entry: two turns with tool `1` must not patch one card.
+                let recorded = format!("{}#{index}", req.turn_id);
                 events.push(Event::ToolCallStarted {
                     tool_call: ToolCall {
-                        id: id.clone(),
+                        id: recorded.clone(),
                         name: name.clone(),
                         // The provider names its own tools; a card claiming no ACP kind is
                         // still drawn as one.
@@ -1168,7 +1184,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                     },
                 });
                 events.push(Event::ToolCallCompleted {
-                    tool_call_id: id.clone(),
+                    tool_call_id: recorded,
                     is_error: *failed,
                     content: content.clone(),
                     output: Vec::new(),
@@ -3813,6 +3829,41 @@ mod tests {
                 ),
                 "invalid_tool",
             ),
+            (
+                // One tool entry publishes two frames and the turn end one more, so the cap
+                // has to leave the frame channel room for a whole call.
+                "more entries than one call can publish",
+                append_params(
+                    "pane",
+                    "turn-4",
+                    Value::Array(
+                        std::iter::repeat_n(
+                            serde_json::json!({"kind": "agent", "text": "x"}),
+                            MAX_TRANSCRIPT_ENTRIES + 1,
+                        )
+                        .collect(),
+                    ),
+                ),
+                "invalid_entries",
+            ),
+            (
+                "more bytes than one call may hold",
+                append_params(
+                    "pane",
+                    "turn-5",
+                    Value::Array(
+                        (0..MAX_TRANSCRIPT_CALL_BYTES / MAX_TRANSCRIPT_TEXT_BYTES + 1)
+                            .map(|_| {
+                                serde_json::json!({
+                                    "kind": "agent",
+                                    "text": "x".repeat(MAX_TRANSCRIPT_TEXT_BYTES),
+                                })
+                            })
+                            .collect(),
+                    ),
+                ),
+                "invalid_size",
+            ),
         ];
         for (what, params, want) in cases {
             let err = dispatch(&deps, &ctx, "sessions.transcript.append", &params)
@@ -3905,6 +3956,45 @@ mod tests {
         assert!(
             text.contains("reading the file\n\ndone"),
             "each agent entry keeps its own message boundary: {read}"
+        );
+    }
+
+    /// A provider reuses its tool ids per turn, so the recorded card has to name the turn:
+    /// two turns reporting tool `1` must stay two cards.
+    #[tokio::test]
+    async fn a_tool_id_a_later_turn_reuses_does_not_patch_an_earlier_card() {
+        let (deps, state, _dir) = test_deps(vec![pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let mut frames = state.acp_events_tx.subscribe();
+        for turn in ["turn-1", "turn-2"] {
+            let appended = dispatch(
+                &deps,
+                &ctx,
+                "sessions.transcript.append",
+                &append_params(
+                    "pane",
+                    turn,
+                    serde_json::json!([{"kind": "tool", "id": "1", "name": "Read"}]),
+                ),
+            )
+            .await
+            .expect("append");
+            assert_eq!(appended["appended"], true, "{appended}");
+        }
+
+        let mut ids = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            match &*frame.event {
+                Event::ToolCallStarted { tool_call } => ids.push(tool_call.id.clone()),
+                Event::ToolCallCompleted { tool_call_id, .. } => ids.push(tool_call_id.clone()),
+                _ => {}
+            }
+        }
+        assert_eq!(ids.len(), 4, "two turns of one tool each: {ids:?}");
+        assert_eq!(
+            ids,
+            vec!["turn-1#0", "turn-1#0", "turn-2#0", "turn-2#0"],
+            "each turn records its own card"
         );
     }
 }
