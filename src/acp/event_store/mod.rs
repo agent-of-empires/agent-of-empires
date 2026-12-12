@@ -159,6 +159,11 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
@@ -952,6 +957,48 @@ mod tests {
             assert!(
                 RETENTION_PINNED_EVENT_DISCRIMINANTS.contains(name),
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_adds_background_agent_probe_index_to_existing_event_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("acp.db");
+        let old_conn = rusqlite::Connection::open(&path).unwrap();
+        old_conn
+            .execute_batch(
+                "CREATE TABLE acp_events (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    discriminant TEXT,
+                    PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE INDEX idx_acp_events_session_discriminant_seq
+                    ON acp_events(session_id, discriminant, seq);",
+            )
+            .unwrap();
+        drop(old_conn);
+
+        let store = EventStore::open(&path, 1000).unwrap();
+        for discriminant in ["BackgroundAgentLaunched", "BackgroundAgentProgress"] {
+            let plan: String = store
+                .conn()
+                .query_row(
+                    "EXPLAIN QUERY PLAN
+                     SELECT created_at FROM acp_events
+                     WHERE session_id = ?1
+                       AND discriminant = ?2
+                       AND created_at >= ?3",
+                    rusqlite::params!["session", discriminant, 1],
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("idx_acp_events_session_discriminant_created_at"),
+                "expected the age-bounded {discriminant} scan to use the composite index, got: {plan}"
             );
         }
     }
