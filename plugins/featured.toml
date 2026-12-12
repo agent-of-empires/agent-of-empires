@@ -7,8 +7,8 @@
 #
 # The attestation is about the source; a `tree_hash` only records which tree an
 # install must match, so a pin is only vetted by reading the release it names.
-# The pin PR opened by the `Featured pins` workflow lists
-# `https://github.com/<plugin repo>/tree/<tag>` for each one in its commit body
+# Each pin PR opened by the `Featured pins` workflow covers one plugin and lists
+# `https://github.com/<plugin repo>/tree/<tag>` for every pin in its commit body
 # and its description. Review those trees, diffed against that plugin's
 # previously pinned release, before approving that PR.
 #
@@ -26,8 +26,9 @@
 # release-binary plugins cannot be featured yet). To pin a new release by hand,
 # run `aoe plugin hash` against the new tag and add a `"<version>" = "sha256:..."`
 # entry inside the `versions` map alongside the existing ones; the `Featured
-# pins` workflow runs `cargo run -p aoe-featured-pins` to do this for every
-# release above the newest pinned one (docs/development/releases.md).
+# pins` workflow runs `cargo run -p aoe-featured-pins -- --only <plugin id>` to
+# do this for every release above that plugin's newest pinned one
+# (docs/development/releases.md).
 #
 # Schema (one or more vetted releases per plugin id):
 #
