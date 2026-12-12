@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -203,12 +203,33 @@ pub struct LoginManager {
     probes: Probes,
 }
 
+#[derive(Default)]
+struct CleanupGate {
+    lock: tokio::sync::RwLock<()>,
+    waiting: AtomicUsize,
+}
+
+struct WaitingExchange<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingExchange<'a> {
+    fn new(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingExchange<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Core {
     store: McpAuthStore,
     http: OAuthHttp,
     notifier: Option<Arc<dyn LoginNotifier>>,
     key_locks: Mutex<HashMap<McpAuthKeyId, Arc<tokio::sync::Mutex<()>>>>,
-    cleanup_gates: Mutex<HashMap<McpAuthKeyId, Arc<tokio::sync::RwLock<()>>>>,
+    cleanup_gates: Mutex<HashMap<McpAuthKeyId, Arc<CleanupGate>>>,
     flights: Mutex<HashMap<McpAuthKeyId, Flight>>,
     next_flight: AtomicU64,
     unsaved: Mutex<HashMap<McpAuthKeyId, StoredLogin>>,
@@ -500,6 +521,16 @@ impl LoginManager {
     #[doc(hidden)]
     pub fn refresh_in_flight(&self, id: &McpAuthKeyId) -> bool {
         self.running(id, None).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn exchange_waiting_on_cleanup(&self, id: &McpAuthKeyId) -> bool {
+        self.core
+            .cleanup_gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|gate| gate.waiting.load(Ordering::Relaxed) > 0)
     }
 
     fn running(&self, id: &McpAuthKeyId, rejected: Option<&str>) -> Option<Outcome> {
@@ -860,7 +891,9 @@ impl Core {
     ) -> Result<Completed, LoginError> {
         let id = attempt.key.id();
         let gate = self.cleanup_gate(&id);
-        let _exchanging = gate.read().await;
+        let waiting = WaitingExchange::new(&gate.waiting);
+        let _exchanging = gate.lock.read().await;
+        drop(waiting);
         let token = mcp_oauth::exchange_code(
             &self.http,
             &attempt.discovery,
@@ -935,7 +968,7 @@ impl Core {
         tokio::spawn(async move {
             let id = unstored.key.id();
             let gate = core.cleanup_gate(&id);
-            let _cleaning = gate.write().await;
+            let _cleaning = gate.lock.write().await;
             let lock = core.key_lock(&id);
             let _guard = lock.lock().await;
             let lookup = id.clone();
@@ -1003,7 +1036,7 @@ impl Core {
         failure.map_or(Ok(()), Err)
     }
 
-    fn cleanup_gate(&self, id: &McpAuthKeyId) -> Arc<tokio::sync::RwLock<()>> {
+    fn cleanup_gate(&self, id: &McpAuthKeyId) -> Arc<CleanupGate> {
         self.cleanup_gates
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
