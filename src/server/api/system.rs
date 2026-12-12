@@ -2438,6 +2438,9 @@ pub struct ServerAbout {
     /// This daemon run's id, which the web client sends back as a create's
     /// `retry_origin` so a restarted daemon never re-runs an attempt it cannot see.
     pub create_boot_id: String,
+    /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
+    /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
+    pub platform: &'static str,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2487,6 +2490,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
+        platform: std::env::consts::OS,
     })
 }
 
@@ -3997,6 +4001,16 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
         assert_eq!(profiles[0]["description"], "retained catalogue description");
         Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn about_reports_the_daemon_platform() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let axum::Json(about) = super::get_about(axum::extract::State(state)).await;
+        let about = serde_json::to_value(about).unwrap();
+        assert_eq!(about["platform"], std::env::consts::OS);
     }
 
     #[test]

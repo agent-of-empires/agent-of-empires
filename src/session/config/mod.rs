@@ -139,7 +139,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRuntimeConfig {
     /// Per-agent hook event to AoE status mapping. Overrides built-in hook
-    /// defaults by event name when status hooks are installed.
+    /// defaults by event name when agent hooks are installed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub status_map: BTreeMap<String, crate::agents::HookStatus>,
 
@@ -1199,8 +1199,8 @@ pub struct SessionConfig {
 
     /// Width in columns below which the TUI switches to `narrow_layout`: the
     /// list above the preview instead of beside it. The preview also compares
-    /// its own pane width against this value to pick its compact title over its
-    /// info header, so a narrow preview can be compact while the layout is still
+    /// its own pane width against this value to drop its info header, so a
+    /// narrow preview can be compact while the layout is still
     /// side by side. Narrower than this is also where a collapsed sidebar stops
     /// being available to `one_pane`. Values below 50
     /// are raised to 50, the narrowest side-by-side split that keeps the
@@ -1302,21 +1302,21 @@ pub struct SessionConfig {
     )]
     pub agent_command_override: HashMap<String, String>,
 
-    /// Install status-detection hooks into the agent's config file (e.g.
-    /// ~/.claude/settings.json). When disabled, AoE will not modify the
-    /// agent's settings file; status detection falls back to tmux pane
-    /// content parsing, which is less reliable.
+    /// Install agent hooks that report status into the agent's config file
+    /// (e.g. ~/.claude/settings.json). When disabled, status detection falls
+    /// back to tmux pane content parsing, which is less reliable; identity
+    /// hooks that native resume needs stay installed.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks",
+        label = "Agent hooks",
         widget = "toggle",
         category = "Agents",
-        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal."
+        summary = "Let AoE add hooks to the Agent's settings file, so its status is exact. When off, AoE reads status from the terminal; identity hooks for native resume stay installed."
     )]
-    pub agent_status_hooks: bool,
+    pub agent_hooks: bool,
 
     /// For agents whose hooks are scoped to a user-selected named agent (e.g.
-    /// Kiro's `--agent NAME`), install AoE's status hooks into that agent's own
+    /// Kiro's `--agent NAME`), install AoE's agent hooks into that agent's own
     /// config file so status detection keeps working, on both host and sandbox
     /// sessions. Such CLIs have no global hooks, so without this AoE's standalone
     /// hooks agent is never loaded for a user-selected agent and status goes
@@ -1324,10 +1324,10 @@ pub struct SessionConfig {
     /// leaves the user's agent file untouched.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Status hooks for --agent NAME",
+        label = "Agent hooks for --agent NAME",
         widget = "toggle",
         category = "Agents",
-        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's status hooks to its file so status keeps working."
+        summary = "For Agents like Kiro started with a named agent (--agent NAME), add AoE's Agent hooks to its file so status keeps working."
     )]
     pub merge_hooks_into_selected_agent: bool,
 
@@ -2314,7 +2314,7 @@ impl Default for SessionConfig {
             inherit_host_environment: false,
             agent_extra_args: HashMap::new(),
             agent_command_override: HashMap::new(),
-            agent_status_hooks: true,
+            agent_hooks: true,
             merge_hooks_into_selected_agent: true,
             conversation_summary: false,
             smart_rename: true,

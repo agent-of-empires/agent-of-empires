@@ -824,7 +824,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ))
         });
         lines.push(format!(
-            "  hooks: writes AoE status hooks into ~/{}{}",
+            "  hooks: writes AoE agent hooks into ~/{}{}",
             display_command(&hooks.settings_rel_path),
             relocated.unwrap_or_default()
         ));

@@ -1770,6 +1770,9 @@ export interface ServerAbout {
   };
   /** This daemon run's id; a create's retries send it back as `retry_origin`. */
   create_boot_id?: string;
+  /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
+   *  Optional so a mocked payload can leave it out. */
+  platform?: string;
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {

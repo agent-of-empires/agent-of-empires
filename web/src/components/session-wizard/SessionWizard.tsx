@@ -96,13 +96,17 @@ import { DIALOG_BODY } from "../../lib/surfaces";
 const LAST_USED_TOOL_KEY = "aoe-acp-last-tool";
 const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 
+const MCP_ACCESS_LABEL: Record<WizardData["mcpAccess"], string> = {
+  inherit: "Default",
+  tree: "Tree",
+  profile: "Profile wide",
+  full: "Full",
+};
+
 // Path of the last launched session, seeded into a plain open: an absolute path, or
 // LAST_PROJECT_SCRATCH so a user who works in Scratch isn't sent back to a project each time.
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
 const LAST_PROJECT_SCRATCH = "scratch";
-
-// Per-browser view state: once unfolded, the advanced rows stay unfolded on later opens.
-export const MORE_OPTIONS_KEY = "aoe-new-session-more-options";
 
 /** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
 function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
@@ -470,13 +474,8 @@ export function SessionWizard({
   });
 
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [moreOpen, setMoreOpen] = useState(
-    () => safeGetItem(MORE_OPTIONS_KEY) === "1" || (!restore && prefillSetsHiddenRow(prefill)),
-  );
-  const toggleMore = () => {
-    safeSetItem(MORE_OPTIONS_KEY, moreOpen ? "0" : "1");
-    setMoreOpen(!moreOpen);
-  };
+  const [moreOpen, setMoreOpen] = useState(() => !restore && prefillSetsHiddenRow(prefill));
+  const toggleMore = () => setMoreOpen(!moreOpen);
   const [hiddenRowNeeded, setHiddenRowNeeded] = useState(false);
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
@@ -1501,9 +1500,12 @@ export function SessionWizard({
     d.extraRepoPaths.length > 0 && "extra repos",
     d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
+    d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
     d.sandboxEnabled && "sandbox",
     d.group && `group ${d.group}`,
+    // Last, so a long title cannot truncate the switches out of the one-line summary.
+    d.title.trim() && `title ${d.title.trim()}`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -1735,10 +1737,14 @@ export function SessionWizard({
               value={d.mcpAccess}
               onChange={(v) => handleChange("mcpAccess", v)}
               options={[
-                { value: "inherit", label: "Default", name: "Use the project, profile or global setting" },
-                { value: "tree", label: "Tree", name: "Own tree" },
-                { value: "profile", label: "Profile wide", name: "Whole profile" },
-                { value: "full", label: "Full", name: "Everything" },
+                {
+                  value: "inherit",
+                  label: MCP_ACCESS_LABEL.inherit,
+                  name: "Use the project, profile or global setting",
+                },
+                { value: "tree", label: MCP_ACCESS_LABEL.tree, name: "Own tree" },
+                { value: "profile", label: MCP_ACCESS_LABEL.profile, name: "Whole profile" },
+                { value: "full", label: MCP_ACCESS_LABEL.full, name: "Everything" },
               ]}
               summary={MCP_ACCESS_SUMMARY[d.mcpAccess]}
               note={
