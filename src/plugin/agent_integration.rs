@@ -1999,6 +1999,34 @@ pub fn respond(
     tmux.send_key_tokens(&tokens)
 }
 
+/// Prefix of the nonce a pane prompt is published and answered under.
+pub const PANE_NONCE_PREFIX: &str = "pane-";
+
+/// The nonce a pane prompt is published and answered under.
+///
+/// It is derived from the identity `respond` re-checks, so one answer names one
+/// exact prompt however many Clients saw it, and a stale nonce is refused rather
+/// than answering a newer prompt blind. Both the Daemon and a Client that read
+/// the snapshot compute the same value, so no nonce is stored between publishing
+/// and answering, and a prompt id needs no URL escaping.
+pub fn prompt_nonce(
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> String {
+    let identity = format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        snapshot.instance_id,
+        snapshot.provider_session_id,
+        snapshot.writer_pid,
+        snapshot.revision,
+        prompt.id(),
+        snapshot.reply_keys.join(",")
+    );
+    let digest = aoe_plugin_api::PluginManifest::hash_bytes(identity.as_bytes());
+    let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    format!("{PANE_NONCE_PREFIX}{}", &digest[..32])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4054,10 +4082,33 @@ command = "acme-omp-shim"
         let reply_meta = std::fs::metadata(&reply_path).unwrap();
         assert_eq!(reply_meta.mode() & 0o7777, 0o600);
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
+
+        // The Daemon publishes this prompt under a nonce and answers it itself, so a
+        // Client that never read the file settles the same prompt.
+        let published = crate::server::api::pane_pending_approvals(&instance);
+        assert_eq!(published.len(), 1, "a pane prompt is published on the row");
+        assert_eq!(published[0].tool_name, "Run command?");
+        assert!(!published[0].choice, "the plugin's keys are allow and deny");
+        assert_eq!(
+            published[0].nonce,
+            prompt_nonce(&current, current.prompt.as_ref().unwrap())
+        );
+        assert!(matches!(
+            crate::server::api::pane_answer(
+                &instance,
+                &published[0].nonce,
+                crate::acp::protocol::ApprovalDecisionWire::Deny,
+                None,
+            ),
+            crate::server::api::PaneAnswer::Answered
+        ));
+        let reply: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+        assert_eq!(reply["response"]["choice"], "deny");
 
         let mut pane = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4073,6 +4124,49 @@ command = "acme-omp-shim"
             "provider-declared F12 must be delivered to the pane, got {pane:?}"
         );
         drop(registry);
+    }
+
+    #[test]
+    fn a_prompt_nonce_names_one_prompt_and_is_url_safe() {
+        let snapshot = AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: "s-1".into(),
+            provider_version: "1.0.0".into(),
+            provider_session_id: "p-1".into(),
+            writer_pid: 42,
+            launch_id: None,
+            revision: 3,
+            status: AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: None,
+        };
+        let prompt =
+            |id: &str| aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                id: id.into(),
+                title: "Run?".into(),
+                allow_always: false,
+            };
+        // A provider writes the prompt id, so it may hold anything: the nonce
+        // puts it in a URL path, so it must be stable and path-safe.
+        let nonce = prompt_nonce(&snapshot, &prompt("a/b c\u{1b}"));
+        assert!(nonce.starts_with(PANE_NONCE_PREFIX));
+        assert!(nonce.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert_eq!(nonce, prompt_nonce(&snapshot, &prompt("a/b c\u{1b}")));
+        assert_ne!(nonce, prompt_nonce(&snapshot, &prompt("other")));
+        let mut later = snapshot.clone();
+        later.revision += 1;
+        assert_ne!(
+            nonce,
+            prompt_nonce(&later, &prompt("a/b c\u{1b}")),
+            "a new revision is a new prompt"
+        );
+        let mut other_keys = snapshot.clone();
+        other_keys.reply_keys = vec!["F11".into()];
+        assert_ne!(
+            nonce,
+            prompt_nonce(&other_keys, &prompt("a/b c\u{1b}")),
+            "the wake keys are part of what an answer names"
+        );
     }
 
     use aoe_plugin_api::agent_integration::{

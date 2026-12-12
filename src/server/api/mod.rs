@@ -40,6 +40,8 @@ pub use acp::{
     resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
     switch_acp_provider,
 };
+#[cfg(test)]
+pub(crate) use acp::{pane_answer, pane_pending_approvals, PaneAnswer};
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,

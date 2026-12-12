@@ -1011,6 +1011,40 @@ pub async fn resolve_approval(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
+    // A pane runtime answers through its plugin transport, so the nonce's
+    // prefix decides which broker owns the answer.
+    if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
+        if !instance.is_structured() {
+            let nonce_for_pane = nonce_str.clone();
+            let decision = req.decision;
+            let option_id = req.option_id.clone();
+            let answered = tokio::task::spawn_blocking(move || {
+                super::pane_answer(&instance, &nonce_for_pane, decision, option_id)
+            })
+            .await;
+            match answered {
+                Ok(super::PaneAnswer::NotPane) => {}
+                Ok(super::PaneAnswer::Answered) => return StatusCode::NO_CONTENT.into_response(),
+                Ok(super::PaneAnswer::Gone(message)) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        crate::daemon::ApiErrorCode::PendingTargetGone.header(),
+                        message.to_string(),
+                    )
+                        .into_response()
+                }
+                Ok(super::PaneAnswer::Refused(message)) => {
+                    return (StatusCode::CONFLICT, message).into_response()
+                }
+                Err(error) => {
+                    tracing::error!(target: "http.api.acp", session = %id, %error,
+                        "pane approval task failed");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed")
+                        .into_response();
+                }
+            }
+        }
+    }
     let nonce = Nonce(nonce_str.clone());
     // A dismissal must not go through option matching, which would send the
     // first reject option as the user's answer (#3741).

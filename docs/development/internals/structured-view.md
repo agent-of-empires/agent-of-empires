@@ -108,30 +108,17 @@ The agent conversation has one writer. On the worker runtime the runner holds th
 
 ### Pane runtime: what a structured surface reads and answers
 
-The plugin agent integration is the adapter for everything a pane runtime cannot say in ACP. Its worker writes `<instance dir>/integration-<plugin>.json`, an `AgentIntegrationSnapshot` carrying the agent's status and, when one is pending, its prompt: an `Approval { id, title, allow_always }` or a `Question { questions }`. The daemon reads that file for status only, through `owned_status` (`src/session/instance/status_update.rs`). The prompt never reaches it: the TUI reads the snapshot itself and answers by calling `plugin::agent_integration::respond` in process, and `plugin::agent_integration::snapshot` has no caller outside the TUI's input handler.
+The plugin agent integration is the adapter for everything a pane runtime cannot say in ACP. Its worker writes `<instance dir>/integration-<plugin>.json`, an `AgentIntegrationSnapshot` carrying the agent's status and, when one is pending, its prompt: an `Approval { id, title, allow_always }` or a `Question { questions }`. The daemon reads that file for status through `owned_status` (`src/session/instance/status_update.rs`), and for a pending `Approval` through the pane approval broker (`src/server/api/acp/pane.rs`), which publishes it on the Session row under a nonce derived from the prompt's identity.
 
 ```
-today
-  plugin worker ── integration-<plugin>.json ──► TUI (reads and answers in process)
+  plugin worker ── integration-<plugin>.json ──► daemon ── nonce ──► Session row ──► every Client
         ▲                                             │
+        │                    POST /api/sessions/{id}/acp/approvals/{nonce}
         │                              integration-<plugin>.reply.json
         └──── reply_keys sent into the pane ◄─────────┘
-
-  web dashboard: no path to either file
 ```
 
-That is a Client owning a Session state change on a prompt the daemon never reads, so the Web dashboard can neither read a pane Session's prompt nor answer it. The target moves the write into the daemon and leaves the plugin as the transport:
-
-```
-target
-  plugin worker ── sessions.transcript.append (proposed) ─► daemon ── seq ──► acp_events.db ──► attached Clients
-        │                                          ▲
-        │ integration-<plugin>.json                │ POST /api/sessions/{id}/acp/approvals/{nonce}
-        └── pending prompt ──► daemon nonce ────────┘
-                                   │
-                                   ▼
-              integration-<plugin>.reply.json + reply_keys into the pane
-```
+A Client no longer owns that state change: the TUI still reads the snapshot to draw the dialog, but its answer is the same nonce every other Client answers with, and the daemon writes the reply file and sends the plugin's keys. A `Question` has no published nonce yet, because its several selections and free text need their own wire shape, so a Client answers one in the pane. A pane Session whose plugin declares no reply transport publishes no approval at all.
 
 The nonce broker (`src/acp/approvals.rs`) and its endpoint stay the same for both runtimes; only the transport behind the nonce differs, a `ServerCall` reply on the control socket for a worker runtime and the plugin reply file for a pane runtime. A plugin that declares no reply transport offers the surface without approvals, and the daemon reports that rather than a Client discovering it.
 
