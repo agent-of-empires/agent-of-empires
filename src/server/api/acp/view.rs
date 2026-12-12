@@ -878,6 +878,8 @@ async fn agent_terminal_plan(
     use TerminalSwitchReason::*;
     let mut resolved = None;
     if instance.terminal_rebind_pending {
+        // The switch rebinds the row to the destination agent's tool first, so this case alone
+        // resolves from the agent rather than from the row's own command.
         return Ok(
             if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
                 TerminalPlan::Blocked(NoTerminalTool)
@@ -885,6 +887,11 @@ async fn agent_terminal_plan(
                 TerminalPlan::StartsFresh(AgentNotResumable)
             },
         );
+    }
+    // Whatever the agent's own terminal tool, a switch that leaves this row as it is launches
+    // the row's own command, and one that resolves nothing would only land in a bare shell.
+    if !instance.terminal_launch_resolves_command() {
+        return Ok(TerminalPlan::Blocked(NoTerminalTool));
     }
     // A stored conversation the Terminal launch itself would resume.
     let resumes_earlier = instance.conversation_target().is_some()
@@ -4687,6 +4694,7 @@ mod tests {
 
         let mut no_tool = structured_claude_row("acp only", path, None);
         no_tool.agent_name = Some("aoe-agent".into());
+        no_tool.command = "claude".into();
         no_tool.terminal_rebind_pending = true;
         let mut codex = structured_claude_row("codex", path, Some("sid-codex"));
         codex.tool = "codex".into();
@@ -4725,10 +4733,49 @@ mod tests {
         pending.terminal_handoff = Some(Box::new(
             crate::session::test_support::launch_owed_handoff(&pending),
         ));
+        // As the TUI creates it: the bundled agent as the tool, no agent name, no command.
+        let mut bundled = Instance::new("bundled", path);
+        bundled.tool = crate::acp::quickstart::BUNDLED_AGENT.into();
+        bundled.view = View::Structured;
+        bundled.source_profile = "default".into();
+        // A blank override names no command, so it must not pass for one.
+        let mut blank_command = bundled.clone();
+        blank_command.id = uuid::Uuid::new_v4().to_string();
+        blank_command.title = "blank".into();
+        blank_command.command = "   ".into();
+        // The destination agent's terminal tool does not give this row a command to launch.
+        let mut agent_without_command = bundled.clone();
+        agent_without_command.id = uuid::Uuid::new_v4().to_string();
+        agent_without_command.title = "agent only".into();
+        agent_without_command.agent_name = Some("claude-code".into());
+        // As `aoe add -t claude --agent aoe-agent` leaves it: the tool still launches claude.
+        let mut tool_with_agent = structured_claude_row("tool", path, None);
+        tool_with_agent.agent_name = Some("aoe-agent".into());
+        tool_with_agent.command = String::new();
         let mut terminal = Instance::new("terminal", path);
         terminal.source_profile = "default".into();
 
-        let cases: [(&Instance, StatusCode, serde_json::Value); 10] = [
+        let cases: [(&Instance, StatusCode, serde_json::Value); 14] = [
+            (
+                &bundled,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &blank_command,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &agent_without_command,
+                StatusCode::OK,
+                serde_json::json!({"context": "blocked", "reason": "no_terminal_tool"}),
+            ),
+            (
+                &tool_with_agent,
+                StatusCode::OK,
+                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable"}),
+            ),
             (
                 &no_tool,
                 StatusCode::OK,

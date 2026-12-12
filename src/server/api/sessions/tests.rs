@@ -6431,41 +6431,88 @@ async fn create_rejects_a_workspace_without_a_worktree() {
 #[serial_test::serial]
 async fn create_takes_the_bundled_agent_only_in_structured_view() {
     let _home = crate::session::test_support::isolate_app_dir();
+    // A default that would pick Terminal proves the bundled agent keeps Structured for an
+    // omitted view instead of taking the configured default.
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+    })
+    .unwrap();
     let project = tempfile::tempdir().unwrap();
+    // An installed `aoe-agent` would answer the adapter probe, so hide both PATH and the
+    // fixed directories the resolver scans past it.
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    let _fixed_dirs = crate::acp::acp_client::skip_fixed_search_dirs();
     let state = crate::server::test_support::build_test_app_state(Vec::new());
-    // An omitted view opens Structured for it rather than the profile's default.
-    for (view, refused_as) in [
-        (
-            Some("terminal"),
-            Some("aoe-agent runs only in Structured view"),
-        ),
-        (Some("structured"), None),
-        (None, None),
-    ] {
+    let request = |extra: serde_json::Value| {
         let mut body = serde_json::json!({
             "path": project.path().to_string_lossy(),
             "tool": "aoe-agent",
             "title": "bundled",
         });
-        if let Some(view) = view {
-            body["view"] = view.into();
-        }
-        let (status, json) = post_create(&state, body).await;
-        match refused_as {
-            Some(message) => {
-                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
-                assert_eq!(json["message"], message);
-            }
-            // No adapter is installed here, so only the view and identity checks are in question.
-            None => {
-                assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}");
-                assert_ne!(
-                    json["message"], "aoe-agent runs only in Structured view",
-                    "{json}"
-                );
-            }
-        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    // No adapter is installed here, so a Structured create gets past the identity check and
+    // the view and stops at the adapter refusal; that code is what proves both.
+    for extra in [
+        serde_json::json!({ "view": "structured" }),
+        serde_json::json!({}),
+    ] {
+        let (status, json) = post_create(&state, request(extra.clone())).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{extra}: {json}"
+        );
+        assert_eq!(json["error"], "acp_adapter_missing", "{extra}: {json}");
     }
+    let (status, json) =
+        post_create(&state, request(serde_json::json!({ "view": "terminal" }))).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(
+        json["message"], "aoe-agent runs only in Structured view",
+        "{json}"
+    );
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// A configured agent that happens to be named like the bundled one keeps its own commands.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_treats_a_configured_aoe_agent_as_a_tool() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .custom_agents
+            .insert("aoe-agent".into(), "/bin/true".into());
+    })
+    .unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, json) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "aoe-agent", "view": "terminal",
+            "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{json}");
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == json["id"].as_str().unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(row.tool, "aoe-agent");
+    assert_eq!(row.command, "/bin/true");
+    assert_eq!(row.view, crate::session::View::Terminal);
 }
 
 #[test]

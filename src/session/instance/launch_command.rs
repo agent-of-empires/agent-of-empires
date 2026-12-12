@@ -1014,27 +1014,41 @@ impl Instance {
         }
     }
 
+    /// The command a Terminal launch runs: the override verbatim, else the declared plugin
+    /// agent's command, else the agent registry row, else the bundled definition. `None` when
+    /// nothing names one, which is the only case [`Self::get_launch_command`] falls back to a
+    /// shell.
+    fn resolved_launch_command(&self) -> Option<String> {
+        if !self.command.is_empty() {
+            return Some(self.command.clone());
+        }
+        self.declared_agent()
+            .and_then(|declared| declared.contribution().command.clone())
+            .or_else(|| {
+                crate::agents::get_agent(&self.tool)
+                    .or_else(|| {
+                        crate::plugin::bundled_agents::definitions()
+                            .find(|agent| agent.name == self.tool)
+                    })
+                    .map(|agent| agent.launch_base_command())
+            })
+    }
+
+    /// Whether a Terminal launch resolves a command of its own, rather than the bare-shell
+    /// fallback [`Self::get_launch_command`] takes when nothing names one. A blank command
+    /// resolves nothing.
+    pub(crate) fn terminal_launch_resolves_command(&self) -> bool {
+        self.resolved_launch_command()
+            .is_some_and(|command| !command.trim().is_empty())
+    }
+
     /// Launch command including any agent `launch_subcommand` (e.g.
     /// `kiro-cli chat`). A user command override takes precedence verbatim and
     /// the subcommand is not applied to it. Used when assembling the launch
     /// command so subcommand-scoped flags (yolo, resume) parse correctly.
     pub(super) fn get_launch_command(&self) -> String {
-        if self.command.is_empty() {
-            if let Some(declared) = self.declared_agent() {
-                if let Some(command) = &declared.contribution().command {
-                    return command.clone();
-                }
-            }
-            crate::agents::get_agent(&self.tool)
-                .or_else(|| {
-                    crate::plugin::bundled_agents::definitions()
-                        .find(|agent| agent.name == self.tool)
-                })
-                .map(|a| a.launch_base_command())
-                .unwrap_or_else(|| "bash".to_string())
-        } else {
-            self.command.clone()
-        }
+        self.resolved_launch_command()
+            .unwrap_or_else(|| "bash".to_string())
     }
 
     pub(super) fn resolve_launch_execution(
