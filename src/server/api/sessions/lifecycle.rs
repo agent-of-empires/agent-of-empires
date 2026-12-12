@@ -2384,13 +2384,15 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    prepare_agent_session(
+    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
+    // thread stack in a debug build.
+    Box::pin(prepare_agent_session(
         state,
         id,
         Ok(None),
         AgentPreparation::Restart,
         Some(Arc::new(body)),
-    )
+    ))
     .await
 }
 
@@ -2616,12 +2618,14 @@ struct ReplacedArgument {
     previous: String,
 }
 
-/// The startup turn a restart substitutes for the one its conversation received.
+/// The startup turns a restart's conversation already received, and what to put back if its
+/// launch stops before its pane.
 #[derive(Default)]
 struct ReplacedLaunch {
-    /// The halves whose text the launch must keep because they contribute a new turn.
-    keep_extra_args: bool,
-    keep_command: bool,
+    /// The leading positional words of each half the outgoing launch already delivered.
+    /// `None` strips every positional word of the half; `Some` drops only those.
+    delivered_extra_args: Option<Vec<String>>,
+    delivered_command: Option<Vec<String>>,
     /// The values to put back if the launch never creates a pane, for the supplied halves
     /// that changed. A command edit can make an unchanged argument positional, and only
     /// restoring the edit lets a retry owe that turn again.
@@ -2629,8 +2633,8 @@ struct ReplacedLaunch {
     previous_command: Option<String>,
 }
 
-/// Which of a restart's supplied fields carry a startup turn its conversation has not
-/// received, and what to restore if that launch stops before its pane.
+/// The leading turns of each half a restart's conversation already received, and what to
+/// restore if that launch stops before its pane.
 ///
 /// The two launches are compared whole, so moving the same turn between the command and the
 /// extra arguments is not a replacement, and an option one half leaves pending still owns the
@@ -2656,11 +2660,11 @@ fn replaced_launch_fields(
     if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
         return ReplacedLaunch::default();
     }
-    let (keep_extra_args, keep_command) =
-        crate::session::capture::changed_startup_fields(outgoing, candidate);
+    let (delivered_extra_args, delivered_command) =
+        crate::session::capture::delivered_startup_turns(outgoing, candidate);
     ReplacedLaunch {
-        keep_extra_args,
-        keep_command,
+        delivered_extra_args,
+        delivered_command,
         previous_extra_args: body.extra_args.is_some().then(|| outgoing.1.to_owned()),
         previous_command: body
             .command_override
@@ -2669,18 +2673,14 @@ fn replaced_launch_fields(
     }
 }
 
-/// Record that a launch substitutes a startup turn its row had not delivered, so
-/// `launch_extra_args` and `launch_base_command` keep it, and remember the superseded values
-/// for a launch that stops before it creates its pane.
-fn record_replaced_arguments(
-    started: &mut Instance,
-    keep: (bool, bool),
-    previous: (Option<String>, Option<String>),
-) {
-    started.extra_args_replaced = keep.0;
-    started.replaced_extra_args = previous.0;
-    started.command_replaced = keep.1;
-    started.replaced_command = previous.1;
+/// Record which words of the launch its conversation already received, so
+/// `launch_extra_args` and `launch_base_command` drop only those, and remember the superseded
+/// values for a launch that stops before it creates its pane.
+fn record_replaced_arguments(started: &mut Instance, replaced: &ReplacedLaunch) {
+    started.extra_args_delivered_turns = replaced.delivered_extra_args.clone();
+    started.replaced_extra_args = replaced.previous_extra_args.clone();
+    started.command_delivered_turns = replaced.delivered_command.clone();
+    started.replaced_command = replaced.previous_command.clone();
 }
 
 /// Put back the arguments a restart replaced when that restart's launch fails before it
@@ -2736,8 +2736,8 @@ fn restore_undelivered_arguments(
     if let Some(replaced) = &replaced_command {
         started.command.clone_from(&replaced.previous);
     }
-    started.extra_args_replaced = false;
-    started.command_replaced = false;
+    started.extra_args_delivered_turns = None;
+    started.command_delivered_turns = None;
     let restored_extra_args = started.extra_args.clone();
     let restored_command = started.command.clone();
     let id = started.id.clone();
@@ -4097,14 +4097,7 @@ async fn prepare_agent_session_inner(
                     // The move recorded the replacement above and nothing launched yet, so
                     // put the previous values back: this restart delivered no turn.
                     if let Some(mut admitted) = moved.take() {
-                        record_replaced_arguments(
-                            &mut admitted,
-                            (replaced.keep_extra_args, replaced.keep_command),
-                            (
-                                replaced.previous_extra_args.clone(),
-                                replaced.previous_command.clone(),
-                            ),
-                        );
+                        record_replaced_arguments(&mut admitted, &replaced);
                         let generation = admitted.lifecycle_generation;
                         let store: &dyn crate::session::SessionStore = &target_native;
                         restore_replaced_arguments(&mut admitted, generation, store);
@@ -4199,11 +4192,7 @@ async fn prepare_agent_session_inner(
         // Only a launch that creates its pane settles that it delivered the replacement: one
         // that fails before that puts the superseded fields back.
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
-        record_replaced_arguments(
-            &mut started,
-            (replaced.keep_extra_args, replaced.keep_command),
-            (replaced.previous_extra_args, replaced.previous_command),
-        );
+        record_replaced_arguments(&mut started, &replaced);
         let store: &dyn crate::session::SessionStore = &native;
         let reservation_generation = started.lifecycle_generation;
         // Everything from here to the pane runs after the row recorded the replaced arguments,
@@ -4350,8 +4339,8 @@ async fn prepare_agent_session_inner(
                         &native,
                     );
                 } else {
-                    started.extra_args_replaced = false;
-                    started.command_replaced = false;
+                    started.extra_args_delivered_turns = None;
+                    started.command_delivered_turns = None;
                     started.replaced_extra_args = None;
                     started.replaced_command = None;
                 }
@@ -5962,7 +5951,7 @@ mod restore_replaced_tests {
         row.source_profile = profile.clone();
         row.tool = "omp".into();
         row.command = "omp --model haiku".into();
-        row.extra_args = "--model haiku".into();
+        row.extra_args = "--model haiku 'first'".into();
         row.status = Status::Stopped;
         crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
         let store = crate::session::Storage::new_unwatched(&profile)?;
@@ -5971,28 +5960,44 @@ mod restore_replaced_tests {
         // The newer restart admitted a turn of its own and owns the row now.
         store.update(|rows, _| {
             rows[0].lifecycle_generation = stale_generation + 1;
-            rows[0].extra_args = "--model haiku 'newer turn'".into();
+            rows[0].extra_args = "--model haiku 'first' 'newer turn'".into();
             Ok(())
         })?;
 
         let mut stale = row.clone();
         stale.extra_args = "--model haiku 'stale turn'".into();
-        stale.replaced_extra_args = Some("--model haiku".into());
+        stale.replaced_extra_args = Some("--model haiku 'first'".into());
+        stale.extra_args_delivered_turns = Some(vec!["first".into()]);
         restore_replaced_arguments(&mut stale, stale_generation, &store);
         let stored = store.load()?;
         assert_eq!(
-            stored[0].extra_args, "--model haiku 'newer turn'",
+            stored[0].extra_args, "--model haiku 'first' 'newer turn'",
             "a superseded launch wrote over the newer restart's arguments"
         );
 
         // The launch that still owns the row puts its own undelivered turn back.
         let mut owner = row.clone();
         owner.lifecycle_generation = stale_generation + 1;
-        owner.extra_args = "--model haiku 'newer turn'".into();
-        owner.replaced_extra_args = Some("--model haiku".into());
+        owner.extra_args = "--model haiku 'first' 'newer turn'".into();
+        owner.replaced_extra_args = Some("--model haiku 'first'".into());
+        owner.extra_args_delivered_turns = Some(vec!["first".into()]);
+        owner.command_delivered_turns = Some(Vec::new());
         restore_replaced_arguments(&mut owner, stale_generation + 1, &store);
         let stored = store.load()?;
-        assert_eq!(stored[0].extra_args, "--model haiku");
+        assert_eq!(stored[0].extra_args, "--model haiku 'first'");
+        assert_eq!(owner.extra_args_delivered_turns, None);
+        assert_eq!(owner.command_delivered_turns, None);
+
+        let retry = replaced_launch_fields(
+            (&owner.command, &stored[0].extra_args),
+            &owner.command,
+            "omp",
+            &crate::daemon::RestartSessionBody {
+                extra_args: Some("--model haiku 'first' 'newer turn'".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
         Ok(())
     }
 }
@@ -6014,15 +6019,15 @@ mod replaced_launch_tests {
         }
     }
 
-    fn keeps(
+    fn delivered(
         outgoing: (&str, &str),
         default_command: &str,
         body: &crate::daemon::RestartSessionBody,
-    ) -> (bool, bool) {
-        // Which fields a launch keeps does not depend on what a rollback would restore, so
-        // the stored command here is the effective one.
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        // The delivered words do not depend on what a rollback would restore, so the stored
+        // command here is the effective one.
         let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
-        (replaced.keep_extra_args, replaced.keep_command)
+        (replaced.delivered_extra_args, replaced.delivered_command)
     }
 
     #[test]
@@ -6031,45 +6036,45 @@ mod replaced_launch_tests {
         for (body, expected, label) in [
             (
                 restart(Some("omp --model haiku 'fix the parser'"), Some("")),
-                (false, false),
+                (None, None),
                 "the same turn moved into the command",
             ),
             (
                 restart(None, Some("--model sonnet 'fix the parser'")),
-                (false, false),
+                (None, None),
                 "a flag-only edit",
             ),
             (
                 restart(Some("omp --model haiku 'fix the lexer'"), None),
-                (false, true),
+                (None, Some(Vec::new())),
                 "a new turn in the command",
             ),
             (
                 restart(None, Some("--model haiku 'fix the lexer'")),
-                (true, false),
+                (Some(Vec::new()), None),
                 "a new turn in the arguments",
             ),
         ] {
-            assert_eq!(keeps(outgoing, "omp", &body), expected, "{label}");
+            assert_eq!(delivered(outgoing, "omp", &body), expected, "{label}");
         }
         // A row that stores no command launches the agent's default one, so its turn still
         // reads as a turn rather than as unreadable text.
         assert_eq!(
-            keeps(
+            delivered(
                 ("omp", "--model haiku 'fix it'"),
                 "omp",
                 &restart(None, Some("--model haiku 'fix it'")),
             ),
-            (false, false),
+            (None, None),
             "a flag-only edit on the default command"
         );
         assert_eq!(
-            keeps(
+            delivered(
                 ("omp", "--model haiku 'fix it'"),
                 "omp",
                 &restart(Some("omp 'fix it'"), Some("")),
             ),
-            (false, false),
+            (None, None),
             "the default command's turn moved into the command"
         );
     }
@@ -6086,8 +6091,8 @@ mod replaced_launch_tests {
             &restart(Some(""), Some("--model haiku 'fix the parser'")),
         );
         assert_eq!(
-            (replaced.keep_extra_args, replaced.keep_command),
-            (false, false)
+            (replaced.delivered_extra_args, replaced.delivered_command),
+            (None, None)
         );
         assert!(replaced.previous_extra_args.is_none());
         assert!(replaced.previous_command.is_none());
@@ -6096,15 +6101,15 @@ mod replaced_launch_tests {
     /// A command edit can turn an unchanged argument into a turn. The arguments must keep
     /// their text, and only the edited command is restored so a retry still owes that turn.
     #[test]
-    fn a_command_edit_that_makes_an_unchanged_argument_positional_keeps_it() {
+    fn a_command_edit_that_makes_an_unchanged_argument_positional_sends_it() {
         let replaced = replaced_launch_fields(
             ("omp --model", "haiku"),
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
         );
-        assert!(replaced.keep_extra_args);
-        assert!(!replaced.keep_command);
+        assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
+        assert_eq!(replaced.delivered_command, None);
         assert!(replaced.previous_extra_args.is_none());
         assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
     }
@@ -6119,7 +6124,7 @@ mod replaced_launch_tests {
             "omp",
             &restart(Some("omp 'fix the parser'"), None),
         );
-        assert!(replaced.keep_command);
+        assert_eq!(replaced.delivered_command, Some(Vec::new()));
         assert_eq!(replaced.previous_command.as_deref(), Some(""));
 
         let stored = replaced_launch_fields(
