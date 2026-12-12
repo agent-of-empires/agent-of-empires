@@ -1,4 +1,4 @@
-// `?livedebug=1` input trace for diagnosing soft-keyboard, IME, and dictation event streams on a device.
+// The terminal debug overlay's input trace for diagnosing soft-keyboard, IME, and dictation event streams on a device.
 
 const MAX_ENTRIES = 200;
 const VALUE_TAIL = 24;

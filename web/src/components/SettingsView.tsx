@@ -44,6 +44,7 @@ import {
 } from "../lib/settingsIntros";
 import { PluginSettingsSections } from "./settings/PluginSettingsSections";
 import { LogsSettings } from "./settings/LogsSettings";
+import { LiveDebugSetting } from "./settings/LiveDebugSetting";
 import { SuggestionsSettings } from "./settings/SuggestionsSettings";
 import type { PresetFocus } from "./settings/SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "./settings/useSuggestionsSnapshot";
@@ -791,14 +792,17 @@ export function SettingsView({
         return <CityHallSettings />;
       case "logging":
         return (
-          <SchemaSection
-            section="logging"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={settings?.logging ?? {}}
-            onSaveField={sendSave}
-            advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
-          />
+          <div className="space-y-6">
+            <SchemaSection
+              section="logging"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={settings?.logging ?? {}}
+              onSaveField={sendSave}
+              advancedSubtitle="Sink and rotation; some fields require restarting aoe to take effect."
+            />
+            <LiveDebugSetting />
+          </div>
         );
       case "logs":
         return <LogsSettings />;

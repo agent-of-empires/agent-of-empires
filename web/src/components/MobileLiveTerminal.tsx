@@ -32,6 +32,7 @@ import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
+import { useLiveDebug } from "../lib/liveDebug";
 import { StrokeIcon } from "./icons";
 
 // Renders a tmux pane from streamed `capture-pane` frames (src/server/live_ws.rs) as DOM text in a natively
@@ -52,13 +53,10 @@ const FLICK_VELOCITY_WINDOW_MS = 100;
 const TAP_SLOP_PX = 8;
 const TAP_MAX_MS = 350;
 
-// `?livedebug=1` shows the geometry and wire stats the view is working from.
-const LIVE_DEBUG = typeof location !== "undefined" && new URLSearchParams(location.search).has("livedebug");
-
 export interface MobileLiveTerminalProps {
   readOnly: boolean;
   frame: LiveFrame | null;
-  /** Wire counters for the `?livedebug=1` overlay. */
+  /** Wire counters for the debug overlay. */
   liveStats?: LiveStats;
   transport?: "grid" | "snapshot" | null;
   /** Arms the parent's gesture-bound clipboard write before an agent selection release crosses the socket. */
@@ -689,10 +687,12 @@ export function MobileLiveTerminal({
     return () => document.removeEventListener("visibilitychange", sync);
   }, [active, reading, setCadence]);
 
+  // The geometry and wire stats the view is working from; see lib/liveDebug.ts.
+  const liveDebug = useLiveDebug();
   const [frameTiming] = useState(() => new FrameTimingProbe());
   useLayoutEffect(() => {
-    if (LIVE_DEBUG && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
-  }, [streamFrame, frameTiming]);
+    if (liveDebug && streamFrame) frameTiming.record(performance.now(), streamFrame.receivedAt);
+  }, [liveDebug, streamFrame, frameTiming]);
 
   // Loaded lines wrap to more rows than the spacer rows they replace, and trimming the oldest scrollback removes
   // rows, so either would move a detached reader's text; restore the line they were reading.
@@ -851,7 +851,7 @@ export function MobileLiveTerminal({
         />
       )}
 
-      {LIVE_DEBUG && (
+      {liveDebug && (
         <div
           aria-hidden="true"
           className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
@@ -874,7 +874,7 @@ export function MobileLiveTerminal({
           ].join("\n")}
         </div>
       )}
-      {LIVE_DEBUG && <InputTraceOverlay inputRef={inputRef} active={active} />}
+      {liveDebug && <InputTraceOverlay inputRef={inputRef} active={active} />}
 
       {(reading || selectionHeld) && (
         <button
