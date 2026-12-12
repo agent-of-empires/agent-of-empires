@@ -65,6 +65,8 @@ const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
 const SPLIT_STEP = 0.05;
+// A frame still loading after this is shown as failed rather than left blank.
+const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
 const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
 
@@ -169,6 +171,11 @@ export function PluginPageView({
   const pageUrl = page?.url;
   const [minted, setMinted] = useState<{ url: string; attempt: number; ok: boolean; nonce: string } | null>(null);
   const [lost, setLost] = useState(false);
+  // Each keyed by attempt, so a retry starts hidden and unexpired.
+  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
+  const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
+  const loaded = loadedAttempt === attempt;
+  const stalled = stalledAttempt === attempt;
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -185,7 +192,8 @@ export function PluginPageView({
   const splitOn = wide && splitPref;
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !(pages !== null && !page) && ticket?.ok !== false;
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
+  const framing = framed && !!ticket?.ok;
   const split = splitOn && framed;
   const shown = split ? selectedSessionId : null;
   // Keyed by session, so a pane closed while maximized opens the next session in the split.
@@ -261,6 +269,12 @@ export function PluginPageView({
     };
   }, [pageUrl, attempt]);
 
+  useEffect(() => {
+    if (!framing || loaded) return;
+    const timer = setTimeout(() => setStalledAttempt(attempt), FRAME_LOAD_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [framing, loaded, attempt]);
+
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
@@ -321,6 +335,7 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
+    if (loads.current === 1) setLoadedAttempt(attempt);
     if (loads.current > 1) {
       closePort(port);
       menuResolve.current?.(null);
@@ -339,6 +354,14 @@ export function PluginPageView({
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
   } else if (page && ticket?.ok === false) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
+  } else if (stalled) {
+    body = (
+      <Empty title="This page did not load" detail="It took too long to answer.">
+        <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
+          Retry
+        </button>
+      </Empty>
+    );
   } else if (lost) {
     body = (
       <Empty title="This page reloaded itself" detail="Its connection to the dashboard was closed.">
@@ -362,8 +385,9 @@ export function PluginPageView({
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
-            // The frame would swallow the divider's mousemove events mid-drag.
-            className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${dragging ? "pointer-events-none" : ""}`}
+            // WebKit paints a frame white until its document arrives, whatever its background. The frame would
+            // swallow the divider's mousemove events mid-drag.
+            className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
             data-testid="plugin-page-frame"
           />
         )}
