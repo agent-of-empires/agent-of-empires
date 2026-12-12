@@ -167,9 +167,9 @@ What it lists depends on whether the grouping draws repository headers:
 
 The compact sidebar labels it **Projects** in every mode.
 
-- **Add** with the **+** on the section header: browse for a path or type one, optionally set a name and a default base branch, choose global or profile scope, then save. The project appears in the section, ready to start work in.
+- **Add** with the **+** on the section header: browse for a path or type one, optionally set a name, choose global or profile scope, then save. The defaults new sessions in the project get sit under **More options**. The project appears in the section, ready to start work in.
 - **Start a session** by clicking a project row (or its **+**), which opens the new-session flow in that repo. Once it has a session it moves up into the normal group list, except under **Groups**, where it stays in the section.
-- **Project settings** and **Remove** live in the row's right-click (long-press on touch) menu. Project settings control the default base branch plus worktree-by-default, smart-rename and start-in-container overrides. Remove targets that row's registrations; see [project registry scope](../multi-repo-workspaces.md#web-dashboard). The add, edit, and remove controls are hidden in read-only mode.
+- **Project settings** and **Remove** live in the row's right-click (long-press on touch) menu. Project settings set the defaults new sessions in that project get: base branch, worktree, start in container, smart rename and how far a Session's `aoe` tools reach. They fold under **More options**, which sums them up in one line and stays open in that browser once opened. Remove targets that row's registrations; see [project registry scope](../multi-repo-workspaces.md#web-dashboard). The add, edit, and remove controls are hidden in read-only mode.
 
 ## Settings
 

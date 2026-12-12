@@ -70,7 +70,7 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
   };
 
   return (
-    <div className="mb-4" data-testid="project-plugin-settings">
+    <div data-testid="project-plugin-settings">
       <h3 className="text-meta text-text-secondary mb-2">Plugin settings</h3>
       {plugins.map(([id, fields]) => {
         const global = globalValues(settings, id);
