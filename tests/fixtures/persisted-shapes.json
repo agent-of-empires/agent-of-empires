@@ -370,7 +370,8 @@
         "notify_on_error": "boolean",
         "notify_on_idle": "boolean",
         "notify_on_waiting": "boolean",
-        "notify_on_wake_fire": "boolean"
+        "notify_on_wake_fire": "boolean",
+        "notify_wait_for_response_secs": "number"
       },
       "worktree": {
         "auto_cleanup": "boolean",

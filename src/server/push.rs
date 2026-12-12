@@ -893,9 +893,9 @@ async fn fire_due_pushes(
             continue;
         }
 
-        // Acp approval and question pushes are dispatched immediately from
-        // `acp_event_listener` with their own tags and bypass the TUI/web active-session
-        // suppression.
+        // Acp approval and question pushes are dispatched from
+        // `acp_event_listener` with their own tags after the configured response
+        // window, and bypass the TUI/web active-session suppression.
         if event == NotificationEvent::Waiting
             && (!app_state
                 .acp_event_store

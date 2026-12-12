@@ -182,7 +182,7 @@ self.addEventListener("push", (event) => {
   // so a backgrounded phone or second computer stops showing a stale alert.
   // It shows nothing (the request is gone) and is NOT focus-gated. The seq
   // guard skips closing a NEWER notification when a clear for an earlier
-  // request in the same session is delivered out of order. See #2491.
+  // request under the same tag is delivered out of order. See #2491.
   if (payload.kind === "clear") {
     const tag = payload.tag;
     // Record the clear's seq even when getNotifications is unsupported, so a

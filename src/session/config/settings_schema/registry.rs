@@ -126,6 +126,30 @@ mod tests {
     }
 
     #[test]
+    fn response_wait_is_bounded_when_saved() {
+        assert_eq!(
+            crate::session::config::WebConfig::default().notify_wait_for_response_secs,
+            10
+        );
+
+        let d = descriptor("web", "notify_wait_for_response_secs").unwrap();
+        assert_eq!(
+            d.validation,
+            ValidationKind::RangeU64 {
+                min: 0,
+                max: Some(600),
+            }
+        );
+        for (value, valid) in [(0, true), (600, true), (601, false)] {
+            assert_eq!(
+                super::super::validate_value(&d.validation, &serde_json::json!(value)).is_ok(),
+                valid,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_has_no_duplicate_paths() {
         let schema = schema();
         let mut seen = std::collections::HashSet::new();
@@ -309,6 +333,7 @@ mod tests {
             "web.notify_on_idle",
             "web.notify_on_waiting",
             "web.notify_on_wake_fire",
+            "web.notify_wait_for_response_secs",
         ];
         assert_eq!(paths_where(|d| d.restart), restart);
         assert_eq!(
