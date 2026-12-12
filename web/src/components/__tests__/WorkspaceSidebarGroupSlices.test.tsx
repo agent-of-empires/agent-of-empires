@@ -6,6 +6,8 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import type { SessionResponse, Workspace } from "../../lib/types";
+import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
+import { SCRATCH_GROUP_ID, type RepoGroup } from "../../hooks/useRepoGroups";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
@@ -120,6 +122,60 @@ describe("the + on a group header", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New session in Ungrouped" }));
     expect(onNew).toHaveBeenLastCalledWith();
+  });
+});
+
+describe("the + on a session group named like the Scratch bucket", () => {
+  it("keeps the group prefill", () => {
+    const onNew = vi.fn();
+    const ws = makeWorkspace(
+      "w",
+      [makeSession({ id: "s1", title: "one", project_path: "/repo-a", group_path: "__scratch__" })],
+      { projectPath: "/repo-a" },
+    );
+    render(sidebar(ws, onNew));
+
+    fireEvent.click(screen.getByRole("button", { name: "New session in __scratch__" }));
+    expect(onNew).toHaveBeenLastCalledWith({ group: "__scratch__" });
+  });
+});
+
+describe("the + on the Scratch header", () => {
+  it("opens the wizard in scratch mode", () => {
+    const onNew = vi.fn();
+    const ws = makeWorkspace(
+      "w",
+      [makeSession({ id: "s1", title: "one", project_path: "/app/scratch/s1", scratch: true })],
+      { projectPath: "/app/scratch/s1" },
+    );
+    const scratchRepoGroup = {
+      id: SCRATCH_GROUP_ID,
+      repoPath: "",
+      displayName: "Scratch",
+      remoteOwner: null,
+      workspaces: [ws],
+      status: "idle",
+      collapsed: false,
+      registeredProjects: [],
+    } as unknown as RepoGroup;
+    render(
+      <SessionActionProvider sessions={ws.sessions} runtimeEpoch="boot" observedById={{}} onSessionMutation={noop}>
+        <WorkspaceSidebar
+          {...sidebarProps([ws], {
+            onNew,
+            groupBy: "project",
+            nestedGroups: buildNestedSidebarGroups([scratchRepoGroup], {
+              idleDecayWindowMs: 60_000,
+              compareWorkspace: () => 0,
+              isSubgroupCollapsed: () => false,
+            }),
+          })}
+        />
+      </SessionActionProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New session in Scratch" }));
+    expect(onNew).toHaveBeenLastCalledWith({ scratch: true });
   });
 });
 

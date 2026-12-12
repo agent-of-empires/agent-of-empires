@@ -11,7 +11,7 @@ import {
   type SidebarWorkspaceView,
 } from "../../lib/sidebarGroups";
 import { workspaceIsPinned, workspaceIsSunk } from "../../lib/sidebarSort";
-import { isSyntheticGroup } from "../../hooks/useRepoGroups";
+import { isSyntheticGroup, SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { dragEnded, dragStarted, typedClosestCenter, useReleaseDragOnUnmount, type DragClickGuard } from "./dnd";
 import { SessionRow } from "./SessionRow";
 import { SidebarGroupHeader } from "./SidebarGroupHeader";
@@ -28,7 +28,7 @@ export interface ListContext {
   offline: boolean;
   displayedActiveId: string | null;
   displayedActiveSessionId: string | null;
-  onNew: (prefill?: { group?: string }) => void;
+  onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
   onCreateSession: (repoPath: string) => void;
   onPinProject?: (repoPath: string) => void;
   onUnpinProject?: (group: SidebarGroup) => void;
@@ -90,11 +90,13 @@ function GroupHeader({
       onUnpin={locked || !pinnable ? undefined : ctx.onUnpinProject}
       onEditProject={locked || !pinnable ? undefined : ctx.onEditProjectSettings}
       onNewSession={() =>
-        createsInRepo && full.capabilities.create === "repo" && full.repoPath
-          ? ctx.onCreateSession(full.repoPath)
-          : full.kind === "sessionGroup" && full.groupPath
-            ? ctx.onNew({ group: full.groupPath })
-            : ctx.onNew()
+        full.kind === "repo" && full.id === SCRATCH_GROUP_ID
+          ? ctx.onNew({ scratch: true })
+          : createsInRepo && full.capabilities.create === "repo" && full.repoPath
+            ? ctx.onCreateSession(full.repoPath)
+            : full.kind === "sessionGroup" && full.groupPath
+              ? ctx.onNew({ group: full.groupPath })
+              : ctx.onNew()
       }
       offline={ctx.offline}
       dragHandle={dragHandle}

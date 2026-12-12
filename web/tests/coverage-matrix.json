@@ -2561,6 +2561,14 @@
       ]
     },
     {
+      "id": "wizard.scratch-header-plus",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx"],
+      "components": ["web/src/components/sidebar/GroupLists.tsx"],
+      "notes": "The + on the Scratch repository header calls onNew with scratch: true, and a session group that happens to be named __scratch__ keeps its group prefill. Sidebar callback coverage only; the App prefill hand-off to the wizard is the same one the new-scratch shortcut uses (wizard.scratch-shortcut)."
+    },
+    {
       "id": "palette.new-scratch-session",
       "kind": "live-playwright",
       "risk": "medium",
