@@ -37,7 +37,7 @@ runs:
         fi
         echo "KACHE_PULL_REQUEST_PREFIX=artifacts-pr" >> "$GITHUB_ENV"
     - if: steps.role.outputs.role != ''
-      uses: aws-actions/configure-aws-credentials@v6.3.0
+      uses: aws-actions/configure-aws-credentials@v6.3.1
       with:
         role-to-assume: arn:aws:iam::745600963472:role/${{ steps.role.outputs.role }}
         aws-region: us-east-1
