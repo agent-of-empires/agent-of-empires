@@ -385,8 +385,8 @@ export function PluginPageView({
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
-            // WebKit paints a frame white until its document arrives, whatever its background. The frame would
-            // swallow the divider's mousemove events mid-drag.
+            // Invisible until loaded: WebKit paints a loading frame white over any background.
+            // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
             data-testid="plugin-page-frame"
           />
