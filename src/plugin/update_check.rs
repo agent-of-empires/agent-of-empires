@@ -173,16 +173,26 @@ async fn github_available(
 }
 
 /// Whether the fetched release is an update of the locked one. A manifest may
-/// declare a partial version semver cannot order (`1.0`, `1.1`), which installs
-/// and updates fine, so those compare numerically. A side with no numeric
-/// reading falls back to the commit, which must have moved to be an update.
+/// declare a partial version (`1.0`), which installs and updates fine, so it is
+/// padded to semver first. A pair semver still cannot order compares
+/// numerically, or falls back to the commit, which must have moved.
 fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> bool {
-    if crate::update::versions_are_orderable(version, locked_version) {
-        return is_newer_version(version, locked_version);
+    let (new, locked) = (padded_version(version), padded_version(locked_version));
+    if crate::update::versions_are_orderable(&new, &locked) {
+        return is_newer_version(&new, &locked);
     }
     match (numeric_version(version), numeric_version(locked_version)) {
         (Some(new), Some(locked)) => new > locked,
         _ => commit_moved,
+    }
+}
+
+/// A dotted numeric version padded to `major.minor.patch`, others unchanged.
+fn padded_version(version: &str) -> String {
+    match numeric_version(version).as_deref() {
+        Some([major]) => format!("{major}.0.0"),
+        Some([major, minor]) => format!("{major}.{minor}.0"),
+        _ => version.to_owned(),
     }
 }
 
@@ -268,9 +278,35 @@ mod tests {
             "an ordered pair the comparator rejects stays current"
         );
         assert!(
+            release_is_newer("1.2.3.5", "1.2.3.4", false),
+            "versions longer than semver compare numerically"
+        );
+        assert!(
             release_is_newer("nightly", "nightly", true),
             "versions with no numeric reading fall back to the moved commit"
         );
+        assert!(!release_is_newer("nightly", "2.0", false));
+    }
+
+    #[test]
+    fn a_partial_version_is_ordered_against_full_semver() {
+        for (version, locked, newer) in [
+            ("1.9.0+build.42", "2.0", false),
+            ("2.0.0+build.42", "2.0", false),
+            ("2.0.0-rc.1", "2.0", false),
+            ("2.1.0+build.42", "2.0", true),
+            ("2.0", "1.9.0+build.42", true),
+            ("2.0", "2.0.0-rc.1", true),
+            ("2", "2.0.1-rc.1", false),
+        ] {
+            for commit_moved in [true, false] {
+                assert_eq!(
+                    release_is_newer(version, locked, commit_moved),
+                    newer,
+                    "{version} over {locked}, commit moved: {commit_moved}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
