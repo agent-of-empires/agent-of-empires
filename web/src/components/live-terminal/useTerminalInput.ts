@@ -7,6 +7,7 @@ import {
   type MobileKeyboardProxyInput,
 } from "../../lib/mobileKeyboardProxy";
 import { writeClipboard } from "../../lib/clipboard";
+import { selectedTerminalText } from "./useShiftSelection";
 import { IS_MAC } from "../../lib/shortcuts";
 import {
   altPrintableMetaKey,
@@ -141,7 +142,7 @@ export function useTerminalInput({
       // Ctrl+Shift+C copies the rendered selection; the focused textarea has nothing to copy.
       if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c") {
         e.preventDefault();
-        const text = window.getSelection()?.toString() ?? "";
+        const text = selectedTerminalText(window.getSelection());
         if (text) void writeClipboard(text);
         return;
       }
