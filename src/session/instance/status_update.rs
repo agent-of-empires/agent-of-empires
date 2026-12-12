@@ -133,7 +133,7 @@ fn hook_reusable(
         })
 }
 
-/// Whether this poll can reuse the last verdict instead of capturing the pane.
+/// Whether the screen and detector evidence allow reusing the last verdict.
 fn skip_capture(
     activity: Option<i64>,
     last_activity: Option<i64>,
@@ -1119,9 +1119,7 @@ impl Instance {
             ),
         );
 
-        if screen_unchanged {
-            // Nothing to re-decide, and nothing to re-derive from: the checks
-            // below read the capture we deliberately did not take.
+        if screen_unchanged && self.detection.pane_dead == is_dead {
             self.detection.rule = Some("screen_unchanged");
             let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
             return ModeEvidence::Kept { pane: Some(pane) };
@@ -1149,7 +1147,7 @@ impl Instance {
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status
             // stands rather than being overwritten by what a pager shows.
-            self.stamp_capture(capture_ok, activity, captured_at);
+            self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
             if capture_ok {
@@ -1200,7 +1198,7 @@ impl Instance {
                 self.last_error.clear();
             }
         }
-        self.stamp_capture(capture_ok, activity, captured_at);
+        self.stamp_capture(capture_ok, activity, captured_at, is_dead);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
         if capture_ok {
@@ -1214,9 +1212,16 @@ impl Instance {
     }
 
     /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
-    fn stamp_capture(&mut self, capture_ok: bool, activity: Option<i64>, captured_at: i64) {
+    fn stamp_capture(
+        &mut self,
+        capture_ok: bool,
+        activity: Option<i64>,
+        captured_at: i64,
+        pane_dead: bool,
+    ) {
         self.detection.activity = activity.filter(|_| capture_ok);
         self.detection.captured_at = capture_ok.then_some(captured_at);
+        self.detection.pane_dead = pane_dead;
     }
 
     /// What a poll saw of the pane a mode came from. Ownership is looked up only when there is a
@@ -1785,18 +1790,14 @@ provider_versions = ["^18"]
             "reachable again: the mode is still there"
         );
 
-        // A pane that dies draws nothing new, so the poll skips the capture; the mode still goes.
+        // A quiet exit clears the mode even when the screen is unchanged.
         settle(&mut inst);
         let dead_unchanged = tmux::PaneMetadata {
             pane_dead: true,
             ..claude.clone()
         };
         poll(&mut inst, &dead_unchanged);
-        assert_eq!(
-            (inst.detection.rule, inst.agent_mode.as_deref()),
-            (Some("screen_unchanged"), None),
-            "dead without new output"
-        );
+        assert_eq!(inst.agent_mode, None, "dead without new output");
 
         // A skip judges the pane as a read does: a shell left behind holds no mode.
         settle(&mut inst);
@@ -1934,6 +1935,41 @@ provider_versions = ["^18"]
             let mut inst = fresh(Some(PROFILE));
             poll(&mut inst, &metadata);
             assert_eq!(inst.agent_mode.as_deref(), mode, "{case}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pane_liveness_changes_invalidate_an_unchanged_capture() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::test_helpers::require_tmux!();
+        let mut inst = Instance::new("aoe_test_pane_liveness", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Idle;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = spawn_pane(&name, crate::tmux::test_helpers::INPUT_BOX_SCRIPT);
+        assert!(wait_for_pane(&name, "for shortcuts"));
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[&name]);
+        let mut metadata = live_pane_metadata(&name, "claude", Some(100));
+
+        // Keep the same screen and activity while changing the poller's liveness input.
+        for (dead, status, skipped) in [
+            (false, Status::Idle, false),
+            (false, Status::Idle, true),
+            (true, Status::Error, false),
+            (true, Status::Error, true),
+            (false, Status::Idle, false),
+        ] {
+            metadata.pane_dead = dead;
+            inst.update_status_with_metadata(Some(&metadata), Some(&name));
+            assert_eq!(
+                (inst.status, inst.detection.rule == Some("screen_unchanged")),
+                (status, skipped),
+                "pane_dead={dead}, rule={:?}",
+                inst.detection.rule
+            );
         }
     }
 

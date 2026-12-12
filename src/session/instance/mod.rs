@@ -223,10 +223,7 @@ pub struct HookStamp {
 /// session (#3642).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetectionState {
-    /// tmux's last-output timestamp for the pane at the last capture. A pane
-    /// that has drawn nothing since cannot have changed, so the capture is
-    /// skipped and the previous verdict stands: a parked session costs one
-    /// batched format read per poll rather than a subprocess.
+    /// tmux's last-output timestamp at the last capture.
     pub activity: Option<i64>,
     /// The wall-clock second in which the last capture was taken, stamped
     /// before it rather than after. `activity` has one-second granularity, so
@@ -236,6 +233,8 @@ pub struct DetectionState {
     /// end of that second. A clock that never satisfies that degrades to
     /// capturing every poll, which is the pre-gate behavior.
     pub captured_at: Option<i64>,
+    /// Whether the pane was dead at the last capture.
+    pub pane_dead: bool,
     /// The manifest rule that decided the last detection, for the
     /// status-change log. Names why a session is in the state it is in, which
     /// is what a wrong-state report needs and what a fingerprint of pane
