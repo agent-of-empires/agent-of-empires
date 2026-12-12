@@ -98,6 +98,52 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(result.current.surface).toBe("structured"));
   });
 
+  it("does not keep a drawn surface across a runtime change", async () => {
+    // A Session that becomes a pane has not been drawn in its new runtime, so what it drew as a
+    // worker does not stand in for a document that has not answered yet.
+    const workerDoc = { ...paneWithFeed, runtime: "worker", terminal: null };
+    surfaces.mockResolvedValueOnce(workerDoc);
+    const worker = { id: "pane-1", view: "structured", tool: "claude" } as SessionResponse;
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: worker },
+    });
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+
+    surfaces.mockImplementation(() => new Promise(() => {}));
+    rerender({ session: { ...worker, view: "terminal" } });
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(2));
+    expect(result.current.surface).toBe("terminal");
+  });
+
+  it("asks again when the connection returns", async () => {
+    // Three failed attempts leave the panel on the runtime's surface; the connection coming
+    // back is what can make the document readable again.
+    surfaces.mockResolvedValue(null);
+    const { result } = renderHook(() => useDeviceSurface(pane));
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 5000 });
+    expect(result.current.canChoose).toBe(false);
+    const reads = surfaces.mock.calls.length;
+
+    surfaces.mockResolvedValue(paneWithFeed);
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(reads));
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+  });
+
+  it("follows another tab's choice", async () => {
+    surfaces.mockResolvedValue(paneWithFeed);
+    const { result } = renderHook(() => useDeviceSurface(pane));
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+
+    act(() => {
+      localStorage.setItem("aoe-web-surface-preference", "terminal");
+      window.dispatchEvent(new StorageEvent("storage", { key: "aoe-web-surface-preference" }));
+    });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+  });
+
   it("remembers a pane it drew as cards for the stack's keep-alive", async () => {
     surfaces.mockResolvedValue(paneWithFeed);
     const { result } = renderHook(() => useDeviceSurface(pane));

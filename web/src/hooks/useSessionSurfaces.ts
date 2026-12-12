@@ -12,7 +12,12 @@ import {
   type SurfacePreference,
   type SurfaceRead,
 } from "../lib/sessionSurface";
-import { preferenceFor, readSurfacePreference, writeSurfacePreference } from "../lib/surfacePreference";
+import {
+  SURFACE_PREFERENCE_KEY,
+  preferenceFor,
+  readSurfacePreference,
+  writeSurfacePreference,
+} from "../lib/surfacePreference";
 import type { SessionResponse } from "../lib/types";
 
 /** How long a failed read waits before asking again, and how many times it does. */
@@ -85,6 +90,13 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       if (retry !== undefined) clearTimeout(retry);
     };
   }, [id, identity, cursor]);
+  // A lost connection is the usual cause of a failed read, so ask again when it returns
+  // rather than leaving the panel on the runtime's surface until the next navigation.
+  useEffect(() => {
+    const retry = () => setCursor((current) => ({ ...current, attempt: 0 }));
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, []);
   if (state && state.identity === identity) return { document: state.document, read: state.read };
   return { document: null, read: "pending" };
 }
@@ -95,6 +107,16 @@ export function useSurfacePreference(): [SurfacePreference, (next: SurfacePrefer
   const update = useCallback((next: SurfacePreference) => {
     writeSurfacePreference(next);
     setPreference(next);
+  }, []);
+  // The default covers every Session in this browser, so another tab's choice reaches this
+  // one without a reload. Storage events fire only in the tabs that did not write.
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
+      setPreference(readSurfacePreference());
+    };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
   }, []);
   return [preference, update];
 }
@@ -115,10 +137,12 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   const { document, read } = useSessionSurfaces(session);
   const [preference, setPreference] = useSurfacePreference();
   // What this device last drew, so a re-read keeps the panel instead of swapping it while
-  // the document is in flight. Keyed by Session: another Session's surface says nothing.
-  const [drawn, setDrawn] = useState<{ sessionId: string | null; surface: Surface } | null>(null);
+  // the document is in flight. Keyed by Session and runtime: another Session's surface says
+  // nothing, and a Session that changed runtime has not been drawn in its new one.
+  const [drawn, setDrawn] = useState<{ key: string | null; surface: Surface } | null>(null);
   const sessionId = session?.id ?? null;
-  const lastDrawn = drawn?.sessionId === sessionId ? drawn.surface : null;
+  const drawnKey = sessionId === null ? null : `${sessionId}\u0000${view}`;
+  const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
   const resolved = useMemo(
     () => resolveSurface(document, preference, view, read, lastDrawn),
     [document, preference, view, read, lastDrawn],
@@ -129,8 +153,8 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // the remembered set never lags the panel this device is actually showing.
   const remembered = cardSessionIds(cardSessions, session, resolved.surface, read === "ready");
   if (remembered !== cardSessions) setCardSessions(remembered);
-  if (read === "ready" && (drawn?.sessionId !== sessionId || drawn.surface !== resolved.surface)) {
-    setDrawn({ sessionId, surface: resolved.surface });
+  if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved.surface)) {
+    setDrawn({ key: drawnKey, surface: resolved.surface });
   }
   // Both surfaces exist only on a pane runtime whose plugin feeds a transcript.
   const canChoose = !!document && document.terminal !== null && hasStructuredSurface(document);

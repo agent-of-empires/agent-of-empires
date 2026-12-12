@@ -51,16 +51,13 @@ export function preferredSurface(preference: SurfacePreference, view: "terminal"
 }
 
 /**
- * Whether selecting a Session raises a phone's keyboard. A terminal has an input, and a
- * worker's cards have a composer; a pane's plugin-fed cards have neither, so keys buffered
- * for one would only reach the agent once this device opens the terminal.
+ * Whether selecting a Session raises a phone's keyboard, given the surface this device draws
+ * for it. A terminal has an input, and a worker's cards have a composer; a pane's plugin-fed
+ * cards have neither, so keys buffered for one would only reach the agent once this device
+ * opens the terminal.
  */
-export function selectionRaisesKeyboard(
-  session: { view?: "terminal" | "structured" },
-  preference: SurfacePreference,
-): boolean {
-  const view = sessionRuntime(session);
-  return view === "structured" || preferredSurface(preference, view) === "terminal";
+export function selectionRaisesKeyboard(session: { view?: "terminal" | "structured" }, surface: Surface): boolean {
+  return sessionRuntime(session) === "structured" || surface === "terminal";
 }
 
 /**

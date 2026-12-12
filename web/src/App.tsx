@@ -1042,11 +1042,19 @@ function AppContent({
     () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
     [deviceSurface.canChoose, deviceSurface.choose, surface],
   );
+  // The surface this device draws for a Session: the resolved one for the open Session, whose
+  // document this dashboard reads, and the preference for another until it is opened.
+  const drawnSurface = useCallback(
+    (session: SessionResponse | undefined): Surface =>
+      session && session.id === activeSessionId
+        ? surface
+        : preferredSurface(deviceSurface.preference, sessionRuntime(session ?? {})),
+    [activeSessionId, surface, deviceSurface.preference],
+  );
   // Whether this device draws that Session as cards, which its own runtime does not decide.
   const drawsCards = useCallback(
-    (session: SessionResponse | undefined) =>
-      !!session && preferredSurface(deviceSurface.preference, sessionRuntime(session)) === "structured",
-    [deviceSurface.preference],
+    (session: SessionResponse | undefined) => !!session && drawnSurface(session) === "structured",
+    [drawnSurface],
   );
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
   // picker lists the same ones, so its views can't drift from desktop's capability and session gating.
@@ -1305,7 +1313,7 @@ function AppContent({
             closeKeyboardProxy();
           } else if (
             webSettings.autoOpenKeyboard &&
-            (!picked || selectionRaisesKeyboard(picked, deviceSurface.preference))
+            (!picked || selectionRaisesKeyboard(picked, drawnSurface(picked)))
           ) {
             focusKeyboardProxy();
             if (picked?.view === "structured") setPendingTerminalFocus("composer");
@@ -1335,7 +1343,7 @@ function AppContent({
       rightPanelView,
       focusSessionId,
       drawsCards,
-      deviceSurface.preference,
+      drawnSurface,
     ],
   );
 
@@ -1355,7 +1363,7 @@ function AppContent({
         if (isCoarse) {
           if (usableAgentProfile(picked.agent_profile).mobile_monitor_only && !drawsCards(picked)) {
             closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard && selectionRaisesKeyboard(picked, deviceSurface.preference)) {
+          } else if (webSettings.autoOpenKeyboard && selectionRaisesKeyboard(picked, drawnSurface(picked))) {
             focusKeyboardProxy();
             if (picked.view === "structured") setPendingTerminalFocus("composer");
           }

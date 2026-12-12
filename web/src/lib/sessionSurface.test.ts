@@ -138,16 +138,17 @@ describe("preferredSurface", () => {
 });
 
 describe("selectionRaisesKeyboard", () => {
-  it.each<[string, "terminal" | "structured", "auto" | "terminal" | "structured", boolean]>([
-    // A terminal always has an input.
-    ["pane on its terminal", "terminal", "auto", true],
-    ["worker preferring the terminal", "structured", "terminal", true],
+  it.each<[string, "terminal" | "structured", "terminal" | "structured", boolean]>([
+    // A terminal always has an input, including a pane drawn as a terminal while this device
+    // prefers cards, which is what a pane with no feed is.
+    ["pane on its terminal", "terminal", "terminal", true],
+    ["worker on its terminal", "structured", "terminal", true],
     // A worker's cards carry a composer.
-    ["worker preferring cards", "structured", "structured", true],
+    ["worker on cards", "structured", "structured", true],
     // A pane's plugin-fed cards carry none, so keys would wait for a terminal that is not drawn.
     ["pane on cards", "terminal", "structured", false],
-  ])("%s", (_name, view, preference, expected) => {
-    expect(selectionRaisesKeyboard({ view }, preference)).toBe(expected);
+  ])("%s", (_name, view, surface, expected) => {
+    expect(selectionRaisesKeyboard({ view }, surface)).toBe(expected);
   });
 });
 
