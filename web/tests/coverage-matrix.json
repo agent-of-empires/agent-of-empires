@@ -5837,6 +5837,13 @@
       "components": ["web/src/components/acp/ApprovalCard.tsx"]
     },
     {
+      "id": "acp.story.scheduled-prompts",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/scheduled-prompts.spec.ts"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ScheduledPrompts.tsx"]
+    },
+    {
       "id": "acp.story.mode-picker",
       "kind": "live-playwright",
       "risk": "medium",

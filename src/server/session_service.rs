@@ -15,7 +15,10 @@ use tokio::sync::RwLock;
 
 use crate::daemon::{CreationPhase, CreationProgress};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
-use crate::session::{Instance, PluginCreateIdempotency};
+use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
+
+mod scheduled_prompts;
+pub(crate) use scheduled_prompts::{has_due_prompt, ScheduledPromptAction, ScheduledPromptError};
 
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.
 /// Present only between the idempotency claim and the end of the build, so a
@@ -98,6 +101,7 @@ struct MirroredFields {
     /// only to a disk row of the same launch and turn.
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
+    scheduled_prompts: Vec<ScheduledPrompt>,
     queued_prompt_next_seq: u64,
     idle_dormant_since: Option<crate::time::Timestamp>,
     /// Mirrored as `disk || memory`: the flag only ever turns on.
@@ -2253,6 +2257,7 @@ impl SessionService {
                         ))
                     }),
                     queued_prompts: inst.queued_prompts.clone(),
+                    scheduled_prompts: inst.scheduled_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     idle_dormant_since: inst.idle_dormant_since,
                     default_instructions_sent: inst.default_instructions_sent,
@@ -2288,6 +2293,7 @@ impl SessionService {
                                 }
                             }
                             inst.queued_prompts = mirrored.queued_prompts;
+                            inst.scheduled_prompts = mirrored.scheduled_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
                             inst.default_instructions_sent |= mirrored.default_instructions_sent;

@@ -765,6 +765,12 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::acp_terminal_check),
         )
         .route(
+            "/api/sessions/{id}/acp/scheduled-prompts",
+            post(api::scheduled_prompts_update)
+                .layer(read_only.clone())
+                .get(api::scheduled_prompts_list),
+        )
+        .route(
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)

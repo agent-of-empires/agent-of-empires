@@ -53,6 +53,7 @@ impl Instance {
             plugin_revival_pending: false,
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
+            scheduled_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),

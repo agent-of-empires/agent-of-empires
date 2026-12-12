@@ -91,6 +91,7 @@ pub(crate) use instance::test_helpers::{
 pub(crate) use instance::ActiveExecution;
 pub(crate) use instance::DestinationContainerDeferred;
 pub use instance::LastError;
+pub use instance::ScheduledPrompt;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
     ConversationBinding, ConversationProvenance, DetectionState, DirectoryIdentity,
