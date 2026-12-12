@@ -4,30 +4,7 @@
 use super::*;
 
 impl HomeView {
-    /// Whether the agent row is in a live status with its tmux pane up, so a
-    /// revive cascade (`ensure_pane_ready` / `prepare_live_send`) is expected
-    /// to be a fast no-op.
-    ///
-    /// `Unknown` counts: it is what an agent-pane adapter that has not
-    /// classified the screen yet reports, and those panes are exactly the ones
-    /// live send now attaches. Liveness still comes from `exists()`, so a
-    /// stale cache can only cost the toast.
-    ///
-    /// The `EnterLiveSend` / `SendMessage` handlers use this to skip the
-    /// "Reviving session..." toast frame for warm sessions: the toast claims a
-    /// bottom bar row, and for the frame(s) it is on screen the bottom-anchored
-    /// preview paints its content one row up (68 cached rows into 67 visible),
-    /// then drops back when the toast clears. On a warm entry that hop is the
-    /// only thing the toast ever shows the user; how long it lingers depends on
-    /// how slow the readiness re-checks happen to be, which is why it reads as
-    /// an intermittent "cursor jiggle" on live-view entry. Cold paths (dead
-    /// pane, Docker start, agent splash) keep the toast: there the feedback is
-    /// real and the reflow unavoidable.
-    ///
-    /// `exists()` is cache-backed, so a stale cache can misclassify a
-    /// just-died pane as warm; the only cost is a missing toast over a
-    /// slower-than-expected revive, never a broken entry.
-    pub fn agent_pane_is_warm(&self, session_id: &str) -> bool {
+    fn agent_pane_is_warm(&self, session_id: &str) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };
@@ -62,12 +39,26 @@ impl HomeView {
         presence == PanePresence::Alive
     }
 
-    pub fn live_entry_is_warm(&self, session_id: &str) -> bool {
-        self.target_pane_is_warm(session_id, &self.pending_live_send_target)
-    }
-
-    pub fn send_entry_is_warm(&self, session_id: &str) -> bool {
-        self.target_pane_is_warm(session_id, &self.pending_send_target)
+    pub(in crate::tui) fn input_preparation_feedback(
+        &mut self,
+        id: &str,
+        target: &live_send::LiveSendTarget,
+    ) -> Option<&'static str> {
+        // An Error with a surviving pane may be a failed request or a shell
+        // left by a dead agent. Only the daemon's Ensure can distinguish them.
+        if matches!(target, live_send::LiveSendTarget::Agent)
+            && self.get_instance(id).is_some_and(|inst| {
+                inst.status == crate::session::Status::Error
+                    && inst.agent_pane.state == crate::session::PanePresence::Alive
+            })
+        {
+            return Some("Checking agent...");
+        }
+        if self.target_pane_is_warm(id, target) {
+            return None;
+        }
+        self.set_instance_status(id, crate::session::Status::Starting);
+        Some("Reviving session...")
     }
 
     /// Size to boot a cold/dead pane at on live-send entry: the visible
@@ -98,13 +89,14 @@ impl HomeView {
     }
 
     /// Enter live send against a pane the daemon has already confirmed ready.
-    /// `tmux_name` is the receipt's target, so nothing is resolved locally.
+    /// Recovery keeps the receipt's physical pane for both preview and input.
     pub(in crate::tui) fn enter_live_send_with(
         &mut self,
         session_id: &str,
         tmux_name: &str,
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
+        pinned_pane: Option<String>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -135,6 +127,12 @@ impl HomeView {
                 return Err(());
             }
         };
+        if pinned_pane.as_deref() != self.live_pinned_pane() {
+            self.preview_cache = PreviewCache::default();
+            self.preview_scroll_offset = 0;
+            self.preview_explicit_tail = false;
+            self.clear_preview_selection();
+        }
         let tmux_name = tmux_name.to_string();
         let prev_tmux_name = self
             .live_send
@@ -200,15 +198,12 @@ impl HomeView {
             .preview_capture_worker
             .as_ref()
             .map(live_send::LiveCaptureWorker::waker);
-        // Spawn the background worker that dispatches translated
-        // keystrokes as one-shot `tmux send-keys` subprocesses (the
-        // pre-#1485 path; control-mode was tried as an optimization
-        // but turned out to be unreliable on real-world tmux setups
-        // and was removed in favor of this simpler model).
+        // The worker owns both the native lease and any recovery pin.
         self.live_send_worker = Some(live_send::LiveSendWorker::spawn(
             tmux_name,
             capture_wake,
             lease,
+            pinned_pane,
         ));
         // Start every live-mode entry (including a switch from another
         // session) with a disarmed leader menu, so a half-entered chord

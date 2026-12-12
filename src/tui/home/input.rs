@@ -7878,19 +7878,18 @@ impl HomeView {
         true
     }
 
-    /// Poll the worker's lock-loss flag, set off-thread when another surface takes the
-    /// size-owner lock, and exit live mode when it trips, mirroring the web live view's
-    /// demote-on-heartbeat. Called each tick so the exit does not wait for a keystroke.
+    /// Poll the worker's ownership and pinned-agent checks. Called each tick so
+    /// losing the target or ownership ends live mode without waiting for input.
     /// True when live mode was exited.
     ///
     /// Deliberately does not restore the window's sizing: the new owner already resized
     /// the window, and `window-size latest` would stomp it.
     pub(in crate::tui) fn poll_live_send_takeover(&mut self) -> bool {
-        if !self
-            .live_send_worker
-            .as_ref()
-            .is_some_and(live_send::LiveSendWorker::lock_lost)
-        {
+        let Some(worker) = self.live_send_worker.as_ref() else {
+            return false;
+        };
+        let lock_lost = worker.lock_lost();
+        if !lock_lost && !worker.pinned_pane_lost() {
             return false;
         }
         let Some(state) = self.live_send.clone() else {
@@ -7899,6 +7898,15 @@ impl HomeView {
             self.live_send_worker = None;
             return false;
         };
+        if !lock_lost {
+            // The exiting worker restores sizing only if it still owns the window.
+            self.teardown_live_send();
+            self.info_dialog = Some(InfoDialog::new(
+                "Live mode ended",
+                "Can no longer confirm the agent in the original pane.",
+            ));
+            return true;
+        }
         // A dead or renamed session also fails the worker's ownership refresh, so prefer
         // the accurate drift message over blaming a takeover that never happened.
         if self.end_live_send_on_drift(&state) {

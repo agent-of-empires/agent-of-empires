@@ -1423,6 +1423,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             .await
             .unwrap();
         let terminal_name = terminal["tmux_session"].as_str().unwrap();
+        assert!(terminal.get("agent_pane_id").is_none());
         std::fs::write(&hook, format!(r#"#!/bin/sh
 set -eu
 if [ -f "{completed}" ]; then exit 0; fi
@@ -1471,6 +1472,9 @@ printf done > "{completed}"
                 Some("absent"),
                 "start republished a pre-hook observation"
             );
+        } else {
+            assert_eq!(started_response["status"], "restarted");
+            assert!(started_response.get("agent_pane_id").is_none());
         }
         let snapshot: RuntimeSnapshot = http
             .get("http://localhost/api/runtime/snapshot")
@@ -1517,7 +1521,7 @@ printf done > "{completed}"
                 "-p",
                 "-t",
                 &format!("={}:^.0", ready.outcome.tmux_session),
-                "#{pane_width}x#{pane_height}",
+                "#{pane_width}x#{pane_height} #{pane_id}",
             ])
             .output()
             .unwrap();
@@ -1526,7 +1530,14 @@ printf done > "{completed}"
             "{}",
             String::from_utf8_lossy(&grid.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&grid.stdout).trim(), "137x41");
+        let (size, pane_id) = std::str::from_utf8(&grid.stdout)
+            .unwrap()
+            .trim()
+            .split_once(' ')
+            .unwrap();
+        assert_eq!(size, "137x41");
+        assert!(ready.outcome.agent_process_confirmed);
+        assert_eq!(ready.outcome.agent_pane_id.as_deref(), Some(pane_id));
         assert_eq!(ready.cursor.epoch, epoch);
         assert_eq!(
             std::fs::read_to_string(&launched).unwrap(),

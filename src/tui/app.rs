@@ -1377,6 +1377,7 @@ impl App {
                             &ready.tmux_name,
                             target,
                             ready.lease,
+                            ready.recovery.map(|target| target.pane_id),
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -1390,6 +1391,7 @@ impl App {
                             target,
                             &message,
                             &ready.lease,
+                            ready.recovery.as_ref(),
                         );
                     }
                 }
@@ -3313,16 +3315,11 @@ impl App {
                 self.spawn_image_pull(image);
             }
             Action::SendMessage(id, message) => {
-                // Cold starts show "Reviving" feedback; warm sessions skip the
-                // toast, whose row would shift the preview for a frame.
-                let warm = self.home.send_entry_is_warm(&id);
-                if !warm {
-                    self.home
-                        .set_instance_status(&id, crate::session::Status::Starting);
-                    self.set_status("Reviving session...");
+                let target = self.home.take_send_target();
+                if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
+                    self.set_status(feedback);
                     self.draw(terminal)?;
                 }
-                let target = self.home.take_send_target();
                 // Boot the pane at the size it will be shown at, so entering
                 // live send does not immediately reflow it.
                 let boot_size = self.home.live_send_boot_size();
@@ -3335,15 +3332,11 @@ impl App {
                 }
             }
             Action::EnterLiveSend(id) => {
-                // Same revive flow as SendMessage.
-                let warm = self.home.live_entry_is_warm(&id);
-                if !warm {
-                    self.home
-                        .set_instance_status(&id, crate::session::Status::Starting);
-                    self.set_status("Reviving session...");
+                let target = self.home.take_live_send_target();
+                if let Some(feedback) = self.home.input_preparation_feedback(&id, &target) {
+                    self.set_status(feedback);
                     self.draw(terminal)?;
                 }
-                let target = self.home.take_live_send_target();
                 let boot_size = self.home.live_send_boot_size();
                 if let Err(error) = self.home.prepare_live_send_target(&id, target, boot_size) {
                     // The receipt carries the geometry the user will see, so the

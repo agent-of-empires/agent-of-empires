@@ -43,6 +43,51 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
     id
 }
 
+#[test]
+#[serial]
+fn live_footer_explains_pinned_agent_clipboard_after_recovery() {
+    use crate::tui::home::live_send::{parse_chord, LiveSendWorker, DEFAULT_LEADER};
+    use crate::tui::session_feed::NativeLease;
+
+    let mut env = create_test_env_with_sessions(1);
+    let id = install_live_for_first_session(&mut env);
+    env.view.show_shortcut_bar = true;
+    env.view.select_session_by_id(&id);
+    env.view.view_mode = ViewMode::Structured;
+    let state = env.view.live_send.as_mut().unwrap();
+    state.leader = parse_chord(DEFAULT_LEADER);
+    let tmux_name = state.tmux_name.clone();
+
+    let ordinary = render_home_to_string(&mut env.view, 80, 24);
+    let footer = ordinary.lines().last().unwrap();
+    assert!(footer.contains("LIVE →  session0"), "{footer}");
+    assert!(footer.contains("Ctrl+Q to exit"), "{footer}");
+    assert!(footer.contains("Ctrl+B menu"), "{footer}");
+    assert!(!footer.contains("Pinned"), "{footer}");
+
+    // Keep the worker's immutable pane pin without dispatching tmux commands.
+    let lease = NativeLease::valid_for_test();
+    lease.cancel_continuation();
+    env.view.live_send_worker = Some(LiveSendWorker::spawn(
+        tmux_name,
+        None,
+        lease,
+        Some("%42".into()),
+    ));
+    env.view.mutate_instance(&id, |inst| {
+        inst.status = crate::session::Status::Running;
+    });
+
+    for (width, notice) in [(80, "Pinned: no agent clipboard"), (54, "Pinned")] {
+        let screen = render_home_to_string(&mut env.view, width, 24);
+        let footer = screen.lines().last().unwrap();
+        assert!(footer.contains("LIVE"), "{footer}");
+        assert!(footer.contains("Ctrl+Q to exit"), "{footer}");
+        assert!(footer.contains("Ctrl+B menu"), "{footer}");
+        assert!(footer.trim_end().ends_with(notice), "{footer}");
+    }
+}
+
 /// Install live-send state pointing at a session id the env does
 /// NOT contain; used to verify the drift check fires (auto-exit
 /// + info dialog) when the underlying instance has vanished.
@@ -126,6 +171,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
         "fake".to_string(),
         None,
         crate::tui::session_feed::NativeLease::valid_for_test(),
+        None,
     ));
 
     // Flag not set: the poll is a no-op and live mode stays.
@@ -208,6 +254,7 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
             "fake".to_string(),
             None,
             crate::tui::session_feed::NativeLease::valid_for_test(),
+            None,
         ));
         env.view
             .live_send_worker
@@ -247,6 +294,7 @@ fn a_takeover_yields_the_previewed_panes_vt_pipe_until_live_or_reselect() {
                         &tmux_name,
                         crate::tui::home::live_send::LiveSendTarget::Agent,
                         crate::tui::session_feed::NativeLease::valid_for_test(),
+                        None,
                     )
                     .expect("live entry");
             }
@@ -604,6 +652,136 @@ fn paste_into_dialog_over_live_send_clears_preview_selection() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[serial]
+fn recovered_live_send_previews_and_types_into_the_same_pane() {
+    use crate::tmux::test_helpers::{
+        only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+        TmuxTestSession,
+    };
+    use crate::tui::home::live_send::LiveSendTarget;
+    use crate::tui::session_feed::NativeLease;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_screen(view: &mut HomeView, wanted: &str, forbidden: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let screen = render_home_to_string(view, 120, 45);
+            if let Some(wrong) = forbidden {
+                assert!(
+                    !screen.contains(wrong),
+                    "displayed the wrong pane:\n{screen}"
+                );
+            }
+            if screen.contains(wanted) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never displayed {wanted}:\n{screen}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(1);
+    let _native = env.view.session_feed.terminal_driver_for_test();
+    let inst = env.view.instance_at(0);
+    let id = inst.id.clone();
+    let fixture = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&id, &inst.title));
+    let name = fixture.name();
+    env.view
+        .mutate_instance(&id, |inst| inst.tool = "claude".into());
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Error");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&id);
+    env.view.split_terminal = false;
+    env.view.vt_live_enabled = true;
+    env.view.show_last_prompt = true;
+    settle_server();
+    let mut args: Vec<String> = [
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "sh",
+        "-c",
+        "stty -echo; printf '%s\\n' '❯ default-question' 'DEFAULT_PANEL'; exec cat",
+    ]
+    .map(String::from)
+    .into();
+    crate::tmux::utils::append_pane_base_index_args(&mut args, name);
+    assert!(crate::tmux::tmux_command()
+        .args(args)
+        .status()
+        .unwrap()
+        .success());
+    let first = only_pane_id(name);
+    let receipt = split_pane(
+        name,
+        "stty -echo; printf '%s\\n' '❯ receipt-question' 'RECEIPT_PANEL'; exec cat",
+    );
+    wait_for_pane_command(&first, "cat");
+    wait_for_pane_command(&receipt, "cat");
+    let present = crate::tmux::SessionCacheGuard::capture();
+    present.force_present(&[name]);
+
+    // Warm the actual window cache before pinning another pane in that same window.
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", None);
+    wait_for_screen(&mut env.view, "last prompt: default-question", None);
+    let enter = |view: &mut HomeView, pane: &str| {
+        view.enter_live_send_with(
+            &id,
+            name,
+            LiveSendTarget::Agent,
+            NativeLease::valid_for_test(),
+            Some(pane.to_owned()),
+        )
+        .expect("enter recovered live send");
+    };
+    enter(&mut env.view, &receipt);
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
+    wait_for_screen(
+        &mut env.view,
+        "last prompt: receipt-question",
+        Some("default-question"),
+    );
+    for ch in "typed-marker".chars() {
+        env.view.handle_key(key(KeyCode::Char(ch)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    wait_for_screen(&mut env.view, "typed-marker", Some("DEFAULT_PANEL"));
+    let tmux = crate::tmux::Session::from_name(name);
+    assert!(tmux
+        .capture_pane_at(&receipt, 30)
+        .unwrap()
+        .contains("typed-marker"));
+    assert!(!tmux
+        .capture_pane_at(&first, 30)
+        .unwrap()
+        .contains("typed-marker"));
+
+    enter(&mut env.view, &first);
+    wait_for_screen(&mut env.view, "DEFAULT_PANEL", Some("RECEIPT_PANEL"));
+    env.view.preview_selection = Some(PreviewSelection {
+        anchor: (0, 0),
+        extent: (1, 0),
+        finalized: true,
+    });
+    assert!(crate::tmux::tmux_command()
+        .args(["kill-pane", "-t", &first])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(only_pane_id(name), receipt);
+    wait_for_screen(&mut env.view, "No output available", Some("RECEIPT_PANEL"));
+    env.view.teardown_live_send();
+    wait_for_screen(&mut env.view, "RECEIPT_PANEL", Some("DEFAULT_PANEL"));
+}
+
 #[test]
 #[serial]
 fn refresh_preserves_cache_when_live_capture_fails() {
@@ -717,7 +895,9 @@ fn accepted_capture_keeps_content_and_cursor_in_one_cache_frame() {
 #[test]
 #[serial]
 fn warm_predicates_stay_cold_without_a_live_pane() {
-    // Only a confirmed live target may skip revival feedback.
+    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence, Status};
+    use crate::tui::home::live_send::LiveSendTarget;
+
     let mut env = create_test_env_with_sessions(1);
     let id = env
         .view
@@ -730,13 +910,20 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
         .expect("test env has one session");
 
     // Unknown session id: cold.
-    assert!(!env.view.agent_pane_is_warm("no-such-session"));
-    assert!(!env.view.live_entry_is_warm("no-such-session"));
+    assert_eq!(
+        env.view
+            .input_preparation_feedback("no-such-session", &LiveSendTarget::Agent),
+        Some("Reviving session...")
+    );
 
     // Live status but no tmux session behind it: cold.
     env.view
         .set_instance_status(&id, crate::session::Status::Idle);
-    assert!(!env.view.agent_pane_is_warm(&id));
+    assert_eq!(
+        env.view
+            .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+        Some("Reviving session...")
+    );
 
     // Non-live statuses are cold regardless of pane state.
     let cache = crate::tmux::SessionCacheGuard::capture();
@@ -746,18 +933,36 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
     for status in [
         crate::session::Status::Stopped,
         crate::session::Status::Starting,
-        crate::session::Status::Error,
     ] {
         env.view.set_instance_status(&id, status);
-        assert!(
-            !env.view.agent_pane_is_warm(&id),
-            "status {status:?} must not count as warm"
+        assert_eq!(
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+            Some("Reviving session..."),
+            "{status:?}"
         );
     }
 
-    // An unclassified status with the pane actually up is warm: that is the
-    // steady state of an agent whose status adapter has not classified its
-    // screen, and live send attaches those rows.
+    for (state, feedback, status) in [
+        (PanePresence::Dead, "Reviving session...", Status::Starting),
+        (
+            PanePresence::Unknown,
+            "Reviving session...",
+            Status::Starting,
+        ),
+        (PanePresence::Alive, "Checking agent...", Status::Error),
+    ] {
+        env.view.set_instance_status(&id, Status::Error);
+        env.view
+            .mutate_instance(&id, |inst| inst.agent_pane.state = state);
+        assert_eq!(
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent),
+            Some(feedback)
+        );
+        assert_eq!(env.view.get_instance(&id).unwrap().status, status);
+    }
+
     for status in [
         crate::session::Status::Unknown,
         crate::session::Status::Idle,
@@ -766,16 +971,19 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
     ] {
         env.view.set_instance_status(&id, status);
         assert!(
-            env.view.agent_pane_is_warm(&id),
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Agent)
+                .is_none(),
             "status {status:?} with a live pane must count as warm"
         );
     }
 
-    use crate::session::{AuxiliaryObservation, AuxiliaryTarget, PanePresence};
     env.view
         .set_instance_status(&id, crate::session::Status::Stopped);
-    env.view.pending_live_send_target = crate::tui::home::live_send::LiveSendTarget::Terminal;
-    assert!(!env.view.live_entry_is_warm(&id));
+    assert!(env
+        .view
+        .input_preparation_feedback(&id, &LiveSendTarget::Terminal)
+        .is_some());
     for state in [
         PanePresence::Absent,
         PanePresence::Dead,
@@ -793,7 +1001,9 @@ fn warm_predicates_stay_cold_without_a_live_pane() {
             }];
         });
         assert_eq!(
-            env.view.live_entry_is_warm(&id),
+            env.view
+                .input_preparation_feedback(&id, &LiveSendTarget::Terminal)
+                .is_none(),
             state == PanePresence::Alive,
             "{state:?}"
         );
@@ -1937,6 +2147,8 @@ fn a_refused_send_keeps_its_text() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -1950,11 +2162,11 @@ fn a_refused_send_keeps_its_text() {
             Refused::NativeAtReceipt => {
                 drop(native);
                 env.view
-                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease);
+                    .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None);
             }
             _ => env
                 .view
-                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease),
+                .finish_send(&id, "unused", LiveSendTarget::Agent, "hello", &lease, None),
         }
         if matches!(refused, Refused::SessionGone) {
             assert!(
@@ -2251,6 +2463,8 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                 let target = crate::daemon::TerminalTarget {
                     tmux_session: "unused".into(),
                     status: crate::daemon::TerminalTargetStatus::Alive,
+                    agent_process_confirmed: false,
+                    agent_pane_id: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };

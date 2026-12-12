@@ -9822,7 +9822,12 @@ fn archive_persist_waits_for_an_in_flight_send() {
         .unwrap();
     let stored_archived = || storage.load().unwrap()[0].is_archived();
 
-    let sending = inst.lock_for_input().unwrap();
+    assert!(inst
+        .lock_for_input(Some(inst.lifecycle_generation + 1))
+        .is_err());
+    let sending = inst
+        .lock_for_input(Some(inst.lifecycle_generation))
+        .unwrap();
     let (contended_tx, contended_rx) = std::sync::mpsc::channel();
     let archive = std::thread::spawn(move || {
         let _observer = crate::session::observe_lock_contention_for_test(contended_tx);

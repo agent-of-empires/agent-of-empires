@@ -1521,12 +1521,25 @@ impl Session {
     /// escapes (unlike `capture_pane`, which passes `-e`), so callers match on the
     /// text rather than on embedded SGR sequences. Used to scrape the pane.
     pub fn capture_plain(&self, lines: usize) -> Result<String> {
-        // The existence probe and capture share one deadline.
+        self.capture_plain_for_preview(lines, None)
+    }
+
+    pub(crate) fn capture_plain_for_preview(
+        &self,
+        lines: usize,
+        pinned_pane: Option<&str>,
+    ) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        if !self.exists_with_deadline(&deadline) {
-            return Ok(String::new());
-        }
-        let target = format!("={}:^", self.name);
+        let target = match pinned_pane {
+            Some(pane) if self.confirms_live_agent_in(pane, &deadline) => {
+                std::borrow::Cow::Borrowed(pane)
+            }
+            Some(_) => return Ok(String::new()),
+            None if self.exists_with_deadline(&deadline) => {
+                std::borrow::Cow::Owned(format!("={}:^", self.name))
+            }
+            None => return Ok(String::new()),
+        };
         let mut command = crate::tmux::tmux_command();
         command.args([
             "capture-pane",
@@ -1588,7 +1601,7 @@ impl Session {
     /// agrees and the cursor never blinks.
     pub fn capture_pane_with_cursor(&self, lines: usize) -> Result<(String, Option<PaneCursor>)> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
-        self.capture_pane_with_cursor_with_deadline(lines, &deadline)
+        self.capture_pane_with_cursor_with_deadline(lines, None, &deadline)
     }
 
     /// The pane a held VT channel owns, which input and capture must keep targeting.
@@ -1616,12 +1629,56 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))
     }
 
+    /// Verify the receipt pane in this session's own list, including linked windows.
+    pub(crate) fn confirms_live_agent_in(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
+        if !super::utils::is_pane_id(pane) {
+            return false;
+        }
+        // Only this pane may contribute command text to the result.
+        const FIELDS: &str = "#{pane_dead}\t#{pane_current_command}\t#{pane_start_command}";
+        let mut command = crate::tmux::tmux_query_command();
+        command.args([
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={}:", self.name),
+            "-F",
+            &format!("#{{?#{{==:#{{pane_id}},{pane}}},{FIELDS},}}"),
+        ]);
+        deadline.run(&mut command).is_ok_and(|output| {
+            if !output.status.success() {
+                return false;
+            }
+            let Ok(fields) = std::str::from_utf8(&output.stdout) else {
+                return false;
+            };
+            let mut fields = fields.trim_matches('\n').splitn(3, '\t');
+            matches!(
+                (fields.next(), fields.next(), fields.next()),
+                (Some("0"), Some(current), Some(start))
+                    if !current.is_empty() && !super::utils::is_pane_running_shell_command(
+                        current, start.contains(PANE_ENV_FILE_PREFIX))
+            )
+        })
+    }
+
     pub(crate) fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
+        pinned_pane: Option<&str>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        let target = self.live_pane_target_with_deadline(deadline)?;
+        let target = match pinned_pane {
+            Some(pane) if self.confirms_live_agent_in(pane, deadline) => {
+                std::borrow::Cow::Borrowed(pane)
+            }
+            Some(_) => return Ok((String::new(), None)),
+            None => std::borrow::Cow::Owned(self.live_pane_target_with_deadline(deadline)?),
+        };
         let start = format!("-{}", lines);
         const HEADER_FMT: &str = CURSOR_FMT;
         let joined_mark = crate::tmux::wraps::sentinel();
@@ -1727,23 +1784,7 @@ impl Session {
     pub fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_raw_bytes_to(&target, bytes)
-    }
-
-    fn send_raw_bytes_to(target: &str, bytes: &[u8]) -> Result<()> {
-        for batch in raw_byte_batches(bytes) {
-            let output = crate::tmux::tmux_command()
-                .args(["send-keys", "-t", target, "-H"])
-                .args(&batch)
-                .output()?;
-            if !output.status.success() {
-                anyhow::bail!(
-                    "tmux send-keys -H exited non-zero for {} bytes",
-                    bytes.len()
-                );
-            }
-        }
-        Ok(())
+        InputPane::Resolved(&target).send_raw_bytes(bytes)
     }
 
     /// Paste `text` into the session's first pane through tmux's own paste
@@ -1753,13 +1794,11 @@ impl Session {
     /// and simple REPLs that never asked for them, which render the leftovers
     /// as literal `00~` / `01~` text on the live-send paste path.
     ///
-    /// See `send_via_paste_buffer` for the buffer-naming and cleanup
-    /// contract. tmux translates LF to CR in the buffer by default, matching
-    /// the raw-byte encoding this replaces.
+    /// tmux translates LF to CR by default.
     pub fn paste_text(&self, text: &str) -> Result<()> {
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_via_paste_buffer(&target, text)
+        InputPane::Resolved(&target).paste(text)
     }
 
     pub fn get_pane_pid(&self) -> Option<u32> {
@@ -1782,8 +1821,7 @@ impl Session {
     /// Short single-line text is delivered via `send-keys -l`; multi-line or
     /// long payloads route through `paste-buffer -p` (bracketed paste) so the
     /// receiving agent ingests the whole block as a paste rather than
-    /// submitting per line. See `send_keys_with_delay` for the threshold and
-    /// `send_via_paste_buffer` for the bracketed-paste contract.
+    /// submitting per line.
     pub fn send_keys(&self, text: &str) -> Result<()> {
         self.send_keys_with_delay(text, 0)
     }
@@ -1800,7 +1838,7 @@ impl Session {
 
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_keys_to(&target, text, enter_delay_ms, None)
+        Self::send_keys_to(InputPane::Resolved(&target), text, enter_delay_ms, None)
     }
 
     /// [`Self::send_keys_with_delay`] to exactly `pane`, a `#{pane_id}`: text and Enter
@@ -1811,7 +1849,17 @@ impl Session {
         if !self.holds_pane(pane) {
             bail!("tmux pane '{pane}' is no longer in session {}", self.name);
         }
-        Self::send_keys_to(pane, text, enter_delay_ms, Some(self))
+        Self::send_keys_to(InputPane::Resolved(pane), text, enter_delay_ms, Some(self))
+    }
+
+    /// Submit only while the receipt's pane still holds a live agent, including after the delay.
+    pub(crate) fn send_keys_to_agent_pane(
+        &self,
+        pane: &str,
+        text: &str,
+        enter_delay_ms: u64,
+    ) -> Result<()> {
+        Self::send_keys_to(InputPane::Agent(self, pane), text, enter_delay_ms, None)
     }
 
     fn holds_pane(&self, pane: &str) -> bool {
@@ -1825,11 +1873,12 @@ impl Session {
 
     /// `checked`, when set, is the session `target` must still be in for Enter.
     fn send_keys_to(
-        target: &str,
+        input: InputPane<'_>,
         text: &str,
         enter_delay_ms: u64,
         checked: Option<&Self>,
     ) -> Result<()> {
+        let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
             "send_keys_with_delay: bytes={} lines={} paste={} target={}",
@@ -1840,17 +1889,8 @@ impl Session {
         );
 
         match delivery {
-            SubmitText::Paste(text) => Self::send_via_paste_buffer(target, text)?,
-            SubmitText::Literal(payload) => {
-                let (head, semis) = peel_trailing_semicolons(&payload);
-                if !head.is_empty() {
-                    // `--` so lines starting with `-` are not read as tmux flags.
-                    Self::tmux_send(target, &["-l", "--", head])?;
-                }
-                if semis > 0 {
-                    Self::send_raw_bytes_to(target, &vec![b';'; semis])?;
-                }
-            }
+            SubmitText::Paste(text) => input.paste(text)?,
+            SubmitText::Literal(payload) => input.send_literal(&payload)?,
         }
 
         if enter_delay_ms > 0 {
@@ -1868,10 +1908,7 @@ impl Session {
             }
         }
 
-        // Enter to submit
-        Self::tmux_send(target, &["Enter"])?;
-
-        Ok(())
+        input.send_keys(&["Enter"])
     }
 
     /// Send exactly these tokens, with no implicit Enter, to answer an agent's own
@@ -1886,10 +1923,10 @@ impl Session {
         for token in tokens {
             match token {
                 crate::agents::KeyToken::Literal(text) => {
-                    Self::tmux_send(&target, &["-l", "--", text])?;
+                    InputPane::Resolved(&target).send_keys(&["-l", "--", text])?;
                 }
                 crate::agents::KeyToken::Named(name) => {
-                    Self::tmux_send(&target, &[name])?;
+                    InputPane::Resolved(&target).send_keys(&[name])?;
                 }
             }
         }
@@ -2759,26 +2796,60 @@ impl Session {
             .map(|output| output.status.success())
             .unwrap_or(false)
     }
+}
 
-    /// Deliver `text` to `target` via tmux's load-buffer + paste-buffer.
-    /// Buffer names are scoped by pid + a per-call counter so concurrent
-    /// senders (and retries) cannot clobber each other. `-p` enables
-    /// bracketed-paste markers when the receiving pane has DECSET 2004 set;
-    /// `-d` deletes the buffer after the paste. If paste-buffer fails after
-    /// load-buffer succeeded we issue an explicit `delete-buffer` so a
-    /// partial failure cannot leak a buffer.
-    ///
-    /// Bracketed-paste assumption: this replaces the old per-line `send-keys
-    /// -l` + `ESC+CR` (Shift+Enter) encoding. The old path worked against any
-    /// pane regardless of paste-mode support. The new path relies on the
-    /// receiving agent enabling DECSET 2004 (claude-code, codex, opencode,
-    /// gemini, and most modern TUI agent CLIs do). For panes that do *not*
-    /// enable bracketed paste (raw shells, simple REPLs), embedded newlines
-    /// will arrive as literal CRs and submit per line. If a future agent
-    /// integration hits this, the fallback is to short-circuit
-    /// [`SubmitText::Paste`] for that agent and keep the per-line
-    /// Shift+Enter path.
-    fn send_via_paste_buffer(target: &str, text: &str) -> Result<()> {
+/// One physical destination for every write, including the parts of a split payload.
+#[derive(Clone, Copy)]
+pub(crate) enum InputPane<'a> {
+    Resolved(&'a str),
+    Agent(&'a Session, &'a str),
+}
+
+impl<'a> InputPane<'a> {
+    fn id(self) -> &'a str {
+        match self {
+            Self::Resolved(id) | Self::Agent(_, id) => id,
+        }
+    }
+
+    pub(crate) fn checked_id(self) -> Result<&'a str> {
+        if let Self::Agent(session, pane) = self {
+            if !session.confirms_live_agent_in(pane, &crate::tmux::TmuxCommandDeadline::new()) {
+                bail!("The confirmed agent pane is no longer live in this session");
+            }
+        }
+        Ok(self.id())
+    }
+
+    pub(crate) fn send_literal(self, text: &str) -> Result<()> {
+        let (head, semis) = peel_trailing_semicolons(text);
+        if !head.is_empty() {
+            self.send_keys(&["-l", "--", head])?;
+        }
+        if semis != 0 {
+            self.send_raw_bytes(&text.as_bytes()[head.len()..])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_raw_bytes(self, bytes: &[u8]) -> Result<()> {
+        for batch in raw_byte_batches(bytes) {
+            let output = crate::tmux::tmux_command()
+                .args(["send-keys", "-t", self.checked_id()?, "-H"])
+                .args(&batch)
+                .output()?;
+            if !output.status.success() {
+                bail!(
+                    "tmux send-keys -H exited non-zero for {} bytes",
+                    bytes.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The named buffer belongs to this paste; delete it even if the agent is lost after loading.
+    pub(crate) fn paste(self, text: &str) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
@@ -2796,25 +2867,38 @@ impl Session {
             bail!("tmux load-buffer failed (status={:?})", status.code());
         }
 
-        let output = crate::tmux::tmux_command()
-            .args(["paste-buffer", "-d", "-p", "-b", &buf_name, "-t", target])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // `-d` only deletes on success.
+        let result = (|| {
+            let output = crate::tmux::tmux_command()
+                .args([
+                    "paste-buffer",
+                    "-d",
+                    "-p",
+                    "-b",
+                    &buf_name,
+                    "-t",
+                    self.checked_id()?,
+                ])
+                .output()?;
+            if !output.status.success() {
+                bail!(
+                    "tmux paste-buffer failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(())
+        })();
+        if result.is_err() {
             let _ = crate::tmux::tmux_command()
                 .args(["delete-buffer", "-b", &buf_name])
                 .output();
-            bail!("tmux paste-buffer failed: {}", stderr);
         }
-
-        Ok(())
+        result
     }
 
-    fn tmux_send(target: &str, args: &[&str]) -> Result<()> {
+    pub(crate) fn send_keys(self, args: &[&str]) -> Result<()> {
         let output = crate::tmux::tmux_command()
             .arg("send-keys")
-            .args(["-t", target])
+            .args(["-t", self.checked_id()?])
             .args(args)
             .output()?;
 
@@ -3078,7 +3162,7 @@ pub(crate) fn submit_text(text: &str) -> SubmitText<'_> {
 /// tmux drops a trailing `;` from a `send-keys -l` payload, reading it as a command
 /// separator even after `--` (#1942), so callers send `head` literally and the
 /// semicolons as raw bytes. Embedded and leading semicolons survive untouched.
-pub(crate) fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
+fn peel_trailing_semicolons(s: &str) -> (&str, usize) {
     let head = s.trim_end_matches(';');
     (head, s.len() - head.len())
 }
@@ -4115,6 +4199,46 @@ mod tests {
         refresh_session_cache();
         let session = Session::from_name(guard.name());
         (guard, session)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn recovered_composed_send_rechecks_the_foreground_before_enter() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_send_pin");
+        let session = start_composite_session(fixture.name(), 80, 24, "cat");
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+
+        // The replacement reads a FIFO, never terminal input.
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("hold");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let target = pane.clone();
+        super::super::test_helpers::on_text_typed(&pane, move || {
+            assert!(crate::tmux::tmux_command()
+                .args([
+                    "respawn-pane",
+                    "-k",
+                    "-t",
+                    &target,
+                    "/bin/bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "read -r marker < \"$1\"",
+                    "bash",
+                ])
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+            wait_for_pane_command(&target, "bash");
+        });
+        assert!(session.send_keys_to_agent_pane(&pane, "marker", 0).is_err());
+        assert_eq!(pane_field(&pane, "#{pane_current_command}"), "bash");
     }
 
     #[test]
