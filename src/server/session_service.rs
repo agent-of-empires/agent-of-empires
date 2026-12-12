@@ -4620,6 +4620,7 @@ mod tests {
             import_binding: None,
             fork_seed: None,
             mcp_toggles: Default::default(),
+            fork_workspace: None,
             session_id: None,
             progress: None,
             cli: None,
