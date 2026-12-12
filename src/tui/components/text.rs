@@ -185,19 +185,31 @@ pub fn fixed_width(text: &str, max_width: usize) -> String {
     format!("{text}{}", " ".repeat(pad))
 }
 
-/// Rows ratatui word-wraps a styled line into at `width` columns. This is a
-/// faithful port of ratatui's `WordWrapper` with `trim: true` (the wrapping a
-/// `Paragraph::wrap(Wrap { trim: true })` applies), counting emitted lines
-/// instead of collecting them. Porting it keeps the dialog's scroll math in
+/// Rows ratatui word-wraps a styled line into at `width` columns with
+/// `trim: true`. See [`wrapped_line_count_with`].
+pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usize {
+    wrapped_line_count_with(line, width, ratatui::widgets::Wrap { trim: true })
+}
+
+/// Rows `Paragraph::new(line).wrap(wrap)` draws at `width` columns. This is a
+/// faithful port of ratatui's `WordWrapper` for both `trim` modes, counting
+/// emitted lines instead of collecting them. Porting it keeps scroll math in
 /// lock-step with the renderer, including the wide-grapheme and CJK cases that
 /// a greedy word-width model would get wrong.
-pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usize {
+pub(crate) fn wrapped_line_count_with(
+    line: &ratatui::text::Line,
+    width: u16,
+    wrap: ratatui::widgets::Wrap,
+) -> usize {
     use std::collections::VecDeque;
     use unicode_segmentation::UnicodeSegmentation;
 
     let max = width.max(1) as usize;
     let mut lines = 0usize;
+    let trim = wrap.trim;
     let mut pending_line_width = 0usize;
+    let mut pending_line_len = 0usize;
+    let mut pending_word_len = 0usize;
     let mut word_width = 0usize;
     let mut whitespace_width = 0usize;
     let mut pending_whitespace: VecDeque<usize> = VecDeque::new();
@@ -219,16 +231,20 @@ pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usiz
             ratatui::text::StyledGrapheme::new(grapheme, ratatui::style::Style::default())
                 .is_whitespace();
         let word_found = non_whitespace_previous && is_whitespace;
-        // Current word would overflow after removing whitespace.
-        let trimmed_overflow = pending_line_width == 0 && word_width + symbol_width > max;
-        // Separated whitespace would overflow on its own.
-        let whitespace_overflow = pending_line_width == 0 && whitespace_width + symbol_width > max;
+        let trimmed_overflow = pending_line_len == 0 && trim && word_width + symbol_width > max;
+        let whitespace_overflow =
+            pending_line_len == 0 && trim && whitespace_width + symbol_width > max;
+        let untrimmed_overflow =
+            pending_line_len == 0 && !trim && word_width + whitespace_width + symbol_width > max;
 
-        if word_found || trimmed_overflow || whitespace_overflow {
-            if pending_line_width > 0 {
+        if word_found || trimmed_overflow || whitespace_overflow || untrimmed_overflow {
+            if pending_line_len > 0 || !trim {
+                pending_line_len += pending_whitespace.len();
                 pending_line_width += whitespace_width;
             }
+            pending_line_len += pending_word_len;
             pending_line_width += word_width;
+            pending_word_len = 0;
             whitespace_width = 0;
             word_width = 0;
             pending_whitespace.clear();
@@ -245,6 +261,7 @@ pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usiz
             // still fits so it carries into the next line).
             let mut remaining = max.saturating_sub(pending_line_width);
             pending_line_width = 0;
+            pending_line_len = 0;
             // Drop leading whitespace up to the end of the line.
             while let Some(&width) = pending_whitespace.front() {
                 if width > remaining {
@@ -264,19 +281,20 @@ pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usiz
             pending_whitespace.push_back(symbol_width);
         } else {
             word_width += symbol_width;
+            pending_word_len += 1;
         }
         non_whitespace_previous = !is_whitespace;
     }
 
     // Append the remaining text parts (trim drops a lone trailing run).
-    if pending_line_width == 0 && word_width == 0 && !pending_whitespace.is_empty() {
+    if pending_line_len == 0 && pending_word_len == 0 && !pending_whitespace.is_empty() && trim {
         lines += 1;
     }
-    if pending_line_width > 0 {
-        pending_line_width += whitespace_width;
+    if pending_line_len > 0 || !trim {
+        pending_line_len += pending_whitespace.len();
     }
-    pending_line_width += word_width;
-    if pending_line_width > 0 {
+    pending_line_len += pending_word_len;
+    if pending_line_len > 0 {
         lines += 1;
     }
     lines.max(1)
@@ -286,7 +304,7 @@ pub(crate) fn wrapped_line_count(line: &ratatui::text::Line, width: u16) -> usiz
 mod tests {
     use super::{
         fixed_width, line_columns, prefix_within_width, rendered_width, truncate_to_width,
-        wrapped_line_count,
+        wrapped_line_count, wrapped_line_count_with,
     };
 
     #[test]
@@ -299,49 +317,69 @@ mod tests {
         };
 
         let cases = [
-            (Line::from("one two three"), 7, 2),
-            (Line::from("abcdefghij"), 4, 3),
+            (Line::from("one two three"), 7, 2, 2),
+            (Line::from("abcdefghij"), 4, 3, 3),
             (
                 Line::from(vec![Span::raw("one "), Span::raw("two three")]),
                 7,
                 2,
+                2,
             ),
-            // Wide CJK: each char is its own word, so a word wider than the
-            // line overflows rather than wrapping mid-character.
-            (Line::from("日本語 日本語"), 5, 2),
-            // A wide grapheme wider than the row is dropped; a trailing fit
-            // char still paints.
-            (Line::from("あa"), 1, 1),
-            // A wide ideographic space at an exactly-partial boundary hits the
-            // trailing-whitespace trim budget (pre-flush line width), not the
-            // full line width.
-            (Line::from("abab\u{3000}cd"), 5, 2),
-            // Control characters (e.g. tab) are dropped before wrapping, the
-            // way Span::styled_graphemes filters them.
-            (Line::from("a\tb"), 4, 1),
-            (Line::from(format!("a{}x", "\u{00a0}".repeat(10))), 4, 3),
-            (Line::from("ab\u{200b}cd"), 3, 2),
+            (Line::from("あa"), 1, 1, 1),
+            (Line::from("abab\u{3000}cd"), 5, 2, 2),
+            (Line::from("a\tb"), 4, 1, 1),
+            (Line::from(format!("a{}x", "\u{00a0}".repeat(10))), 4, 3, 3),
+            (Line::from("ab\u{200b}cd"), 3, 2, 2),
+            (Line::from("    indented words here"), 10, 3, 3),
+            (Line::from("    indented words here"), 6, 5, 4),
+            (Line::from("      "), 4, 1, 2),
+            (Line::from("abcdefghijklm nop"), 5, 4, 4),
+            (Line::from("   abcdefghijklm"), 5, 4, 4),
+            (Line::from("\u{200b}abc def"), 4, 2, 2),
+            (Line::from("abc\u{200b}def ghi"), 3, 3, 3),
+            (Line::from("abcd\u{200b}ef"), 4, 2, 2),
+            (Line::from("\u{0301}abc def"), 4, 2, 2),
+            (Line::from("日本語 日本語"), 6, 2, 2),
+            (Line::from("日本語 日本語"), 4, 4, 4),
+            (Line::from("日本語日本語日本語"), 6, 3, 3),
+            (Line::from("日本語日本語日本語"), 4, 5, 5),
+            (Line::from("\u{200b}  abc"), 4, 2, 2),
+            (Line::from("ab \u{200b} cd"), 3, 2, 2),
+            (Line::from("\u{0301}  abc"), 4, 2, 2),
+            (Line::from("\u{200b}"), 4, 1, 1),
+            (Line::from(""), 4, 1, 1),
+            (Line::from("abcd  "), 4, 2, 2),
+            (Line::from("a\tb \u{ad}"), 1, 3, 3),
         ];
-        for (line, width, expected) in cases {
-            assert_eq!(wrapped_line_count(&line, width), expected, "{line:?}");
-
-            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
-            terminal
-                .draw(|frame| {
-                    frame.render_widget(
-                        Paragraph::new(vec![line.clone()]).wrap(Wrap { trim: true }),
-                        frame.area(),
-                    );
-                })
-                .unwrap();
-            let rendered_rows = terminal
-                .backend()
-                .buffer()
-                .content()
-                .chunks(width as usize)
-                .filter(|row| row.iter().any(|cell| cell.symbol() != " "))
-                .count();
-            assert_eq!(rendered_rows, expected, "{line:?}");
+        for (line, width, rows_trimmed, rows_untrimmed) in cases {
+            for (trim, expected) in [(true, rows_trimmed), (false, rows_untrimmed)] {
+                let wrap = Wrap { trim };
+                let mut terminal = Terminal::new(TestBackend::new(width, 32)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        frame.render_widget(
+                            Paragraph::new(vec![line.clone(), Line::raw("§")]).wrap(wrap),
+                            frame.area(),
+                        );
+                    })
+                    .unwrap();
+                let rendered_rows = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .chunks(width as usize)
+                    .position(|row| row[0].symbol() == "§")
+                    .unwrap();
+                assert_eq!(
+                    rendered_rows, expected,
+                    "rendered trim={trim} width={width} {line:?}"
+                );
+                assert_eq!(
+                    wrapped_line_count_with(&line, width, wrap),
+                    expected,
+                    "trim={trim} width={width} {line:?}"
+                );
+            }
         }
     }
 

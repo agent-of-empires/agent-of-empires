@@ -5,7 +5,7 @@
 //! `home`/`app_dir` resolve once at construction, so the mutating helpers take
 //! no resolution path of their own and a test can hand them a tempdir.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,6 +16,7 @@ use ratatui_textarea::TextArea;
 use super::{centered_rect, DialogResult};
 use crate::session::skills_model::{self, DiscoveredSkill, SkillError, SyncOutcome, SyncStatus};
 use crate::tui::components::hint_buttons::ListMouse;
+use crate::tui::components::text::wrapped_line_count_with;
 use crate::tui::styles::Theme;
 use crate::tui::worker::Worker;
 
@@ -58,6 +59,7 @@ pub struct SkillsManagerDialog {
     sync_worker: Option<Worker<SyncRequest, Vec<SyncOutcome>>>,
     syncing: bool,
     mouse: RefCell<ListMouse>,
+    view_scroll_max: Cell<u16>,
 }
 
 impl Default for SkillsManagerDialog {
@@ -126,6 +128,7 @@ impl SkillsManagerDialog {
             sync_worker: None,
             syncing: false,
             mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
         };
         dialog.reload();
         dialog
@@ -255,10 +258,11 @@ impl SkillsManagerDialog {
     }
 
     fn handle_view_key(&mut self, key: KeyEvent, content: String, scroll: u16) -> DialogResult<()> {
+        let max = self.view_scroll_max.get();
+        let scroll = scroll.min(max);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Down | KeyCode::Char('j') => {
-                let max = content.lines().count().saturating_sub(1) as u16;
                 self.popup = Some(Popup::View {
                     scroll: scroll.saturating_add(1).min(max),
                     content,
@@ -372,6 +376,7 @@ impl SkillsManagerDialog {
         let directory = row.directory.clone();
         match skills_model::read_skill(&self.home, &self.app_dir, &provenance, &directory) {
             Ok(skill) => {
+                self.view_scroll_max.set(0);
                 self.popup = Some(Popup::View {
                     content: skill.content,
                     scroll: 0,
@@ -604,10 +609,18 @@ impl SkillsManagerDialog {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
+        let body_area = chunks[0];
+        let rows: usize = content
+            .lines()
+            .map(|l| wrapped_line_count_with(&Line::raw(l), body_area.width, Wrap { trim: false }))
+            .sum();
+        let max =
+            u16::try_from(rows.saturating_sub(usize::from(body_area.height))).unwrap_or(u16::MAX);
+        self.view_scroll_max.set(max);
         let body = Paragraph::new(content.to_string())
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
-        f.render_widget(body, chunks[0]);
+            .scroll((scroll.min(max), 0));
+        f.render_widget(body, body_area);
         f.render_widget(
             Paragraph::new("j/k scroll · esc close").style(Style::default().fg(theme.dimmed)),
             chunks[1],
@@ -753,10 +766,137 @@ impl SkillsManagerDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::dialogs::test_render::{draw, find, text};
     use crossterm::event::KeyModifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn dialog_in(tmp: &std::path::Path) -> SkillsManagerDialog {
+        SkillsManagerDialog {
+            rows: Vec::new(),
+            selected: 0,
+            info: None,
+            popup: None,
+            home: tmp.join("home"),
+            app_dir: tmp.join("app"),
+            sync_worker: None,
+            syncing: false,
+            mouse: RefCell::default(),
+            view_scroll_max: Cell::default(),
+        }
+    }
+
+    struct ViewRows {
+        rows: Vec<String>,
+        top: usize,
+        bottom: usize,
+    }
+
+    impl ViewRows {
+        fn top_row(&self) -> &str {
+            &self.rows[self.top]
+        }
+
+        fn bottom_row(&self) -> &str {
+            &self.rows[self.bottom]
+        }
+    }
+
+    fn draw_view(dialog: &SkillsManagerDialog, height: u16) -> ViewRows {
+        let buf = draw(60, height, |f, theme| dialog.render(f, f.area(), theme));
+        ViewRows {
+            rows: text(&buf).lines().map(str::to_string).collect(),
+            top: usize::from(find(&buf, "SKILL.md").1) + 1,
+            bottom: usize::from(find(&buf, "j/k scroll").1) - 1,
+        }
+    }
+
+    fn wrapping_skill(lines: usize) -> String {
+        let mut content = String::new();
+        for n in 0..lines {
+            let words: Vec<String> = (0..20).map(|w| format!("w{n:02}x{w:02}")).collect();
+            content.push_str(&format!("line{n:02} {}\n", words.join(" ")));
+        }
+        content.push_str("LAST-MARKER");
+        content
+    }
+
+    #[test]
+    fn view_scrolls_to_the_last_wrapped_row_and_stops_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dialog = dialog_in(tmp.path());
+        dialog.popup = Some(Popup::View {
+            content: wrapping_skill(20),
+            scroll: 0,
+        });
+        let first = draw_view(&dialog, 20);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let after_one_j = draw_view(&dialog, 20);
+        assert_eq!(
+            after_one_j.top_row(),
+            first.rows[first.top + 1],
+            "one j must move the view down exactly one row"
+        );
+
+        for _ in 0..80 {
+            dialog.handle_key(key(KeyCode::Char('j')));
+            draw_view(&dialog, 20);
+        }
+        let at_end = draw_view(&dialog, 20);
+        assert!(
+            at_end.bottom_row().contains("LAST-MARKER"),
+            "pressing j repeatedly must bring the last line onto the bottom body row, got {:?}",
+            at_end.bottom_row()
+        );
+
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let past_end = draw_view(&dialog, 20);
+        assert_eq!(
+            past_end.rows, at_end.rows,
+            "j past the end must not move the view"
+        );
+
+        let grown = draw_view(&dialog, 28);
+        assert!(
+            grown.bottom_row().contains("LAST-MARKER"),
+            "after the view grows the last line must stay on the bottom body row, got {:?}",
+            grown.bottom_row()
+        );
+        assert!(
+            grown.rows[grown.top..=grown.bottom]
+                .iter()
+                .all(|r| !r.trim_matches(['│', ' ']).is_empty()),
+            "growing the view must not leave blank rows under the last line"
+        );
+
+        let top_before_k = grown.top_row().to_string();
+        dialog.handle_key(key(KeyCode::Char('k')));
+        let after_k = draw_view(&dialog, 28);
+        assert_eq!(
+            after_k.rows[after_k.top + 1],
+            top_before_k,
+            "one k must move the view up exactly one row"
+        );
+
+        write_host_skill(&dialog.home, "short1");
+        dialog.handle_key(key(KeyCode::Esc));
+        dialog.reload();
+        dialog.handle_key(key(KeyCode::Enter));
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert!(
+            matches!(dialog.popup, Some(Popup::View { scroll: 0, .. })),
+            "j before the first draw of a newly opened skill must not scroll it"
+        );
+        draw_view(&dialog, 20);
+        dialog.handle_key(key(KeyCode::Char('j')));
+        let after = draw_view(&dialog, 20);
+        assert!(
+            after.top_row().contains("---"),
+            "a skill that fits must keep its first line on the top body row, got {:?}",
+            after.top_row()
+        );
     }
 
     fn write_host_skill(home: &std::path::Path, directory: &str) {
@@ -775,22 +915,9 @@ mod tests {
     /// message and whether a popup opened.
     fn press_on(directory: &str, code: KeyCode) -> (Option<String>, bool) {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        write_host_skill(&home, "host1");
-
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
+        let mut dialog = dialog_in(tmp.path());
+        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
+        write_host_skill(&dialog.home, "host1");
         dialog.reload();
         dialog.selected = dialog
             .rows
@@ -805,20 +932,8 @@ mod tests {
     #[test]
     fn paste_lands_in_the_open_popup_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let app_dir = tmp.path().join("app");
-        skills_model::create_skill(&app_dir, "managed1", Some("d")).unwrap();
-        let mut dialog = SkillsManagerDialog {
-            rows: Vec::new(),
-            selected: 0,
-            info: None,
-            popup: None,
-            home,
-            app_dir,
-            sync_worker: None,
-            syncing: false,
-            mouse: RefCell::default(),
-        };
+        let mut dialog = dialog_in(tmp.path());
+        skills_model::create_skill(&dialog.app_dir, "managed1", Some("d")).unwrap();
         dialog.reload();
 
         dialog.handle_paste("ignored");
