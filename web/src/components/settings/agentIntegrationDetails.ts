@@ -100,7 +100,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     const matcher =
       rule.contains !== undefined
         ? `contains ${JSON.stringify(displayAgentText(rule.contains))}`
-        : `regex ${displayAgentText(rule.regex)}`;
+        : `regex ${displayAgentText(rule.regex ?? "")}`;
     details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
   }
   // A host-only declaration has no sandbox to report from.
