@@ -190,6 +190,9 @@ pub struct SessionNotice {
 /// Key of the notice a `neutral_boot` fallback posts; it lasts as long as the degraded session.
 pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 
+/// Key of the notice that reports installing aoe's pinned adapter at a Session start.
+pub const ADAPTER_SETUP_NOTICE_KEY: &str = "adapter-setup";
+
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
     match key {
@@ -1626,7 +1629,10 @@ impl AcpState {
                 self.rate_limit = None;
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
-                self.session_notices.retain(|n| n.id != degraded);
+                // A failed install is stale once a start succeeds, even one another Session installed for.
+                let setup = notice_id(Some(ADAPTER_SETUP_NOTICE_KEY), 0);
+                self.session_notices
+                    .retain(|n| n.id != degraded && !(n.id == setup && n.severity == "error"));
                 self.heal_sidebar_phase();
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
@@ -2576,6 +2582,23 @@ mod tests {
             description: None,
             key: None,
         }
+    }
+
+    #[test]
+    fn assignment_retires_a_failed_adapter_install_but_keeps_a_finished_one() {
+        let setup = |severity: &str, title: &str| Event::SessionNotice {
+            severity: severity.into(),
+            title: title.into(),
+            description: None,
+            key: Some(ADAPTER_SETUP_NOTICE_KEY.into()),
+        };
+        let assigned = || Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        let failed = applied([setup("error", "Couldn't install x."), assigned()]);
+        assert!(failed.session_notices.is_empty());
+        let installed = applied([setup("info", "Installed x."), assigned()]);
+        assert_eq!(installed.session_notices[0].title, "Installed x.");
     }
 
     #[test]

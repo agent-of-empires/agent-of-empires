@@ -336,7 +336,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 severity: severity.into(),
                 title,
                 description: None,
-                key: Some("adapter-setup".into()),
+                key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
             };
             self.publish_next(
                 session_id,

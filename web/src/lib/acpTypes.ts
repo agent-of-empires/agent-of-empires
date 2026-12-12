@@ -1244,6 +1244,7 @@ function isSteeredContinuation(state: AcpState): boolean {
 }
 
 const PROXY_DEGRADED_NOTICE_ID = "notice-proxy-degraded";
+const ADAPTER_SETUP_NOTICE_ID = "notice-adapter-setup";
 
 function applyNewTurnResets(next: AcpState): void {
   next.startupRecoveries += 1;
@@ -1544,8 +1545,10 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
     next.agentUnresponsive = false;
     next.agentOrphaned = false;
     next.rateLimit = null;
-    // A degraded worker re-asserts the notice after assignment.
-    next.sessionNotices = next.sessionNotices.filter((n) => n.id !== PROXY_DEGRADED_NOTICE_ID);
+    // A degraded worker re-asserts the notice after assignment; a failed install is stale once a start succeeds.
+    next.sessionNotices = next.sessionNotices.filter(
+      (n) => n.id !== PROXY_DEGRADED_NOTICE_ID && !(n.id === ADAPTER_SETUP_NOTICE_ID && n.severity === "error"),
+    );
     next.rateLimitParked = false;
     return next;
   }
