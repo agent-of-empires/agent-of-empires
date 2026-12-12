@@ -11,7 +11,7 @@ import { ToastBusBridge, ToastProvider } from "./components/Toasts";
 import { installFetchErrorToasts } from "./lib/fetchInterceptor";
 import { installFileEditGuards } from "./lib/fileEditGuard";
 import { markIosStandalone } from "./lib/editingFocus";
-import { installIosWindowHeight } from "./lib/iosWindowHeight";
+import { installIosViewportRemeasure } from "./lib/iosViewportRemeasure";
 import "./index.css";
 
 if ("serviceWorker" in navigator) {
@@ -20,7 +20,7 @@ if ("serviceWorker" in navigator) {
 
 installFetchErrorToasts();
 markIosStandalone();
-installIosWindowHeight();
+installIosViewportRemeasure();
 installFileEditGuards();
 
 createRoot(document.getElementById("root")!).render(
