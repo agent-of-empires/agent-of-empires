@@ -30,7 +30,7 @@ const ICON = "h-3.5 w-3.5";
 
 function MediaPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
   return (
-    <div className="flex items-center gap-2 text-[11px] md:text-meta text-text-dim italic">
+    <div className="flex items-center gap-2 text-meta text-text-secondary italic">
       <span className="text-text-dim">{icon}</span>
       {label}
     </div>
@@ -40,14 +40,14 @@ function MediaPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
 function TextPre({ text }: { text: string }) {
   return (
     <CopyRow source={text} label="Copy text">
-      <pre className="whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">{text}</pre>
+      <pre className="whitespace-pre-wrap break-words font-mono text-xs md:text-meta text-text-secondary">{text}</pre>
     </CopyRow>
   );
 }
 
 function LinkRow({ icon, label, ...anchor }: { icon: ReactNode; label: string } & React.ComponentProps<"a">) {
   return (
-    <a {...anchor} className="flex items-center gap-2 text-xs text-accent-500 hover:underline">
+    <a {...anchor} className="flex items-center gap-2 text-xs md:text-meta text-accent-500 hover:underline">
       {icon}
       {label}
     </a>

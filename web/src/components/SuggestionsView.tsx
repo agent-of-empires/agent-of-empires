@@ -47,7 +47,7 @@ interface Props {
 
 type Filter = "all" | "dismissed" | { provider: string };
 
-const CHIP = "inline-flex h-8 flex-none items-center gap-1.5 rounded-full border px-3 text-xs";
+const CHIP = "inline-flex h-8 flex-none items-center gap-1.5 rounded-full border px-3 text-xs md:text-meta";
 
 function providerStatus(provider: SuggestionProvider, itemCount: number) {
   if (provider.refreshing) return { text: `⠙ ${provider.name} · refreshing…`, tone: "text-text-muted" };
@@ -58,7 +58,7 @@ function providerStatus(provider: SuggestionProvider, itemCount: number) {
       text: `${provider.name} · couldn't refresh, ${provider.error ?? "provider error"}`,
       tone: "text-status-error",
     };
-  if (itemCount === 0) return { text: `${provider.name} · nothing new`, tone: "text-text-dim" };
+  if (itemCount === 0) return { text: `${provider.name} · nothing new`, tone: "text-text-secondary" };
   const updated = provider.updated_at ? `updated ${agoLabel(provider.updated_at * 1000)}` : "updated";
   return { text: `${provider.name} · ${updated}`, tone: "text-text-secondary" };
 }
@@ -210,7 +210,7 @@ export function SuggestionsView({
               Suggested sessions
             </h1>
             {snapshot && snapshot.providers.length > 0 && (
-              <ul aria-label="Provider status" className="mt-1 flex flex-wrap gap-x-3 font-mono text-xs text-text-dim">
+              <ul aria-label="Provider status" className="mt-1 flex flex-wrap gap-x-3 text-meta text-text-secondary">
                 <li>
                   {active.length} suggestion{active.length === 1 ? "" : "s"}
                 </li>
@@ -358,7 +358,7 @@ export function SuggestionsView({
                     setKeyChips([]);
                     setKinds([]);
                   }}
-                  className="inline-flex h-8 flex-none items-center gap-1 rounded-md px-2.5 text-xs text-text-secondary hover:bg-surface-800"
+                  className="inline-flex h-8 flex-none items-center gap-1 rounded-md px-2.5 text-xs md:text-meta text-text-secondary hover:bg-surface-800"
                 >
                   <X className="h-3.5 w-3.5" />
                   Clear filters
@@ -366,7 +366,7 @@ export function SuggestionsView({
               )}
             </div>
             {canSelect && visible.filter(startable).length > 1 && (
-              <label className="flex items-center gap-2 text-xs text-text-secondary">
+              <label className="flex items-center gap-2 text-xs md:text-meta text-text-secondary">
                 <input
                   type="checkbox"
                   aria-label="Select all shown"
@@ -424,7 +424,7 @@ export function SuggestionsView({
         )}
 
         {loading && !snapshot && (
-          <p role="status" className="py-10 text-center text-sm text-text-dim">
+          <p role="status" className="py-10 text-center text-sm text-text-secondary">
             Loading suggestions…
           </p>
         )}
@@ -435,7 +435,7 @@ export function SuggestionsView({
               const unlinked = group.key !== "" && group.items.every((i) => !i.resolved_project);
               return (
                 <section key={group.key} aria-label={`Repo ${group.name}`}>
-                  <h2 className="mx-1 mb-1.5 mt-4 font-mono text-xs text-text-secondary">
+                  <h2 className="mx-1 mb-1.5 mt-4 font-mono text-xs md:text-meta text-text-secondary">
                     <button
                       type="button"
                       aria-expanded={!closed}
@@ -445,7 +445,7 @@ export function SuggestionsView({
                     >
                       {closed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       {group.name} <span className="text-text-dim">{group.items.length}</span>
-                      {unlinked && <span className="text-text-dim"> · no Project yet</span>}
+                      {unlinked && <span className="font-sans text-meta text-text-secondary"> · no Project yet</span>}
                     </button>
                   </h2>
                   {!closed && (
@@ -479,7 +479,7 @@ export function SuggestionsView({
                                   disabled={disabled}
                                 />
                                 {item.auto_note && !item.started_session && (
-                                  <p className="mt-0.5 break-words text-xs text-text-dim">{item.auto_note}</p>
+                                  <p className="mt-0.5 break-words text-meta text-text-secondary">{item.auto_note}</p>
                                 )}
                               </>
                             }
@@ -554,7 +554,7 @@ export function SuggestionsView({
                 <button
                   type="button"
                   onClick={() => setSelected([])}
-                  className="inline-flex h-8 items-center rounded-md px-3 text-xs text-text-secondary hover:bg-surface-700/50"
+                  className="inline-flex h-8 items-center rounded-md px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-700/50"
                 >
                   Clear
                 </button>
@@ -562,7 +562,7 @@ export function SuggestionsView({
                   type="button"
                   disabled={batching || disabled}
                   onClick={() => void startChosen()}
-                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-white hover:bg-brand-500 disabled:opacity-50"
                 >
                   {batching ? "Starting…" : `Start ${chosen.length}`}
                 </button>

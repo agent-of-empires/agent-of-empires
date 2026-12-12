@@ -579,14 +579,14 @@ export function SettingsView({
       activeTab !== "logs" &&
       activeTab !== "panels"
     ) {
-      return <div className="text-sm text-text-dim">Loading settings...</div>;
+      return <div className="text-sm text-text-secondary">Loading settings...</div>;
     }
 
     // The spinner/retry shown in place of a SchemaSection while the schema
     // loads or after it fails. Returns null once the schema is ready.
     const schemaGuard = () => {
       if (schemaLoading) {
-        return <div className="text-sm text-text-dim">Loading settings schema...</div>;
+        return <div className="text-sm text-text-secondary">Loading settings schema...</div>;
       }
       if (schemaError) {
         return (
@@ -595,7 +595,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={() => void loadSchema()}
-              className="rounded px-3 py-1 text-xs font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
+              className="rounded px-3 py-1 text-xs md:text-meta font-medium bg-surface-700 text-text-secondary hover:bg-surface-600 cursor-pointer"
             >
               Retry
             </button>
@@ -834,7 +834,7 @@ export function SettingsView({
             <div className="space-y-4">
               <div>
                 <h4 className={CAPTION}>Server defaults</h4>
-                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-dim">
+                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
                   Which session events send a push notification, for every browser.
                 </p>
               </div>
@@ -860,7 +860,7 @@ export function SettingsView({
             <div className="space-y-4">
               <div>
                 <h3 className={CAPTION}>Every browser</h3>
-                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-dim">
+                <p className="px-1 -mt-1 text-[13px] md:text-body text-text-secondary">
                   Saved by AoE, so each browser you use shows the same.
                 </p>
               </div>
@@ -901,7 +901,7 @@ export function SettingsView({
                     onSaveField={sendSave}
                   />
                 ) : (
-                  <div className="text-sm text-text-dim">Loading settings...</div>
+                  <div className="text-sm text-text-secondary">Loading settings...</div>
                 )))}
             <McpServers readOnly={cityhall} />
           </div>
@@ -922,12 +922,12 @@ export function SettingsView({
         );
       case "structured-view": {
         if (!settings) {
-          return <div className="text-sm text-text-dim">Loading settings...</div>;
+          return <div className="text-sm text-text-secondary">Loading settings...</div>;
         }
         const acp = settings.acp ?? {};
         return (
           <div className="space-y-4">
-            <p className="text-xs text-text-dim">
+            <p className="text-meta text-text-secondary">
               Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much
               history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply
               when a session renders in the structured view instead of a raw terminal.

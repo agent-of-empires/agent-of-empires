@@ -90,12 +90,12 @@
    matches the resolved palette for zinc. Keep these values in
    sync with that TOML file. */
 @theme {
-  /* Desktop text sizes, matched to github.com: `md:text-body` for body and rows, `md:text-meta` for secondary text
-     and labels. Phones keep the size their own class sets. */
+  /* Desktop text sizes: `md:text-body` (14px) for body and rows, `md:text-meta` (13px) for labels. Phones keep the
+     size their own class sets; unprefixed `text-meta` is the 13px floor for secondary prose on every width. */
   --text-body: 0.875rem;
   --text-body--line-height: 1.25rem;
-  --text-meta: 0.75rem;
-  --text-meta--line-height: 1.5;
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.25rem;
 
   /* Elevation: layered shadows with a hairline edge and a faint top highlight, so cards, menus and dialogs sit
      above the canvas the way a native app's do. Every shadow-* utility in the app reads these. */
@@ -138,10 +138,10 @@
 
   /* Semantic Text */
   --color-text-primary: #e5e5e5;
-  --color-text-secondary: #a3a3a3;
-  --color-text-muted: #737373;
-  --color-text-dim: #9a9a9a;
-  --color-text-subtle: #9a9a9a;
+  --color-text-secondary: #bfbfbf;
+  --color-text-muted: #bfbfbf;
+  --color-text-dim: #989898;
+  --color-text-subtle: #989898;
   --color-text-bright: #fafafa;
 
   /* Semantic Status */
@@ -166,7 +166,7 @@
   --color-text-on-status-error: #000000;
   /* Error as body text: projected as the theme error lifted until it clears
      4.5:1 on surface-900, -850 and the error banner's tint (see resolved.rs). This default is zinc's. */
-  --color-status-error-text: #f26969;
+  --color-status-error-text: #f26262;
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity
@@ -290,10 +290,10 @@ body {
   height: 100%;
 }
 
-/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. With no
-   keyboard the app fills its window through the fixed root instead; lib/editingFocus.ts sets these attributes only
-   there, and `100dvh` keeps the keyboard shrink. */
-html[data-ios-standalone]:not([data-editing]) {
+/* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. The app
+   fills its window through the fixed root instead, keyboard or not: useMobileKeyboard lifts the bottom rows by
+   `innerHeight` less the visible viewport, which only lands on the keyboard when the app is `innerHeight` tall. */
+html[data-ios-standalone] {
   --app-height: 100%;
 }
 

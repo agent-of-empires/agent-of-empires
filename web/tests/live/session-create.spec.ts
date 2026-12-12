@@ -14,16 +14,16 @@ import {
 } from "../helpers/aoeServe";
 import { postPrompt, startAcpSession, waitForReplayContains, waitForStructuredView } from "../helpers/acp";
 import { gitEnv, initWorkingRepo } from "../helpers/gitFixture";
-import { keepMoreOptionsOpen, showMoreOptions } from "../helpers/wizard";
+import { showMoreOptions } from "../helpers/wizard";
 
 const PALETTE_PLACEHOLDER = "Search actions, sessions, settings…";
 
 async function openWizard(page: Page, serve: ServeHandle): Promise<Locator> {
-  await keepMoreOptionsOpen(page);
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.locator('[data-testid="session-wizard"]');
   await expect(wizard).toBeVisible({ timeout: 15_000 });
+  await showMoreOptions(page);
   return wizard;
 }
 

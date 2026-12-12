@@ -169,7 +169,7 @@ function EmptyDockDropZone({ location }: { location: DockLocation }) {
         isOver ? "border-brand-500 bg-brand-600/20" : "border-brand-600/40 bg-surface-900/40"
       }`}
     >
-      <span className="text-xs font-medium text-text-dim uppercase tracking-wide">Dock here</span>
+      <span className="text-xs md:text-meta font-medium text-text-dim uppercase tracking-wide">Dock here</span>
     </div>
   );
 }

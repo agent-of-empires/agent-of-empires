@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
 import {
   fetchPluginUiState,
   fetchPluginSessions,
@@ -27,8 +28,8 @@ import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { usePersistedFlag } from "../usePersistedFlag";
-import { BUTTON_SECONDARY } from "../../lib/surfaces";
-import { BUTTON_GHOST_SM } from "../../lib/surfaces";
+import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
 interface Props {
   pluginId: string;
@@ -46,6 +47,8 @@ interface Props {
   renderSession: () => { title: string; view: ReactNode } | null;
   /** The host session menu for `session.contextMenu`. */
   renderSessionMenu: (request: SessionMenuRequest) => ReactNode;
+  /** The app's banners on a phone, under the page's header. */
+  banner?: ReactNode;
 }
 
 type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
@@ -155,6 +158,7 @@ export function PluginPageView({
   onSelectSession,
   renderSession,
   renderSessionMenu,
+  banner,
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
@@ -382,29 +386,62 @@ export function PluginPageView({
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
-      <div className="bg-surface-850 border-b border-surface-700 shrink-0 flex items-center gap-3 px-4 h-12">
-        <button onClick={onBack} className={`${BUTTON_GHOST_SM} shrink-0`}>
-          &larr; Back
-        </button>
-        <span className="flex-1 text-xs font-mono text-text-bright truncate">{page?.title ?? pageId}</span>
-        {wide && (
-          <button
-            onClick={toggleSplit}
-            className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
-              splitOn
-                ? "text-text-primary bg-surface-700/60"
-                : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
-            }`}
-            aria-label="Split view"
-            aria-pressed={splitOn}
-            title="Split view"
-          >
-            <PanelBottom size={16} strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title={page?.title ?? pageId}
+        onBack={onBack}
+        split={wide ? { on: splitOn, toggle: toggleSplit } : null}
+      />
+      {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
+    </div>
+  );
+}
+
+/**
+ * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title with the
+ * split toggle in its middle; a phone gets a round back button beside a large title.
+ */
+function PageHeader({
+  title,
+  onBack,
+  split,
+}: {
+  title: string;
+  onBack: () => void;
+  split: { on: boolean; toggle: () => void } | null;
+}) {
+  const slot = useHeaderPageSlot();
+  if (slot) {
+    return split
+      ? createPortal(
+          <button
+            type="button"
+            onClick={split.toggle}
+            className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
+              split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
+            }`}
+            aria-label="Split view"
+            aria-pressed={split.on}
+            title="Split view"
+          >
+            <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
+          </button>,
+          slot,
+        )
+      : null;
+  }
+  return (
+    <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
+      <button
+        type="button"
+        onClick={onBack}
+        aria-label="Back"
+        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+      >
+        <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
+      </button>
+      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>
     </div>
   );
 }
@@ -547,7 +584,7 @@ function SessionPane({
     <>
       <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
         <span
-          className="flex-1 min-w-0 truncate text-xs font-mono text-text-bright"
+          className="flex-1 min-w-0 truncate text-xs md:text-meta font-mono text-text-bright"
           data-testid="plugin-page-split-title"
         >
           {session?.title}

@@ -58,7 +58,7 @@ export function PluginUpdateConsentModal({
       header={
         <div>
           <h2 className="text-[16px] md:text-[15px] font-semibold text-text-primary">Update {name}?</h2>
-          <p className="text-xs text-text-dim">
+          <p className="text-xs md:text-meta text-text-dim">
             v{fromVersion} → v{toVersion}
           </p>
         </div>
@@ -67,7 +67,7 @@ export function PluginUpdateConsentModal({
       <ChangelogSection changelog={changelog} />
 
       {needsConsent && (
-        <p className="mb-3 text-xs text-text-dim">
+        <p className="mb-3 text-meta text-text-secondary">
           This update changes plugin access or agent declarations. Review the changes before approving.
         </p>
       )}
@@ -82,13 +82,13 @@ export function PluginUpdateConsentModal({
       )}
 
       {consent?.runtime_change && (
-        <p className="mb-3 text-xs text-status-warning" data-testid="plugin-update-runtime-change">
+        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-runtime-change">
           Runtime change: {consent.runtime_change}
         </p>
       )}
 
       {consent?.trust_downgrade && (
-        <p className="mb-3 text-xs text-status-warning" data-testid="plugin-update-trust-downgrade">
+        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-trust-downgrade">
           This version is no longer a verified featured plugin (community trust).
         </p>
       )}
@@ -98,7 +98,7 @@ export function PluginUpdateConsentModal({
         <ModalSection label="Agent declarations" warn testId="plugin-update-agent-integrations">
           <ul className="space-y-0.5">
             {consent.agent_integrations.map((agent) => (
-              <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-dim">
+              <li key={agent.tool} className="font-mono text-[11px] md:text-meta text-text-secondary">
                 <div>
                   {displayAgentText(agent.tool)}: {displayAgentText(agent.command ?? "No launch command declared")}
                 </div>
@@ -118,7 +118,7 @@ export function PluginUpdateConsentModal({
       )}
 
       {needsConsent && (
-        <p className="mb-3 text-[11px] md:text-meta text-text-dim">
+        <p className="mb-3 text-meta text-text-secondary">
           Approving trusts this plugin. Its declared agent commands run as your user when launched; a plugin worker (and
           any build step) runs without OS-level sandboxing, so a malicious plugin is not contained. Only approve updates
           from sources you trust.
@@ -126,7 +126,7 @@ export function PluginUpdateConsentModal({
       )}
 
       {error && (
-        <p className="mb-3 text-xs text-status-error" data-testid="plugin-update-consent-error">
+        <p className="mb-3 text-xs md:text-meta text-status-error" data-testid="plugin-update-consent-error">
           {error}
         </p>
       )}
@@ -138,14 +138,14 @@ export function PluginUpdateConsentModal({
 function ChangelogSection({ changelog }: { changelog: PluginUpdateChangelog }) {
   if (changelog.unavailable_reason) {
     return (
-      <p className="mb-3 text-xs text-text-dim" data-testid="plugin-update-changelog-unavailable">
+      <p className="mb-3 text-meta text-text-secondary" data-testid="plugin-update-changelog-unavailable">
         {changelog.unavailable_reason}
       </p>
     );
   }
   if (changelog.entries.length === 0) {
     return (
-      <p className="mb-3 text-xs text-text-dim" data-testid="plugin-update-changelog-empty">
+      <p className="mb-3 text-meta text-text-secondary" data-testid="plugin-update-changelog-empty">
         No changelog available.
       </p>
     );
@@ -155,20 +155,20 @@ function ChangelogSection({ changelog }: { changelog: PluginUpdateChangelog }) {
       <ul className="space-y-2">
         {changelog.entries.map((entry, i) =>
           entry.kind === "release" ? (
-            <li key={`r-${entry.tag}-${i}`} className="text-xs">
+            <li key={`r-${entry.tag}-${i}`} className="text-meta">
               <p className="font-medium text-text">{entry.tag}</p>
-              {entry.body && <p className="whitespace-pre-wrap text-text-dim">{entry.body}</p>}
+              {entry.body && <p className="whitespace-pre-wrap text-text-secondary">{entry.body}</p>}
             </li>
           ) : (
-            <li key={`c-${entry.sha}-${i}`} className="flex gap-2 text-xs">
-              <span className="font-mono text-text-dim">{entry.sha.slice(0, 7)}</span>
-              <span className="text-text-dim">{entry.subject}</span>
+            <li key={`c-${entry.sha}-${i}`} className="flex items-baseline gap-2 text-meta">
+              <span className="font-mono text-xs md:text-meta text-text-dim">{entry.sha.slice(0, 7)}</span>
+              <span className="text-text-secondary">{entry.subject}</span>
             </li>
           ),
         )}
       </ul>
       {changelog.truncated && (
-        <p className="mt-1 text-[11px] md:text-meta text-text-dim" data-testid="plugin-update-changelog-truncated">
+        <p className="mt-1 text-meta text-text-secondary" data-testid="plugin-update-changelog-truncated">
           Showing the most recent entries.{" "}
           {changelog.more_url && (
             <a

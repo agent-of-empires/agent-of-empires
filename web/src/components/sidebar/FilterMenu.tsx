@@ -125,9 +125,7 @@ export function FilterMenu({ sections, activeCount }: { sections: MenuSection[];
                   {o.status && <StatusMark status={o.status} />}
                   <span className={`min-w-0 flex-1 ${o.className ?? ""}`}>
                     <span className="block truncate">{o.label}</span>
-                    {o.detail && (
-                      <span className="block truncate text-[11px] md:text-meta text-text-dim">{o.detail}</span>
-                    )}
+                    {o.detail && <span className="block truncate text-meta text-text-secondary">{o.detail}</span>}
                   </span>
                   <span className="font-mono text-[11px] md:text-meta text-text-dim tabular-nums">
                     {o.count}

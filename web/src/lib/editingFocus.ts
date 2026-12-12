@@ -1,6 +1,5 @@
-// An installed iOS app's viewport units can miss its window. On iOS standalone this marks <html data-ios-standalone>,
-// plus data-editing while a control that raises the soft keyboard has focus, so index.css sizes the app from its
-// window only with no keyboard and leaves the `100dvh` keyboard shrink alone. Every other platform keeps `100dvh`.
+// An installed iOS app's viewport units can miss its window, so on iOS standalone this marks <html data-ios-standalone>
+// and index.css sizes the app from its window there. Every other platform keeps `100dvh`.
 
 import { isIOS, isStandalone } from "./platform";
 
@@ -12,19 +11,8 @@ export function raisesKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
-export function installEditingFocus(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {
+export function markIosStandalone(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {
   if (!iosStandalone) return () => {};
-  const html = doc.documentElement;
-  html.setAttribute("data-ios-standalone", "");
-  const sync = () => html.toggleAttribute("data-editing", raisesKeyboard(doc.activeElement));
-  // Between focusout and the next focusin the active element is <body>; settle after both.
-  const syncSoon = () => queueMicrotask(sync);
-  doc.addEventListener("focusin", sync);
-  doc.addEventListener("focusout", syncSoon);
-  sync();
-  return () => {
-    html.removeAttribute("data-ios-standalone");
-    doc.removeEventListener("focusin", sync);
-    doc.removeEventListener("focusout", syncSoon);
-  };
+  doc.documentElement.setAttribute("data-ios-standalone", "");
+  return () => doc.documentElement.removeAttribute("data-ios-standalone");
 }

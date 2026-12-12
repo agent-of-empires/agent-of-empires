@@ -48,6 +48,7 @@ import { FilterMenu } from "./sidebar/FilterMenu";
 import { FilterChips } from "./sidebar/FilterChips";
 import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { SidebarNav } from "./sidebar/SidebarNav";
+import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
@@ -658,6 +659,11 @@ export function WorkspaceSidebar(props: Props) {
           <div className="contents max-md:flex max-md:order-first max-md:basis-full">
             <SidebarSystemHealth />
           </div>
+          {props.drawer && (
+            <div className="order-first basis-full md:hidden">
+              <PluginPageDrawerRows />
+            </div>
+          )}
           {/* Wide screens keep Search and New session in the row above the list. */}
           {!compact && props.onOpenPalette && (
             // iOS raises the keyboard only for a focus inside the tap, and the palette's input mounts after it: this

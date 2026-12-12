@@ -297,7 +297,7 @@ export function RowSubRows({ first }: { first: SessionResponse | undefined }) {
       {showPlan && <PlanProgressMini summary={plan} />}
       {(first.workspace_repos?.length ?? 0) > 1 && (
         <span
-          className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-dim"
+          className="mt-0.5 flex flex-wrap gap-1 text-[10px] md:text-meta font-mono text-text-secondary"
           title={first.workspace_repos.map((r) => r.source_path).join("\n")}
         >
           {first.workspace_repos.map((r) => (

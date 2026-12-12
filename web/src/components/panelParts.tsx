@@ -17,7 +17,7 @@ export function SectionHeading({
   return (
     <div className="mb-2">
       <Tag className={description ? CAPTION.replace("mb-2", "mb-1") : CAPTION.replace("mb-2", "mb-0")}>{title}</Tag>
-      {description && <p className="px-1 text-[13px] md:text-body leading-normal text-text-dim">{description}</p>}
+      {description && <p className="px-1 text-[13px] md:text-body leading-normal text-text-secondary">{description}</p>}
     </div>
   );
 }
@@ -71,7 +71,7 @@ export function PanelMessage({
   className?: string;
 }) {
   const color =
-    tone === "error" ? "text-status-error-text" : tone === "warning" ? "text-status-warning" : "text-text-dim";
+    tone === "error" ? "text-status-error-text" : tone === "warning" ? "text-status-warning" : "text-text-secondary";
   return (
     <p role={role} data-testid={testId} className={`text-[13px] md:text-body leading-normal ${color} ${className}`}>
       {children}

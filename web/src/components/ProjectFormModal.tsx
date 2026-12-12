@@ -20,7 +20,7 @@ interface Props {
 }
 
 const fieldClass = `${INPUT} mb-3`;
-const lockedFieldClass = `${fieldClass} !text-text-dim cursor-not-allowed`;
+const lockedFieldClass = `${fieldClass} !text-text-secondary cursor-not-allowed`;
 const labelClass = `${FIELD_LABEL} !mb-1`;
 
 export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {

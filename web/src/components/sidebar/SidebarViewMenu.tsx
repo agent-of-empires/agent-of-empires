@@ -50,7 +50,7 @@ function Option({
       onClick={(e) => onSelect(e.detail === 0)}
     >
       {label}
-      {hint && <span className="text-text-dim"> · {hint}</span>}
+      {hint && <span className="text-text-secondary"> · {hint}</span>}
     </MenuItem>
   );
 }

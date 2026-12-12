@@ -1,6 +1,6 @@
 [package]
 name = "aoe-featured-pins"
-version = "1.27.0"
+version = "1.28.0"
 edition = "2021"
 publish = false
 description = "Pins new featured plugin releases in plugins/featured.toml"

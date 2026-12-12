@@ -24,7 +24,7 @@ export function IntegrationLostBanner({ reason }: { reason: IntegrationLostReaso
     >
       <div role="alert">
         <h2 className="text-sm font-semibold">Agent integration lost</h2>
-        <p data-testid="integration-lost-line" className="mt-1 text-xs text-text-subtle">
+        <p data-testid="integration-lost-line" className="mt-1 text-meta text-text-secondary">
           {integrationLostLine(reason)} Messages you send stay queued.
         </p>
       </div>

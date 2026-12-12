@@ -61,7 +61,7 @@ export function SettingRow({
             {tags.map((tag) => (
               <span
                 key={tag}
-                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 text-text-dim"
+                className="whitespace-nowrap rounded border border-dashed border-surface-700 px-1 font-mono text-[11px] md:text-meta leading-4 text-text-secondary"
               >
                 {tag}
               </span>

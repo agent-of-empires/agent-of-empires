@@ -123,7 +123,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
 
   if (agents.length === 0 && shells.length === 0 && lifecycleRuns.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-dim">
+      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-secondary">
         No background work yet. Async <span className="font-mono">Task</span> sub-agents,{" "}
         <span className="font-mono">Workflow</span> runs and background shell commands show up here.
       </div>
@@ -334,7 +334,7 @@ function LifecycleRunRow({ run }: { run: LifecycleRun }) {
       <div className="flex items-center gap-2">
         <StatusDot status="running" />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-        <span className="min-w-0 flex-1 truncate text-xs text-text-secondary" title={label || run.runId}>
+        <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary" title={label || run.runId}>
           {label || run.runId}
         </span>
         {count && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{count}</span>}
@@ -385,7 +385,7 @@ function WorkflowGroup({
       >
         <StatusDot status={live ? "running" : "completed"} />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-        <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{name}</span>
+        <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{name}</span>
         <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">
           {done} of {agents.length} done
         </span>
@@ -434,7 +434,7 @@ function AgentRow({
         >
           <StatusDot status={agent.status} />
           <Bot className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">
+          <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">
             {agent.description || "Sub-agent"}
           </span>
           <Elapsed startedAt={agent.startedAt} endedAt={agent.endedAt} active={isActiveAgent(agent)} />
@@ -450,7 +450,7 @@ function AgentRow({
       </div>
       {stopError && <div className="px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-status-error">{stopError}</div>}
       {agent.lastText && (
-        <div className="truncate px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-text-dim">{agent.lastText}</div>
+        <div className="truncate px-3 pb-1.5 pl-9 text-meta text-text-secondary">{agent.lastText}</div>
       )}
     </div>
   );

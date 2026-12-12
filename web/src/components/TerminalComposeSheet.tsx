@@ -146,7 +146,7 @@ export function TerminalComposeSheet({
             </button>
             <div className="flex-1 min-w-0 flex flex-col items-center leading-tight">
               <span className="text-sm font-semibold text-text-primary">Compose</span>
-              <span className="max-w-full truncate text-xs text-text-dim">to {title}</span>
+              <span className="max-w-full truncate text-meta text-text-secondary">to {title}</span>
             </div>
             <button
               type="button"
@@ -187,7 +187,7 @@ export function TerminalComposeSheet({
         )}
         {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
         <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
-          <span className="flex-1 min-w-0 text-xs text-text-dim">
+          <span className="flex-1 min-w-0 text-meta text-text-secondary">
             {stored ? "Draft saved" : "Draft kept until you reload"} · dictate with the keyboard’s mic
           </span>
           <button type="button" disabled={readOnly || empty} className={BUTTON_PRIMARY} onClick={() => deliver(false)}>

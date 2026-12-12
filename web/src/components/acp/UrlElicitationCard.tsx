@@ -120,22 +120,28 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
             {url ? url.href : elicitation.url}
           </p>
         )}
-        {url?.protocol === "http:" && <p className="text-xs text-status-warning">This link is not encrypted (http).</p>}
+        {url?.protocol === "http:" && (
+          <p className="text-xs md:text-meta text-status-warning">This link is not encrypted (http).</p>
+        )}
         {remote && (
-          <p className="text-xs text-status-warning">
+          <p className="text-xs md:text-meta text-status-warning">
             This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
             not complete.
           </p>
         )}
-        {!url && <p className="text-xs text-status-error-text">This link is not a valid http or https URL.</p>}
+        {!url && (
+          <p className="text-xs md:text-meta text-status-error-text">This link is not a valid http or https URL.</p>
+        )}
       </div>
 
       {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
       {stale && (
-        <p className="px-3 pb-1 text-xs text-text-secondary">Waiting for the session state before the link can open.</p>
+        <p className="px-3 pb-1 text-meta text-text-secondary">
+          Waiting for the session state before the link can open.
+        </p>
       )}
       {blocked && (
-        <p className="px-3 pb-1 text-xs text-text-secondary">
+        <p className="px-3 pb-1 text-meta text-text-secondary">
           Your browser blocked the popup. Open the link above, then confirm.
         </p>
       )}
