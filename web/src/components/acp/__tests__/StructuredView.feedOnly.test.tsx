@@ -83,4 +83,18 @@ describe("StructuredView feed-only surface", () => {
     render(<StructuredView {...baseProps} acpWorkerState="running" />);
     expect(screen.getByTestId("composer-footer")).toBeDefined();
   });
+
+  it("hands a pane approval the server's read-only state, not just the row's", () => {
+    render(
+      <StructuredView
+        {...baseProps}
+        feedOnly
+        serverReadOnly
+        startedBefore="2026-01-01T00:00:00Z"
+        paneApprovals={[{ nonce: "pane-abc", tool_name: "Allow edit?", target: "", destructive: false, choice: false }]}
+      />,
+    );
+    expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("The server is read-only.")).toBeTruthy();
+  });
 });

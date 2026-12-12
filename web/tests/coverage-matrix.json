@@ -7,7 +7,7 @@
       "risk": "high",
       "specs": ["src/components/acp/PaneApprovals.test.tsx"],
       "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, and refuses to answer on a read-only server. What it does not establish is a rendered round trip against a live pane: the fixtures answer fetch, not a plugin."
+      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, and refuses to answer on a read-only server, wired from StructuredView's own read-only state rather than only the row's. A settled prompt (`pending_target_gone`) drops the card instead of offering a retry, a refusal shows the API's `message` rather than its JSON body, an unconfirmed answer re-enables the controls, and focus moves to the next card when the answered one leaves. What it does not establish is a rendered round trip against a live pane or a real 20 s timeout: the fixtures answer fetch, not a plugin, and the timeout is only observed through a rejected fetch."
     },
     {
       "id": "agent.per-device-surface",

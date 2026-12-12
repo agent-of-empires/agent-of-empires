@@ -408,7 +408,7 @@ function AcpChrome({
                 <PaneApprovals
                   sessionId={view.sessionId}
                   approvals={view.paneApprovals ?? []}
-                  readOnly={readOnly}
+                  readOnly={readOnly || !!view.serverReadOnly}
                   onResolved={view.onPaneApprovalResolved}
                 />
               ) : null}
