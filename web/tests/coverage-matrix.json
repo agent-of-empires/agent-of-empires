@@ -4655,7 +4655,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web sends protocol=<runtime version> and projection=web on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. The projection omits only the duplicate reduced_state.background_agents field without an unchanged marker. Default and explicit full snapshots preserve native busy state. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. The hook reconnects from the last lifecycle seq with an empty raw replay and an agent-free Web snapshot, preserving the existing agent details. Rust query, projection and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",

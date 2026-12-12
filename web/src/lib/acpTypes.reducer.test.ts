@@ -946,6 +946,29 @@ describe("mergeServerRows (Tier 4 reconcile-by-id)", () => {
     expect(merged.map((r) => r.id)).toEqual(["start-a", "done-a"]);
   });
 
+  it("gives a resumed terminal a placeholder start only when none is held", () => {
+    // A resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
+    const msg = { id: "msg-1", kind: "message" as const, text: "x", at: "2026-01-01T00:00:00Z" };
+    const done = {
+      id: "done-a",
+      kind: "tool_complete" as const,
+      text: "ok",
+      toolCallId: "a",
+      at: "2026-01-01T00:00:05Z",
+    };
+    const stopped = { ...done, id: "stopped-a-9", kind: "tool_stopped" as const };
+    for (const terminal of [done, stopped]) {
+      for (const merge of [mergeServerRows, mergeSnapshotRows]) {
+        const bare = merge([msg], [terminal]);
+        expect(bare.map((r) => r.id)).toEqual(["msg-1", "start-a", terminal.id]);
+        expect(bare[1]!.tool).toMatchObject({ name: "tool call", started_at: terminal.at });
+        const held = merge([start("a"), msg], [terminal]);
+        expect(held.map((r) => r.id)).toEqual(["start-a", "msg-1", terminal.id]);
+        expect(held[0]!.tool!.name).toBe("Bash");
+      }
+    }
+  });
+
   it("replaces a non-tool row by id in place (server authoritative), idempotent on re-append", () => {
     const existing = [{ id: "msg-1", kind: "message" as const, text: "old", at: "2026-01-01T00:00:00Z" }];
     const merged = mergeServerRows(existing, [
@@ -1010,6 +1033,12 @@ describe("mergeSnapshotRows", () => {
     const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
     expect(ids(merged)).toEqual(["c", "d"]);
     expect(merged[0]!.text).toBe("full");
+  });
+
+  it("keepExisting adds nothing from a snapshot that shares no row with the held ones", () => {
+    const existing = [msg("a")];
+    expect(mergeSnapshotRows(existing, [msg("b"), msg("c")], true)).toBe(existing);
+    expect(ids(mergeSnapshotRows([], [msg("b")], true))).toEqual(["b"]);
   });
 
   it("appends the snapshot when none of it is present", () => {
