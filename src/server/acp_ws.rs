@@ -3633,6 +3633,68 @@ mod tests {
         }
     }
 
+    /// A tool open below a reset's base completes while the client is away. The
+    /// cursor resume sends only its terminal, and the client's merge of both
+    /// snapshots still holds one start for it.
+    #[tokio::test]
+    async fn a_cursor_resume_after_a_reset_completes_a_tool_opened_below_it() {
+        use crate::acp::state::test_support::{chunk, prompt};
+        use crate::acp::transcript::{merge_transcript_rows, TranscriptRow};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        store.record("s-1", 1, &prompt("go")).unwrap();
+        let started = Event::ToolCallStarted {
+            tool_call: crate::acp::state::ToolCall {
+                prompt: None,
+                id: "t".into(),
+                name: "Read".into(),
+                kind: "read".into(),
+                args_preview: "{}".into(),
+                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                diffs: Vec::new(),
+            },
+        };
+        store.record("s-1", 2, &started).unwrap();
+        for seq in 3..=1_000 {
+            store.record("s-1", seq, &chunk("x")).unwrap();
+        }
+        let state = state_with_store(store);
+        let rows = |snapshot: serde_json::Value| -> Vec<TranscriptRow> {
+            serde_json::from_value(snapshot["rows"].clone()).unwrap()
+        };
+        let (_, reset, _, _) = connect_snapshots(&state, "since=0").await;
+        assert_eq!(
+            (&reset["base_seq"], &reset["has_more_history"]),
+            (&1_000.into(), &true.into())
+        );
+        let completed = Event::ToolCallCompleted {
+            tool_call_id: "t".into(),
+            is_error: false,
+            content: "ok".into(),
+            output: Vec::new(),
+            completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
+            async_subagent: false,
+        };
+        state
+            .acp_event_store
+            .record("s-1", 1_001, &completed)
+            .unwrap();
+        let (_, resume, _, _) = connect_snapshots(&state, "since=1000").await;
+        let resume = rows(resume);
+        let ids: Vec<_> = resume.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["done-t"]);
+        let mut held = rows(reset);
+        merge_transcript_rows(&mut held, resume);
+        let tool_rows: Vec<_> = held
+            .iter()
+            .filter(|row| row.tool_call_id.as_deref() == Some("t"))
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(tool_rows, ["start-t", "done-t"]);
+    }
+
     /// A lag rebuild resumes from the rung below the socket's `base_seq`, not from seq 0.
     #[tokio::test]
     async fn a_lag_rebuild_reads_from_the_seeds() {
