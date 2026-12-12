@@ -1435,6 +1435,19 @@ pub(crate) async fn start_server(
             maintenance_loop(maintenance_state, sandbox_health_tx).await;
         });
 
+    // Per-call-site counts of event-store reads, logged once a minute. Diagnostic only.
+    let read_stats_shutdown = state.shutdown.clone();
+    state
+        .runtime
+        .work
+        .spawn("server.event_store_read_stats", async move {
+            crate::acp::event_store::read_stats::report_every(
+                std::time::Duration::from_secs(60),
+                read_stats_shutdown,
+            )
+            .await;
+        });
+
     // File-watch wire-up: register the initial per-profile subscriptions
     // BEFORE the server starts serving requests so cold-start writes do not
     // rely solely on the 2s polling fallback. Per-profile subscribe errors
