@@ -46,9 +46,9 @@ impl Instance {
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
         // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
         // them on the row it adopts, so only the launch that still owes a prompt carries them.
-        self.extra_args_replaced = prior.extra_args_replaced;
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
         self.replaced_extra_args = prior.replaced_extra_args;
-        self.command_replaced = prior.command_replaced;
+        self.command_delivered_turns = prior.command_delivered_turns;
         self.replaced_command = prior.replaced_command;
         self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
