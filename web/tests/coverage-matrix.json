@@ -5381,7 +5381,8 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
-      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/components/ProjectPluginSettings.tsx"]
+      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/components/ProjectPluginSettings.tsx"],
+      "notes": "The project form's Default agent picker offers the profile's selectable agents, keeps a stored agent the list doesn't offer, and saves default_tool as set/clear on edit and set/omit on add."
     },
     {
       "id": "scratch-overrides-modal",

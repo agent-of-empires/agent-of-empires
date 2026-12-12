@@ -3802,7 +3802,8 @@ impl HomeView {
             ActionId::Profiles => self.show_profile_picker(),
             ActionId::Projects => {
                 let profile = self.config_profile();
-                self.projects_dialog = Some(ProjectsDialog::new(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
