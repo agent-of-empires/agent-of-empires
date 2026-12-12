@@ -758,6 +758,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
     }
     if let Some(detection) = &integration.detection {
         lines.push(format!("  detection: {:?}", detection.mode));
+        // A rule can pin a status, so the prompt names every rule and not a count.
+        for rule in detection.pane.iter().flatten() {
+            let matcher = match (&rule.contains, &rule.regex) {
+                (Some(contains), None) => {
+                    format!("contains {:?}", display_command(contains))
+                }
+                (None, Some(regex)) => format!("regex {}", display_command(regex)),
+                _ => "no matcher".to_string(),
+            };
+            lines.push(format!(
+                "    pane rule: {} when it matches {matcher}",
+                format!("{:?}", rule.status).to_lowercase()
+            ));
+        }
     }
     // A host-only declaration has no sandbox to report from.
     if !integration
@@ -1090,6 +1104,61 @@ pub(crate) fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<Stri
         .collect()
 }
 
+/// Publishes each active declaration's pane rules to the pane detector, so an
+/// agent still reads its own screen while no report describes the session.
+///
+/// A tool two active plugins claim is dropped, because `declared_agent` refuses
+/// an ambiguous declaration and a pane verdict for such a row would name a
+/// provider the host did not pick. Claims are counted over every applicable
+/// declaration, not only the ones carrying rules, so a claim without rules still
+/// makes the name ambiguous.
+pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
+    let mut claims: HashMap<&str, usize> = HashMap::new();
+    let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    for plugin in registry.active() {
+        for entry in &plugin.manifest.agent_integrations {
+            if entry.command.is_none()
+                || reserved_builtin(&entry.tool).is_some()
+                || !launch_declaration_applies(plugin, entry)
+            {
+                continue;
+            }
+            *claims.entry(entry.tool.as_str()).or_default() += 1;
+            let Some(pane) = entry
+                .detection
+                .as_ref()
+                .and_then(|detection| detection.pane.as_ref())
+            else {
+                continue;
+            };
+            let rules = pane.iter().filter_map(pane_rule).collect();
+            declared.push((entry.tool.as_str(), rules));
+        }
+    }
+    crate::tmux::detect::install_declared_pane_rules(
+        declared
+            .into_iter()
+            .filter(|(tool, _)| claims[tool] == 1)
+            .map(|(tool, rules)| (tool.to_string(), rules))
+            .collect(),
+    );
+}
+
+fn pane_rule(
+    rule: &aoe_plugin_api::agent_integration::AgentPaneRuleDeclaration,
+) -> Option<crate::tmux::detect::DeclaredRule> {
+    use aoe_plugin_api::agent_integration::PaneRuleMatcher;
+    let (contains, regex) = match rule.matcher().ok()? {
+        PaneRuleMatcher::Contains(text) => (Some(text.to_string()), None),
+        PaneRuleMatcher::Regex(text) => (None, Some(text.to_string())),
+    };
+    Some(crate::tmux::detect::DeclaredRule {
+        status: session_status(rule.status),
+        contains,
+        regex,
+    })
+}
+
 /// Resolve a unique plugin-provided agent launch command.
 pub fn agent_command<'a>(
     tool: &str,
@@ -1167,6 +1236,19 @@ enum CustomOwnership {
     Plugin,
     /// The configuration could not be read.
     Unavailable,
+}
+
+/// Whether this profile's configuration launches its own command under `tool`, so a
+/// plugin's declared pane rules would describe a different program. A configuration
+/// that cannot be read may hide such an entry, so it counts as one.
+pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
+    config_for_profile(profile).map_or(true, |config| {
+        config
+            .session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty())
+    })
 }
 
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
@@ -1247,6 +1329,10 @@ fn stamp(path: &std::path::Path) -> ConfigStamp {
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
 fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+    config_for_profile(&instance.effective_profile())
+}
+
+fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     type Identity = (std::path::PathBuf, String);
     type CacheKey = (Identity, Vec<ConfigStamp>);
     static CACHE: std::sync::LazyLock<
@@ -1255,7 +1341,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
         >,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-    let profile = instance.effective_profile();
+    let profile = profile.to_string();
     let global_path = crate::session::config::config_path().map_err(|_| ())?;
     let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
     let identity = (global_path.clone(), profile.clone());
@@ -1402,6 +1488,18 @@ fn in_launch_gap(instance: &Instance) -> bool {
         .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
 }
 
+/// Whether the declaration that owns `tool` reads panes when it has no report,
+/// which is what `detection.mode = "native_or_pane"` asks for.
+fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
+    plugin.manifest.agent_integrations.iter().any(|entry| {
+        entry.tool == tool
+            && entry
+                .detection
+                .as_ref()
+                .is_some_and(|detection| detection.mode.reads_pane())
+    })
+}
+
 /// Resolve ownership and the report against one registry snapshot.
 pub(crate) fn owned_status(
     instance: &Instance,
@@ -1516,8 +1614,13 @@ pub(crate) fn owned_status(
     // A sandboxed provider publishes through the session's bind-mounted hook
     // directory. A container built before that mount existed, or a provider
     // that has not written yet, leaves the pane rules authoritative instead of
-    // owning the status as unavailable.
-    if report.is_none() && instance.is_sandboxed() {
+    // owning the status as unavailable. A declaration that asked for pane rules
+    // keeps them on the host too.
+    if report.is_none()
+        && !pane_dead
+        && (instance.is_sandboxed()
+            || plugin.is_some_and(|plugin| declares_pane_fallback(plugin, tool)))
+    {
         return None;
     }
     session_status_override(true, pane_dead, report.as_ref().map(|report| report.status))
@@ -2008,6 +2111,135 @@ sandbox = "{sandbox}"
         declared_agent(registry, "example-helper", std::iter::empty()).unwrap()
     }
 
+    fn pane_rule_plugins(declarations: &[(&str, &str)]) -> Vec<super::super::LoadedPlugin> {
+        declarations
+            .iter()
+            .map(|(id, detection)| super::super::LoadedPlugin {
+                manifest: toml::from_str(&format!(
+                    r#"
+id = "{id}"
+name = "Panes"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "helper"
+command = "helper"
+provider_versions = [">=1.0.0"]
+{detection}
+"#
+                ))
+                .unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: super::super::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_pane_rules_read_the_screen_while_no_report_arrives() {
+        let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
+            "acme.panes",
+            r#"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "waiting"
+contains = "proceed?"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
+"#,
+        )]));
+
+        let plan = crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+            .expect("a declaration with pane rules gives its agent a detector");
+        for (screen, expected) in [
+            ("Working (5s)\nproceed?", crate::session::Status::Waiting),
+            ("working (5s)", crate::session::Status::Running),
+            ("plain command output", crate::session::Status::Idle),
+        ] {
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
+            assert_eq!(detection.status, Some(expected), "{screen}");
+        }
+        assert_eq!(
+            crate::tmux::status_detection::detect_status_from_content_in(
+                "pane-rules-test",
+                "proceed?",
+                "helper"
+            ),
+            crate::session::Status::Waiting,
+            "a one-shot capture reads the same declared rules"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn two_plugins_claiming_one_tool_publish_no_pane_rules() {
+        let rules = |status: &str| {
+            format!(
+                "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+                 [[agent_integrations.detection.pane]]\nstatus = \"{status}\"\ncontains = \"working\"\n"
+            )
+        };
+        // A claim without pane rules still makes the name ambiguous, so the other
+        // provider's rules must not be published either.
+        for (first, second) in [
+            (rules("running"), rules("idle")),
+            (rules("running"), String::new()),
+            (String::new(), rules("running")),
+        ] {
+            let _registry = super::super::install_test_registry(pane_rule_plugins(&[
+                ("acme.first", &first),
+                ("acme.second", &second),
+            ]));
+            assert!(
+                crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                    .is_none(),
+                "an ambiguous declaration must not publish a pane verdict: {first:?} {second:?}"
+            );
+        }
+    }
+
+    /// A custom command under the declared name is a different program, so neither
+    /// polling nor a one-shot capture reads it with the plugin's rules.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_custom_command_under_a_declared_name_keeps_its_own_detector() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\ncustom_agents = { helper = \"my-helper\" }\n",
+        )
+        .unwrap();
+        let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
+            "acme.panes",
+            "[agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+             [[agent_integrations.detection.pane]]\nstatus = \"waiting\"\ncontains = \"proceed?\"\n",
+        )]));
+        assert!(
+            super::profile_launches_own_command("pane-rules-test", "helper"),
+            "the isolated configuration names a custom helper"
+        );
+        assert!(
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                .is_none(),
+            "a custom command of that name is not the program the declaration describes"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Idle,
+            "a one-shot capture leaves the custom program's screen alone"
+        );
+    }
+
     #[test]
     fn an_extension_sidecar_declaration_reads_the_hook_sidecar() {
         declared_extension_sidecar("pane_scoped", "pane_scoped")
@@ -2359,6 +2591,32 @@ tool = "{tool}"
 command = "{tool}"
 provider_versions = ["^18"]
 replies = true
+"#
+        );
+        install_test_manifest(plugin_id, &manifest);
+    }
+
+    /// A status integration that also declares pane rules, so a missing report
+    /// leaves the session on its pane.
+    fn install_pane_rule_test_integration(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Integration test"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
 "#
         );
         install_test_manifest(plugin_id, &manifest);
@@ -3479,6 +3737,98 @@ oneshot_flag = "-p"
             owned_status(&instance, false),
             Some((crate::session::Status::Unknown, false))
         );
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_declaration_with_pane_rules_keeps_the_pane_while_no_report_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_pane_rule_test_integration("acme.pane-fallback", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("pane-fallback", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        assert_eq!(
+            owned_status(&instance, false),
+            None,
+            "no report, so the declared rules decide instead of an owned Unknown"
+        );
+        let plan =
+            crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
+                .expect("the declaration gives its agent a detector");
+        assert_eq!(
+            plan.detect(
+                "working (3s)",
+                &crate::tmux::Observation::new("", None, true)
+            )
+            .status,
+            Some(crate::session::Status::Running)
+        );
+    }
+
+    /// A dead pane outranks a declared fallback, as it does every other signal:
+    /// the last screen can still show a status the ended pane cannot mean.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_dead_pane_outranks_the_declared_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_pane_rule_test_integration("acme.pane-dead", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("pane-dead", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a dead pane reads Error instead of falling back to its last screen"
+        );
+    }
+
+    #[test]
+    fn consent_lines_disclose_each_declared_pane_rule() {
+        use aoe_plugin_api::agent_integration::{
+            AgentDetectionDeclaration, AgentDetectionMode, AgentPaneRuleDeclaration,
+        };
+        let integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            detection: Some(AgentDetectionDeclaration {
+                mode: AgentDetectionMode::NativeOrPane,
+                pane: Some(vec![
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Running,
+                        contains: Some("Working".into()),
+                        regex: None,
+                    },
+                    AgentPaneRuleDeclaration {
+                        status: AgentIntegrationStatus::Waiting,
+                        contains: None,
+                        regex: Some("^proceed\\?$".into()),
+                    },
+                ]),
+            }),
+            ..Default::default()
+        };
+        let lines = consent_lines("acme.helper", &integration);
+        // A rule can pin a status, so the prompt names each one instead of a count.
+        for expected in [
+            "detection: NativeOrPane",
+            "pane rule: running when it matches contains \"Working\"",
+            "pane rule: waiting when it matches regex ^proceed\\?$",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(expected)),
+                "{expected}: {lines:?}"
+            );
+        }
     }
 
     /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep

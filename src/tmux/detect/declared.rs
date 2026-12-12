@@ -1,0 +1,216 @@
+//! Pane rules a plugin declares for its agent, compiled once per declaration.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use super::adapter;
+use super::manifest::Manifest;
+use super::Detector;
+
+/// One declared rule: a status and the single matcher that reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredRule {
+    pub status: crate::session::Status,
+    pub contains: Option<String>,
+    pub regex: Option<String>,
+}
+
+/// Declarations live for the process, like the compile-time manifests, so each
+/// set of rules is compiled and leaked once. `compiled` outlives withdrawal, so
+/// a plugin that drops out of one reload and comes back reuses its detector
+/// instead of leaking a second one.
+#[derive(Default)]
+struct Registry {
+    agents: HashMap<String, (Vec<DeclaredRule>, &'static Detector)>,
+    compiled: Vec<((String, Vec<DeclaredRule>), &'static Detector)>,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+/// Replaces every declared agent's detector. An agent left out stops being read
+/// from its pane, and one whose rules do not compile keeps no detector.
+pub fn install(declarations: Vec<(String, Vec<DeclaredRule>)>) {
+    let mut registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    let mut next = HashMap::with_capacity(declarations.len());
+    for (agent, rules) in declarations {
+        if rules.is_empty() {
+            continue;
+        }
+        let detector = match registry
+            .compiled
+            .iter()
+            .find(|((compiled_agent, compiled_rules), _)| {
+                compiled_agent == &agent && compiled_rules == &rules
+            })
+            .map(|(_, detector)| *detector)
+        {
+            Some(detector) => detector,
+            None => match compile(&agent, &rules) {
+                Ok(detector) => {
+                    let detector: &'static Detector = Box::leak(Box::new(detector));
+                    registry
+                        .compiled
+                        .push(((agent.clone(), rules.clone()), detector));
+                    detector
+                }
+                Err(error) => {
+                    tracing::warn!(target: "tmux.status",
+                        "declared pane rules for {agent} were ignored: {error}");
+                    continue;
+                }
+            },
+        };
+        next.insert(agent, (rules, detector));
+    }
+    registry.agents = next;
+}
+
+fn compile(agent: &str, rules: &[DeclaredRule]) -> anyhow::Result<Detector> {
+    Ok(Detector {
+        manifest: Manifest::declared(agent, rules)?,
+        adapter: &adapter::PLAIN,
+    })
+}
+
+pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    registry.agents.get(agent).map(|(_, detector)| *detector)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Status;
+
+    fn contains(status: Status, text: &str) -> DeclaredRule {
+        DeclaredRule {
+            status,
+            contains: Some(text.to_string()),
+            regex: None,
+        }
+    }
+
+    // These tests replace the process-wide registry, so they share the `hook_base` key
+    // with the plugin tests that reload it in order to install these rules.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_read_the_screen_in_declaration_order() {
+        install(vec![(
+            "declared-agent".to_string(),
+            vec![
+                contains(Status::Waiting, "proceed?"),
+                contains(Status::Running, "working"),
+            ],
+        )]);
+        let declared = detector("declared-agent").expect("declared agent has a detector");
+        let detect = |screen: &str| {
+            declared
+                .detect(screen, &super::super::Observation::new("", None, true))
+                .status
+        };
+        assert_eq!(detect("Working…\nproceed?"), Some(Status::Waiting));
+        assert_eq!(detect("working…"), Some(Status::Running));
+        // No rule matches: the pane reads idle, as configured status rules do.
+        assert_eq!(detect("nothing here"), Some(Status::Idle));
+        assert!(
+            !declared.screen_can_read_idle(),
+            "no declared rule reports idle from the screen"
+        );
+        install(Vec::new());
+        assert!(detector("declared-agent").is_none());
+    }
+
+    /// A declared rule reads the whole capture, unlike a built-in manifest rule's
+    /// recent window, so text high in the scrollback still matches.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_declared_rule_reads_beyond_the_recent_window() {
+        install(vec![(
+            "declared-window".to_string(),
+            vec![contains(Status::Waiting, "proceed?")],
+        )]);
+        let declared = detector("declared-window").expect("detector");
+        let mut screen = String::from("proceed?\n");
+        for line in 0..40 {
+            screen.push_str(&format!("log line {line}\n"));
+        }
+        assert_eq!(
+            declared
+                .detect(&screen, &super::super::Observation::new("", None, true))
+                .status,
+            Some(Status::Waiting)
+        );
+        install(Vec::new());
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn reinstalling_unchanged_rules_keeps_the_compiled_detector() {
+        let rules = vec![contains(Status::Running, "working")];
+        install(vec![("declared-reinstall".to_string(), rules.clone())]);
+        let first = detector("declared-reinstall").expect("detector");
+        install(vec![("declared-reinstall".to_string(), rules)]);
+        let second = detector("declared-reinstall").expect("detector");
+        assert!(std::ptr::eq(first, second), "unchanged rules are reused");
+        install(Vec::new());
+    }
+
+    /// A plugin disabled and then enabled again must not compile its unchanged
+    /// rules a second time.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_withdrawn_detector_is_reused_when_its_agent_returns() {
+        let rules = vec![contains(Status::Running, "working")];
+        install(vec![("declared-return".to_string(), rules.clone())]);
+        let first = detector("declared-return").expect("detector");
+        install(Vec::new());
+        assert!(
+            detector("declared-return").is_none(),
+            "withdrawal stops the read"
+        );
+        install(vec![("declared-return".to_string(), rules)]);
+        let second = detector("declared-return").expect("detector");
+        assert!(std::ptr::eq(first, second), "unchanged rules are reused");
+        install(Vec::new());
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn an_uncompilable_rule_leaves_the_agent_without_a_detector() {
+        install(vec![(
+            "declared-broken".to_string(),
+            vec![DeclaredRule {
+                status: Status::Running,
+                contains: None,
+                regex: Some("(unclosed".to_string()),
+            }],
+        )]);
+        assert!(detector("declared-broken").is_none());
+        install(Vec::new());
+    }
+
+    /// A cached verdict is only reusable under the detector that produced it, so
+    /// replacing an agent's rules must change the observation key even though the
+    /// agent name and the screen are unchanged.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn replacing_rules_changes_the_observation_key() {
+        let key = |agent: &str| {
+            detector(agent).map(|detector| {
+                detector.observation_key(&super::super::Observation::new("π", None, true))
+            })
+        };
+        install(vec![(
+            "declared-cache".to_string(),
+            vec![contains(Status::Running, "working")],
+        )]);
+        let before = key("declared-cache");
+        assert!(before.is_some(), "a declared detector has a cache identity");
+        install(vec![(
+            "declared-cache".to_string(),
+            vec![contains(Status::Running, "busy")],
+        )]);
+        assert_ne!(before, key("declared-cache"));
+        install(Vec::new());
+    }
+}

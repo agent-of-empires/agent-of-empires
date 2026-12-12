@@ -637,7 +637,10 @@ impl Instance {
             return ModeEvidence::Unread;
         }
 
-        if tmux::detect::has_manifest(hook_tool) {
+        // A declared manifest carries no hook rule, so a plugin that writes a hook
+        // file keeps that signal on the branch below, where the pane is the fallback.
+        let hook_outranks_declared = hook.is_some() && !tmux::detect::has_manifest(hook_tool);
+        if tmux::detector_applies(&self.source_profile, hook_tool) && !hook_outranks_declared {
             // Owned: both identities borrow `self`, which the manifest path
             // mutates.
             let agent = hook_tool.to_string();
@@ -1079,8 +1082,13 @@ impl Instance {
             }
         }
         let activity = metadata.and_then(|m| m.window_activity);
-        let plan = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
-            .expect("manifest was resolved before polling");
+        let Some(plan) = tmux::DetectionPlan::for_manifest(&self.source_profile, rules_tool, agent)
+        else {
+            // A plugin reload withdrew the declaration between selection and this read, so
+            // nothing describes the screen now: keep the last verdict and let the next poll
+            // select again.
+            return ModeEvidence::Kept { pane: None };
+        };
         let policy = plan.capture_policy();
         let fetched_title;
         let osc_title = match metadata.and_then(|m| m.pane_title.as_deref()) {
@@ -1979,6 +1987,64 @@ provider_versions = ["^18"]
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
 
+        crate::hooks::cleanup_hook_status_dir(&inst.id);
+    }
+
+    /// A plugin that writes hook files keeps that signal when it also declares
+    /// pane rules: a declared manifest has no hook rule, so the pane stays the
+    /// fallback instead of outranking the agent's own report.
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_pane_fallback_keeps_the_plugins_hook_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.hooked-panes"
+name = "Hooked panes"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "hookedhelper"
+command = "hookedhelper"
+provider_versions = [">=1.0.0"]
+[agent_integrations.hooks]
+settings_rel_path = ".example/settings.json"
+format = "json_settings"
+[[agent_integrations.hooks.events]]
+event = "Stop"
+status = "idle"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
+"#,
+        )
+        .unwrap();
+        let _registry =
+            crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        let mut inst = Instance::new("aoe_test_declared_hook_wins", "/tmp");
+        inst.tool = "hookedhelper".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Running;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        cache.force_present(&[name.as_str()]);
+        write_hook_status(&inst.id, "waiting");
+
+        inst.update_status_with_metadata_inner(None, Some(&name));
+        assert_eq!(inst.status, Status::Waiting, "the hook write decides");
         crate::hooks::cleanup_hook_status_dir(&inst.id);
     }
 

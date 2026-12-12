@@ -1723,6 +1723,9 @@ fn validate_agent_declaration(
             format!("agent_integrations[{i}].detection requires session.integration"),
         );
     }
+    if let Some(detection) = &integration.detection {
+        validate_agent_pane_rules(i, detection, integration.command.is_some(), check);
+    }
     if let Some(reply) = &integration.reply_fallback {
         check(!integration.replies && !reply.allow.is_empty() && !reply.deny.is_empty() && reply.allow_always.as_ref().is_none_or(|keys| !keys.is_empty()), format!("agent_integrations[{i}].reply_fallback requires nonempty keys and native replies disabled"));
         for key in reply
@@ -1770,6 +1773,60 @@ fn validate_agent_declaration(
                 valid,
                 format!("agent_integrations[{i}].reply_fallback contains an invalid key"),
             );
+        }
+    }
+}
+
+/// Pane rules one declaration may carry. A rule set that needs more than this
+/// is describing an agent whose pane wants a built-in detector.
+const AGENT_PANE_RULES_MAX: usize = 32;
+const AGENT_PANE_RULE_TEXT_MAX: usize = 256;
+
+fn validate_agent_pane_rules(
+    i: usize,
+    detection: &crate::agent_integration::AgentDetectionDeclaration,
+    has_command: bool,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::PaneRuleMatcher;
+    let at = format!("agent_integrations[{i}].detection");
+    let pane = detection.pane.as_deref().unwrap_or_default();
+    check(
+        detection.mode.reads_pane() || pane.is_empty(),
+        format!("{at}.pane requires mode = \"native_or_pane\""),
+    );
+    check(
+        !detection.mode.reads_pane() || !pane.is_empty(),
+        format!("{at}.mode = \"native_or_pane\" needs at least one pane rule"),
+    );
+    // Rules only ever read a program the host launches, so a declaration without
+    // one would install nothing while still claiming the session's status.
+    check(
+        !detection.mode.reads_pane() || has_command,
+        format!("{at}.pane requires command"),
+    );
+    check(
+        pane.len() <= AGENT_PANE_RULES_MAX,
+        format!("{at}.pane must hold at most {AGENT_PANE_RULES_MAX} rules"),
+    );
+    for (j, rule) in pane.iter().enumerate() {
+        let at = format!("{at}.pane[{j}]");
+        match rule.matcher() {
+            Err(reason) => check(false, format!("{at} {reason}")),
+            Ok(PaneRuleMatcher::Contains(contains)) => check(
+                !contains.trim().is_empty()
+                    && contains.chars().count() <= AGENT_PANE_RULE_TEXT_MAX
+                    && contains.chars().all(declaration_character_ok),
+                format!(
+                    "{at}.contains must be a nonempty on-screen string of at most {AGENT_PANE_RULE_TEXT_MAX} characters"
+                ),
+            ),
+            Ok(PaneRuleMatcher::Regex(regex)) => check(
+                regex.len() <= AGENT_PANE_RULE_TEXT_MAX
+                    && !regex.trim().is_empty()
+                    && regex::Regex::new(regex).is_ok(),
+                format!("{at}.regex must be a regex of at most {AGENT_PANE_RULE_TEXT_MAX} bytes"),
+            ),
         }
     }
 }
@@ -2202,6 +2259,14 @@ impl PluginManifest {
                 format!(
                     "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
                 ),
+            );
+            let pane_rules = integration
+                .detection
+                .as_ref()
+                .is_some_and(|detection| detection.pane.is_some());
+            check(
+                self.api_version >= 39 || !pane_rules,
+                format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
             );
             if let Some(profile) = &integration.profile {
                 check(
@@ -2749,6 +2814,81 @@ mod tests {
             assert!(error.contains("requires api_version >= 34"), "{error}");
         }
         assert!(PluginManifest::from_toml_str(&manifest(34)).is_ok());
+    }
+
+    #[test]
+    fn declared_pane_rules_need_api_39_and_one_matcher_each() {
+        let manifest = |api_version: u32, mode: &str, rules: &str| {
+            format!(
+                "id = \"acme.panes\"\nname = \"Panes\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                 capabilities = [\"session.integration\"]\n\
+                 [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
+                 provider_versions = [\">=1.0.0\"]\n\
+                 [agent_integrations.detection]\nmode = \"{mode}\"\n{rules}"
+            )
+        };
+        let running =
+            "[[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"Working\"\n";
+        for version in [21, 30, 38] {
+            let error =
+                PluginManifest::from_toml_str(&manifest(version, "native_or_pane", running))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("requires api_version >= 39"), "{error}");
+        }
+        PluginManifest::from_toml_str(&manifest(39, "native_or_pane", running))
+            .expect("a declared pane rule is valid on API 39");
+
+        for (mode, rules, expected) in [
+            (
+                "native_only",
+                running,
+                "pane requires mode = \"native_or_pane\"",
+            ),
+            (
+                "native_or_pane",
+                "",
+                "needs at least one pane rule",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\ncontains = \"a\"\nregex = \"b\"\n",
+                "must set exactly one of contains or regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\n",
+                "must set contains or regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"(unclosed\"\n",
+                "regex must be a regex",
+            ),
+        ] {
+            let error = PluginManifest::from_toml_str(&manifest(39, mode, rules))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{mode}: {error}");
+        }
+        PluginManifest::from_toml_str(&manifest(39, "native_only", ""))
+            .expect("a declaration without pane rules keeps the API 21 shape");
+    }
+
+    /// Rules only read a program the host launches, so a declaration without a
+    /// command would install nothing while still claiming the session's status.
+    #[test]
+    fn declared_pane_rules_need_a_launch_command() {
+        let error = PluginManifest::from_toml_str(
+            "id = \"acme.panes\"\nname = \"Panes\"\nversion = \"1.0.0\"\napi_version = 39\n\
+             capabilities = [\"session.integration\"]\n\
+             [[agent_integrations]]\ntool = \"helper\"\n\
+             [agent_integrations.detection]\nmode = \"native_or_pane\"\n\
+             [[agent_integrations.detection.pane]]\nstatus = \"running\"\ncontains = \"Working\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("detection.pane requires command"), "{error}");
     }
 
     fn object_list_toml(api_version: u32) -> String {
