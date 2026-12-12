@@ -200,24 +200,58 @@ pub(super) async fn write_secret_file(path: &std::path::Path, contents: &str) {
     }
 }
 
+static SECRET_TMP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn secret_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let seq = SECRET_TMP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp_name = format!(".{name}.tmp.{pid}.{seq}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    }
+}
+
 #[cfg(unix)]
 async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    file.write_all(contents.as_bytes()).await?;
-    // write_all can return while the blocking write is still queued.
-    file.flush().await
+    let tmp_path = secret_temp_path(path);
+    let write_res: std::io::Result<()> = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .await?;
+        file.write_all(contents.as_bytes()).await?;
+        // write_all can return while the blocking write is still queued.
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, path).await
+    }
+    .await;
+    if write_res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    write_res
 }
 
 #[cfg(not(unix))]
 async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    tokio::fs::write(path, contents).await
+    let tmp_path = secret_temp_path(path);
+    let write_res = tokio::fs::write(&tmp_path, contents).await;
+    let res = match write_res {
+        Ok(()) => tokio::fs::rename(&tmp_path, path).await,
+        Err(err) => Err(err),
+    };
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    res
 }
 
 /// Generate a cryptographically random 64-character hex token (256 bits of entropy).
@@ -426,5 +460,40 @@ mod tests {
         // A zero window makes expiration independent of filesystem precision.
         let rotated = load_or_generate_token_at(&path, std::time::Duration::ZERO).await;
         assert_ne!(rotated, first, "a token idle past the window rotates");
+    }
+
+    #[tokio::test]
+    async fn write_secret_file_replaces_atomically_without_truncation_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.url");
+        let initial = "https://initial.example.test/?token=alpha\n";
+        let updated = "https://updated.example.test/?token=bravo\n";
+        write_secret_file(&path, initial).await;
+
+        let reader_path = path.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_stop = std::sync::Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let observed = std::fs::read_to_string(&reader_path).unwrap();
+                assert!(
+                    observed == initial || observed == updated,
+                    "concurrent reader observed non-atomic file state: {observed:?}"
+                );
+            }
+        });
+
+        for i in 0..40 {
+            let next = if i % 2 == 0 { updated } else { initial };
+            write_secret_file(&path, next).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["serve.url"]);
     }
 }
