@@ -466,6 +466,8 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
 /// Mutating routes deliberately unavailable in CityHall.
 #[cfg(test)]
 pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
+    // A collaborator must not resolve the host's approvals from a lock screen.
+    ("POST", "/api/push/action"),
     // First run never applies in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
@@ -2228,6 +2230,7 @@ mod tests {
         ("POST", "/api/projects", Elevation::Elevated, "{\"profile\":\"default\",\"scope\":\"global\",\"path\":\"/\",\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
         ("DELETE", "/api/projects/{name}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/projects/{name}", Elevation::Elevated, "{\"overrides\":{\"plugin_settings\":{\"a.b\":{\"c\":1}}}}"),
+        ("POST", "/api/push/action", Elevation::NotElevated, "{\"token\":\"token\"}"),
         ("POST", "/api/push/subscribe", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/test", Elevation::NotElevated, "{}"),
         ("POST", "/api/push/unsubscribe", Elevation::NotElevated, "{}"),

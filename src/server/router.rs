@@ -594,6 +594,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(push::unsubscribe).layer(read_only.clone()),
         )
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
+        .route(
+            "/api/push/action",
+            post(push::action).layer(read_only.clone()),
+        )
         // Login (second-factor auth)
         .route("/api/login", post(login::login_handler))
         .route("/api/login/elevate", post(login::elevate_handler))
