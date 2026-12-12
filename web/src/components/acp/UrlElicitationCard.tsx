@@ -6,6 +6,7 @@ import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
+import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
   PROMPT_CARD_HEADER,
@@ -37,10 +38,10 @@ const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1"];
 
 export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const offline = useServerDown();
-  const [phase, setPhase] = useState<"pending" | "submitting" | "rolled-back">("pending");
+  const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
-  const opened = useRef(false);
+  const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
   const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
 
@@ -56,7 +57,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         if (active === document.body || cardRef.current?.contains(active)) trigger.focus();
       }
     },
-    [onResolve],
+    [onResolve, setPhase],
   );
 
   const open = useCallback(
@@ -64,7 +65,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       if (!url || stale) return;
       // Synchronous from the click so popup blockers allow it. Only the first click launches;
       // a retry after a failed POST must not open another tab.
-      if (!opened.current) {
+      if (!opened) {
         // No feature string: `noopener` makes window.open return null even on success.
         const w = window.open(url.href, "_blank");
         if (!w) {
@@ -72,19 +73,19 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           return;
         }
         w.opener = null;
-        opened.current = true;
+        setOpened(true);
       }
       void run({ action: "open" }, e.currentTarget);
     },
-    [url, stale, run],
+    [url, stale, run, opened, setOpened],
   );
 
   const confirmOpened = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      opened.current = true;
+      setOpened(true);
       void run({ action: "open" }, e.currentTarget);
     },
-    [run],
+    [run, setOpened],
   );
 
   const disabled = offline || phase === "submitting";
@@ -94,6 +95,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       ref={cardRef}
       className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
       role="alertdialog"
+      data-nonce={elicitation.nonce}
       aria-label="Link requested by the agent"
     >
       <div className={PROMPT_CARD_HEADER}>

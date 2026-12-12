@@ -4790,6 +4790,22 @@
       "notes": "In Chromium, a completed Space/Enter hold submits once and its release adds nothing; release, Tab, window blur, or page hiding before 800ms submits nothing."
     },
     {
+      "id": "acp.needs-you-bar",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/acp-needs-you-bar.spec.ts",
+        "src/components/acp/NeedsYouBar.test.tsx",
+        "src/components/acp/needsYou.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/NeedsYouBar.tsx",
+        "web/src/components/acp/NeedsYouSheet.tsx",
+        "web/src/components/acp/needsYou.ts"
+      ],
+      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet before the reply, however the queue moved on by itself; like the card's buttons it is disabled while the Daemon is disconnected. The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only."
+    },
+    {
       "id": "acp.plan-modal",
       "kind": "mocked-playwright",
       "risk": "medium",
