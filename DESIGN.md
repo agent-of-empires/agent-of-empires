@@ -82,7 +82,19 @@ The dashboard is a keyboard-driven utility around terminal and conversation
 content. It is denser and quieter than the marketing site.
 
 - Use self-hosted Geist Sans for headings and body copy, and Geist Mono for
-  session names, paths, status glyphs, shortcuts, and data.
+  session names, ids, paths, shas, code, status glyphs, shortcuts, and data.
+  Sentences are never mono, even inside a mono row.
+- Desktop UI text is 14px for body text, rows and menus (`md:text-body`) and
+  13px for labels and secondary text (`md:text-meta`). Phones keep their own
+  sizes, except secondary prose.
+- Secondary prose (descriptions, summaries, a row's second line, "N more"
+  links, kind labels, empty states) is 13px on every width (`text-meta`) in
+  `text-secondary`. `text-dim` and `text-subtle` are for decoration:
+  icons, separators, placeholders, shortcut hints, counts, timestamps,
+  status words and uppercase section captions.
+- Conversation prose uses `--font-prose`, which is Geist Sans.
+- Settings > Theme > Font can replace both faces with one monospace font for
+  the whole dashboard.
 - Rows are 28 to 32px and buttons 32 to 40px on desktop; on a phone, tap
   targets are at least 44px and inputs use 16px text.
 - Draw surfaces from `web/src/lib/surfaces.ts` (cards, captions, inputs,
@@ -91,7 +103,10 @@ content. It is denser and quieter than the marketing site.
   phone's cards, 28px a phone's sheets.
 - Use semantic theme tokens such as `bg-surface-900`,
   `text-status-running`, and `border-surface-700`.
-- All body text must meet WCAG AA contrast against its surface.
+- Primary and secondary text meet WCAG AAA (7:1) against every surface they
+  sit on, with primary always ahead of secondary; dim text meets AA (4.5:1).
+  The theme projection in `src/tui/styles/resolved.rs` lifts each role until
+  it does.
 - The open session's sidebar row must meet WCAG's 3:1 non-text contrast
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the

@@ -98,9 +98,11 @@ describe("SidebarGroupHeader", () => {
       undefined,
     ],
     ["only the Sessions countSession accepts", "(1)", views(workspace("mix", ["Waiting", "Idle"])), waiting],
-  ])("counts %s as %s", (_n, count, workspaces, countSession) => {
-    renderHeader({ group: group({ workspaces }), countSession });
+  ])("counts %s as %s while folded, and nothing while open", (_n, count, workspaces, countSession) => {
+    const { rerender } = renderHeader({ group: group({ workspaces, collapsed: true }), countSession });
     expect(text("sidebar-group-session-count")).toBe(count);
+    rerender({ group: group({ workspaces }), countSession });
+    expect(text("sidebar-group-session-count")).toBeUndefined();
   });
 
   // (case, workspaces, red badge, its tooltip, amber waiting count): Waiting has its own pill.

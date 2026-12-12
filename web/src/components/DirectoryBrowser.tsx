@@ -213,7 +213,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
           placeholder="Type to filter..."
           className="w-full bg-surface-900 border border-surface-700 rounded-md px-3 py-2 text-sm font-mono text-text-primary placeholder:text-text-dim focus:border-brand-600 focus:outline-none"
         />
-        <label className="mt-2 inline-flex items-center gap-2 text-xs text-text-dim cursor-pointer hover:text-text-secondary">
+        <label className="mt-2 inline-flex items-center gap-2 text-meta text-text-secondary cursor-pointer hover:text-text-primary">
           <input
             type="checkbox"
             checked={showHidden}
@@ -257,7 +257,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
             {pathSegments.length > 1 && (
               <button
                 onClick={goUp}
-                className="flex items-center w-full px-3 h-[44px] text-left hover:bg-surface-700/50 cursor-pointer transition-colors border-b border-surface-800 text-text-dim"
+                className="flex items-center w-full px-3 h-[44px] text-left hover:bg-surface-700/50 cursor-pointer transition-colors border-b border-surface-800 text-text-secondary"
                 role="option"
               >
                 <span className="w-5 mr-3 text-center">..</span>
@@ -268,7 +268,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
             {/* Empty state */}
             {entries.length === 0 && (
               <div className="px-4 py-6 text-center">
-                <p className="text-sm text-text-dim">
+                <p className="text-sm text-text-secondary">
                   {filter
                     ? "No folders match your filter"
                     : showHidden
@@ -276,7 +276,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
                       : "No visible subfolders here"}
                 </p>
                 {!filter && !showHidden && (
-                  <p className="text-xs text-text-dim mt-1">Hidden folders (starting with .) are not shown</p>
+                  <p className="text-meta text-text-secondary mt-1">Hidden folders (starting with .) are not shown</p>
                 )}
               </div>
             )}
@@ -306,7 +306,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
                   {entry.name}
                 </span>
                 {entry.is_git_repo && (
-                  <span className="ml-auto text-[10px] font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
+                  <span className="ml-auto text-[10px] md:text-meta font-mono uppercase tracking-wider text-accent-600 bg-accent-600/10 px-1.5 py-0.5 rounded">
                     repo
                   </span>
                 )}
@@ -315,12 +315,12 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
 
             {hasMore && (
               <div className="px-3 py-3 text-center border-t border-surface-800">
-                <p className="text-xs text-text-dim mb-2">Showing first {entries.length} entries.</p>
+                <p className="text-meta text-text-secondary mb-2">Showing first {entries.length} entries.</p>
                 <button
                   type="button"
                   onClick={loadMore}
                   disabled={loading}
-                  className="h-8 px-3 text-xs font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  className="h-8 px-3 text-xs md:text-meta font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   Load {BROWSE_PAGE_SIZE} more
                 </button>
@@ -332,7 +332,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
 
       {/* Use the current folder as the working directory, even when it is not itself a git repo. */}
       <div className="mt-3 flex items-center justify-between gap-3">
-        <span className="font-mono text-xs text-text-dim truncate min-w-0" title={currentPath}>
+        <span className="font-mono text-xs md:text-meta text-text-secondary truncate min-w-0" title={currentPath}>
           {currentPath || "…"}
         </span>
         <button
@@ -343,7 +343,7 @@ export function DirectoryBrowser({ initialPath, onSelect, inputRef }: Props) {
             onSelect(currentPath);
           }}
           disabled={!currentPath || loading}
-          className="shrink-0 h-8 px-3 text-xs font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          className="shrink-0 h-8 px-3 text-xs md:text-meta font-sans text-text-secondary border border-surface-700 rounded-md hover:bg-surface-700/40 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
         >
           Use this folder
         </button>

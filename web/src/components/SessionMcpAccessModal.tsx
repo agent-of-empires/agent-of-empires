@@ -75,7 +75,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
         </>
       }
     >
-      <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+      <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
         How far the aoe tools of <span className="text-text-primary">{sessionTitle}</span> reach.
       </p>
       <label htmlFor={`${DIALOG_ID}-field`} className="sr-only">
@@ -101,7 +101,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
       </select>
       <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
       {error && (
-        <p role="alert" data-testid={`${DIALOG_ID}-error`} className="text-[13px] text-status-error">
+        <p role="alert" data-testid={`${DIALOG_ID}-error`} className="text-[13px] md:text-body text-status-error">
           {error}
         </p>
       )}

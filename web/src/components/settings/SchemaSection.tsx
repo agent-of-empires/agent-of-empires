@@ -29,8 +29,6 @@ interface Props {
   /** CityHall curation: an allowlist and a denylist of field names. */
   onlyFields?: readonly string[];
   hideFields?: readonly string[];
-  /** The setup wizard shows only each row's label and control. */
-  compact?: boolean;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -85,7 +83,7 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
 /** Keeps a schema/web mismatch visible instead of silently dropping the field. */
 function UnsupportedCustomWidget({ d, id }: { d: SettingsFieldDescriptor; id: string }) {
   return (
-    <div className="text-xs text-status-error bg-status-error/10 rounded-lg p-3">
+    <div className="text-xs md:text-meta text-status-error bg-status-error/10 rounded-lg p-3">
       No web control registered for "{d.label}" (custom widget "{id}"). Edit it from the TUI or <code>config.toml</code>
       .
     </div>
@@ -212,7 +210,6 @@ export function SchemaSection({
   focusRequest,
   onlyFields,
   hideFields,
-  compact = false,
 }: Props) {
   const fields = schema.filter(
     (d) =>
@@ -249,7 +246,7 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} compact={compact}>
+        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)}>
           {(row) => node(row)}
         </SettingRow>
       </div>

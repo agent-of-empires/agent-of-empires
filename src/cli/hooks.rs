@@ -40,8 +40,8 @@ fn print_status(profile: &str) -> Result<()> {
         println!("Agent hooks: approved for this installation");
     } else {
         println!("Agent hooks: not approved");
-        println!("  Run `aoe hooks approve` to let AoE write them, or accept the");
-        println!("  dialog the TUI shows when you create a host session.");
+        println!("  Run `aoe hooks approve`, answer the `aoe serve` prompt, or click Allow");
+        println!("  in the TUI or web dashboard when a launch asks.");
     }
     print_disclosure(profile);
     Ok(())
@@ -64,6 +64,121 @@ fn approve(profile: &str) -> Result<()> {
     Ok(())
 }
 
+/// Built-in, custom and plugin-declared agents, once each.
+fn tool_names<'a>(
+    config: &'a crate::session::config::Config,
+    declared_tools: &'a [String],
+) -> Vec<&'a str> {
+    let mut names = crate::agents::agent_names();
+    names.extend(config.session.custom_agents.keys().map(String::as_str));
+    names.extend(declared_tools.iter().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Whether any agent this profile can launch would get hooks written.
+fn installs_hooks(profile: &str) -> bool {
+    let profile = crate::session::config::effective_profile(profile);
+    let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
+    let declared_tools =
+        crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
+    collect_disclosures(&config, tool_names(&config, &declared_tools))
+        .0
+        .iter()
+        .any(|(_, disclosure)| !disclosure.settings_paths.is_empty())
+}
+
+/// How long the `aoe serve` question waits before starting without an answer.
+const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Asks once in an interactive `aoe serve`, so a dashboard launch never stops on
+/// unapproved hooks, and returns whether the user accepted. Enter accepts; end of input
+/// or no answer within 30 seconds declines, and the web can still approve later.
+/// It asks only when stdin is a terminal this process holds the foreground of, where a
+/// read can't stop it with SIGTTIN, and the question goes to stderr, which must be a
+/// terminal too, so `> log` can't hide it. An unreadable config skips the question rather
+/// than stopping `aoe serve`. The caller records an approval after startup migrations,
+/// which may still have to move legacy app state.
+pub fn offer_approval(profile: &str) -> Result<bool> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal()
+        || !std::io::stderr().is_terminal()
+        || !crate::process::stdin_terminal_is_foreground()
+        || approved().unwrap_or(true)
+        || !installs_hooks(profile)
+    {
+        return Ok(false);
+    }
+    eprint!(
+        "Let aoe add agent hooks to your agents' settings so it can tell when a session \
+         needs you? (`aoe hooks status` lists the files) [Y/n] "
+    );
+    std::io::stderr().flush()?;
+    let answer = await_answer(
+        crate::process::stdin_readable_within,
+        crate::process::read_stdin_chunk,
+        PROMPT_TIMEOUT,
+    )?;
+    match answer {
+        Answer::EndOfInput => eprintln!(),
+        Answer::TimedOut => {
+            eprintln!();
+            eprintln!(
+                "No answer after {} seconds, so aoe starts without agent hooks for now. \
+                 Run `aoe hooks approve` to allow them.",
+                PROMPT_TIMEOUT.as_secs()
+            );
+        }
+        Answer::Accepted | Answer::Declined => {}
+    }
+    Ok(answer == Answer::Accepted)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Declined,
+    EndOfInput,
+    TimedOut,
+}
+
+/// Reads the answer one chunk at a time, each only once `readable` reports input, and all
+/// within one `timeout`. A line the terminal hands over unfinished (a character, then
+/// Ctrl-D) can't hold `aoe serve` past the timeout, and no read is left pending to take
+/// keystrokes meant for whatever runs there next.
+fn await_answer(
+    mut readable: impl FnMut(std::time::Duration) -> std::io::Result<bool>,
+    mut read_chunk: impl FnMut() -> std::io::Result<Vec<u8>>,
+    timeout: std::time::Duration,
+) -> Result<Answer> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if !readable(left)? {
+            return Ok(Answer::TimedOut);
+        }
+        let chunk = read_chunk()?;
+        if chunk.is_empty() && line.is_empty() {
+            return Ok(Answer::EndOfInput);
+        }
+        line.extend_from_slice(&chunk);
+        if chunk.is_empty() || line.contains(&b'\n') {
+            break;
+        }
+    }
+    let line = String::from_utf8_lossy(&line);
+    let line = line.lines().next().unwrap_or_default();
+    Ok(
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes") {
+            Answer::Accepted
+        } else {
+            Answer::Declined
+        },
+    )
+}
+
 /// The disclosure of every tool that installs hooks or declares a trust file, and
 /// the tools that resolved to no agent. A configured tool that resolves to no agent
 /// is kept by name: the user cannot otherwise tell "no extra agent" from "an agent I
@@ -72,7 +187,7 @@ fn collect_disclosures<'a>(
     config: &crate::session::config::Config,
     tool_names: Vec<&'a str>,
 ) -> (Vec<(&'a str, HostHookDisclosure)>, Vec<&'a str>) {
-    let status_hooks = config.session.agent_status_hooks;
+    let agent_hooks = config.session.agent_hooks;
     let mut unresolved: Vec<&str> = Vec::new();
     let disclosures = tool_names
         .into_iter()
@@ -80,7 +195,7 @@ fn collect_disclosures<'a>(
             let command = config.session.launch_command_for(tool_name);
             let describe = |agent: &crate::agents::AgentDef| {
                 let mut disclosure = host_hook_disclosure(tool_name, agent, config);
-                if !crate::agents::hook_install_required(agent, status_hooks) {
+                if !crate::agents::hook_install_required(agent, agent_hooks) {
                     disclosure.settings_paths.clear();
                     disclosure.extra_settings_paths.clear();
                     disclosure.hook_commands.clear();
@@ -111,30 +226,25 @@ fn print_disclosure(profile: &str) {
     let config = crate::session::config::profile_config::resolve_config_or_warn(&profile);
     let declared_tools =
         crate::plugin::agent_integration::hook_declaring_tools(&crate::plugin::registry());
-    let mut tool_names = crate::agents::agent_names();
-    tool_names.extend(config.session.custom_agents.keys().map(String::as_str));
-    tool_names.extend(declared_tools.iter().map(String::as_str));
-    tool_names.sort_unstable();
-    tool_names.dedup();
+    let (disclosures, unresolved) =
+        collect_disclosures(&config, tool_names(&config, &declared_tools));
 
-    let (disclosures, unresolved) = collect_disclosures(&config, tool_names);
-
-    let status_hooks_active = disclosures
+    let reports_status = disclosures
         .iter()
-        .any(|(_, disclosure)| disclosure.status_hooks_enabled);
+        .any(|(_, disclosure)| disclosure.reports_status);
     let hooks_installed = disclosures
         .iter()
         .any(|(_, disclosure)| !disclosure.settings_paths.is_empty());
     if !hooks_installed {
         println!("No agent under this profile installs hooks, so there is nothing to");
         println!("approve.");
-    } else if status_hooks_active {
-        println!("AoE installs agent hooks into each agent's own config. The status");
-        println!("hooks detect session status (running/waiting/idle); the identity hooks");
+    } else if reports_status {
+        println!("AoE installs agent hooks into each agent's own config. Some hooks");
+        println!("detect session status (running/waiting/idle); the identity hooks");
         println!("record the conversation id native resume needs.");
     } else {
-        println!("No status hook survives this profile, so AoE installs only the");
-        println!("identity hooks native resume needs.");
+        println!("No hook that detects session status survives this profile, so AoE");
+        println!("installs only the identity hooks native resume needs.");
     }
     println!();
     println!("Profile: {profile}");
@@ -210,7 +320,7 @@ fn print_disclosure(profile: &str) {
             }
         }
     }
-    if status_hooks_active {
+    if reports_status {
         println!();
         println!("A status event writes under the session's own directory, named by");
         println!(
@@ -238,7 +348,7 @@ fn print_disclosure(profile: &str) {
     {
         println!();
         println!("Codex may ask you to review and trust these hooks in /hooks.");
-        if status_hooks_active {
+        if reports_status {
             println!("Until then, AoE falls back to pane-based status detection.");
         }
     }
@@ -248,6 +358,42 @@ fn print_disclosure(profile: &str) {
 mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    fn the_serve_question_reads_an_answer_and_gives_up_after_its_timeout() {
+        let timeout = std::time::Duration::from_secs(5);
+        // Each chunk is one read; input stops being readable once they run out.
+        let answer = |chunks: &[&str]| {
+            let mut polls = chunks.len();
+            let mut chunks = chunks.iter();
+            await_answer(
+                |left| {
+                    assert!(left <= timeout, "each wait fits in what is left");
+                    let ready = polls > 0;
+                    polls = polls.saturating_sub(1);
+                    Ok(ready)
+                },
+                || Ok(chunks.next().unwrap().as_bytes().to_vec()),
+                timeout,
+            )
+            .unwrap()
+        };
+        for (chunks, expected) in [
+            (&["\n"][..], Answer::Accepted),
+            (&[" Yes\n"], Answer::Accepted),
+            (&["y", "es\n"], Answer::Accepted),
+            (&["n\n"], Answer::Declined),
+            (&[""], Answer::EndOfInput),
+            // Ctrl-D twice after a character ends the answer without a newline.
+            (&["n", ""], Answer::Declined),
+            // Nobody typed: nothing reads the terminal, so no read outlives the question.
+            (&[], Answer::TimedOut),
+            // A character, Ctrl-D, then nothing: the unfinished line still times out.
+            (&["y"], Answer::TimedOut),
+        ] {
+            assert_eq!(answer(chunks), expected, "{chunks:?}");
+        }
+    }
 
     #[test]
     #[serial_test::serial(shell_env)]

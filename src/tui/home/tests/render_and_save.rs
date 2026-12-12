@@ -1000,6 +1000,7 @@ fn test_shift_n_opens_prefilled_dialog_from_session() {
     let dialog = env.view.new_dialog.as_ref().expect("N should open dialog");
     assert_eq!(dialog.path_value(), "/tmp/work");
     assert_eq!(dialog.group_value(), "work");
+    assert!(dialog.title_focused(), "N with a known path lands on Title");
 }
 
 /// `N` on a session copies its agent as well as its path and group, but never its yolo; on a

@@ -42,8 +42,8 @@
 //        $CLEAN ttyd --port 7683 --interface 127.0.0.1 -t rendererType=dom \
 //          -t fontSize=15 --writable "$AOE" -p demo
 //   6. Run this script.
-// Status detection in live mode relies on the agent status hooks; accept the
-// one-time prompt (this script presses `y`) or pre-enable `agent_status_hooks`.
+// Status detection in live mode relies on the agent hooks; accept the
+// one-time prompt (this script presses `y`) or pre-enable `agent_hooks`.
 
 import { chromium } from "@playwright/test";
 import { spawnSync } from "node:child_process";
@@ -109,9 +109,9 @@ await page.keyboard.press("Tab");
 await page.keyboard.type("Claude Code", { delay: 45 });
 await sleep(700);
 await page.keyboard.press("Enter");
-// Accept the one-time status-hooks prompt if it appears.
+// Accept the one-time agent hooks prompt if it appears.
 await sleep(1500);
-if (/Agent Status Hooks/i.test(await text())) {
+if (/Agent (Identity )?Hooks/i.test(await text())) {
   await page.keyboard.press("y");
   await sleep(900);
 }

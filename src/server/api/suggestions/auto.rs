@@ -65,13 +65,33 @@ impl Allowance {
     }
 }
 
-/// What Start would need from the user, as the note saying so; `Ok` when nothing.
+/// What a prefill would need from the user, as the note saying so; `Ok` with the
+/// Project's path when nothing. Read again at the create, because the item or
+/// its preset can change while the sweep awaits a start.
+pub(super) fn eligible(prefill: &serde_json::Value) -> Result<String, String> {
+    let Some(path) = prefill["project"]["path"].as_str() else {
+        return Err("no Project is linked to it".into());
+    };
+    if prefill["yolo"].as_bool().unwrap_or(false) {
+        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
+    }
+    if prefill["extra_projects"]
+        .as_array()
+        .is_some_and(|extras| !extras.is_empty())
+    {
+        return Err("more than one Project is linked to it".into());
+    }
+    Ok(path.to_string())
+}
+
+/// What Start would need from the user, as the note saying so; `Ok` with the
+/// Project's path when nothing.
 fn needs_nothing(
     host: &crate::plugin::host::PluginHost,
     provider: &Provider,
     id: &str,
     profile: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let prefill = match prefill_for(host, provider, id) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
@@ -88,24 +108,84 @@ fn needs_nothing(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let Some(path) = prefill["project"]["path"].as_str() else {
-        return Err("no Project is linked to it".into());
-    };
-    if prefill["yolo"].as_bool().unwrap_or(false) {
-        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
-    }
-    if prefill["extra_projects"]
-        .as_array()
-        .is_some_and(|extras| !extras.is_empty())
-    {
-        return Err("more than one Project is linked to it".into());
-    }
-    let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(path))
+    let path = eligible(&prefill)?;
+    let review = super::super::sessions::review_start_trust(profile, std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
     if review.hooks_need_trust || review.mcp_need_trust {
         return Err("the project's hooks need a review first".into());
     }
-    Ok(())
+    Ok(path)
+}
+
+/// The admitted Project of an auto start, as the Session's own path: the same
+/// path a start in place uses. A worktree Session's own path is the worktree it
+/// was given, so a row adopted without one falls back to the repo it came from.
+fn project_of(instance: &crate::session::Instance) -> &str {
+    instance
+        .worktree_info
+        .as_ref()
+        .map_or(instance.project_path.as_str(), |worktree| {
+            worktree.main_repo_path.as_str()
+        })
+}
+
+/// The Sessions of `started` that are in flight, counted per Project. A Session
+/// the daemon no longer runs, or one parked by the user, holds no slot.
+fn in_flight_per_project(
+    started: &[suggestions::AutoSession],
+    instances: &[crate::session::Instance],
+) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for start in started {
+        let Some(instance) = instances
+            .iter()
+            .find(|instance| instance.id == start.session_id)
+            .filter(|instance| instance.counts_toward_plugin_session_cap())
+        else {
+            continue;
+        };
+        // The path the sweep admitted it under, not the one the Session ended up
+        // in: a worktree Session is counted against the Project it came from.
+        let project = start
+            .project_path
+            .as_deref()
+            .unwrap_or_else(|| project_of(instance));
+        *counts.entry(project.to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// The Sessions whose attribution is stale: the daemon no longer has them, or a
+/// claim a crash left behind. A claim this process is still provisioning keeps
+/// its row, however long its create runs.
+fn stale_attributions(
+    started: &[suggestions::AutoSession],
+    instances: &[crate::session::Instance],
+) -> Vec<String> {
+    started
+        .iter()
+        .filter(|start| {
+            if instances.iter().any(|i| i.id == start.session_id) {
+                return false;
+            }
+            !start.pending || !suggestions::is_starting(&start.session_id)
+        })
+        .map(|start| start.session_id.clone())
+        .collect()
+}
+
+/// The Sessions whose attribution is stale, or `None` when the inventory they
+/// were read against is not a complete one. A reload merges its inventory before
+/// it publishes the health that clears it, so both are read under the
+/// publication guard: a Session missing from that merge is not a gone one.
+async fn stale_in_a_complete_inventory(
+    state: &AppState,
+    started: &[suggestions::AutoSession],
+) -> Option<Vec<String>> {
+    let _publication = state.publication.read().await;
+    let instances = state.instances.read().await;
+    let gone = stale_attributions(started, &instances);
+    (*state.canonical_health.read().await == crate::daemon::RuntimeHealth::Healthy).then_some(gone)
 }
 
 /// The error code and message of a refused or failed start.
@@ -180,34 +260,37 @@ async fn sweep_pass(
         if provider.id == suggestions::AGENT_PROVIDER_ID {
             continue;
         }
-        let mut criteria: Vec<(String, u32)> = enabled
+        let mut criteria: Vec<(String, suggestions::AutoStart)> = enabled
             .iter()
             .filter(|((provider_id, _), _)| *provider_id == provider.id)
-            .map(|((_, criterion), cap)| (criterion.clone(), *cap))
+            .map(|((_, criterion), start)| (criterion.clone(), *start))
             .filter(|(criterion, _)| {
                 only.as_ref()
                     .is_none_or(|(_, only_criterion)| only_criterion == criterion)
             })
             .collect();
-        criteria.sort();
+        criteria.sort_by(|(left, _), (right, _)| left.cmp(right));
         if criteria.is_empty() {
             continue;
         }
         let mut skips: Vec<(String, String)> = Vec::new();
-        for (criterion, cap) in &criteria {
-            sweep_criterion(
+        // A pass that could not read a complete inventory has no full picture of
+        // the items, so its notes are not the whole set.
+        let mut swept = true;
+        for (criterion, start) in &criteria {
+            swept &= sweep_criterion(
                 state,
                 &host,
                 &provider,
                 &profile,
-                (criterion, *cap),
+                (criterion, *start),
                 allowance,
                 &mut skips,
             )
             .await;
         }
         // A pass for one kind leaves the notes the other kinds' last pass wrote.
-        let (provider_id, prune) = (provider.id.clone(), only.is_none());
+        let (provider_id, prune) = (provider.id.clone(), only.is_none() && swept);
         run(&host, move |conn, profile| {
             suggestions::set_auto_skips(conn, profile, &provider_id, &skips, prune)
         })
@@ -220,10 +303,14 @@ async fn sweep_criterion(
     host: &Arc<crate::plugin::host::PluginHost>,
     provider: &Provider,
     profile: &str,
-    (criterion, cap): (&str, u32),
+    (criterion, start): (&str, suggestions::AutoStart),
     allowance: &mut Allowance,
     skips: &mut Vec<(String, String)>,
-) {
+) -> bool {
+    let suggestions::AutoStart {
+        cap,
+        in_flight: in_flight_limit,
+    } = start;
     let candidates = {
         let (provider_id, criterion) = (provider.id.clone(), criterion.to_string());
         run(host, move |conn, profile| {
@@ -234,6 +321,48 @@ async fn sweep_criterion(
         .flatten()
         .unwrap_or_default()
     };
+    // What this kind already has running in each Project, plus what this pass
+    // starts, since a publish is not due before these creates land.
+    let started = {
+        let (provider_id, key) = (provider.id.clone(), criterion.to_string());
+        match run(host, move |conn, profile| {
+            suggestions::auto_sessions(conn, profile, &provider_id, &key)
+        })
+        .await
+        {
+            Some(Ok(started)) => started,
+            // Counting nothing here would start above the limit for every Project,
+            // so the kind starts none this pass.
+            failed => {
+                tracing::warn!(
+                    target: "plugin.suggestions",
+                    criterion,
+                    "auto start skipped: the Sessions it started could not be read: {failed:?}"
+                );
+                return false;
+            }
+        }
+    };
+    // A degraded reload reads part of the Session inventory at most: taking a
+    // missing Session for a gone one would drop its attribution, and a create
+    // would be refused after the once-only ledger had spent the item.
+    let Some(gone) = stale_in_a_complete_inventory(state, &started).await else {
+        tracing::warn!(
+            target: "plugin.suggestions",
+            criterion,
+            "auto start skipped: the Session inventory is incomplete"
+        );
+        return false;
+    };
+    if !gone.is_empty() {
+        run(host, move |conn, profile| {
+            suggestions::forget_auto_sessions(conn, profile, &gone)
+        })
+        .await;
+    }
+    // What this pass starts itself, since a publish is not due before these
+    // creates land.
+    let mut reserved: HashMap<String, usize> = HashMap::new();
     let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
         let checked = {
@@ -249,11 +378,31 @@ async fn sweep_criterion(
             })
             .await
         };
+        let mut project = None;
         let skip = match checked {
-            Ok(Ok(())) if *remaining == 0 => {
-                Some(format!("the limit of {cap} per refresh was reached"))
+            Ok(Ok(path)) => {
+                if *remaining == 0 {
+                    Some(format!("the limit of {cap} per refresh was reached"))
+                } else {
+                    // Read at each admission: a Session that started running
+                    // while this pass awaited a create holds a slot too.
+                    let held = {
+                        let instances = state.instances.read().await;
+                        in_flight_per_project(&started, &instances)
+                            .get(&path)
+                            .copied()
+                            .unwrap_or(0)
+                    } + reserved.get(&path).copied().unwrap_or(0);
+                    if held >= in_flight_limit as usize {
+                        Some(format!(
+                            "the limit of {in_flight_limit} in flight in that Project was reached"
+                        ))
+                    } else {
+                        project = Some(path);
+                        None
+                    }
+                }
             }
-            Ok(Ok(())) => None,
             Ok(Err(reason)) => Some(reason),
             Err(error) => Some(error.to_string()),
         };
@@ -276,8 +425,16 @@ async fn sweep_criterion(
             continue;
         }
         *remaining -= 1;
-        let response = start_suggestion(
-            State(state.clone()),
+        // The admitted path travels with the start, so a relink between the two
+        // reads is refused rather than charged to the wrong Project.
+        let auto = project
+            .as_ref()
+            .map(|project_path| suggestions::AutoOrigin {
+                criterion: criterion.to_string(),
+                project_path: project_path.clone(),
+            });
+        let response = super::start_suggestion_with(
+            state,
             Ok(Json(StartBody {
                 expected_profile: None,
                 provider_id: provider.id.clone(),
@@ -286,18 +443,59 @@ async fn sweep_criterion(
                 approve_hooks: false,
                 review_fingerprint: None,
             })),
+            auto,
         )
         .await;
-        if response.status() == StatusCode::CREATED {
+        let status = response.status();
+        if status == StatusCode::CREATED {
+            if let Some(path) = project {
+                *reserved.entry(path).or_insert(0) += 1;
+            }
             tracing::debug!(
                 target: "plugin.suggestions",
                 provider = %provider.id, item = %item.id, "auto started"
             );
             continue;
         }
+        // A create that failed after persisting the Session, as a publish can,
+        // still holds its slot; only a refusal leaves nothing behind.
+        if !status.is_client_error() {
+            if let Some(path) = project {
+                *reserved.entry(path).or_insert(0) += 1;
+            }
+        }
         let (code, reason) = failure(response).await;
         // Started by hand between the check and the create.
         if matches!(code.as_str(), "already_started" | "stale_suggestion") {
+            continue;
+        }
+        // The item or its preset started needing the user between admission and
+        // the create. The attempt stays spent, so record the reason with it: the
+        // next full pass has no candidate for this item left and would prune the
+        // note away.
+        if code == "eligibility_changed" {
+            let note = format!("{SKIPPED}{reason}");
+            skips.push((item.id.clone(), note.clone()));
+            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            run(host, move |conn, profile| {
+                suggestions::fail_auto(conn, profile, &provider_id, &id, &note)
+            })
+            .await;
+            continue;
+        }
+        // The Project was relinked between admission and the create, so nothing
+        // was made. Free the attempt instead of spending it on that race, and
+        // say why the item stayed a suggestion.
+        if code == "project_changed" {
+            skips.push((
+                item.id.clone(),
+                format!("{SKIPPED}its Project changed; the next refresh tries it again"),
+            ));
+            let (provider_id, id) = (provider.id.clone(), item.id.clone());
+            run(host, move |conn, profile| {
+                suggestions::release_auto(conn, profile, &provider_id, &id)
+            })
+            .await;
             continue;
         }
         tracing::debug!(
@@ -311,6 +509,7 @@ async fn sweep_criterion(
         })
         .await;
     }
+    true
 }
 
 #[cfg(test)]
@@ -336,5 +535,101 @@ mod tests {
         );
         allowance = Allowance::default();
         assert_eq!(*allowance.left(key.clone(), 3), 3, "a publish refills");
+    }
+
+    fn running(id: &str, project_path: Option<&str>) -> suggestions::AutoSession {
+        suggestions::AutoSession {
+            session_id: id.into(),
+            project_path: project_path.map(str::to_string),
+            pending: false,
+        }
+    }
+
+    fn running_instance(id: &str, main_repo: Option<&str>) -> crate::session::Instance {
+        let mut instance = crate::session::Instance::new("live", "/tmp/aoe-worktree/live");
+        instance.id = id.into();
+        instance.status = crate::session::Status::Running;
+        instance.worktree_info = main_repo.map(|main_repo_path| crate::session::WorktreeInfo {
+            branch: "b".into(),
+            main_repo_path: main_repo_path.into(),
+            managed_by_aoe: false,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        instance
+    }
+
+    /// A Session the inventory still has keeps its row, and so does a claim this
+    /// process is still provisioning. Only a Session the daemon no longer runs,
+    /// or a claim a crash left behind, loses its attribution.
+    #[test]
+    fn only_a_session_the_daemon_lacks_or_a_crashed_claim_is_forgotten() {
+        let starting = |id: &str, pending: bool| suggestions::AutoSession {
+            session_id: id.into(),
+            project_path: None,
+            pending,
+        };
+        let started = [
+            starting("present", false),
+            starting("present-pending", true),
+            starting("gone", false),
+            starting("crashed", true),
+            starting("creating", true),
+        ];
+        let instances = [
+            running_instance("present", None),
+            running_instance("present-pending", None),
+        ];
+        let creating = suggestions::mark_starting("creating");
+        assert_eq!(
+            stale_attributions(&started, &instances),
+            ["gone", "crashed"],
+            "a create in flight keeps its claim"
+        );
+        drop(creating);
+        assert_eq!(
+            stale_attributions(&started, &instances),
+            ["gone", "crashed", "creating"],
+            "with no create in flight the claim is a crash's"
+        );
+    }
+
+    /// A worktree Session is counted against the Project its start was admitted
+    /// under, even when that Project is itself a linked worktree of the repo the
+    /// Session records.
+    #[test]
+    fn a_worktree_session_counts_under_the_project_it_was_admitted_for() {
+        let started = [running("w", Some("/repos/linked-worktree"))];
+        let instances = [running_instance("w", Some("/repos/main"))];
+        assert_eq!(
+            in_flight_per_project(&started, &instances),
+            HashMap::from([(String::from("/repos/linked-worktree"), 1)])
+        );
+    }
+
+    /// A row adopted without a Project path is keyed as the Session is laid out,
+    /// and a Session that is parked or gone holds no slot.
+    #[test]
+    fn an_adopted_row_falls_back_to_the_sessions_own_path() {
+        let started = [
+            running("worktree", None),
+            running("in-place", None),
+            running("trashed", None),
+            running("gone", Some("/repos/main")),
+        ];
+        let mut parked = running_instance("trashed", Some("/repos/main"));
+        parked.trash();
+        let instances = [
+            running_instance("worktree", Some("/repos/main")),
+            running_instance("in-place", None),
+            parked,
+        ];
+        assert_eq!(
+            in_flight_per_project(&started, &instances),
+            HashMap::from([
+                (String::from("/repos/main"), 1),
+                (String::from("/tmp/aoe-worktree/live"), 1),
+            ])
+        );
     }
 }
