@@ -230,6 +230,8 @@ pub struct TranscriptModel {
     turn_has_output: bool,
     /// Whether a mid-turn prompt steers the running turn rather than opening a new one.
     steering: bool,
+    /// The client holds no rows below this model's, so an open tool's terminal needs a start.
+    prior_rows_unseen: bool,
 }
 
 impl TranscriptModel {
@@ -294,6 +296,7 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            prior_rows_unseen: _,
         } = self;
         TranscriptPrefixState {
             last_seq: *last_seq,
@@ -350,22 +353,13 @@ impl TranscriptModel {
             turn_active,
             turn_has_output,
             steering,
+            prior_rows_unseen: false,
         }
     }
 
-    /// Give each tool still open from the prefix a placeholder start, for a
-    /// client that holds none of the rows below this model's.
-    pub(crate) fn start_open_prior_tools(&mut self) {
-        let open: Vec<String> = self
-            .tools
-            .iter()
-            .filter(|(_, tool)| matches!(tool, ToolLifecycle::Open(_)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let now = Timestamp::now();
-        for id in open {
-            self.ensure_tool_start(&id, None, None, None, now, None);
-        }
+    /// Mark that the client holds none of the rows below this model's.
+    pub(crate) fn hold_no_prior_rows(&mut self) {
+        self.prior_rows_unseen = true;
     }
 
     /// Observe prefix lifecycle and context without rows, advancing the replay watermark.
@@ -590,10 +584,12 @@ impl TranscriptModel {
                     self.finish_tool(tool_call_id);
                     return Vec::new();
                 }
-                let mut deltas = if matches!(
-                    self.tools.get(tool_call_id),
-                    Some(ToolLifecycle::Open(_) | ToolLifecycle::Terminal(_))
-                ) {
+                let start_held = match self.tools.get(tool_call_id) {
+                    Some(ToolLifecycle::Open(_)) => !self.prior_rows_unseen,
+                    Some(ToolLifecycle::Terminal(_)) => true,
+                    _ => false,
+                };
+                let mut deltas = if start_held {
                     Vec::new()
                 } else {
                     self.ensure_tool_start(tool_call_id, None, None, None, *completed_at, None)
@@ -1019,6 +1015,9 @@ impl TranscriptModel {
             }
             let buffered = tool.finish().text;
             let id = id.clone();
+            if self.prior_rows_unseen {
+                deltas.extend(self.ensure_tool_start(&id, None, None, None, now, None));
+            }
             let mut row = TranscriptRow::new(
                 format!("stopped-{id}-{seq}"),
                 format!("tool-{id}"),

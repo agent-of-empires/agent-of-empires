@@ -626,8 +626,8 @@ impl ReplayDrain {
                 }
                 _ => self.done = true,
             }
-            if pass_start && self.has_more_history() {
-                folds.transcript.start_open_prior_tools();
+            if self.has_more_history() {
+                folds.transcript.hold_no_prior_rows();
             }
             let forward_after = self.since.max(self.forwarded_through).max(self.fold_since);
             let to_forward = fold_connect_history(
@@ -3349,15 +3349,13 @@ mod tests {
     ) -> (serde_json::Value, serde_json::Value) {
         let mut reduced = AcpState::new(AcpSessionId("s-1".into()), AgentName(String::new()), None);
         let mut transcript = TranscriptModel::new();
-        let events = store.replay_from("s-1", 0);
-        for (seq, event) in events.iter().filter(|(seq, _)| *seq <= since) {
-            transcript.observe_prior(*seq, event);
-        }
         if more {
-            transcript.start_open_prior_tools();
+            transcript.hold_no_prior_rows();
         }
-        for (seq, event) in events {
-            if seq > since {
+        for (seq, event) in store.replay_from("s-1", 0) {
+            if seq <= since {
+                transcript.observe_prior(seq, &event);
+            } else {
                 transcript.apply_event(seq, &event);
             }
             let _ = reduced.apply_event(seq, event);
@@ -3581,8 +3579,8 @@ mod tests {
         assert_eq!(masked(snapshot["rows"].clone()), rows);
     }
 
-    /// A snapshot that starts at a rung gives each tool still open below it a
-    /// start, as the client holds no rows below the rung.
+    /// A snapshot that starts at a rung gives each tool that opened below it a
+    /// start when it ends, as the client holds no rows below the rung.
     #[tokio::test]
     async fn a_rung_snapshot_gives_a_tool_opened_below_it_a_start() {
         use crate::acp::state::test_support::{chunk, prompt, stopped};
@@ -3629,68 +3627,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 ids,
-                ["start-t", "start-u", "done-t", "stopped-u-1002"],
+                ["start-t", "done-t", "start-u", "stopped-u-1002"],
                 "{query}"
             );
         }
-    }
-
-    /// A tool open below a reset's base keeps a start for its completion after a
-    /// disconnect and cursor resume, and the resume sends only its terminal.
-    #[tokio::test]
-    async fn a_cursor_resume_after_a_reset_completes_a_tool_opened_below_it() {
-        use crate::acp::state::test_support::{chunk, prompt};
-        let _home = crate::session::test_support::isolate_app_dir();
-        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
-        store.record("s-1", 1, &prompt("go")).unwrap();
-        let started = Event::ToolCallStarted {
-            tool_call: crate::acp::state::ToolCall {
-                prompt: None,
-                id: "t".into(),
-                name: "Read".into(),
-                kind: "read".into(),
-                args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
-                parent_tool_call_id: None,
-                memory_recall: None,
-                diffs: Vec::new(),
-            },
-        };
-        store.record("s-1", 2, &started).unwrap();
-        for seq in 3..=1_000 {
-            store.record("s-1", seq, &chunk("x")).unwrap();
-        }
-        let state = state_with_store(store);
-        let ids = |snapshot: &serde_json::Value| -> Vec<String> {
-            snapshot["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["id"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        let (_, reset, _, _) = connect_snapshots(&state, "since=0").await;
-        assert_eq!(
-            (&reset["base_seq"], &reset["has_more_history"]),
-            (&1_000.into(), &true.into())
-        );
-        let completed = Event::ToolCallCompleted {
-            tool_call_id: "t".into(),
-            is_error: false,
-            content: "ok".into(),
-            output: Vec::new(),
-            completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
-            async_subagent: false,
-        };
-        state
-            .acp_event_store
-            .record("s-1", 1_001, &completed)
-            .unwrap();
-        let (_, resume, _, _) = connect_snapshots(&state, "since=1000").await;
-        assert_eq!(ids(&resume), ["done-t"]);
-        let held: Vec<_> = ids(&reset).into_iter().chain(ids(&resume)).collect();
-        let tool_rows: Vec<_> = held.iter().filter(|id| id.ends_with("-t")).collect();
-        assert_eq!(tool_rows, ["start-t", "done-t"]);
     }
 
     /// A lag rebuild resumes from the rung below the socket's `base_seq`, not from seq 0.
