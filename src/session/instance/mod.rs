@@ -760,6 +760,15 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) plugin_revival_pending: bool,
 
+    /// When this Session's queued first turn was handed off: its `pending_initial_turn` was
+    /// cleared after a successful delivery, and the agent's own report of that turn has not
+    /// arrived yet, so the row can still read the `Idle` that preceded the handoff. The
+    /// auto-start in-flight slot is held until the row stops saying that, which the release
+    /// rules read off `idle_entered_at`. Never persisted: the disk clear of the turn follows
+    /// this stamp, so a restart in that window still finds the turn queued.
+    #[serde(skip)]
+    pub(crate) first_turn_handoff_at: Option<Timestamp>,
+
     /// A turn persisted with the session and not yet delivered to the agent:
     /// either the initial prompt from session create (#2897), or a
     /// rate-limit resume continuation replaying an interrupted prompt

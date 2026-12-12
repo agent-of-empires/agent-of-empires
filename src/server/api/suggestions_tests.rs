@@ -1981,6 +1981,9 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             .find(|i| i.id == "s-admitted")
             .expect("the Session is in the inventory");
         live.status = status;
+        if !queued {
+            live.first_turn_handoff_at = None;
+        }
         live.pending_initial_turn = queued.then(|| crate::session::PendingInitialTurn {
             text: "Fix it".into(),
             attachments: Vec::new(),
@@ -2004,6 +2007,21 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
     set(&f, crate::session::Status::Idle, true).await;
     super::suggestions::sweep_auto_start(&f.state).await;
     held("with its task still queued");
+
+    // Handed off to the agent, which has not reported the turn yet: the drain
+    // cleared the task, and the row still reads the Idle from before it.
+    {
+        let mut instances = f.state.instances.write().await;
+        let live = instances
+            .iter_mut()
+            .find(|i| i.id == "s-admitted")
+            .expect("the Session is in the inventory");
+        live.pending_initial_turn = None;
+        live.idle_entered_at = Some(crate::time::Timestamp::now());
+        live.first_turn_handoff_at = Some(crate::time::Timestamp::now());
+    }
+    super::suggestions::sweep_auto_start(&f.state).await;
+    held("with its task just handed off");
 
     // The turn began: the Session's own status holds the slot.
     set(&f, crate::session::Status::Running, false).await;

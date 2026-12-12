@@ -151,15 +151,38 @@ fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Ins
     else {
         return false;
     };
+    if instance.is_trashed() || instance.is_archived() || instance.is_snoozed() {
+        return false;
+    }
     instance.counts_toward_plugin_session_cap()
-        || (!instance.is_trashed()
-            && !instance.is_archived()
-            && !instance.is_snoozed()
-            && !instance.is_idle_dormant()
-            && instance
-                .pending_initial_turn
-                .as_ref()
-                .is_some_and(|turn| turn.error.is_none()))
+        || (!instance.is_idle_dormant()
+            && (queued_first_turn(instance) || handed_off_first_turn(instance)))
+}
+
+/// A first turn still queued for delivery, which its create or a retry will
+/// soon send.
+fn queued_first_turn(instance: &crate::session::Instance) -> bool {
+    instance
+        .pending_initial_turn
+        .as_ref()
+        .is_some_and(|turn| turn.error.is_none())
+}
+
+/// A first turn handed to the agent that has not reported back yet: the slot
+/// stays held across the handoff, until the row shows the turn running, waiting
+/// or finished. `idle_entered_at` is stamped on every arrival at `Idle`, so an
+/// `Idle` newer than the handoff is the turn's end and frees the slot.
+fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
+    let Some(handoff) = instance.first_turn_handoff_at else {
+        return false;
+    };
+    match instance.status {
+        crate::session::Status::Idle => instance.idle_entered_at.is_none_or(|idle| idle <= handoff),
+        crate::session::Status::Unknown
+        | crate::session::Status::Starting
+        | crate::session::Status::Creating => true,
+        _ => false,
+    }
 }
 
 /// The Sessions of `started` that hold a slot, counted per Project. A Session
@@ -689,23 +712,55 @@ mod tests {
             "an Idle Session with an undelivered task holds the slot"
         );
 
+        // Handed off: the turn field is cleared and the agent has not reported
+        // yet, so the row still holds the Idle that came before the handoff.
+        let before = crate::time::Timestamp::now();
+        idle.idle_entered_at = Some(before);
+        idle.pending_initial_turn = None;
+        idle.first_turn_handoff_at = Some(before);
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "a handed-off turn holds the slot until its report lands"
+        );
+
         // The turn began: the status holds it, whatever the turn field says.
         idle.status = crate::session::Status::Running;
-        idle.pending_initial_turn = None;
+        idle.idle_entered_at = None;
         assert_eq!(
             held(&settled, std::slice::from_ref(&idle)),
             one,
             "a running Session holds the slot"
         );
 
-        // The turn ended, so the slot is free again.
+        // The turn ended: the row entered Idle after the handoff, so the slot
+        // is free again.
         idle.status = crate::session::Status::Idle;
-        assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
+        idle.idle_entered_at = Some(crate::time::Timestamp::now());
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            HashMap::new(),
+            "the turn's own Idle frees the slot"
+        );
+        idle.idle_entered_at = Some(before);
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "the Idle before the handoff is not the turn's end"
+        );
+        idle.status = crate::session::Status::Stopped;
+        idle.idle_entered_at = None;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            HashMap::new(),
+            "a stopped Session frees the slot its handoff held"
+        );
         idle.status = crate::session::Status::Stopped;
         assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
 
         // A turn that failed delivery is not queued work, so it holds nothing.
         let mut failed = idle.clone();
+        failed.first_turn_handoff_at = None;
         failed.status = crate::session::Status::Idle;
         failed.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             text: "fix it".into(),
