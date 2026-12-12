@@ -19,6 +19,33 @@ function speakableInlineCode(code: string): string {
   return trimmed;
 }
 
+/** Drops a blockquote marker or a list bullet, so a fence inside one is still a fence. */
+function stripContainer(line: string): string {
+  return line.replace(/^[ \t]*(?:>[ \t]?)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?/, "");
+}
+
+/** Fenced code becomes one cue, whether it is at the top level or inside a container. */
+function omitFences(text: string): string {
+  const kept: string[] = [];
+  let open: { char: string; length: number } | null = null;
+  for (const line of text.split("\n")) {
+    const body = stripContainer(line).trimEnd();
+    const run = /^(`{3,}|~{3,})/.exec(body)?.[1];
+    if (open) {
+      // A closing fence is the same character, at least as long as its opener.
+      if (run && run[0] === open.char && run.length >= open.length && body === run) open = null;
+      continue;
+    }
+    if (run) {
+      open = { char: run[0] ?? "`", length: run.length };
+      kept.push(CODE_CUE);
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
+
 /** Cells of a table delimiter row such as `--- | :---:` or with outer pipes. */
 function isTableDelimiter(line: string): boolean {
   const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
@@ -46,8 +73,7 @@ export function speakableText(markdown: string): string {
   let text = markdown.replace(/\r\n?/g, "\n");
 
   text = text.replace(/<!--[\s\S]*?-->/g, " ");
-  // A fence may use backticks or tildes and may never close before the end.
-  text = text.replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, `$1${CODE_CUE}`);
+  text = omitFences(text);
   text = omitTables(text);
   text = text.replace(/<((?:https?|mailto):[^>\s]+)>/g, LINK_CUE);
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, " ");

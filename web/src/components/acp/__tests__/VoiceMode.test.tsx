@@ -130,6 +130,40 @@ describe("VoiceMode", () => {
     expect(recognition?.stop).toHaveBeenCalled();
   });
 
+  it("forgets a declined command instead of prefixing it to the next one", () => {
+    render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+
+    speakResult("run the tests", true);
+    // The engine ends the session as the command stops the microphone, after the
+    // final result the discarded words are still held.
+    act(() => recognition?.onend?.());
+    fireEvent.click(screen.getByRole("button", { name: "Say again" }));
+
+    speakResult("deploy", true);
+    expect(screen.getByTestId("voice-candidate").textContent).toBe("deploy");
+  });
+
+  it("settles a phrase heard before the panel was covered", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = vi.fn();
+    vi.useFakeTimers();
+    const props = { activity: [] as ActivityRow[], turnActive: false, onSend, onClose: () => {} };
+    const { rerender } = render(<VoiceMode {...props} active={true} />);
+
+    speakResult("run the tests", true);
+    rerender(<VoiceMode {...props} active={false} />);
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(onSend).not.toHaveBeenCalled();
+
+    rerender(<VoiceMode {...props} active={true} />);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onSend).toHaveBeenCalledWith("run the tests");
+  });
+
   it("speaks only the filtered prose of the finished turn", () => {
     const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
     const after: ActivityRow[] = [

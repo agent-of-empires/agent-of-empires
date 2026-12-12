@@ -68,7 +68,7 @@ function recognitionErrorCopy(error: string): string {
 }
 
 function speechLanguage(): string {
-  return document.documentElement.lang || navigator.language || "en-US";
+  return navigator.language || document.documentElement.lang || "en-US";
 }
 
 interface Props {
@@ -131,6 +131,12 @@ export function VoiceMode({
 
   /** Speech and the microphone run only while the panel is actually on screen. */
   const canPlayAudio = () => activeRef.current && document.visibilityState !== "hidden";
+
+  /** Throws away a command the user declined, so it is not prefixed to the next one. */
+  const resetTranscript = () => {
+    settledTextRef.current = "";
+    sessionTextRef.current = "";
+  };
 
   const disarmQuietTimer = () => {
     if (quietTimerRef.current !== null) {
@@ -313,6 +319,12 @@ export function VoiceMode({
   const resumeAudio = () => {
     if (stateRef.current.phase === "listening") {
       if (!wantListeningRef.current) runActionRef.current({ kind: "start-listening" });
+      // Suspending canceled the quiet timer, so a phrase already heard would wait
+      // for words that may never come. Settle it again now that it is on screen.
+      if (stateRef.current.candidate) {
+        if (autoSendRef.current) armQuietTimer();
+        else applyRef.current({ kind: "settle" });
+      }
       return;
     }
     const chunks = deferredSpeechRef.current;
@@ -375,7 +387,7 @@ export function VoiceMode({
   // Turning auto-send off while a phrase is pending hands it back for review
   // instead of letting the armed timer send it unseen.
   useEffect(() => {
-    if (autoSend || quietTimerRef.current === null) return;
+    if (autoSend || stateRef.current.phase !== "listening" || !stateRef.current.candidate) return;
     disarmQuietTimer();
     applyRef.current({ kind: "settle" });
   }, [autoSend]);
@@ -514,7 +526,10 @@ export function VoiceMode({
           <>
             <button
               type="button"
-              onClick={() => applyRef.current({ kind: "discard" })}
+              onClick={() => {
+                resetTranscript();
+                applyRef.current({ kind: "discard" });
+              }}
               className="inline-flex h-9 items-center rounded-md border border-surface-700 px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-800 hover:text-text-primary"
             >
               Say again

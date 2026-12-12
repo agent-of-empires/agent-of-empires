@@ -25,6 +25,13 @@ describe("speakableText", () => {
     ["empty after filtering", "```\nonly code\n```", "Code omitted."],
     ["tilde fenced code", "Run this:\n~~~sh\ncargo build\n~~~\nDone.", "Run this: Code omitted. Done."],
     ["an unclosed fence", "Run this:\n```sh\ncargo build", "Run this: Code omitted."],
+    ["a fence inside a blockquote", "> ```sh\n> cargo build\n> ```\nAfter.", "Code omitted. After."],
+    ["a fence inside a list item", "Steps:\n- ```sh\n  cargo build\n  ```\nDone.", "Steps: Code omitted. Done."],
+    [
+      "a closing fence longer than its opener",
+      "Before.\n```js\ncode\n````\nImportant answer.",
+      "Before. Code omitted. Important answer.",
+    ],
     [
       "a table without outer pipes",
       "Counts:\nName | Count\n--- | ---\nWidgets | 12\nDone.",
