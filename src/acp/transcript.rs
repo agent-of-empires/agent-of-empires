@@ -1240,6 +1240,11 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
 /// repeated tool start (the twin of the web's `mergeServerRows` step).
 pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
     let Some(idx) = rows.iter().position(|r| r.id == incoming.id) else {
+        if let Some(start) = placeholder_start(&incoming) {
+            if !rows.iter().any(|r| r.id == start.id) {
+                rows.push(start);
+            }
+        }
         rows.push(incoming);
         return;
     };
@@ -1268,11 +1273,43 @@ pub(crate) fn merge_transcript_rows(
             // same batch, keeps its first position, as the per-row upsert does.
             Some(idx) => rows[idx] = merge_into(&rows[idx], incoming),
             None => {
+                if let Some(start) = placeholder_start(&incoming) {
+                    if !index.contains_key(&start.id) {
+                        index.insert(start.id.clone(), rows.len());
+                        rows.push(start);
+                    }
+                }
                 index.insert(incoming.id.clone(), rows.len());
                 rows.push(incoming);
             }
         }
     }
+}
+
+/// The start a client gives a terminal row whose start it may not hold, as the
+/// server does for a completion without one: a resume after a reset sends only
+/// the terminal of a tool whose start sat below the reset's rows.
+fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
+    if !matches!(
+        row.kind,
+        TranscriptRowKind::ToolComplete
+            | TranscriptRowKind::ToolError
+            | TranscriptRowKind::ToolStopped
+    ) {
+        return None;
+    }
+    let id = row.tool_call_id.clone()?;
+    Some(tool_start_row(ToolCall {
+        prompt: None,
+        id,
+        name: PLACEHOLDER_TOOL_NAME.to_string(),
+        kind: "other".to_string(),
+        args_preview: String::new(),
+        started_at: row.at,
+        parent_tool_call_id: None,
+        memory_recall: None,
+        diffs: Vec::new(),
+    }))
 }
 
 /// Insert an older page's rows in front of `rows`, in page order. A held tool

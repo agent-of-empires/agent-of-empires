@@ -2413,7 +2413,7 @@ fn transcript_lines(
             TranscriptRowKind::ToolComplete
             | TranscriptRowKind::ToolError
             | TranscriptRowKind::ToolStopped => {
-                // Rendered with their `tool_start`, which the server always provides.
+                // Rendered with their `tool_start`, which the server or the row merge provides.
             }
             TranscriptRowKind::ElicitationAnswered => {
                 if row.elicitation_answers.is_empty() {

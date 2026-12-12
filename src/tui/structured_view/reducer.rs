@@ -1261,6 +1261,56 @@ mod tests {
         );
     }
 
+    /// A resume after a reset sends only the terminal of a tool whose start sat
+    /// below the reset's rows. The merge gives it a start so it renders, and a
+    /// client that holds the start keeps exactly that one.
+    #[test]
+    fn a_resumed_terminal_without_a_held_start_gets_a_placeholder() {
+        use crate::acp::state::test_support::stopped;
+        let start = Event::ToolCallStarted {
+            tool_call: tool("t", "Read"),
+        };
+        let completed = Event::ToolCallCompleted {
+            tool_call_id: "t".into(),
+            is_error: false,
+            content: "ok".into(),
+            output: Vec::new(),
+            completed_at: Timestamp::from_unix_secs(200).unwrap(),
+            async_subagent: false,
+        };
+        for end in [completed, stopped("end_turn")] {
+            let mut resume = TranscriptModel::new();
+            resume.observe_prior(1, &start);
+            resume.apply_event(2, &end);
+            let terminal: Vec<_> = resume
+                .rows()
+                .iter()
+                .filter(|r| r.tool_call_id.as_deref() == Some("t"))
+                .cloned()
+                .collect();
+            assert!(matches!(
+                terminal.as_slice(),
+                [r] if r.kind != TranscriptRowKind::ToolStart
+            ));
+            for (held_start, delta) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut t = AcpTranscript::new("s-1");
+                if held_start {
+                    t.merge_server_rows(server_rows(std::slice::from_ref(&start)));
+                }
+                if delta {
+                    t.apply_transcript_delta(2, TranscriptDelta::Append(terminal[0].clone()));
+                } else {
+                    t.merge_server_rows(terminal.clone());
+                }
+                let ids: Vec<_> = t.rows().iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["start-t", terminal[0].id.as_str()], "{end:?} {delta}");
+                let name = &t.rows()[0].tool.as_ref().unwrap().name;
+                assert_eq!(name, if held_start { "Read" } else { "tool call" });
+            }
+        }
+    }
+
     #[test]
     fn apply_transcript_delta_appends_patches_and_removes() {
         let mut t = AcpTranscript::new("s-1");
