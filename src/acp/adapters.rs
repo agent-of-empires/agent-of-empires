@@ -985,11 +985,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
     fn the_sessions_cli_wins_over_the_daemons() {
         let tmp = tempfile::tempdir().unwrap();
-        let session_bin = tmp.path().join("session");
-        std::fs::create_dir(&session_bin).unwrap();
-        crate::session::test_support::write_stub_adapter(&session_bin, "claude");
+        let [session_bin, daemon_bin] = ["session", "daemon"].map(|dir| {
+            let bin = tmp.path().join(dir);
+            std::fs::create_dir(&bin).unwrap();
+            crate::session::test_support::write_stub_adapter(&bin, "claude");
+            bin
+        });
+        let _env =
+            crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &daemon_bin);
         let path = session_bin.to_string_lossy().into_owned();
         let found = |environment: &[(&str, &str)]| {
             let environment: Vec<(String, String)> = environment
@@ -1000,6 +1006,7 @@ mod tests {
                 .unwrap()
                 .map(|(_, path)| path)
         };
+        assert_eq!(found(&[]), Some(daemon_bin.join("claude")));
         assert_eq!(found(&[("PATH", &path)]), Some(session_bin.join("claude")));
         assert_eq!(
             found(&[("PATH", &path), ("CLAUDE_CODE_EXECUTABLE", "/opt/claude")]),

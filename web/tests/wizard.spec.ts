@@ -813,7 +813,7 @@ test.describe("View row", () => {
   const INSTALL = "npm install --global @agentclientprotocol/claude-agent-acp@latest --prefer-online --no-fund";
   for (const width of [1280, 375]) {
     test.describe(`at ${width}px, an unavailable Structured view`, () => {
-      const fits = async (page: import("@playwright/test").Page, fix: import("@playwright/test").Locator) => {
+      const fits = async (page: import("@playwright/test").Page, fix?: import("@playwright/test").Locator) => {
         const row = wizard(page).getByTestId("wizard-view-row");
         const reason = row.getByTestId("wizard-structured-reason");
         const segments = (await row.getByRole("radiogroup").boundingBox())!;
@@ -821,8 +821,10 @@ test.describe("View row", () => {
         const box = (await reason.boundingBox())!;
         expect(box.y).toBeGreaterThanOrEqual(segments.y + segments.height - 1);
         expect(box.x + box.width).toBeLessThanOrEqual(dialog.x + dialog.width);
-        await expect(fix).toBeInViewport();
-        if (width < 768) expect((await fix.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        if (fix) {
+          await expect(fix).toBeInViewport();
+          if (width < 768) expect((await fix.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        }
         // Nothing inside is cut off, so the sentence and an open command show in full.
         const clipped = await reason.evaluate((el) =>
           [el, ...el.querySelectorAll("*")]
@@ -893,6 +895,24 @@ test.describe("View row", () => {
         await expect(reason.getByTestId("wizard-structured-install-command")).toHaveText(INSTALL);
         await fits(page, reason.getByRole("button", { name: "Hide install command" }));
         await expect(reason.getByRole("button", { name: "Copy" })).toBeInViewport();
+      });
+
+      test("a pinned adapter's Agent not ready: the doctor reason fits", async ({ page }) => {
+        const projectAgents = page.waitForResponse((r) => {
+          const url = new URL(r.url());
+          return url.pathname === "/api/agents" && url.searchParams.get("path") === "/tmp/example";
+        });
+        await startWizard(page, {
+          agents: [{ ...CLAUDE_AGENT, display_name: "Claude Code", acp_create_ready: false }],
+        });
+        await showMoreOptions(page);
+        await projectAgents;
+        await page.setViewportSize({ width, height: 812 });
+        const reason = wizard(page).getByTestId("wizard-structured-reason");
+        await expect(reason).toHaveText(
+          "Claude Code isn't ready for Structured view where the Daemon runs. Run aoe acp doctor there to see why.",
+        );
+        await fits(page);
       });
     });
   }

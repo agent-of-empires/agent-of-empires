@@ -4904,7 +4904,11 @@
       "id": "acp.session-notices",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/SessionNoticesStrip.test.tsx", "src/lib/acpTypes.test.ts"],
+      "specs": [
+        "src/components/acp/SessionNoticesStrip.test.tsx",
+        "src/lib/acpTypes.test.ts",
+        "src/hooks/acpSession/reducer.test.ts"
+      ],
       "components": [
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -4913,7 +4917,7 @@
         "web/src/hooks/acpSession/reducer.ts",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "#4475: notice_timeout_secs is capped at 2147483 so its millisecond delay fits a browser setTimeout, and PromptStrips clamps the delay for older configs above the cap. SessionNoticesStrip.test.tsx covers the boundary: a timeout past the timer limit does not dismiss at once and fires only after the clamped delay."
+      "notes": "#4475: notice_timeout_secs is capped at 2147483 so its millisecond delay fits a browser setTimeout, and PromptStrips clamps the delay for older configs above the cap. SessionNoticesStrip.test.tsx covers the boundary: a timeout past the timer limit does not dismiss at once and fires only after the clamped delay. reducer.test.ts covers the adapter-setup notice: a worker assignment retires a failed install's notice and keeps a finished one."
     },
     {
       "id": "acp.lost-queued-response",
