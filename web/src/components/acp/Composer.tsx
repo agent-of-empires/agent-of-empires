@@ -128,10 +128,13 @@ export function Composer(props: Props) {
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const recall = useQueueRecall(queuedPrompts, client, loadText);
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
-  const reasonId = props.sendReason ? `composer-reason-${sessionId}` : undefined;
-  const sendTitle = props.blockedReason ?? (canSend ? props.sendReason : null);
-  // Send's name says what it will do; the field keeps the line as its description.
-  const sendLabel = props.blockedReason ?? props.sendReason ?? null;
+  // Send's name says what it will do, and the field keeps the line as its description. A recalled queued message is
+  // saved in place, which the strip above the field says, so no line.
+  const sendReason = recall.recallInfo ? "Save queued message" : props.sendReason;
+  const line = recall.recallInfo ? null : props.sendReason;
+  const reasonId = line ? `composer-reason-${sessionId}` : undefined;
+  const sendTitle = props.blockedReason ?? (canSend ? sendReason : null);
+  const sendLabel = props.blockedReason ?? sendReason ?? null;
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
@@ -433,9 +436,13 @@ export function Composer(props: Props) {
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
         {/* Mounted while empty, so a reason that appears or changes is announced. */}
         <div role="status" data-testid="composer-reason-status">
-          {props.sendReason && (
-            <p id={reasonId} data-testid="composer-reason" className="mt-1.5 px-1 text-xs md:text-meta text-text-muted">
-              {props.sendReason}
+          {line && (
+            <p
+              id={reasonId}
+              data-testid="composer-reason"
+              className="mt-1.5 px-1 text-xs md:text-meta text-text-muted wrap-anywhere"
+            >
+              {line}
             </p>
           )}
         </div>

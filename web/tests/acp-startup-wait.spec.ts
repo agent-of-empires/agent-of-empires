@@ -153,7 +153,9 @@ test.describe("at 375px", () => {
     expect(overflow).toBeLessThanOrEqual(0);
   });
 
-  test("a long unspaced Agent name wraps in the line and the queued reason", async ({ page }) => {
+  test("a long unspaced Agent name wraps in the line, the queued reason and the composer's reason", async ({
+    page,
+  }) => {
     // Underscores, unlike hyphens, give the browser no place to break.
     const agent = "acme_internal_structured_agent_with_a_very_long_registry_name";
     const mock = await mockAcpSession(page, { title: "story-long-agent", workerStarting: true, startingAgent: agent });
@@ -172,6 +174,10 @@ test.describe("at 375px", () => {
     await expect(line).toContainText(`Starting ${agent}…`);
     await expect(line.getByTestId("startup-wait-elapsed")).toBeInViewport({ ratio: 1 });
     expect(await line.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    const sendReason = page.getByTestId("composer-reason");
+    await expect(sendReason).toHaveText(`Sends when ${agent} is ready.`);
+    await expect(sendReason).toBeInViewport({ ratio: 1 });
+    expect(await sendReason.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
 
     await expect(page.getByTestId("queued-strip-header")).toContainText("Queued (2)");
     const reason = page.getByTestId("queued-strip-reason");

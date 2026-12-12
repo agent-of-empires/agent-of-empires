@@ -452,6 +452,20 @@ describe("queue recall", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("brand new", undefined));
   });
 
+  it("names Send for saving while a queued message is recalled in a stopped Session, with no line, and saves it", async () => {
+    const [editQueuedPrompt, enqueuePrompt] = [vi.fn(), vi.fn()];
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const { enter } = mountRecall({ isRunning: false, sendReason: reason, editQueuedPrompt, enqueuePrompt });
+    expect(screen.getByTestId("composer-reason").textContent).toBe(reason);
+    await enter();
+    const send = screen.getByRole("button", { name: "Save queued message" }) as HTMLButtonElement;
+    expect([send.title, screen.queryByTestId("composer-reason")]).toEqual(["Save queued message", null]);
+    fireEvent.click(send);
+    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued"));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: reason }), "after the save").toBeTruthy();
+  });
+
   it("exits recall, keeping the text, when the browsed entry drains", async () => {
     const { textarea, enter, banner, rerender } = mountRecall();
     await enter();
