@@ -21,6 +21,7 @@ import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
+import { acpFailure } from "./acpError.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
@@ -178,6 +179,18 @@ async function handlePrompt(
 }
 
 /**
+ * Issue one ACP request, naming the method and the daemon's reason on
+ * failure. Throwing keeps the tool result an error the model can read.
+ */
+async function call<T>(method: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    throw acpFailure(method, err);
+  }
+}
+
+/**
  * Tool palette: Read, Write, Bash. Each tool's execute() body issues
  * an ACP request back to aoe and returns the result. The model never
  * sees the file system or shell directly.
@@ -190,10 +203,9 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         path: z.string().describe("Absolute path to the file to read."),
       }),
       execute: async ({ path }) => {
-        const result = await client.request("fs/read_text_file", {
-          sessionId,
-          path,
-        });
+        const result = await call("fs/read_text_file", () =>
+          client.request("fs/read_text_file", { sessionId, path }),
+        );
         return { content: result.content };
       },
     }),
@@ -205,11 +217,9 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         content: z.string().describe("Full text content to write."),
       }),
       execute: async ({ path, content }) => {
-        await client.request("fs/write_text_file", {
-          sessionId,
-          path,
-          content,
-        });
+        await call("fs/write_text_file", () =>
+          client.request("fs/write_text_file", { sessionId, path, content }),
+        );
         return { ok: true };
       },
     }),
@@ -230,19 +240,19 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
           ),
       }),
       execute: async ({ command, args }) => {
-        const { terminalId } = await client.request("terminal/create", {
-          sessionId,
-          ...shellInvocation(command, args),
-        });
+        const { terminalId } = await call("terminal/create", () =>
+          client.request("terminal/create", {
+            sessionId,
+            ...shellInvocation(command, args),
+          }),
+        );
         try {
-          const exit = await client.request("terminal/wait_for_exit", {
-            sessionId,
-            terminalId,
-          });
-          const out = await client.request("terminal/output", {
-            sessionId,
-            terminalId,
-          });
+          const exit = await call("terminal/wait_for_exit", () =>
+            client.request("terminal/wait_for_exit", { sessionId, terminalId }),
+          );
+          const out = await call("terminal/output", () =>
+            client.request("terminal/output", { sessionId, terminalId }),
+          );
           return {
             stdout: out.output,
             exitCode: exit.exitCode ?? null,
