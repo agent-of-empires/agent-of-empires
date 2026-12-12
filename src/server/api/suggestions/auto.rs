@@ -131,14 +131,16 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 
 /// Whether an auto-started Session holds one of its Project's slots.
 ///
-/// A create still in flight holds its slot from the row alone: the Session is
-/// absent from the inventory, or reads `Idle`, until its first turn begins. So
-/// does a Session that carries an undelivered initial turn, which is the window
-/// a sweep could otherwise count zero in and admit a second start. Once the
-/// turn has begun the Session's own status decides, so a Session that finished
-/// its turn frees its slot.
+/// A create still in flight in this process holds its slot from the row alone:
+/// the Session is absent from the inventory, or reads `Idle`, until its first
+/// turn begins. So does an `Idle` or `Unknown` Session whose initial turn is
+/// still queued, which is the window a sweep could otherwise count zero in and
+/// admit a second start. A turn that failed delivery is not queued work, and
+/// once the turn has begun the Session's own status decides, so a finished Idle
+/// or Stopped Session frees its slot. A row whose create is not in flight here
+/// is a crash's, and the Session's own state decides instead.
 fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Instance]) -> bool {
-    if start.pending {
+    if start.pending && suggestions::is_starting(&start.session_id) {
         return true;
     }
     let Some(instance) = instances
@@ -151,7 +153,14 @@ fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Ins
         || (!instance.is_trashed()
             && !instance.is_archived()
             && !instance.is_snoozed()
-            && instance.pending_initial_turn.is_some())
+            && matches!(
+                instance.status,
+                crate::session::Status::Idle | crate::session::Status::Unknown
+            )
+            && instance
+                .pending_initial_turn
+                .as_ref()
+                .is_some_and(|turn| turn.error.is_none()))
 }
 
 /// The Sessions of `started` that hold a slot, counted per Project. A Session
@@ -650,7 +659,14 @@ mod tests {
 
         // The create has not persisted the Session yet, so the inventory is empty.
         let start = pending("s");
+        let creating = suggestions::mark_starting("s");
         assert_eq!(held(&start, &[]), one, "a create in flight holds the slot");
+        drop(creating);
+        assert_eq!(
+            held(&start, &[]),
+            HashMap::new(),
+            "a claim no create here is running is a crash's"
+        );
 
         // Persisted, but Idle until its task reaches the worker.
         let mut idle = running_instance("s", None);
@@ -688,6 +704,24 @@ mod tests {
         assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
         idle.status = crate::session::Status::Stopped;
         assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
+
+        // A turn that failed delivery is not queued work, so it holds nothing.
+        let mut failed = idle.clone();
+        failed.status = crate::session::Status::Idle;
+        failed.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "fix it".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: Some("the agent never reached its prompt".into()),
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        });
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "an undeliverable turn frees the slot"
+        );
 
         // A Session the user parked keeps no slot, even with a task queued.
         let mut parked = idle;
