@@ -20790,3 +20790,53 @@ async fn a_restart_whose_destination_lock_fails_keeps_the_prompt_owed() -> anyho
     );
     Ok(())
 }
+
+async fn surfaces_body(
+    state: &std::sync::Arc<AppState>,
+    id: String,
+) -> (StatusCode, serde_json::Value) {
+    let response = session_surfaces(State(state.clone()), Path(id))
+        .await
+        .into_response();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, value)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut pane = Instance::new("surfaces pane", "/tmp");
+    pane.source_profile = "default".into();
+    let mut worker = Instance::new("surfaces worker", "/tmp");
+    worker.view = crate::session::View::Structured;
+    worker.source_profile = "default".into();
+    let state =
+        crate::server::test_support::build_test_app_state(vec![pane.clone(), worker.clone()]);
+
+    let (status, body) = surfaces_body(&state, pane.id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtime"], "pane", "{body}");
+    assert_eq!(body["terminal"]["keys"], true, "{body}");
+    // No integration in this fixture owns replies, so the pane offers none.
+    assert_eq!(body["structured"]["approvals"], "none", "{body}");
+    assert_eq!(body["structured"]["transcript"], "none", "{body}");
+
+    let (status, body) = surfaces_body(&state, worker.id.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["runtime"], "worker", "{body}");
+    assert_eq!(body["terminal"], serde_json::Value::Null, "{body}");
+    assert_eq!(body["structured"]["approvals"], "control", "{body}");
+
+    let (status, _) = surfaces_body(&state, "missing".into()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}

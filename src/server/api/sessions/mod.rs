@@ -46,6 +46,7 @@ mod model;
 mod rename;
 mod search;
 mod send;
+mod surfaces;
 mod update;
 
 pub use artifacts::*;
@@ -64,6 +65,7 @@ use model::*;
 pub use rename::*;
 pub use search::*;
 pub use send::*;
+pub use surfaces::*;
 pub use update::*;
 
 /// Shell-metacharacter gate for the free-form spawn fields a client can set
