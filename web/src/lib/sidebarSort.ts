@@ -8,13 +8,40 @@ function epochOr(ts: string | null | undefined): number {
   return Number.isFinite(n) ? n : Number.NEGATIVE_INFINITY;
 }
 
+/** A session's latest use in epoch ms: accessed, went idle or created. */
+export function sessionActivityMs(s: SessionResponse): number {
+  return Math.max(
+    epochOr(s.last_accessed_at),
+    epochOr(s.last_idle_at),
+    epochOr(s.idle_entered_at),
+    epochOr(s.created_at),
+  );
+}
+
+/** Added per tier to a session's time, so a higher tier outranks every lower one under Last activity. */
+const TIER_LIFT_MS = 1e14;
+
+/** The Last activity tier of a session: 2 waiting on a question, 1 running, 0 the rest. */
+export function sessionTier(s: SessionResponse): number {
+  return s.status === "Waiting" ? 2 : s.status === "Running" ? 1 : 0;
+}
+
+/** The Last activity sort key of a session: its tier, then latest use. */
+export function sessionRankMs(s: SessionResponse): number {
+  return sessionActivityMs(s) + sessionTier(s) * TIER_LIFT_MS;
+}
+
+/** The best `sessionRankMs` among a workspace's sessions. */
+export function workspaceRankMs(ws: Workspace): number {
+  let best = Number.NEGATIVE_INFINITY;
+  for (const s of ws.sessions) best = Math.max(best, sessionRankMs(s));
+  return best;
+}
+
 /** Latest activity in epoch ms; `Number.NEGATIVE_INFINITY` when no timestamp parses. */
 export function workspaceLastActivityMs(ws: Workspace): number {
   let best = Number.NEGATIVE_INFINITY;
-  for (const s of ws.sessions) {
-    const m = Math.max(epochOr(s.last_accessed_at), epochOr(s.idle_entered_at), epochOr(s.created_at));
-    if (m > best) best = m;
-  }
+  for (const s of ws.sessions) best = Math.max(best, sessionActivityMs(s));
   return best;
 }
 
@@ -44,18 +71,32 @@ export function workspacesNewestMs(workspaces: readonly Workspace[]): number {
   return best;
 }
 
-/** Newest creation among sessions neither archived nor trashed, which orders headers under Newest first as the
- *  TUI does; a header with none sorts last. */
-export function headerNewestMs(sessions: Iterable<SessionResponse>): number {
+/** The time a header sorts by under a time-based sort: creation under Newest first, latest use under Last activity, with waiting then running sessions first. */
+export type HeaderTimeSort = "newest" | "last_activity";
+
+/** Newest creation, or latest activity under Last activity, among sessions neither archived nor trashed, which
+ *  orders headers as the TUI does; a header with none sorts last. */
+export function headerTimeMs(sessions: Iterable<SessionResponse>, sort: HeaderTimeSort = "newest"): number {
   let best = Number.NEGATIVE_INFINITY;
   for (const s of sessions) {
-    if (s.archived_at == null && s.trashed_at == null) best = Math.max(best, epochOr(s.created_at));
+    if (s.archived_at == null && s.trashed_at == null) {
+      best = Math.max(best, sort === "last_activity" ? sessionRankMs(s) : epochOr(s.created_at));
+    }
   }
   return best;
 }
 
 /** Larger first; two missing values tie. */
 export const descending = (a: number, b: number) => (a === b ? 0 : a > b ? -1 : 1);
+
+/** Tier, then waiting before running before the rest, then the most recently used, then id. */
+export function compareWorkspacesByLastActivity(a: Workspace, b: Workspace): number {
+  return (
+    workspaceTriageTier(a) - workspaceTriageTier(b) ||
+    descending(workspaceRankMs(a), workspaceRankMs(b)) ||
+    a.id.localeCompare(b.id)
+  );
+}
 
 /** Tier, then newest session first, then id. */
 export function compareWorkspacesByNewest(a: Workspace, b: Workspace): number {
@@ -328,5 +369,7 @@ export function workspaceComparator(
 ): (a: Workspace, b: Workspace) => number {
   if (pluginSort) return compareWorkspacesByPluginSort(pluginSort);
   if (sort === "name") return compareWorkspacesByName;
-  return sort === "newest" ? compareWorkspacesByNewest : compareWorkspacesByCustomOrder(customOrder);
+  if (sort === "newest") return compareWorkspacesByNewest;
+  if (sort === "last_activity") return compareWorkspacesByLastActivity;
+  return compareWorkspacesByCustomOrder(customOrder);
 }

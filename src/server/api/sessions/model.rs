@@ -108,6 +108,7 @@ pub(super) fn session_response_from_instance_with_plan(
         created_at: row.created_at.to_rfc3339(),
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
+        last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
         initial_prompt_error: inst
             .pending_initial_turn

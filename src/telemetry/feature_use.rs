@@ -27,6 +27,7 @@ feature_uses! {
     SortNewest => "sort_newest",
     SortAz => "sort_az",
     SortCustom => "sort_custom",
+    SortLastActivity => "sort_last_activity",
     GroupByManual => "group_by_manual",
     GroupByProject => "group_by_project",
     ArchiveToggle => "archive_toggle",
@@ -93,6 +94,7 @@ impl From<SortOrder> for FeatureUse {
             SortOrder::Newest => FeatureUse::SortNewest,
             SortOrder::Name => FeatureUse::SortAz,
             SortOrder::Custom => FeatureUse::SortCustom,
+            SortOrder::LastActivity => FeatureUse::SortLastActivity,
         }
     }
 }

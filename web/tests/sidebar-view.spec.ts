@@ -65,6 +65,87 @@ test.describe("shared sidebar view (#5896)", () => {
     await expect.poll(() => readVisibleSessionTitles(page), { timeout: 8_000 }).toEqual(["mike", "zulu", "alpha"]);
   });
 
+  test("Last activity orders by latest use where Newest first orders by creation, and survives a reload", async ({
+    page,
+  }) => {
+    const used: MockSessionInput[] = [
+      {
+        id: "s-z",
+        title: "zulu",
+        project_path: "/tmp/repo-c",
+        branch: "feat/z",
+        created_at: "2025-01-01T00:00:00Z",
+        fields: { last_accessed_at: "2025-06-01T00:00:00Z" },
+      },
+      {
+        id: "s-a",
+        title: "alpha",
+        project_path: "/tmp/repo-b",
+        branch: "feat/a",
+        created_at: "2025-02-01T00:00:00Z",
+        fields: { last_accessed_at: "2025-05-01T00:00:00Z" },
+      },
+      { id: "s-m", title: "mike", project_path: "/tmp/repo-a", branch: "feat/m", created_at: "2025-03-01T00:00:00Z" },
+      { id: "s-y", title: "yankee", project_path: "/tmp/repo-c", branch: "feat/y", created_at: "2025-04-01T00:00:00Z" },
+    ];
+    const handle = await open(page, { sessions: used, repositoryOrder: [] });
+    await expectView(page, "project", "custom");
+
+    await page.locator(TOGGLE).click();
+    await page.getByTestId("sidebar-view-sort-last_activity").click();
+    await expect.poll(() => handle.viewPatches).toEqual([{ sort: "last_activity" }]);
+    await expectView(page, "project", "last_activity");
+    await expect(page.locator(TOGGLE)).toHaveAccessibleName("List options: by repository, by last activity");
+    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["zulu", "yankee", "alpha", "mike"]);
+
+    await page.locator(TOGGLE).click();
+    await page.getByTestId("sidebar-view-sort-newest").click();
+    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["yankee", "zulu", "mike", "alpha"]);
+
+    await page.locator(TOGGLE).click();
+    await page.getByTestId("sidebar-view-sort-last_activity").click();
+    await expect
+      .poll(() => handle.viewPatches)
+      .toEqual([{ sort: "last_activity" }, { sort: "newest" }, { sort: "last_activity" }]);
+    await page.reload();
+    await expectView(page, "project", "last_activity", 8_000);
+    await expect
+      .poll(() => readVisibleSessionTitles(page), { timeout: 8_000 })
+      .toEqual(["zulu", "yankee", "alpha", "mike"]);
+  });
+
+  test("Last activity puts a waiting session above a running one above an idle recently used one", async ({ page }) => {
+    const sessions: MockSessionInput[] = [
+      {
+        id: "s-i",
+        title: "idle-used",
+        project_path: "/tmp/repo-a",
+        branch: "feat/i",
+        created_at: "2025-03-01T00:00:00Z",
+        fields: { last_accessed_at: "2025-06-01T00:00:00Z" },
+      },
+      {
+        id: "s-r",
+        title: "running",
+        project_path: "/tmp/repo-b",
+        branch: "feat/r",
+        created_at: "2024-01-01T00:00:00Z",
+        fields: { status: "Running" },
+      },
+      {
+        id: "s-w",
+        title: "waiting",
+        project_path: "/tmp/repo-c",
+        branch: "feat/w",
+        created_at: "2023-01-01T00:00:00Z",
+        fields: { status: "Waiting" },
+      },
+    ];
+    await open(page, { sessions, view: { group_by: "project", sort: "last_activity" }, repositoryOrder: [] });
+    await expectView(page, "project", "last_activity");
+    await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["waiting", "running", "idle-used"]);
+  });
+
   test("another Client's pick shows up on the next poll, without a reload", async ({ page }) => {
     const handle = await open(page);
     await expectView(page, "project", "custom");

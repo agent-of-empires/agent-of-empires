@@ -88,6 +88,7 @@ impl Instance {
             self.idle_entered_at = src.idle_entered_at;
             self.last_accessed_at = src.last_accessed_at;
             self.last_error = src.last_error.clone();
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             self.last_error_check = src.last_error_check;
         }
         self.lifecycle_generation = src.lifecycle_generation;
@@ -224,6 +225,7 @@ impl Instance {
             self.status = src.status;
             self.last_accessed_at = self.last_accessed_at.max(src.last_accessed_at);
             self.idle_entered_at = src.idle_entered_at;
+            self.last_idle_at = self.last_idle_at.max(src.last_idle_at);
             // A snapshot taken before a peer archived the row carries a
             // pre-archive observation of a pane that no longer exists.
             if self.is_archived() {
@@ -431,7 +433,7 @@ impl Instance {
         }
         self.lifecycle_generation = patch.lifecycle_generation;
         self.status = patch.status;
-        self.idle_entered_at = patch.idle_entered_at;
+        self.set_idle_entry(patch.idle_entered_at);
         // Ignore pane observations captured before a concurrent archive.
         if self.is_archived() {
             self.settle_archived_status();
@@ -1926,5 +1928,20 @@ mod tests {
             reloaded.inherit_runtime(prior, false);
             assert_eq!(reloaded.detection.captured_at, want, "{fresh:?}");
         }
+    }
+    #[test]
+    fn merge_from_tui_never_moves_last_idle_at_back() {
+        let early = Timestamp::now() - crate::time::Duration::hours(2);
+        let late = early + crate::time::Duration::hours(1);
+        let mut stored = Instance::new("s", "/tmp/x");
+        stored.last_idle_at = Some(late);
+        let mut src = Instance::new("s", "/tmp/x");
+        src.last_idle_at = Some(early);
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, Some(late));
+
+        src.last_idle_at = Some(late + crate::time::Duration::hours(1));
+        stored.merge_from_tui(&src);
+        assert_eq!(stored.last_idle_at, src.last_idle_at);
     }
 }

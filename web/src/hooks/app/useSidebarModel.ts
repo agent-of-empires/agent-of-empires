@@ -228,10 +228,15 @@ export function useSidebarModel({
     pluginSort,
     drawsRepoHeaders: groupBy === "project",
   });
-  // Under Custom, Group headers follow the Daemon's Group order, under Newest first their newest session, and under
+  // Under Custom, Group headers follow the Daemon's Group order, under Newest first or Last activity their newest or latest-used session, and under
   // Name they stay A to Z.
   const comparePaths = useMemo<PathOrder | undefined>(
-    () => (sort === "custom" ? groupPathComparator(mergeGroupOrder(groupOrder)) : sort === "newest" ? sort : undefined),
+    () =>
+      sort === "custom"
+        ? groupPathComparator(mergeGroupOrder(groupOrder))
+        : sort === "newest" || sort === "last_activity"
+          ? sort
+          : undefined,
     [sort, groupOrder],
   );
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
@@ -450,7 +455,7 @@ export function useSidebarModel({
     setPluginSortRef(ref);
   }, []);
 
-  // Under Name or Newest first a drag switches to Custom starting from the order on screen, so nothing else moves.
+  // Under any sort but Custom a drag switches to Custom starting from the order on screen, so nothing else moves.
   const frozen = sort !== "custom" && !pluginSort;
   const onScreenOrder = useCallback(
     (): ShownOrder => ({
@@ -503,7 +508,7 @@ export function useSidebarModel({
     },
     [dropUndo, changeOrdering],
   );
-  /** Under Name or Newest first, commits `patch` with the Group order on screen and the switch to Custom, with
+  /** Under any sort but Custom, commits `patch` with the Group order on screen and the switch to Custom, with
    *  `header`, a Group header drag, on top of them. */
   const switchToCustom = useCallback(
     (patch: ShownOrder, header?: { profile: string; path: string; over: string; after: boolean }) => {

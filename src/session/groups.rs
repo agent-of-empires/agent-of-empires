@@ -471,6 +471,7 @@ fn sort_sessions(sessions: &mut [&Instance], RowOrder { sort, pinned }: RowOrder
         // Rows never moved sit on top, newest first.
         SortOrder::Custom => sessions.sort_by_key(|i| i.custom_order_key()),
         SortOrder::Newest => sessions.sort_by_key(|i| Reverse(i.created_at)),
+        SortOrder::LastActivity => sessions.sort_by_key(|i| Reverse(i.last_activity_rank())),
         SortOrder::Name => sessions.sort_by_key(|i| i.title.to_lowercase()),
     }
     if !pinned.is_empty() {
@@ -495,11 +496,11 @@ fn sort_groups<T>(
     items: &mut [T],
     sort_order: SortOrder,
     name: impl Fn(&T) -> &str,
-    newest: impl Fn(&T) -> Option<Timestamp>,
+    time: impl Fn(&T) -> Option<(u8, Timestamp)>,
 ) {
     match sort_order {
         SortOrder::Custom => {}
-        SortOrder::Newest => items.sort_by_key(|g| Reverse(newest(g))),
+        SortOrder::Newest | SortOrder::LastActivity => items.sort_by_key(|g| Reverse(time(g))),
         SortOrder::Name => items.sort_by_key(|g| name(g).to_lowercase()),
     }
 }
@@ -517,9 +518,15 @@ fn group_members<'a>(
     })
 }
 
-/// Creation time of the newest session under `path`; an empty group sorts last.
-fn newest_member(path: &str, instances: &[Instance]) -> Option<Timestamp> {
-    group_members(path, instances).map(|i| i.created_at).max()
+/// The newest session's creation time under `path`; under Last activity the best rank
+/// (waiting, running, then the rest, each by latest use). An empty group sorts last.
+fn header_time(path: &str, instances: &[Instance], sort: SortOrder) -> Option<(u8, Timestamp)> {
+    group_members(path, instances)
+        .map(|i| match sort {
+            SortOrder::LastActivity => i.last_activity_rank(),
+            SortOrder::Custom | SortOrder::Newest | SortOrder::Name => (0, i.created_at),
+        })
+        .max()
 }
 
 /// A pinned row the list lifts: pinned and in the live list, not archived or trashed.
@@ -580,7 +587,7 @@ pub fn flatten_tree_all_profiles(
         &mut all_roots,
         sort_order,
         |(_, g, _, _)| &g.name,
-        |(_, g, _, ranked)| newest_member(&g.path, ranked),
+        |(_, g, _, ranked)| header_time(&g.path, ranked, sort_order),
     );
 
     for (profile_name, root, listed, ranked) in &all_roots {
@@ -635,7 +642,7 @@ pub fn flatten_tree(
         &mut roots_to_iterate,
         sort_order,
         |g| &g.name,
-        |g| newest_member(&g.path, ranked),
+        |g| header_time(&g.path, ranked, sort_order),
     );
 
     for root in roots_to_iterate {
@@ -691,7 +698,7 @@ fn flatten_group(
         &mut children_to_iterate,
         order.sort,
         |g| &g.name,
-        |g| newest_member(&g.path, ranked),
+        |g| header_time(&g.path, ranked, order.sort),
     );
 
     for child in children_to_iterate {
@@ -849,6 +856,7 @@ fn sort_archived_project_buckets(buckets: &mut [(String, Vec<&Instance>)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Status;
     use crate::time::Duration;
 
     fn inst(title: &str, group: &str) -> Instance {
@@ -1162,6 +1170,63 @@ mod tests {
                 "{group:?}"
             );
         }
+    }
+
+    #[test]
+    fn last_activity_ranks_rows_and_headers_by_latest_use() {
+        let now = Timestamp::now();
+        let row = |title: &str, group: &str, created: i64, accessed: Option<i64>| {
+            let mut i = inst(title, group);
+            i.created_at = now - Duration::days(created);
+            i.last_accessed_at = accessed.map(|d| now - Duration::days(d));
+            i
+        };
+        let mut trashed = row("trashed-used", "gamma", 40, Some(0));
+        trashed.trash();
+        let all = [
+            row("old-used", "alpha", 30, Some(1)),
+            row("new-idle", "alpha", 2, None),
+            row("mid", "beta", 10, Some(0)),
+            trashed,
+        ];
+        let tree = GroupTree::new_with_groups(&all, &[]);
+
+        let items = flatten_tree(&tree, &all, &all, SortOrder::LastActivity);
+        assert_eq!(group_names(&items), ["beta", "alpha", "gamma"]);
+        assert_eq!(
+            session_titles(&items, &all)[1..3],
+            ["old-used", "new-idle"],
+            "the row used a day ago leads the one created two days ago"
+        );
+
+        let newest = flatten_tree(&tree, &all, &all, SortOrder::Newest);
+        assert_eq!(session_titles(&newest, &all)[..2], ["new-idle", "old-used"]);
+    }
+
+    #[test]
+    fn last_activity_ranks_waiting_then_running_then_the_rest() {
+        let now = Timestamp::now();
+        let row = |title: &str, group: &str, created: i64, status: Status| {
+            let mut i = inst(title, group);
+            i.created_at = now - Duration::days(created);
+            i.last_accessed_at = Some(now - Duration::days(created - 1));
+            i.status = status;
+            i
+        };
+        let all = [
+            row("used", "alpha", 3, Status::Idle),
+            row("running", "beta", 90, Status::Running),
+            row("waiting", "gamma", 60, Status::Waiting),
+            row("running-too", "gamma", 80, Status::Running),
+        ];
+        let tree = GroupTree::new_with_groups(&all, &[]);
+
+        let items = flatten_tree(&tree, &all, &all, SortOrder::LastActivity);
+        assert_eq!(group_names(&items), ["gamma", "beta", "alpha"]);
+        assert_eq!(
+            session_titles(&items, &all),
+            ["waiting", "running-too", "running", "used"]
+        );
     }
 
     /// Pinned rows sit at the top of their header under every sort and keep that sort's order

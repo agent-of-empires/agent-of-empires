@@ -45,6 +45,8 @@ export interface SessionResponse {
   last_accessed_at: string | null;
   /** Last transition into Idle; unlike `last_accessed_at`, viewing does not bump it. */
   idle_entered_at: string | null;
+  /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
+  last_idle_at?: string | null;
   last_error: string | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;

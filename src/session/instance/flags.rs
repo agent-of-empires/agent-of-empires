@@ -272,6 +272,38 @@ impl Instance {
         )
     }
 
+    /// Replace the idle entry, folding the old and the new one into `last_idle_at`, which never
+    /// moves back.
+    pub(crate) fn set_idle_entry(&mut self, at: Option<Timestamp>) {
+        self.last_idle_at = self.last_idle_at.max(self.idle_entered_at).max(at);
+        self.idle_entered_at = at;
+    }
+
+    /// The Last activity sort key: a session waiting on a question first, then a running one,
+    /// then the rest, each tier by latest use.
+    pub fn last_activity_rank(&self) -> (u8, Timestamp) {
+        let tier = match self.status {
+            Status::Waiting => 2,
+            Status::Running => 1,
+            _ => 0,
+        };
+        (tier, self.last_activity_at())
+    }
+
+    /// The latest of creation, last access and any transition into idle, including a current idle entry a legacy row has not folded yet.
+    pub fn last_activity_at(&self) -> Timestamp {
+        [
+            Some(self.created_at),
+            self.last_accessed_at,
+            self.last_idle_at,
+            self.idle_entered_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(self.created_at)
+    }
+
     /// Soft-delete the session into the trash bucket. Stops the live
     /// session (handled by the caller: ACP `shutdown`, optional tmux kill)
     /// but keeps every durable artifact so `untrash` can bring it back
@@ -978,6 +1010,36 @@ mod tests {
         inst.snooze(30);
         assert!(inst.is_snoozed());
         assert!(!inst.is_pinned());
+    }
+
+    #[test]
+    fn last_activity_counts_a_legacy_idle_entry_not_yet_folded() {
+        let mut inst = Instance::new("s", "/tmp/x");
+        let idled = inst.created_at + crate::time::Duration::hours(1);
+        inst.idle_entered_at = Some(idled);
+        assert_eq!(inst.last_idle_at, None);
+        assert_eq!(inst.last_activity_at(), idled);
+    }
+
+    #[test]
+    fn last_activity_keeps_the_idle_entry_after_the_session_leaves_idle() {
+        let mut inst = Instance::new("s", "/tmp/x");
+        let idled = inst.created_at + crate::time::Duration::hours(1);
+        inst.idle_entered_at = Some(idled);
+        inst.set_idle_entry(None);
+        assert_eq!(
+            inst.last_idle_at,
+            Some(idled),
+            "a legacy entry not yet folded survives the exit"
+        );
+        assert_eq!(inst.last_activity_at(), idled);
+
+        inst.set_idle_entry(Some(idled - crate::time::Duration::minutes(5)));
+        assert_eq!(
+            inst.last_idle_at,
+            Some(idled),
+            "an older entry never moves it back"
+        );
     }
 
     #[test]
