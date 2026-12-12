@@ -113,7 +113,9 @@ mod tests {
 
         let rows = stats.snapshot();
         assert_eq!(
-            rows.iter().map(|((k, _, l), n)| (*k, *l, *n)).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|((k, _, l), n)| (*k, *l, *n))
+                .collect::<Vec<_>>(),
             [("read", busy, 3), ("writer_conn", quiet, 1)]
         );
         assert_eq!(stats.take().len(), 2);
@@ -132,6 +134,25 @@ mod tests {
             .find(|((kind, file, line), _)| {
                 *kind == "pooled_read" && file.ends_with("read_stats.rs") && *line == called_at
             });
-        assert!(hit.is_some(), "the replay is attributed to its caller, not to replay.rs");
+        assert!(
+            hit.is_some(),
+            "the replay is attributed to its caller, not to replay.rs"
+        );
+    }
+
+    #[test]
+    fn writer_fallback_is_counted_once_as_a_writer_connection() {
+        let (_tmp, mut store) = super::super::test_support::open_store(1000);
+        store.read_conn = None;
+        let called_at = line!() + 1;
+        let _reader = store.reader();
+
+        let calls: Vec<_> = GLOBAL
+            .snapshot()
+            .into_iter()
+            .filter(|((_, file, line), _)| file.ends_with("read_stats.rs") && *line == called_at)
+            .map(|((kind, _, _), count)| (kind, count))
+            .collect();
+        assert_eq!(calls, [("writer_conn", 1)]);
     }
 }
