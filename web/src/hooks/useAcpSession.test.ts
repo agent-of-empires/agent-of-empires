@@ -729,6 +729,31 @@ describe("bounded reset snapshot (#6787)", () => {
     expect(result.current.state.oldestSeq).toBe(2501);
   });
 
+  it("leaves sparse snapshot rows to paging when the tail scan began below the snapshot head", async () => {
+    cached("sess-sparse-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2401 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-sparse-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2401);
+  });
+
   it("takes the older cursor and has_more from the rows response, not the frames response", async () => {
     cached("sess-split-cursor", 100, [row("old-1")]);
     installAcpFakes(({ url }) => {
@@ -747,7 +772,7 @@ describe("bounded reset snapshot (#6787)", () => {
     });
     const { result } = await openSession("sess-split-cursor");
 
-    lastSocket().message(snapshot(["snap-1"], 2000, 1900, true));
+    lastSocket().message(snapshot(["tail-1", "snap-1"], 2000, 1900, true));
     await vi.waitFor(async () => {
       await flushAsync();
       expect(ids(result)).toEqual(["tail-1", "snap-1"]);

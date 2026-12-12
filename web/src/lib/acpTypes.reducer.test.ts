@@ -1035,6 +1035,12 @@ describe("mergeSnapshotRows", () => {
     expect(merged[0]!.text).toBe("full");
   });
 
+  it("keepExisting adds nothing from a snapshot that shares no row with the held ones", () => {
+    const existing = [msg("a")];
+    expect(mergeSnapshotRows(existing, [msg("b"), msg("c")], true)).toBe(existing);
+    expect(ids(mergeSnapshotRows([], [msg("b")], true))).toEqual(["b"]);
+  });
+
   it("appends the snapshot when none of it is present", () => {
     expect(ids(mergeSnapshotRows([msg("a")], [msg("b"), msg("c")]))).toEqual(["a", "b", "c"]);
   });

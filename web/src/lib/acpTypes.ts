@@ -1167,7 +1167,7 @@ export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]
  * Merge a server-ordered snapshot by id. Unseen rows go right after the preceding snapshot row. Unseen rows
  * before the first present one are dropped: they are older than the loaded window, and `loadOlder` fetches them.
  * With no snapshot row present, everything is appended. `keepExisting` leaves matched rows untouched, for a
- * snapshot taken before the existing copies were read.
+ * snapshot taken before the existing copies were read; such a snapshot with no row present adds nothing.
  */
 export function mergeSnapshotRows(
   existing: ActivityRow[],
@@ -1179,6 +1179,8 @@ export function mergeSnapshotRows(
   existing.forEach((r, i) => indexById.set(r.id, i));
   snapshot = withMissingStarts(snapshot, indexById);
   const anyPresent = snapshot.some((r) => indexById.has(r.id));
+  // A snapshot no newer than the held rows that shares none of them holds only older rows: `loadOlder` fetches those.
+  if (keepExisting && !anyPresent && existing.length > 0) return existing;
   const out = existing.slice();
   const after = new Map<number, ActivityRow[]>();
   const tail: ActivityRow[] = [];
