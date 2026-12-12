@@ -1302,6 +1302,77 @@ fn cli_stop_trap_redirects_and_capture_reports_a_stopped_session() {
         .is_empty());
 }
 
+#[test]
+#[parallel]
+fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_terminal_stop");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let agent = h.home_path().join("stop-agent");
+    write_executable(&agent, "#!/bin/sh\nexec sleep 60\n");
+    let profile = app_dir_in(h.home_path()).join("profiles/work");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("config.toml"), "").unwrap();
+    let project = h.project_path();
+    let title = "Shared title";
+    let add = [
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        title,
+        "--tool",
+        "claude",
+        "--cmd-override",
+        agent.to_str().unwrap(),
+        "--terminal-view",
+    ];
+    let default_id = h.add_session(&add[1..]);
+    h.run_cli_ok(&[&["--profile", "work"][..], &add].concat());
+    h.run_cli_ok(&["session", "start", &default_id]);
+    h.run_cli_ok(&["--profile", "work", "session", "start", title]);
+    h.run_cli_ok(&["serve", "--stop"]);
+
+    let path = profile.join("sessions.json");
+    let before = std::fs::read(&path).unwrap();
+    let rows: Value = serde_json::from_slice(&before).unwrap();
+    let name = tmux_name(rows[0]["id"].as_str().unwrap(), title);
+    let other = tmux_name(&default_id, title);
+    assert!(h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+
+    let command = ["--profile", "work", "session", "stop", title];
+    let refused = h.run_cli(&[&["--no-autostart"][..], &command].concat());
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("autostart is disabled"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+
+    assert_eq!(
+        h.run_cli_ok(&command).trim(),
+        "✓ Stopped session: Shared title"
+    );
+    assert!(!h.tmux_has_session(&name));
+    assert!(h.tmux_has_session(&other));
+    assert_eq!(
+        h.run_cli_ok(&command).trim(),
+        "Session already marked stopped: Shared title"
+    );
+
+    let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
+    let before = std::fs::read(&default_path).unwrap();
+    let mismatch = h
+        .cli_command(&["session", "stop", &default_id])
+        .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"));
+    assert_eq!(std::fs::read(&default_path).unwrap(), before);
+    assert!(h.tmux_has_session(&other));
+}
+
 /// #3625: `aoe session capture` must run the profile's own
 /// `[[agents.<name>.status_rules]]`, which the manifest-backed branch skipped,
 /// so the CLI and the dashboard agree on a pane's status.

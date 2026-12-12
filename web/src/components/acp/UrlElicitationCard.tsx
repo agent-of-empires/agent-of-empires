@@ -102,38 +102,46 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
       </div>
 
       <div className="flex flex-col gap-3 px-3 py-3">
-        <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
+        <p className="whitespace-pre-wrap break-words text-[13px] md:text-body text-text-primary">
+          {elicitation.message}
+        </p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
         {blocked && url && !stale ? (
           <a
             href={url.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="select-text break-all font-mono text-[12px] text-text-secondary underline"
+            className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary underline"
           >
             {url.href}
           </a>
         ) : (
-          <p className="select-text break-all font-mono text-[12px] text-text-secondary">
+          <p className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary">
             {url ? url.href : elicitation.url}
           </p>
         )}
-        {url?.protocol === "http:" && <p className="text-xs text-status-warning">This link is not encrypted (http).</p>}
+        {url?.protocol === "http:" && (
+          <p className="text-xs md:text-meta text-status-warning">This link is not encrypted (http).</p>
+        )}
         {remote && (
-          <p className="text-xs text-status-warning">
+          <p className="text-xs md:text-meta text-status-warning">
             This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
             not complete.
           </p>
         )}
-        {!url && <p className="text-xs text-status-error-text">This link is not a valid http or https URL.</p>}
+        {!url && (
+          <p className="text-xs md:text-meta text-status-error-text">This link is not a valid http or https URL.</p>
+        )}
       </div>
 
       {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
       {stale && (
-        <p className="px-3 pb-1 text-xs text-text-secondary">Waiting for the session state before the link can open.</p>
+        <p className="px-3 pb-1 text-meta text-text-secondary">
+          Waiting for the session state before the link can open.
+        </p>
       )}
       {blocked && (
-        <p className="px-3 pb-1 text-xs text-text-secondary">
+        <p className="px-3 pb-1 text-meta text-text-secondary">
           Your browser blocked the popup. Open the link above, then confirm.
         </p>
       )}

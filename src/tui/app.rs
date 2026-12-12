@@ -905,7 +905,9 @@ impl App {
                                                             || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                                             || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                                         {
-                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row) {
+                                                        } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                                            || self.home.handle_web_link_click(mouse.column, mouse.row)
+                                                        {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
                                                             let action = self.home.handle_click(mouse.column, mouse.row);
@@ -1118,6 +1120,7 @@ impl App {
                                     || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                     || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
+                                    || self.home.handle_web_link_click(mouse.column, mouse.row)
                                     || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();

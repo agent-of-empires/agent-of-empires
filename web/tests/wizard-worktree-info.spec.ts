@@ -2,21 +2,23 @@
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { keepMoreOptionsOpen, startWizard, wizard } from "./helpers/wizard";
-
-// The Worktree row sits under More options.
-test.beforeEach(({ page }) => keepMoreOptionsOpen(page));
+import { showMoreOptions, startWizard, wizard, type WizardMockOptions } from "./helpers/wizard";
 
 const WORKTREE_ON = { settings: { worktree: { enabled: true } } };
 const icon = (page: Page) => wizard(page).getByRole("button", { name: "What's a worktree?" });
 const popover = (page: Page) => page.getByRole("dialog", { name: "What's a worktree?" });
 const link = (page: Page) => popover(page).getByRole("link", { name: "Worktree settings ›" });
+/** The Worktree row sits under More options. */
+async function startOnWorktree(page: Page, opts: WizardMockOptions = WORKTREE_ON) {
+  await startWizard(page, opts);
+  await showMoreOptions(page);
+}
 
 test.describe("desktop", () => {
   test.use({ viewport: { width: 1280, height: 800 }, hasTouch: false });
 
   test("opens from the keyboard, Tab reaches the link, Escape returns to the icon", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     for (const key of ["Enter", "Space"]) {
       await icon(page).focus();
       await page.keyboard.press(key);
@@ -32,7 +34,7 @@ test.describe("desktop", () => {
   });
 
   test("Shift+Tab out of the open popover closes it and leaves focus where Tab put it", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     await icon(page).focus();
     await page.keyboard.press("Enter");
     await expect(popover(page)).toBeFocused();
@@ -51,7 +53,7 @@ test.describe("desktop", () => {
   test("an open popover closes when the window narrows, and stays open when only the height changes", async ({
     page,
   }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     await icon(page).focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
@@ -67,7 +69,7 @@ test.describe("desktop", () => {
   });
 
   test("a scroll under the open popover closes it and hands focus back to the icon", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     await icon(page).focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Tab");
@@ -88,7 +90,7 @@ test.describe("desktop", () => {
   });
 
   test("a height-only shrink past the open popover's bottom edge moves it back inside the window", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     await icon(page).click();
     const bottom = () => popover(page).evaluate((el) => el.getBoundingClientRect().bottom);
     const before = await bottom();
@@ -113,7 +115,7 @@ test.describe("desktop", () => {
       validation: {},
       advanced: false,
     };
-    await startWizard(page, { ...WORKTREE_ON, schema: [setting] });
+    await startOnWorktree(page, { ...WORKTREE_ON, schema: [setting] });
     await page.evaluate(() => ((window as unknown as { sameDocument: boolean }).sameDocument = true));
     await icon(page).click();
     await link(page).click();
@@ -128,7 +130,7 @@ test.describe("phone", () => {
   test.use({ hasTouch: true, isMobile: true });
 
   test("a 44px icon opens a popover that fits the screen, without growing the row", async ({ page }) => {
-    await startWizard(page, WORKTREE_ON);
+    await startOnWorktree(page);
     // startWizard sizes the page for a desktop.
     await page.setViewportSize({ width: 375, height: 812 });
     const box = (await icon(page).boundingBox())!;

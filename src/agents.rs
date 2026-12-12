@@ -1665,7 +1665,10 @@ pub fn effective_status_map(
     }
 
     if map.is_empty() {
-        anyhow::bail!("agent '{}' does not declare status hooks", agent.name);
+        anyhow::bail!(
+            "agent '{}' does not declare status-reporting agent hooks",
+            agent.name
+        );
     }
     Ok(map)
 }
@@ -1693,8 +1696,8 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool) -> bool {
-    (status_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
+pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+    (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
                 .events
@@ -2697,7 +2700,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
 
         // Identity hooks are mandatory for a resume-capable agent, so turning
-        // status hooks off must not stop the install.
+        // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
     }
 

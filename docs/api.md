@@ -423,7 +423,7 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. A mismatched dashboard stays connecting until the update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
 
@@ -1607,6 +1607,22 @@ Admitted stop work survives HTTP cancellation; its committed native fence surviv
 A new prompt sent from the dashboard, TUI or CLI to a stopped session (`POST /api/sessions/{id}/acp/prompt` without `no_revive` or a queued prompt id) starts it. If a newer stop wins that start, the answer is `409` with header `aoe-error-code: resume_failed` and a `stop_fenced: ...` body. The prompt is not queued, so do not retry it automatically. Prompts from other origins stay queued behind the stop until an explicit start.
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
+
+## CLI Terminal session stop
+
+`aoe session stop` selects a Terminal session in the requested profile, or
+the Daemon's default profile if no profile was specified. It sends `POST
+/api/sessions/{id}/stop-terminal` with the runtime epoch and
+`{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
+profile or view. The CLI does not fall back to a local stop or an unguarded
+request. On a local connection it also refuses a different tmux socket.
+
+The route delegates to the same Terminal stop operation as `POST
+/api/sessions/{id}/stop`. The response adds `outcome: "stopped"` when the
+operation ran, or `"already_stopped"` for the existing no-op on a row marked
+`Stopped`. A no-op does not inspect resources. The Daemon preserves the
+owned final Hook or Prime conversation before teardown and reads Pi
+after a successful teardown. Use `aoe acp stop` for Structured sessions.
 
 ## Turn-conditioned cancel and stop
 

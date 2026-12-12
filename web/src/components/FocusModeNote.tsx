@@ -12,7 +12,7 @@ export function FocusModeNote({ title }: { title: string }) {
     <div
       role="status"
       data-testid="focus-mode-note"
-      className="bg-surface-800 border-b border-surface-700/60 px-4 py-2 flex items-center justify-center gap-3 text-xs text-text-secondary animate-fade-in"
+      className="bg-surface-800 border-b border-surface-700/60 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-secondary animate-fade-in"
     >
       <span>
         Only <span className="font-mono text-text-primary">{title}</span> shows here. Other Sessions still notify

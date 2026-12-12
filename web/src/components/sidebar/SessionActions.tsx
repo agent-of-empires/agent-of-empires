@@ -141,7 +141,7 @@ export function SessionActionsMenu({
                   {model.sessionCount > 0 && (
                     <span
                       data-testid="sidebar-context-menu-summary"
-                      className="block font-sans text-xs text-text-subtle"
+                      className="block font-sans text-meta text-text-secondary"
                     >
                       {model.sessionCount === 1 && model.firstSession
                         ? `${model.firstSession.status} · ${model.firstSession.view === "structured" ? "Structured view" : "Terminal view"}`

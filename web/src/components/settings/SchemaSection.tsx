@@ -83,7 +83,7 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
 /** Keeps a schema/web mismatch visible instead of silently dropping the field. */
 function UnsupportedCustomWidget({ d, id }: { d: SettingsFieldDescriptor; id: string }) {
   return (
-    <div className="text-xs text-status-error bg-status-error/10 rounded-lg p-3">
+    <div className="text-xs md:text-meta text-status-error bg-status-error/10 rounded-lg p-3">
       No web control registered for "{d.label}" (custom widget "{id}"). Edit it from the TUI or <code>config.toml</code>
       .
     </div>

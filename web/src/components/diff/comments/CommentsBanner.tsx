@@ -20,7 +20,7 @@ interface Props {
 export function CommentsBanner({ count, sendEnabled, sendDisabledReason, onSend, onDiscardAll }: Props) {
   if (count === 0) return null;
   return (
-    <div className="flex items-center gap-2 px-3 py-1.5 border-b border-surface-700/50 bg-surface-850 text-[12px]">
+    <div className="flex items-center gap-2 px-3 py-1.5 border-b border-surface-700/50 bg-surface-850 text-[12px] md:text-meta">
       <span className="font-medium text-text-primary">
         {count} comment{count === 1 ? "" : "s"}
       </span>
