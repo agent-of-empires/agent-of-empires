@@ -573,6 +573,127 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn user_url_scoped_credential_helpers_survive_hardening() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let log = tmp.path().join("helpers.log");
+        let global = tmp.path().join("gitconfig");
+        let none = Path::new("/dev/null");
+        let helpers = tmp.path().join("helpers");
+        std::fs::create_dir(&helpers).unwrap();
+
+        let helper_value = |name: &str| {
+            let path = helpers.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = get ] && echo {name} >> '{}'\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("!'{}'", path.display())
+        };
+        let repo_helper = helper_value("repo");
+        let scoped = helper_value("scoped");
+        let plain = helper_value("plain");
+
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "config",
+                "credential.https://github.com.helper",
+                &repo_helper,
+            ],
+        ] {
+            assert!(run_git(&repo, args).unwrap().status.success());
+        }
+
+        let run = |args: &[String], global: &Path| {
+            let _ = std::fs::remove_file(&log);
+            let mut child = Command::new("git")
+                .args(args)
+                .args(["credential", "fill"])
+                .current_dir(&repo)
+                .env("GIT_CONFIG_SYSTEM", none)
+                .env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS", "")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"protocol=https\nhost=github.com\n\n")
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let ran: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            (ran, String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        let (ran, stderr) = run(&[], none);
+        assert_eq!(
+            ran,
+            ["repo"],
+            "control: plain git runs the repo-local helper: {stderr}"
+        );
+
+        for (name, config, expected) in [
+            (
+                "scoped helper after a leading reset",
+                "[credential \"https://github.com\"]\n\thelper =\n\thelper = @scoped@\n",
+                vec!["scoped"],
+            ),
+            (
+                "unscoped then scoped",
+                "[credential]\n\thelper = @plain@\n[credential \"https://github.com\"]\n\thelper = @scoped@\n",
+                vec!["plain", "scoped"],
+            ),
+            (
+                "scoped, unscoped reset, then unscoped",
+                "[credential \"https://github.com\"]\n\thelper = @scoped@\n[credential]\n\thelper =\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped helper for another host",
+                "[credential \"https://example.com\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped key whose URL contains an equals sign",
+                "[credential \"https://h/?a=b\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+        ] {
+            std::fs::write(
+                &global,
+                config
+                    .replace("@scoped@", &scoped)
+                    .replace("@plain@", &plain),
+            )
+            .unwrap();
+            let envs = [("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &*global)];
+            let args = hardening_args_in(&Mutex::new(None), &envs, None).unwrap();
+            let (ran, stderr) = run(&args, &global);
+            assert_eq!(ran, expected, "{name}: {stderr}");
+        }
+    }
+
     #[test]
     fn redact_hides_only_url_userinfo() {
         for (arg, expected) in [
