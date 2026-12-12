@@ -197,6 +197,8 @@ pub struct ServeArgs {
 
     /// Require a passphrase for login (second-factor auth).
     /// Can also be set via AOE_SERVE_PASSPHRASE environment variable.
+    /// --remote needs at least 8 characters. Single-quote a value with shell
+    /// characters such as $, & or |: --passphrase '$X%G&TEST.demo'.
     #[arg(long)]
     pub passphrase: Option<String>,
 
@@ -416,6 +418,24 @@ fn resolve_auth_mode(auth: Option<AuthMode>, no_auth: bool) -> AuthMode {
         (None, false) => AuthMode::Token,
         (Some(_), true) => unreachable!("clap conflicts_with prevents this"),
     }
+}
+
+fn validate_remote_passphrase(passphrase: Option<&str>) -> Result<()> {
+    let Some(passphrase) = passphrase.filter(|p| !p.trim().is_empty()) else {
+        bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
+    };
+    if let Some(length) = crate::server::login::short_passphrase_length(passphrase) {
+        bail!(
+            "Remote exposure (`--remote` or `[serve] remote`) needs a passphrase of at least {} characters, got {length}. \
+             If your shell expanded or split it, single-quote it \
+             (`--passphrase '$X%G&TEST.demo'` or `AOE_SERVE_PASSPHRASE='...'`), \
+             or read it from a file with --passphrase-stdin. \
+             `--restart` and `--rollback` reuse the recorded passphrase: \
+             run `aoe serve --stop`, then start again with a longer one.",
+            crate::server::login::MIN_PASSPHRASE_LENGTH
+        );
+    }
+    Ok(())
 }
 
 /// Reject mode + flag combinations that the daemon refuses to start
@@ -1784,13 +1804,7 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
         bail!("--tunnel-url (`[serve] tunnel_url`) requires --tunnel-name (`[serve] tunnel_name`)");
     }
     if args.remote {
-        if args
-            .passphrase
-            .as_deref()
-            .is_none_or(|p| p.trim().is_empty())
-        {
-            bail!("Remote exposure (`--remote` or `[serve] remote`) requires a non-empty --passphrase, --passphrase-stdin, or AOE_SERVE_PASSPHRASE");
-        }
+        validate_remote_passphrase(args.passphrase.as_deref())?;
         let dev_plugins: Vec<String> = crate::plugin::registry()
             .active()
             .filter(|p| p.validation == crate::plugin::registry::ValidationState::Dev)
@@ -4026,6 +4040,45 @@ mod tests {
     }
 
     #[test]
+    fn remote_passphrase_needs_eight_characters_counted_raw() {
+        let err = validate_remote_passphrase(Some("%G"))
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "'$X%G&TEST.demo'",
+            "AOE_SERVE_PASSPHRASE='...'",
+            "--passphrase-stdin",
+            "aoe serve --stop",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?}: {err}");
+        }
+
+        for (passphrase, chars) in [("%G", 2), ("abcdefg", 7), ("ääää", 4), ("  ab", 4)] {
+            let err = validate_remote_passphrase(Some(passphrase))
+                .expect_err(passphrase)
+                .to_string();
+            assert!(
+                err.contains(&format!("at least 8 characters, got {chars}")),
+                "{passphrase:?}: {err}"
+            );
+        }
+
+        for passphrase in [None, Some(""), Some("   "), Some("        ")] {
+            let err = validate_remote_passphrase(passphrase)
+                .expect_err("blank passphrase")
+                .to_string();
+            assert!(
+                err.contains("[serve] remote") && err.contains("non-empty"),
+                "{passphrase:?}: {err}"
+            );
+        }
+
+        for passphrase in ["abcdefgh", "ääääääää", "  ab    "] {
+            validate_remote_passphrase(Some(passphrase)).expect(passphrase);
+        }
+    }
+
+    #[test]
     fn validate_none_with_remote_rejected() {
         let err = validate_auth_combination(AuthMode::None, false, true, false, true, "127.0.0.1")
             .unwrap_err();
@@ -5416,8 +5469,10 @@ mod tests {
                     .join("profiles/default"),
             )
             .unwrap();
-            let remote = serve_args(&["aoe", "serve", "--remote", "--passphrase", "pw"]);
-            let local = serve_args(&["aoe", "serve"]);
+            let remote =
+                serve_args(&["aoe", "serve", "--remote", "--passphrase", "long-enough-pw"]);
+            let short_remote = serve_args(&["aoe", "serve", "--remote", "--passphrase", "pw"]);
+            let local = serve_args(&["aoe", "serve", "--passphrase", "pw"]);
 
             install_dev_plugin("acme.dev", true);
             let err = validate_launch_args("default", &remote)
@@ -5427,6 +5482,10 @@ mod tests {
                 err.to_string().contains("dev plugins are active: acme.dev"),
                 "{err}"
             );
+            let err = validate_launch_args("default", &short_remote)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("at least 8 characters"), "{err}");
             validate_launch_args("default", &local).await.unwrap();
 
             install_dev_plugin("acme.dev", false);
@@ -5612,6 +5671,12 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("[serve] remote"), "{err}");
+
+            let short_passphrase = fill(remote_config(), Some("pw"));
+            let err = validate_launch_args("default", &short_passphrase)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("at least 8 characters"), "{err}");
         }
     }
     mod profile_guard {
