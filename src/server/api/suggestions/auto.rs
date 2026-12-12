@@ -129,27 +129,58 @@ fn project_of(instance: &crate::session::Instance) -> &str {
         })
 }
 
-/// The Sessions of `started` that are in flight, counted per Project. A Session
+/// Whether an auto-started Session holds one of its Project's slots.
+///
+/// A create still in flight in this process holds its slot from the row alone:
+/// the Session is absent from the inventory, or reads `Idle`, until its first
+/// turn begins. So does a Session whose initial turn is still queued, whatever
+/// its status: the window a sweep could otherwise count zero in is the one
+/// where the turn has been handed off but not yet delivered, and a failed
+/// launch retries that turn once a worker is live again. A turn that failed
+/// delivery is not queued work, and a Session the user stopped or parked has
+/// nobody to deliver it, so neither holds a slot: once the turn has begun the
+/// Session's own status decides. A row whose create is not in flight here is a
+/// crash's, and the Session's own state decides instead.
+fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Instance]) -> bool {
+    if start.pending && suggestions::is_starting(&start.session_id) {
+        return true;
+    }
+    let Some(instance) = instances
+        .iter()
+        .find(|instance| instance.id == start.session_id)
+    else {
+        return false;
+    };
+    instance.counts_toward_plugin_session_cap()
+        || (!instance.is_trashed()
+            && !instance.is_archived()
+            && !instance.is_snoozed()
+            && !instance.is_idle_dormant()
+            && instance
+                .pending_initial_turn
+                .as_ref()
+                .is_some_and(|turn| turn.error.is_none()))
+}
+
+/// The Sessions of `started` that hold a slot, counted per Project. A Session
 /// the daemon no longer runs, or one parked by the user, holds no slot.
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for start in started {
-        let Some(instance) = instances
+    for start in started.iter().filter(|start| holds_slot(start, instances)) {
+        let instance = instances
             .iter()
-            .find(|instance| instance.id == start.session_id)
-            .filter(|instance| instance.counts_toward_plugin_session_cap())
-        else {
-            continue;
-        };
+            .find(|instance| instance.id == start.session_id);
         // The path the sweep admitted it under, not the one the Session ended up
         // in: a worktree Session is counted against the Project it came from.
-        let project = start
-            .project_path
-            .as_deref()
-            .unwrap_or_else(|| project_of(instance));
+        let project = match (start.project_path.as_deref(), instance) {
+            (Some(path), _) => path,
+            (None, Some(instance)) => project_of(instance),
+            // A pending row with neither is not one this build wrote.
+            (None, None) => continue,
+        };
         *counts.entry(project.to_string()).or_insert(0) += 1;
     }
     counts
@@ -604,6 +635,127 @@ mod tests {
         assert_eq!(
             in_flight_per_project(&started, &instances),
             HashMap::from([(String::from("/repos/linked-worktree"), 1)])
+        );
+    }
+
+    fn pending(id: &str) -> suggestions::AutoSession {
+        suggestions::AutoSession {
+            session_id: id.into(),
+            project_path: Some("/repos/main".into()),
+            pending: true,
+        }
+    }
+
+    /// A create in flight holds its Project's slot from the row alone, and so
+    /// does a Session whose first turn has not begun. A Session that finished
+    /// its turn frees the slot, as it did before.
+    #[test]
+    fn an_admitted_session_holds_its_project_until_its_first_turn_ends() {
+        let held = |start: &suggestions::AutoSession, instances: &[crate::session::Instance]| {
+            in_flight_per_project(std::slice::from_ref(start), instances)
+        };
+        let one = HashMap::from([(String::from("/repos/main"), 1)]);
+
+        // The create has not persisted the Session yet, so the inventory is empty.
+        let start = pending("s");
+        let creating = suggestions::mark_starting("s");
+        assert_eq!(held(&start, &[]), one, "a create in flight holds the slot");
+        drop(creating);
+        assert_eq!(
+            held(&start, &[]),
+            HashMap::new(),
+            "a claim no create here is running is a crash's"
+        );
+
+        // Persisted, but Idle until its task reaches the worker.
+        let mut idle = running_instance("s", None);
+        idle.status = crate::session::Status::Idle;
+        idle.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "fix it".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        });
+        let settled = suggestions::AutoSession {
+            pending: false,
+            ..pending("s")
+        };
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "an Idle Session with an undelivered task holds the slot"
+        );
+
+        // The turn began: the status holds it, whatever the turn field says.
+        idle.status = crate::session::Status::Running;
+        idle.pending_initial_turn = None;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "a running Session holds the slot"
+        );
+
+        // The turn ended, so the slot is free again.
+        idle.status = crate::session::Status::Idle;
+        assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
+        idle.status = crate::session::Status::Stopped;
+        assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
+
+        // A turn that failed delivery is not queued work, so it holds nothing.
+        let mut failed = idle.clone();
+        failed.status = crate::session::Status::Idle;
+        failed.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "fix it".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: Some("the agent never reached its prompt".into()),
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        });
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "an undeliverable turn frees the slot"
+        );
+
+        // A failed launch retries its queued turn once a worker is live, so it
+        // keeps the slot its retry will need.
+        failed.status = crate::session::Status::Error;
+        failed.pending_initial_turn.as_mut().unwrap().error = None;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            one,
+            "an Error Session with a deliverable turn keeps its slot"
+        );
+
+        // A stop leaves the turn queued but dormant, and nothing delivers it.
+        failed.status = crate::session::Status::Stopped;
+        failed.mark_idle_dormant();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "a stopped Session frees the slot its turn would have held"
+        );
+
+        // A Session the user parked keeps no slot, even with a task queued.
+        let mut parked = idle;
+        parked.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "fix it".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        });
+        parked.trash();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&parked)),
+            HashMap::new()
         );
     }
 

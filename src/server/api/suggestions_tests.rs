@@ -1869,6 +1869,179 @@ async fn auto_start_counts_the_session_it_starts_and_holds_the_next_candidate() 
     assert_eq!(held_count(), 0, "nothing is held with the Project idle");
 }
 
+/// A just-created Session reads `Idle` (or is absent from the inventory) until
+/// its task reaches the worker. Its Project slot must be held from before the
+/// create until its first turn begins, or the next refresh admits a second start
+/// in the same Project. Once the turn has ended the slot frees, as it always did.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
+    use crate::plugin::suggestions as store;
+    use rusqlite::OptionalExtension;
+    let f = fixture();
+    for id in ["a", "b"] {
+        f.seed_item(id, Some("acme/web"), "42");
+    }
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    // Claimed, not settled: the create this row belongs to is provisioning.
+    let starting = f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = store::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        // An agent that does not exist makes a start fail, which keeps an
+        // admitted candidate apart from a held one.
+        preset.agent = "no-such-agent".into();
+        store::set_preset(conn, profile, PROVIDER, "assigned", &preset).unwrap();
+        store::set_auto_start(
+            conn,
+            profile,
+            PROVIDER,
+            "assigned",
+            Some(store::AutoStart {
+                cap: 5,
+                in_flight: 1,
+            }),
+        )
+        .unwrap();
+        let starting = store::mark_starting("s-admitted");
+        store::claim_link(
+            conn,
+            profile,
+            PROVIDER,
+            "being-created",
+            store::Start {
+                session_id: "s-admitted",
+                via: store::StartedVia::Start(None),
+                auto_start: Some(&store::AutoOrigin {
+                    criterion: "assigned".into(),
+                    project_path: project.clone(),
+                }),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        starting
+    });
+    let note = |id: &str| -> String {
+        f.host.with_suggestions_db(|conn, profile| {
+            conn.query_row(
+                "SELECT note FROM suggestion_auto_skips
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                rusqlite::params![profile, PROVIDER, id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+            .unwrap_or_default()
+        })
+    };
+    let attempted = || -> i64 {
+        f.host.with_suggestions_db(|conn, _| {
+            conn.query_row("SELECT COUNT(*) FROM suggestion_auto_started", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+    };
+    let held = |pass: &str| {
+        for id in ["a", "b"] {
+            assert!(
+                note(id).contains("limit of 1 in flight in that Project"),
+                "{pass}: {}",
+                note(id)
+            );
+        }
+        assert_eq!(attempted(), 0, "{pass}: nothing was admitted");
+    };
+    /// Puts the admitted Session in the inventory in the state its create left
+    /// it in: `queued` is its task, still waiting for the worker.
+    async fn set(f: &Fixture, status: crate::session::Status, queued: bool) {
+        let mut instances = f.state.instances.write().await;
+        if !instances.iter().any(|i| i.id == "s-admitted") {
+            let mut live = crate::session::Instance::new("admitted", "/tmp/aoe-worktree/admitted");
+            live.id = "s-admitted".into();
+            instances.push(live);
+        }
+        let live = instances
+            .iter_mut()
+            .find(|i| i.id == "s-admitted")
+            .expect("the Session is in the inventory");
+        live.status = status;
+        live.pending_initial_turn = queued.then(|| crate::session::PendingInitialTurn {
+            text: "Fix it".into(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+        });
+    }
+
+    // Before the create persists the Session, only the attribution can hold it.
+    super::suggestions::sweep_auto_start(&f.state).await;
+    held("with the create in flight");
+
+    // Persisted and settled, but Idle until its task reaches the worker.
+    drop(starting);
+    f.host.with_suggestions_db(|conn, profile| {
+        store::settle_link(conn, profile, PROVIDER, "being-created", "s-admitted").unwrap();
+    });
+    set(&f, crate::session::Status::Idle, true).await;
+    super::suggestions::sweep_auto_start(&f.state).await;
+    held("with its task still queued");
+
+    // The turn began: the Session's own status holds the slot.
+    set(&f, crate::session::Status::Running, false).await;
+    super::suggestions::sweep_auto_start(&f.state).await;
+    held("while it runs");
+
+    // The turn ended: the slot frees and the candidate is admitted. `b` is
+    // unpublished so that a create which fails at once cannot hide a second
+    // admission behind it.
+    f.host.with_suggestions_db(|conn, profile| {
+        conn.execute(
+            "DELETE FROM suggestion_items WHERE profile = ?1 AND provider_id = ?2 AND item_id = 'b'",
+            rusqlite::params![profile, PROVIDER],
+        )
+        .unwrap();
+    });
+    set(&f, crate::session::Status::Idle, false).await;
+    super::suggestions::sweep_auto_start(&f.state).await;
+    assert_eq!(attempted(), 1, "the freed slot admits the candidate");
+    let failure = f.host.with_suggestions_db(|conn, profile| {
+        conn.query_row(
+            "SELECT failure FROM suggestion_auto_started
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = 'a'",
+            rusqlite::params![profile, PROVIDER],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten()
+    });
+    assert!(
+        failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("Auto start failed: ")),
+        "{failure:?}"
+    );
+}
+
 /// The in-flight limit is per Project: one at its limit holds its own
 /// candidates and leaves another Project's alone.
 #[tokio::test]
