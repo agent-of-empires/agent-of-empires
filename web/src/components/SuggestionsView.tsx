@@ -562,7 +562,7 @@ export function SuggestionsView({
                   type="button"
                   disabled={batching || disabled}
                   onClick={() => void startChosen()}
-                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-white hover:bg-brand-500 disabled:opacity-50"
+                  className="inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-500 disabled:opacity-50"
                 >
                   {batching ? "Starting…" : `Start ${chosen.length}`}
                 </button>

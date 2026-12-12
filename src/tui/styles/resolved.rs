@@ -673,6 +673,10 @@ mod tests {
                 contrast_ratio(var("--color-text-on-brand"), var("--color-brand-600")) >= 4.5,
                 "{name}: color-text-on-brand must remain readable on brand-600"
             );
+            assert!(
+                contrast_ratio(var("--color-text-on-brand"), var("--color-brand-500")) >= 4.5,
+                "{name}: color-text-on-brand must remain readable on brand-500 (primary button hover)"
+            );
             // The startup error surfaces' primary button: label on a solid error fill,
             // the same at rest and on hover.
             assert!(
