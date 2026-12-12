@@ -1663,6 +1663,10 @@ Answer what the session asked for through `request_access`, `request_link`, `req
 
 Accepting an escalation stores the level as the session's own `mcp.access`; accepting a link stores it on both sessions (`mcp_links`), and refuses with `409 link_unavailable` when either is trashed, archived, sandboxed or in another profile. Accepting needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when nothing is pending or the session is trashed or archived. Writing the session's `mcp.access` by any route settles a pending escalation that level covers as accepted; a link, adoption, search or wider escalation stays pending.
 
+## POST /api/sessions/{id}/plugin-prompts/{prompt_id}
+
+Answer a plugin prompt: what a plugin's MCP tool asked the session's user from inside a tool call ([plugin API](plugin-api.md#asking-the-user-from-a-tool-call-api_version--53)). The session response lists open ones as `plugin_prompts`, oldest first, each `{id, plugin_id, plugin_name, tool, title, summary?, details?, verbatim?, sessions?, created_at, expires_at}`; every text field is plugin text, so render it as plain text. The JSON body is `{ "accept": bool }`. The Daemon only passes the answer to the plugin, which applies an allowed request itself. Allowing needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when the prompt has already ended (answered, timed out or withdrawn) or the session is trashed or archived.
+
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.

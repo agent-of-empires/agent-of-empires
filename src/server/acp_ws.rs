@@ -1121,7 +1121,10 @@ pub async fn trigger_approval_push(
     } else {
         "approval"
     };
-    let title = format!("{} needs approval", session_id);
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
     let body = if destructive {
         format!("{badge}: {approval_title}")
     } else {
@@ -1183,7 +1186,10 @@ pub async fn trigger_question_push(
     nonce: &str,
     seq: u64,
 ) {
-    let title = format!("{} has a question", session_id);
+    let title = format!(
+        "{} has a question",
+        push_session_name(state, session_id).await
+    );
     let body = push_body_snippet(question);
     let tag = question_tag(session_id, nonce);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
@@ -1233,7 +1239,10 @@ fn access_request_seqs(id: u64) -> (u64, u64) {
 /// `request_link`, `request_adopt` or `find_session`), which waits on the user like a question.
 pub async fn trigger_access_request_push(state: &AppState, session_id: &str, ask: &str, id: u64) {
     let seq = access_request_seqs(id).0;
-    let title = format!("{} needs approval", session_id);
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
     let body = push_body_snippet(ask);
     let tag = access_request_tag(session_id);
     send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
@@ -1265,6 +1274,71 @@ pub async fn trigger_access_request_clear_push(state: &AppState, session_id: &st
     .await;
 }
 
+/// Tag of one plugin prompt's show and clear pushes; one per prompt, so two never replace each
+/// other.
+fn plugin_prompt_tag(session_id: &str, prompt: u64) -> String {
+    format!("acp-plugin-prompt-{session_id}-{prompt}")
+}
+
+/// Push-notification trigger for a plugin prompt. `ask` is the plugin name and prompt title,
+/// both already sanitized; nothing else of the prompt reaches a lock screen.
+pub async fn trigger_plugin_prompt_push(
+    state: &AppState,
+    session_id: &str,
+    ask: &str,
+    prompt: u64,
+) {
+    let title = format!(
+        "{} needs approval",
+        push_session_name(state, session_id).await
+    );
+    let body = push_body_snippet(ask);
+    let tag = plugin_prompt_tag(session_id, prompt);
+    send_acp_push(state, session_id, false, |url| AcpNotifyPayload {
+        kind: "notify",
+        title: title.clone(),
+        body: body.clone(),
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq: prompt,
+    })
+    .await;
+}
+
+/// Retract a plugin prompt's notification once it is settled. The tag is the prompt's own, so
+/// the clear's seq sits above the notify's and the service worker drops a notify delivered late.
+pub async fn trigger_plugin_prompt_clear_push(state: &AppState, session_id: &str, prompt: u64) {
+    let tag = plugin_prompt_tag(session_id, prompt);
+    send_acp_push(state, session_id, true, |url| AcpClearPayload {
+        kind: "clear",
+        title: "Resolved",
+        body: "Handled on another device",
+        url,
+        tag: tag.clone(),
+        session_id: session_id.to_string(),
+        seq: prompt + 1,
+    })
+    .await;
+}
+
+/// The session's title for a push title, or its id when it has none.
+async fn push_session_name(state: &AppState, session_id: &str) -> String {
+    let instances = state.instances.read().await;
+    let title = instances
+        .iter()
+        .find(|i| i.id == session_id)
+        .map(|i| i.title.as_str());
+    push_name(title, session_id)
+}
+
+fn push_name(title: Option<&str>, session_id: &str) -> String {
+    title
+        .map(|t| push_snippet(t, 60))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| session_id.to_string())
+}
+
 /// Payload for a dedicated ACP attention push (approval / question).
 #[derive(Serialize)]
 struct AcpNotifyPayload {
@@ -1293,10 +1367,19 @@ struct AcpClearPayload {
 /// Question text can be long and lands on a lock screen, so collapse
 /// whitespace and cap it before it goes into a push payload.
 fn push_body_snippet(s: &str) -> String {
-    const MAX: usize = 120;
-    let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() > MAX {
-        format!("{}…", compact.chars().take(MAX).collect::<String>())
+    push_snippet(s, 120)
+}
+
+/// `s` on one line, without control characters (JSON would escape each to six bytes), cut
+/// to `max` characters plus an ellipsis, so a payload stays far below the push size limit.
+fn push_snippet(s: &str, max: usize) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let compact = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() > max {
+        format!("{}…", compact.chars().take(max).collect::<String>())
     } else {
         compact
     }
@@ -2825,6 +2908,13 @@ mod tests {
         let snippet = push_body_snippet(&long);
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 120 + 1);
+
+        // A session title is capped by characters, not bytes, and loses control characters.
+        let name = push_name(Some(&format!("{}\u{1}\u{7f}", "名".repeat(500))), "s1");
+        assert_eq!(name, format!("{}…", "名".repeat(60)));
+        assert_eq!(push_name(Some("  build\u{1b}[31m  "), "s1"), "build[31m");
+        assert_eq!(push_name(Some(" \u{1} "), "s1"), "s1");
+        assert_eq!(push_name(None, "s1"), "s1");
     }
 
     /// Run: `cargo test --profile dev-release --lib bench_acp_stream -- --ignored --nocapture`.

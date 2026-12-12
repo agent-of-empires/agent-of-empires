@@ -665,7 +665,7 @@ impl SessionService {
         );
     }
 
-    pub(super) fn native_state(&self) -> anyhow::Result<Arc<super::AppState>> {
+    pub(crate) fn native_state(&self) -> anyhow::Result<Arc<super::AppState>> {
         self.native_state
             .get()
             .and_then(std::sync::Weak::upgrade)

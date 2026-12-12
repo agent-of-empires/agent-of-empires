@@ -226,6 +226,8 @@ pub struct AppState {
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// What sessions asked their user to raise or link, one pending request each.
     pub(crate) access_requests: super::access_requests::AccessRequests,
+    /// What plugin MCP tools asked sessions' users from inside a tool call.
+    pub(crate) plugin_prompts: super::plugin_prompts::PluginPrompts,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
     /// Disk config resolutions performed by `list_sessions`, one per unique
