@@ -6,6 +6,7 @@ import {
   composeDraftKey,
   discardComposeDraft,
   getComposeDraft,
+  moveOldComposeDrafts,
   readComposeDraft,
   setComposeDraft,
   sweepOrphanComposeDrafts,
@@ -169,7 +170,42 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("never reads, writes or clears a draft under the old key, which an older page may still be editing", () => {
+  it("moves each draft stored before ids to its key once, unless one is already stored there", () => {
+    const [a, b] = [composeDraftKey("a", "agent", 0), composeDraftKey("b", "agent", 0)];
+    const [oldA, oldB] = ["terminal:compose-draft:a:agent:0", "terminal:compose-draft:b:agent:0"];
+    window.localStorage.setItem(oldA, "typed in v1.28.0");
+    window.localStorage.setItem(oldB, "older");
+    setComposeDraft(b, "newer");
+    moveOldComposeDrafts();
+    expect([getComposeDraft(a), getComposeDraft(b)]).toEqual(["typed in v1.28.0", "newer"]);
+    expect(
+      [oldA, oldB].map((k) => window.localStorage.getItem(k)),
+      "old keys",
+    ).toEqual([null, null]);
+    setComposeDraft(a, "edited");
+    moveOldComposeDrafts();
+    expect(getComposeDraft(a), "a second move changes nothing").toBe("edited");
+  });
+
+  it("keeps a draft stored before ids under its old key while storage refuses the move", () => {
+    const old = "terminal:compose-draft:a:agent:0";
+    window.localStorage.setItem(old, "typed in v1.28.0");
+    const spy = refuseWrites();
+    moveOldComposeDrafts();
+    spy.mockRestore();
+    expect(window.localStorage.getItem(old)).toBe("typed in v1.28.0");
+    moveOldComposeDrafts();
+    expect(getComposeDraft(composeDraftKey("a", "agent", 0)), "the next load").toBe("typed in v1.28.0");
+  });
+
+  it("moves drafts stored before ids when the module loads", async () => {
+    window.localStorage.setItem("terminal:compose-draft:a:agent:0", "typed in v1.28.0");
+    vi.resetModules();
+    const fresh = await import("../terminalComposeDrafts");
+    expect(fresh.getComposeDraft(fresh.composeDraftKey("a", "agent", 0))).toBe("typed in v1.28.0");
+  });
+
+  it("never reads, writes or clears a draft under the old key after loading, which an older page may still be editing", () => {
     const key = composeDraftKey("a", "agent", 0);
     const old = "terminal:compose-draft:a:agent:0";
     const olderPageWrites = (text: string) => {

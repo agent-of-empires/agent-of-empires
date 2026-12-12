@@ -5,9 +5,8 @@ import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const PREFIX = "terminal:compose-draft-v2:";
-// Drafts stored as plain text before ids, which a page still on that code goes on writing. Never read or written here,
-// so this page can't hide or clear such a draft; only the orphan sweep removes them. That page never reads PREFIX's
-// keys, since none starts with this one.
+// Drafts stored as plain text before ids (v1.28.0). Moved to PREFIX once on load and otherwise never read, so a page
+// still on that code, which never reads PREFIX's keys, can't have its later edits mistaken for this page's draft.
 const OLD_PREFIX = "terminal:compose-draft:";
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
@@ -35,6 +34,7 @@ const SEP = "\u001f";
 const unstored = new Map<string, { text: string; over: string | null }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
+// Known limit: a write from before the refusal that a removal took away, announced late, reads the same and drops it.
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
@@ -56,6 +56,31 @@ function bump(key: string): void {
   dismiss?.();
 }
 
+function record(text: string): string {
+  return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${text}`;
+}
+
+/** Moves each draft stored under OLD_PREFIX to its PREFIX key, unless one is already there, and removes the old key. A
+ *  refused write keeps the old key for the next load. */
+export function moveOldComposeDrafts(): void {
+  const old: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key?.startsWith(OLD_PREFIX)) old.push(key);
+    }
+  } catch {
+    return;
+  }
+  for (const key of old) {
+    const text = safeGetItem(key);
+    const to = PREFIX + key.slice(OLD_PREFIX.length);
+    if (text?.trim() && safeGetItem(to) === null && !safeSetItem(to, record(text))) continue;
+    safeRemoveItem(key);
+  }
+}
+if (typeof window !== "undefined") moveOldComposeDrafts();
+
 export function getComposeDraft(key: string): string {
   const stored = safeGetItem(key);
   return unstored.get(key)?.text ?? (stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1));
@@ -65,10 +90,9 @@ export function getComposeDraft(key: string): string {
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
   const kept = text.trim() ? text : "";
-  const record = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`;
   // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
   // leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = safeSetItem(key, record) || (!kept && safeRemoveItem(key));
+  const stored = safeSetItem(key, record(kept)) || (!kept && safeRemoveItem(key));
   if (stored) unstored.delete(key);
   else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
