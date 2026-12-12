@@ -321,6 +321,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
         };
         if let Some(adapter) = self.adapter_to_install(&config).await {
+            if reservation.cancellation().is_cancelled() {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
             // A missing agent CLI fails the start anyway, so check it before downloading.
             if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
                 publish_rejection(&error, |event| {
