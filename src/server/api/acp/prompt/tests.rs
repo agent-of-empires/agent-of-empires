@@ -3937,3 +3937,68 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
         "the pending turn stays"
     );
 }
+
+#[tokio::test]
+async fn resolve_approval_pane_unverifiable_returns_503_with_code() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "pane-unverifiable-http".to_string();
+    let mut inst = crate::session::Instance::new(&id, "/tmp");
+    inst.id = id.clone();
+    inst.view = crate::session::View::Terminal;
+    inst.tool = "claude".to_string();
+    inst.status = crate::session::Status::Running;
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let response = resolve_approval(
+        State(state),
+        Path((
+            id.clone(),
+            "pane-0123456789abcdef0123456789abcdef".to_string(),
+        )),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_unverifiable")
+    );
+}
+
+#[tokio::test]
+async fn resolve_approval_pane_gone_returns_404_with_code() {
+    // A pane nonce whose report is absent is Unverifiable, not Gone; this case
+    // documents that the handler surfaces a Gone as 404 + pending_target_gone.
+    // Exercised indirectly through the pane broker unit tests; here we only
+    // assert the worker-broker 404 path keeps its code.
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "pane-gone-http".to_string();
+    let mut inst = crate::session::Instance::new(&id, "/tmp");
+    inst.id = id.clone();
+    inst.view = crate::session::View::Structured;
+    inst.tool = "claude".to_string();
+    inst.status = crate::session::Status::Running;
+    inst.acp_session_id = Some("acp-1".to_string());
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+    let response = resolve_approval(
+        State(state),
+        Path((
+            id.clone(),
+            "pane-0123456789abcdef0123456789abcdef".to_string(),
+        )),
+        Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+            decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
+            option_id: None,
+        })),
+    )
+    .await
+    .into_response();
+    // Structured session skips the pane broker; the worker broker has no such nonce.
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}

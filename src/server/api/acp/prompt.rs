@@ -1034,10 +1034,26 @@ pub async fn resolve_approval(
                         .into_response()
                 }
                 Ok(super::PaneAnswer::Unverifiable(message)) => {
-                    return (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
+                        axum::Json(serde_json::json!({
+                            "error": "approval_unverifiable",
+                            "message": message,
+                        })),
+                    )
+                        .into_response()
                 }
                 Ok(super::PaneAnswer::Refused(message)) => {
-                    return (StatusCode::CONFLICT, message).into_response()
+                    return (
+                        StatusCode::CONFLICT,
+                        crate::daemon::ApiErrorCode::ApprovalRefused.header(),
+                        axum::Json(serde_json::json!({
+                            "error": "approval_refused",
+                            "message": message,
+                        })),
+                    )
+                        .into_response()
                 }
                 Err(error) => {
                     tracing::error!(target: "http.api.acp", session = %id, %error,

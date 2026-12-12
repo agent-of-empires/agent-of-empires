@@ -30,6 +30,10 @@ pub enum ApiErrorCode {
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
+    /// An approval the Daemon still holds could not take that answer.
+    ApprovalRefused,
+    /// The Daemon could not read the plugin's report, so nothing was written.
+    ApprovalUnverifiable,
     TlsRequired,
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
@@ -136,6 +140,8 @@ impl ApiErrorCode {
             Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
+            Self::ApprovalRefused => "approval_refused",
+            Self::ApprovalUnverifiable => "approval_unverifiable",
             Self::StartFailed => "start_failed",
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
@@ -255,6 +261,8 @@ impl ApiErrorCode {
             | Self::ModelPinned
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ApprovalRefused => StatusCode::CONFLICT,
+            Self::ApprovalUnverifiable => StatusCode::SERVICE_UNAVAILABLE,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProviderResponseTooLarge
@@ -351,6 +359,8 @@ impl ApiErrorCode {
             b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
+            b"approval_refused" => Self::ApprovalRefused,
+            b"approval_unverifiable" => Self::ApprovalUnverifiable,
             b"tls_required" => Self::TlsRequired,
             b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
@@ -1110,6 +1120,8 @@ mod tests {
             StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
+            ApprovalRefused,
+            ApprovalUnverifiable,
             StartFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
