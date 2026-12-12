@@ -29,8 +29,7 @@ const ELEVATION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// Maximum concurrent login sessions before evicting the oldest.
 const MAX_SESSIONS: usize = 50;
 
-/// Minimum recommended passphrase length.
-const MIN_PASSPHRASE_LENGTH: usize = 8;
+pub const MIN_PASSPHRASE_LENGTH: usize = 8;
 
 /// Length in raw bytes of the client-generated device binding secret.
 const BINDING_SECRET_BYTES: usize = 32;
@@ -759,18 +758,19 @@ pub fn decode_binding_secret(s: &str) -> Option<Vec<u8>> {
     }
 }
 
+pub fn short_passphrase_length(passphrase: &str) -> Option<usize> {
+    let length = passphrase.chars().count();
+    (length < MIN_PASSPHRASE_LENGTH).then_some(length)
+}
+
 /// Check if passphrase meets minimum length. Returns a warning message if not.
 pub fn check_passphrase_strength(passphrase: &str) -> Option<String> {
-    if passphrase.len() < MIN_PASSPHRASE_LENGTH {
-        Some(format!(
-            "WARNING: Passphrase is only {} characters. \
-             Consider using at least {} characters for better security.",
-            passphrase.len(),
-            MIN_PASSPHRASE_LENGTH
-        ))
-    } else {
-        None
-    }
+    short_passphrase_length(passphrase).map(|length| {
+        format!(
+            "WARNING: Passphrase is only {length} characters. \
+             Consider using at least {MIN_PASSPHRASE_LENGTH} characters for better security."
+        )
+    })
 }
 
 // ── Handlers ───────────────────────────────────────────────────────────────
@@ -1406,6 +1406,8 @@ mod tests {
         assert!(!argon2_verify("hunter3", hash));
 
         assert!(check_passphrase_strength("short").is_some());
+        assert!(check_passphrase_strength("ääää")
+            .is_some_and(|warning| warning.contains("only 4 characters")));
         assert!(check_passphrase_strength("longenough").is_none());
     }
 
