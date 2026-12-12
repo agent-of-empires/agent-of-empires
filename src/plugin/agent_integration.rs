@@ -1174,7 +1174,7 @@ pub fn transcript_provided(instance: &Instance) -> bool {
                     .iter()
                     .any(|entry| entry.tool == instance.tool)
         })
-        && custom_ownership_for(instance, &instance.tool, true) == CustomOwnership::Plugin
+        && custom_ownership(instance, &instance.tool) == CustomOwnership::Plugin
 }
 
 /// Where the session's effective configuration leaves a tool name.
@@ -1191,24 +1191,13 @@ enum CustomOwnership {
     Unavailable,
 }
 
+/// `agent_command_override` is not a custom agent: it wraps the plugin's own program
+/// (`nono run ... -- opencode`), so the pane stays plugin-owned.
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
-    custom_ownership_for(instance, tool, false)
-}
-
-/// `override_counts` also reads `agent_command_override`, which replaces the plugin's program
-/// for a tool without making it a custom agent. Transcript discovery needs that view; reply and
-/// status ownership keep their existing one.
-fn custom_ownership_for(instance: &Instance, tool: &str, override_counts: bool) -> CustomOwnership {
     let replaced = |command: &String| !command.trim().is_empty();
     match effective_config(instance) {
         Ok(config) => {
-            let overridden = override_counts
-                && config
-                    .session
-                    .agent_command_override
-                    .get(tool)
-                    .is_some_and(replaced);
-            if overridden || config.session.custom_agents.get(tool).is_some_and(replaced) {
+            if config.session.custom_agents.get(tool).is_some_and(replaced) {
                 CustomOwnership::Custom
             } else {
                 CustomOwnership::Plugin
@@ -2505,20 +2494,9 @@ provider_versions = ["^18"]
             "a custom command under the name is a different program"
         );
 
-        // An override replaces the plugin's program without being a custom agent.
+        // An override wraps the plugin's program, so the pane stays plugin-owned.
         crate::session::update_config(|config| {
             config.session.custom_agents.remove("feed-bot");
-            config
-                .session
-                .agent_command_override
-                .insert("feed-bot".into(), "   ".into());
-        })
-        .unwrap();
-        assert!(
-            transcript_provided(&pane("feed-bot")),
-            "a blank override leaves the plugin's program in place"
-        );
-        crate::session::update_config(|config| {
             config
                 .session
                 .agent_command_override
@@ -2526,8 +2504,8 @@ provider_versions = ["^18"]
         })
         .unwrap();
         assert!(
-            !transcript_provided(&pane("feed-bot")),
-            "an override runs another program, so nothing feeds the pane"
+            transcript_provided(&pane("feed-bot")),
+            "an override wraps the plugin's program instead of replacing it"
         );
     }
 
