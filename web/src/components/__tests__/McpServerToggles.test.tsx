@@ -760,6 +760,7 @@ describe("McpServers inline default toggle", () => {
     let toggled = false;
     let serverReads = 0;
     let toggleReads = 0;
+    let putStarted = false;
     let releasePut: () => void = () => {};
     const putGate = new Promise<void>((resolve) => (releasePut = resolve));
     let releaseToggleServers: () => void = () => {};
@@ -780,7 +781,9 @@ describe("McpServers inline default toggle", () => {
           agent: "claude",
           effective: toggled
             ? [stdio("docs", "agent-native:claude")]
-            : [serverReads === 1 ? pendingDocs() : stdio("docs", "global")],
+            : serverReads === 1
+              ? [pendingDocs()]
+              : [stdio("docs", "global"), stdio("polled", "global")],
           keptOnRemoval: [],
           disabled: toggled ? [stdio("docs", "global")] : [],
           conflicts: [],
@@ -790,16 +793,17 @@ describe("McpServers inline default toggle", () => {
       http.get("/api/mcp/toggles", () => {
         toggleReads += 1;
         return HttpResponse.json({
-          rows: [
-            toggled
-              ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
-              : toggle({ key: "docs" }),
-          ],
+          rows: toggled
+            ? [toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })]
+            : toggleReads === 1
+              ? [toggle({ key: "docs" })]
+              : [toggle({ key: "docs" }), toggle({ key: "polled" })],
           plugins: [],
           layers_unreadable: false,
         });
       }),
       http.put("/api/mcp/toggles/:layer", async () => {
+        putStarted = true;
         await putGate;
         toggled = true;
         return new HttpResponse(null, { status: 204 });
@@ -816,8 +820,11 @@ describe("McpServers inline default toggle", () => {
 
     await waitFor(
       () => {
+        expect(putStarted).toBe(true);
         expect(serverReads).toBe(2);
         expect(toggleReads).toBe(2);
+        const polled = screen.getAllByTestId("mcp-server-row").find((row) => choices(row, "polled") !== null);
+        expect(polled).toBeTruthy();
       },
       { timeout: 4000 },
     );
@@ -907,5 +914,92 @@ describe("McpServers inline default toggle", () => {
       { timeout: 4000 },
     );
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it("restores focus when a newer settle-poll refresh supersedes the toggle server refresh", async () => {
+    let toggled = false;
+    let serverReads = 0;
+    let supersededStarted = false;
+    let supersededSettled = false;
+    let replacementStarted = false;
+    let releaseSuperseded: () => void = () => {};
+    const supersededGate = new Promise<void>((resolve) => (releaseSuperseded = resolve));
+    let releaseReplacement: () => void = () => {};
+    const replacementGate = new Promise<void>((resolve) => (releaseReplacement = resolve));
+    const pendingDocs = (): McpServerView => ({
+      ...stdio("docs", "global"),
+      loginAction: "check_login",
+      loginSupport: "unknown",
+      loginSupportReason: "pending",
+    });
+
+    serve({ servers: {}, rows: [] });
+    server.use(
+      http.get("/api/mcp/servers", async () => {
+        serverReads += 1;
+        const read = serverReads;
+        if (read === 2) {
+          supersededStarted = true;
+          await supersededGate;
+          supersededSettled = true;
+        } else if (read === 3) {
+          replacementStarted = true;
+          await replacementGate;
+        }
+        return HttpResponse.json({
+          agent: "claude",
+          effective: toggled ? [stdio("docs", "agent-native:claude")] : [pendingDocs()],
+          keptOnRemoval: [],
+          disabled: toggled ? [stdio("docs", "global")] : [],
+          conflicts: [],
+          driftPaused: false,
+        });
+      }),
+      http.get("/api/mcp/toggles", () =>
+        HttpResponse.json({
+          rows: [
+            toggled
+              ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
+              : toggle({ key: "docs" }),
+          ],
+          plugins: [],
+          layers_unreadable: false,
+        }),
+      ),
+      http.put("/api/mcp/toggles/:layer", () => {
+        toggled = true;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    render(<McpServers />);
+
+    const docs = await serverRow("docs");
+    await waitFor(() => expect(choices(docs, "docs")).not.toBeNull());
+
+    const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
+    off.focus();
+    fireEvent.click(off);
+
+    await waitFor(
+      () => {
+        expect(supersededStarted).toBe(true);
+        expect(replacementStarted).toBe(true);
+      },
+      { timeout: 4000 },
+    );
+
+    releaseSuperseded();
+    await waitFor(() => expect(supersededSettled).toBe(true));
+
+    releaseReplacement();
+    await waitFor(() => {
+      const rows = screen.getAllByTestId("mcp-server-row");
+      expect(rows).toHaveLength(2);
+      const managed = rows.find((row) => choices(row, "docs") !== null);
+      expect(managed).toBeTruthy();
+      const pressed = within(choices(managed!, "docs")!).getByRole("button", { name: "Off" });
+      expect(pressed.getAttribute("aria-pressed")).toBe("true");
+      expect(document.activeElement).toBe(pressed);
+    });
   });
 });
