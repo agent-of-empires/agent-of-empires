@@ -322,6 +322,7 @@ pub async fn list_plugin_servers(
         cwd: cwd.map(Into::into).unwrap_or_default(),
         plugin_served: Vec::new(),
         unreachable_notified: Vec::new(),
+        ignores_mcp_servers: false,
         toggles: toggles.clone(),
     };
     crate::acp::mcp_rewrite::listed_servers(&ctx).await
@@ -347,6 +348,9 @@ fn serving_plugins<'a>(
 /// The plugin entries for a session, and the plugins told it cannot reach them.
 /// Workers are asked even without a route, so only plugins that offered servers are told.
 pub async fn session_plugin_entries(ctx: &McpRewriteContext) -> (Vec<PluginServed>, Vec<String>) {
+    if ctx.ignores_mcp_servers {
+        return (Vec::new(), Vec::new());
+    }
     let served = crate::acp::mcp_rewrite::served_servers(ctx).await;
     let endpoint = crate::server::daemon_endpoint::daemon_endpoint();
     match plugin_route(endpoint.as_deref(), ctx.sandbox_socket()) {
@@ -781,6 +785,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            ignores_mcp_servers: false,
             toggles: Default::default(),
         }
     }
@@ -1476,6 +1481,7 @@ mod listing_tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            ignores_mcp_servers: false,
             toggles: Default::default(),
         }
     }
