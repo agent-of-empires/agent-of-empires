@@ -56,6 +56,9 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   for (const [label, values] of lists) {
     if (values?.length) details.push(`profile ${label}: ${values.join(", ")}`);
   }
+  if (profile.mcp_title_separator) {
+    details.push(`profile mcp title separator: ${JSON.stringify(profile.mcp_title_separator)}`);
+  }
   if (profile.memory_path_regex) {
     details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
   }

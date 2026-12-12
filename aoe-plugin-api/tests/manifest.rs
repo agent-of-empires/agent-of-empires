@@ -1480,6 +1480,36 @@ fn agent_profile_free_text_options_need_api_38_and_are_bounded() {
 }
 
 #[test]
+fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
+    let with = |separator: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nmcp_title_separator = \"{separator}\"\n"),
+        )
+    };
+    let m = parse(49, &with(": "));
+    let profile = m.agent_integrations[0].profile.as_ref().unwrap();
+    assert_eq!(profile.mcp_title_separator.as_deref(), Some(": "));
+    let errors = invalid(48, &with(": "));
+    assert!(
+        errors.iter().any(|e| e.contains(
+            "agent_integrations[0].profile.mcp_title_separator requires api_version >= 49"
+        )),
+        "api_version 48 must refuse mcp_title_separator: {errors:?}"
+    );
+    // A name character in the separator would let it split inside a server or tool name.
+    for separator in ["", " ", ": :: ", "a", "__", "-", ".", ":\\u001b"] {
+        let errors = invalid(49, &with(separator));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("agent_integrations[0].profile.mcp_title_separator must")),
+            "{separator:?}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {

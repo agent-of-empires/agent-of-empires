@@ -1214,6 +1214,9 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             ));
         }
     }
+    if let Some(separator) = &profile.mcp_title_separator {
+        lines.push(format!("    mcp title separator: {}", quoted(separator)));
+    }
     if let Some(regex) = &profile.memory_path_regex {
         lines.push(format!(
             "    memory path regex (runs in the browser): {}",
@@ -5105,6 +5108,7 @@ command = "acme-omp-shim"
             skills: true,
             subagent_tool_names: vec!["Task".into()],
             memory_path_regex: Some(r"/memory/.*\.md$".into()),
+            mcp_title_separator: Some(": ".into()),
             free_text_options: Some(
                 aoe_plugin_api::agent_integration::AgentFreeTextOptionsDeclaration {
                     selected: ">".into(),
@@ -5118,6 +5122,7 @@ command = "acme-omp-shim"
             "  profile: todos, skills",
             "    subagent tools: Task",
             "    memory path regex (runs in the browser):",
+            r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
         ] {
             assert!(
@@ -6015,7 +6020,7 @@ command = "acme-omp-shim"
 
     fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 38\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 49\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -6143,6 +6148,7 @@ command = "acme-omp-shim"
                 "aoe.fresh",
                 "fresh",
                 "subagent_tool_names = [\"Reset\"]\n\
+                 mcp_title_separator = \" | \"\n\
                  free_text_options = { selected = \">\", labels = [\"Other\"] }\n",
             ),
             true,
@@ -6179,8 +6185,13 @@ command = "acme-omp-shim"
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
         assert!(wire(&session).free_text_options.is_none());
+        assert!(wire(&session).mcp_title_separator.is_none());
         let plugin_only = crate::session::config::SessionConfig::default();
         assert_eq!(wire(&plugin_only).subagent_tool_names, ["Reset"]);
+        assert_eq!(
+            wire(&plugin_only).mcp_title_separator.as_deref(),
+            Some(" | ")
+        );
         assert_eq!(
             wire(&plugin_only)
                 .free_text_options

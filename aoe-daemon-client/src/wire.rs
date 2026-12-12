@@ -48,6 +48,8 @@ pub struct AgentProfileWire {
     pub legacy_mode_fallback: bool,
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
+    /// Joins the server and the tool in an MCP call's title, such as `": "` in `aoe: send`.
+    pub mcp_title_separator: Option<String>,
     /// Tool names per card kind; kinds without aliases are absent.
     pub card_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub special_titles: SpecialTitlesWire,
@@ -66,6 +68,7 @@ impl Default for AgentProfileWire {
             v: WIRE_VERSION,
             key: "default".into(),
             mcp_prefixes: vec!["mcp__".into()],
+            mcp_title_separator: Default::default(),
             parent_meta_namespaces: Default::default(),
             clear_aliases: Default::default(),
             compact_aliases: Default::default(),

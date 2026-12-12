@@ -326,6 +326,7 @@ export function MobileMainPane({
               readOnly={readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at}
               focus={agentFocus}
               onShowThread={onBackToAgent}
+              agentProfile={activeSession?.agent_profile}
             />
           </div>
         )}
