@@ -60,6 +60,8 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
+    /// A launch of the session begins, so its last start error no longer applies.
+    fn launch_started(&self, _session_id: &str) {}
     /// Nonces of approvals requested on disk but never resolved.
     fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         Vec::new()
@@ -328,6 +330,12 @@ impl BroadcastSink for ChannelSink {
         self.persister.control_cache.forget(session_id);
     }
 
+    /// Flushes first, so a queued error from the previous launch cannot land after the clear.
+    fn launch_started(&self, session_id: &str) {
+        self.flush();
+        self.persister.control_cache.clear_start_error(session_id);
+    }
+
     fn publish_persisted(&self, session_id: &str, seq: u64, event: &Event) -> bool {
         self.queue_persisted(session_id, seq, event).wait()
     }
@@ -546,6 +554,7 @@ impl Persister {
             _ => None,
         };
         let event = inherited.as_ref().map_or(event, |(event, _)| event);
+        let diagnosed = event;
         let failure;
         let (event, persisted) = match blocking_io(|| match (&inherited, &provenance) {
             (Some((_, source_window)), Some(provenance)) => {
@@ -577,9 +586,16 @@ impl Persister {
         let sidebar_status = if persisted {
             self.control_cache.apply_if_cached(session_id, seq, event)
         } else {
-            self.control_cache.forget(session_id);
+            self.control_cache.invalidate_fold(session_id);
             None
         };
+        // A lost write must not replace the diagnosis plugins read with a bare write error.
+        let start_error = match diagnosed {
+            Event::IncompatibleAgent { .. } | Event::AgentStartupError { .. } => diagnosed,
+            _ => event,
+        };
+        self.control_cache
+            .record_start_error(session_id, start_error);
         let _ = self.tx.send(crate::server::AcpBroadcastFrame {
             session_id: session_id.to_string(),
             seq,
@@ -635,6 +651,36 @@ mod tests {
         assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
         sink.flush();
         assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
+
+    #[test]
+    fn a_bare_startup_error_keeps_the_richer_report_until_the_next_launch() {
+        use crate::acp::state::StartupErrorDetail;
+        let (sink, _store, _rx, _tmp) = channel_sink();
+        let detail = StartupErrorDetail::IncompatibleAgentVersion {
+            package_name: "adapter".into(),
+            installed: "1.0.0".into(),
+            required: "2.0.0".into(),
+            install_command: "npm i -g adapter".into(),
+            auto_install: false,
+        };
+        let rich = crate::acp::control_cache::StartError {
+            kind: "incompatible_agent_version".into(),
+            message: detail.user_message(),
+            hint: Some("npm i -g adapter".into()),
+        };
+        sink.publish_persisted("s-1", 1, &Event::IncompatibleAgent { detail });
+        sink.publish_persisted("s-1", 2, &Event::startup_error("launch failed"));
+        let start_error = || sink.persister.control_cache.start_error("s-1");
+        assert_eq!(start_error(), Some(rich));
+
+        sink.launch_started("s-1");
+        assert_eq!(start_error(), None);
+        sink.publish_persisted("s-1", 3, &Event::startup_error("node missing"));
+        assert_eq!(
+            start_error().map(|e| (e.kind, e.message)),
+            Some(("startup_failed".into(), "node missing".into()))
+        );
     }
 
     /// A failed writer job must not discard the publications queued behind it.

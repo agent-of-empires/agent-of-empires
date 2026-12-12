@@ -18,9 +18,9 @@ use crate::acp::quickstart::{
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// Never prompt. The bundled adapter is installed only with
-    /// `--install-adapter` or an `acp.allow_agent_install` already set;
-    /// otherwise the command that installs it is printed.
+    /// Never prompt. With `acp.auto_install_adapters` off, the bundled adapter
+    /// is installed only with `--install-adapter`; otherwise the command that
+    /// installs it is printed.
     #[arg(long)]
     quick: bool,
     /// Consent to installing the bundled `aoe-agent` adapter into the data dir
@@ -86,7 +86,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         .is_some_and(|app_dir| !quickstart::bundled_ready(Some(app_dir)));
     let install_allowed = bundled_target(args.agent.as_deref())
         && (args.install_adapter
-            || config.acp.allow_agent_install
+            || config.acp.auto_install_adapters
             || (!args.quick
                 && adapter_missing
                 && install_would_apply(&detection, &config.acp, args.agent.as_deref())

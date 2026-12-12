@@ -1,5 +1,7 @@
 # aoe-sandbox: Docker image for Agent of Empires sandbox sessions
 # This image provides Claude Code, OpenCode, Mistral Vibe, Hermes, Codex CLI, Gemini CLI, Antigravity CLI, Cursor CLI, Copilot CLI, Pi, OMP, Kiro CLI, Qwen Code, Kimi Code, and Prime Agent in an isolated environment
+# Build from the repo root, which also supplies the pinned ACP adapters:
+#   docker build -f docker/Dockerfile --build-context adapters=acp-worker/adapters docker
 
 FROM ubuntu:26.04
 
@@ -95,18 +97,17 @@ RUN curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh \
     && command -v prime-agent \
     && rm /tmp/install-prime-agent.sh
 
-# Install ACP adapters used by `aoe`'s structured view mode when the session is
-# sandboxed. The structured view runner `docker exec`s these by their bare binary
-# name (see `src/acp/agent_registry.rs`); if they aren't present in
-# the image the agent process exits with status 127 and the ACP handshake
-# times out. The list mirrors the npm-distributed adapters in
-# `src/acp/install_hints.rs`; native adapters (`opencode acp`,
-# `gemini --acp`, `vibe-acp`) are already provided by their respective
-# CLIs above.
-RUN npm install -g \
-    @agentclientprotocol/claude-agent-acp@^0.103.0 \
-    @agentclientprotocol/codex-acp@latest \
-    pi-acp
+# ACP adapters for structured view, installed from aoe's pinned lockfiles (the
+# `adapters` build context is acp-worker/adapters). The runner `docker exec`s
+# them by bare name. Native adapters come with their CLIs above.
+COPY --from=adapters claude-agent-acp/package.json claude-agent-acp/package-lock.json /opt/aoe-acp-adapters/claude-agent-acp/
+COPY --from=adapters codex-acp/package.json codex-acp/package-lock.json /opt/aoe-acp-adapters/codex-acp/
+COPY --from=adapters pi-acp/package.json pi-acp/package-lock.json /opt/aoe-acp-adapters/pi-acp/
+RUN for a in claude-agent-acp codex-acp pi-acp; do \
+        (cd /opt/aoe-acp-adapters/$a && npm ci --no-audit --no-fund) \
+        && ln -s /opt/aoe-acp-adapters/$a/node_modules/.bin/$a /usr/local/bin/$a \
+        || exit 1; \
+    done
 
 # Create directories for credential mounts
 RUN mkdir -p /root/.claude \

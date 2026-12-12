@@ -16,11 +16,10 @@ pub enum AcpCommands {
         /// Emit machine-readable JSON instead of a human report.
         #[arg(long)]
         json: bool,
-        /// Attempt safe remediations: download the bundled Node runtime if
-        /// none is present, then install the pinned npm ACP adapter into the
-        /// data dir with that Node's own npm (no global install, no sudo).
-        /// Installs claude-agent-acp by default; each adapter is a separate
-        /// several-hundred-MB tree, so pick others with --adapter.
+        /// Install aoe's pinned ACP adapter now rather than at a Session's
+        /// first start, downloading Node if none fits (no global install, no
+        /// sudo). Installs claude-agent-acp by default; pick others with
+        /// --adapter.
         #[arg(long)]
         fix: bool,
         /// Adapter to install with --fix (repeatable). Defaults to
@@ -401,104 +400,24 @@ fn doctor_fix_action(
     }
 }
 
-fn skip_gate_check(binary: &str, on_path: bool) -> bool {
-    !on_path && crate::acp::adapters::is_bundled(binary)
-}
-
-fn doctor_version_issue(
-    gate: &crate::acp::agent_compat::VersionGate,
-    probe: &crate::acp::version_probe::ProbeStatus,
-    bundle_ok: bool,
-) -> Option<AgentVersionIssue> {
-    use crate::acp::version_probe::ProbeStatus;
-    if matches!(probe, ProbeStatus::Missing) {
-        return None;
-    }
-    match doctor_fix_action(Some(*gate), probe) {
-        DoctorFixAction::Skip => None,
-        DoctorFixAction::PrintHint { reason } => {
-            let bundle_backs_spawn = match probe {
-                ProbeStatus::Version { stdout_raw, .. } => semver::Version::parse(gate.min_version)
-                    .is_ok_and(|min| {
-                        crate::acp::version_probe::whitespace_token_below_floor(stdout_raw, min)
-                    }),
-                _ => false,
-            };
-            if bundle_ok && bundle_backs_spawn {
-                return None;
-            }
-            Some(AgentVersionIssue {
-                reason,
-                install_command: gate.install_command.to_string(),
-            })
-        }
-    }
-}
-
-fn bundled_copy_installed(binary: &str) -> bool {
-    crate::session::get_app_dir().is_ok_and(|app_dir| bundled_copy_usable(&app_dir, binary))
-}
-
-fn bundled_copy_usable(app_dir: &std::path::Path, binary: &str) -> bool {
-    crate::acp::adapters::bundled_adapter_bin(app_dir, binary).is_some()
-        && !crate::acp::adapters::installed_copy_is_stale(app_dir, binary)
-        && crate::acp::adapters::runtime_too_old_for(app_dir, binary).is_none()
-}
-
+/// A version issue for an adapter the user installs. aoe's own pinned copies
+/// meet the floor by construction, so they are never probed.
 async fn run_doctor_version_issue(
     gate: &crate::acp::agent_compat::VersionGate,
 ) -> Option<AgentVersionIssue> {
-    let on_path = find_in_path(gate.binary).is_some();
-    let bundle_installed = bundled_copy_installed(gate.binary);
-    if !on_path && !bundle_installed {
+    if crate::acp::adapters::is_bundled(gate.binary) {
         return None;
     }
-
-    if !on_path {
-        let strict = bundled_copy_strict_version(gate.binary).await;
-        let min = semver::Version::parse(gate.min_version);
-        if strict
-            .as_ref()
-            .is_some_and(|found| min.as_ref().is_ok_and(|min| found >= min))
-        {
-            return None;
-        }
-        let reason = match (strict, min) {
-            (Some(found), Ok(min)) => {
-                format!("installed {found} (aoe's pinned copy); requires >={min}")
-            }
-            (_, _) => {
-                format!(
-                    "the bundled copy did not report a usable version; requires >={}",
-                    gate.min_version
-                )
-            }
-        };
-        return Some(AgentVersionIssue {
-            reason,
-            install_command: gate.install_command.to_string(),
-        });
+    match crate::acp::version_probe::probe_binary_version(gate.binary).await {
+        crate::acp::version_probe::ProbeStatus::Missing => None,
+        probe => match doctor_fix_action(Some(*gate), &probe) {
+            DoctorFixAction::Skip => None,
+            DoctorFixAction::PrintHint { reason } => Some(AgentVersionIssue {
+                reason,
+                install_command: gate.install_command.to_string(),
+            }),
+        },
     }
-
-    let probe = crate::acp::version_probe::probe_binary_version(gate.binary).await;
-    let bundle_ok = bundle_installed && bundled_copy_meets_floor(gate).await;
-    doctor_version_issue(gate, &probe, bundle_ok)
-}
-
-async fn bundled_copy_strict_version(binary: &str) -> Option<semver::Version> {
-    let app_dir = crate::session::get_app_dir().ok()?;
-    let path = crate::acp::adapters::bundled_adapter_bin(&app_dir, binary)?;
-    match crate::acp::version_probe::probe_path_version(&path).await {
-        crate::acp::version_probe::ProbeStatus::Version { stdout_raw, .. } => {
-            crate::acp::version_probe::whitespace_token_semver(&stdout_raw)
-        }
-        _ => None,
-    }
-}
-
-async fn bundled_copy_meets_floor(gate: &crate::acp::agent_compat::VersionGate) -> bool {
-    let found = bundled_copy_strict_version(gate.binary).await;
-    semver::Version::parse(gate.min_version).is_ok_and(|min| found.is_some_and(|v| v >= min))
 }
 
 async fn run_doctor_fix_action(binary: &str) {
@@ -506,26 +425,9 @@ async fn run_doctor_fix_action(binary: &str) {
         crate::acp::agent_compat::ExpectedAgent::from_command(binary),
     );
     let probe = crate::acp::version_probe::probe_binary_version(binary).await;
-    match doctor_fix_action(gate, &probe) {
-        DoctorFixAction::PrintHint { reason } => {
-            let hint = install_hint_for(binary).unwrap_or("(see project docs)");
-            let bundle_installed = bundled_copy_installed(binary);
-            if crate::acp::adapters::is_bundled(binary) && !bundle_installed {
-                println!(
-                    "{binary}: {reason}. That copy is on your PATH and no bundled copy is \
-                     installed yet. Upgrade it ({hint}), or run `aoe acp doctor --fix` to \
-                     install the pinned one."
-                );
-            } else if crate::acp::adapters::is_bundled(binary) {
-                println!(
-                    "{binary}: {reason}. aoe will use its pinned bundled copy for new sessions; \
-                     upgrade the PATH copy ({hint}) or remove it to silence this."
-                );
-            } else {
-                println!("{binary}: {reason}. Install manually: {hint}");
-            }
-        }
-        DoctorFixAction::Skip => {}
+    if let DoctorFixAction::PrintHint { reason } = doctor_fix_action(gate, &probe) {
+        let hint = install_hint_for(binary).unwrap_or("(see project docs)");
+        println!("{binary}: {reason}. Install manually: {hint}");
     }
 }
 
@@ -552,44 +454,20 @@ fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static s
         .collect())
 }
 
-/// Resolve the Node an in-tree adapter runs on, downloading the pinned runtime
-/// when none qualifies, then install each named adapter into `app_dir`. Shared
-/// by `doctor --fix` and `aoe setup` so the two cannot drift. Returns whether
-/// every install succeeded.
+/// Install each named adapter into `app_dir`, downloading Node when none fits.
+/// Shared by `doctor --fix` and `aoe setup`. Returns whether every install succeeded.
 pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'static str]) -> bool {
-    let needs_sources = wanted
-        .iter()
-        .any(|binary| crate::acp::adapters::ships_sources(binary));
-    let node = match node::resolve_for("", app_dir, needs_sources) {
-        Ok(node) => {
-            println!("Node available: {} ({})", node.path.display(), node.version);
-            Some(node)
-        }
-        Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
-            println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-            match node::download(app_dir, None).await {
-                Ok(node) => {
-                    println!("Installed Node {} at {}", node.version, node.path.display());
-                    Some(node)
-                }
-                Err(e) => {
-                    println!("Node download failed: {e}");
-                    None
-                }
-            }
-        }
-        Err(e) => {
-            println!("Cannot probe Node: {e}");
-            None
-        }
-    };
-    let Some(node) = node else {
-        return false;
-    };
+    if let Some(dir) = crate::acp::adapters::prebuilt_dir() {
+        println!(
+            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs adapters from {} and installs none.",
+            dir.display()
+        );
+        return true;
+    }
     let mut all_installed = true;
     for binary in wanted {
-        println!("Installing bundled ACP adapter {binary}...");
-        match crate::acp::adapters::install(app_dir, &node, binary, None) {
+        println!("Installing aoe's pinned {binary}...");
+        match crate::acp::adapters::ensure(app_dir, binary, None).await {
             Ok(()) => println!("{binary} ready."),
             Err(e) => {
                 println!("{binary} install failed: {e}");
@@ -622,10 +500,9 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             },
         }
         for gate in crate::acp::agent_compat::version_gates() {
-            if skip_gate_check(gate.binary, find_in_path(gate.binary).is_some()) {
-                continue;
+            if !crate::acp::adapters::is_bundled(gate.binary) {
+                run_doctor_fix_action(gate.binary).await;
             }
-            run_doctor_fix_action(gate.binary).await;
         }
     }
     let registry = AgentRegistry::with_defaults();
@@ -714,7 +591,16 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         if !entry.command_present {
             if let Some(spec) = registry_for_hints.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
-                if let Some(hint) = install_hint_for(bin) {
+                let config = crate::session::Config::load_or_warn();
+                if crate::acp::adapters::is_bundled(bin) {
+                    let environment = doctor_environment();
+                    let auto_install = config.acp.auto_install_adapters;
+                    if let Some(reason) =
+                        crate::acp::adapters::pinned_launch_block(bin, &environment, auto_install)
+                    {
+                        println!("    {reason}");
+                    }
+                } else if let Some(hint) = install_hint_for(bin) {
                     println!("    install: {hint}");
                 }
             }
@@ -792,6 +678,13 @@ fn bundled_adapter_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// The configured `environment`, whose PATH a spawn also searches for an agent CLI.
+fn doctor_environment() -> Vec<(String, String)> {
+    crate::session::environment::resolve_host_environment_pairs(
+        &crate::session::Config::load_or_warn().environment,
+    )
+}
+
 pub(crate) fn command_present(command: &str) -> bool {
     if command.contains("${aoe_data_dir}") {
         return crate::session::get_app_dir()
@@ -806,10 +699,17 @@ pub(crate) fn command_present(command: &str) -> bool {
     } else if command.contains('/') || command.contains('\\') {
         std::path::Path::new(command).exists()
     } else {
+        if crate::acp::adapters::is_bundled(command) {
+            return crate::acp::adapters::pinned_launch_block(
+                command,
+                &doctor_environment(),
+                crate::session::Config::load_or_warn()
+                    .acp
+                    .auto_install_adapters,
+            )
+            .is_none();
+        }
         find_in_path(command).is_some()
-            || crate::session::get_app_dir()
-                .ok()
-                .is_some_and(|app_dir| bundled_copy_usable(&app_dir, command))
     }
 }
 
@@ -1633,9 +1533,7 @@ mod tests {
         use crate::acp::version_probe::ProbeStatus;
 
         let ver = |v: &str| ProbeStatus::Version {
-            raw: v.to_string(),
             parsed: semver::Version::parse(v).unwrap(),
-            stdout_raw: v.to_string(),
         };
         let unparseable = || ProbeStatus::Unparseable {
             raw: "weird".to_string(),
@@ -1665,119 +1563,6 @@ mod tests {
                 "{label}: {action:?}"
             );
         }
-    }
-
-    #[test]
-    fn skip_gate_check_only_skips_absent_bundled_adapters() {
-        assert!(skip_gate_check("claude-agent-acp", false));
-        assert!(!skip_gate_check("claude-agent-acp", true));
-        assert!(!skip_gate_check("opencode", false));
-        assert!(!skip_gate_check("opencode", true));
-    }
-
-    fn claude_gate() -> crate::acp::agent_compat::VersionGate {
-        crate::acp::agent_compat::version_gate_for(
-            crate::acp::agent_compat::ExpectedAgent::ClaudeAgentAcp,
-        )
-        .expect("claude-agent-acp must carry a version gate")
-    }
-
-    #[test]
-    fn doctor_version_issue_verdicts() {
-        use crate::acp::version_probe::ProbeStatus;
-        let gate = claude_gate();
-        let ver = |v: &str| ProbeStatus::Version {
-            raw: v.to_string(),
-            parsed: semver::Version::parse(v).unwrap(),
-            stdout_raw: v.to_string(),
-        };
-        let cases: Vec<(&str, ProbeStatus, bool, bool)> = vec![
-            (
-                "at_floor",
-                ver(crate::acp::agent_compat::CLAUDE_AGENT_ACP_MIN_VERSION),
-                false,
-                false,
-            ),
-            ("above_floor", ver("1.0.0"), false, false),
-            ("stale_but_bundled", ver("0.37.0"), true, false),
-            (
-                "lenient_raw_but_bundled",
-                ProbeStatus::Version {
-                    raw: "version=0.37.0".to_string(),
-                    parsed: semver::Version::parse("0.37.0").unwrap(),
-                    stdout_raw: "version=0.37.0".to_string(),
-                },
-                true,
-                true,
-            ),
-            (
-                "stderr_only_but_bundled",
-                ProbeStatus::Version {
-                    raw: "0.37.0".to_string(),
-                    parsed: semver::Version::parse("0.37.0").unwrap(),
-                    stdout_raw: String::new(),
-                },
-                true,
-                true,
-            ),
-            ("missing_but_bundled", ProbeStatus::Missing, true, false),
-            ("absent_unbundled", ProbeStatus::Missing, false, false),
-            (
-                "unparseable",
-                ProbeStatus::Unparseable {
-                    raw: "junk".to_string(),
-                },
-                false,
-                true,
-            ),
-            (
-                "unparseable_but_bundled",
-                ProbeStatus::Unparseable {
-                    raw: "junk".to_string(),
-                },
-                true,
-                true,
-            ),
-            (
-                "failed",
-                ProbeStatus::Failed {
-                    message: "boom".to_string(),
-                },
-                false,
-                true,
-            ),
-            (
-                "failed_but_bundled",
-                ProbeStatus::Failed {
-                    message: "boom".to_string(),
-                },
-                true,
-                true,
-            ),
-            ("timed_out", ProbeStatus::TimedOut, false, true),
-            ("timed_out_but_bundled", ProbeStatus::TimedOut, true, true),
-        ];
-        for (label, probe, bundled, expect_issue) in cases {
-            let issue = doctor_version_issue(&gate, &probe, bundled);
-            assert_eq!(issue.is_some(), expect_issue, "{label}: {issue:?}");
-        }
-        let opencode = crate::acp::agent_compat::version_gate_for(
-            crate::acp::agent_compat::ExpectedAgent::OpenCode,
-        )
-        .expect("opencode must carry a version gate");
-        let issue = doctor_version_issue(&opencode, &ver("1.15.0"), false)
-            .expect("stale opencode must produce a version issue");
-        assert_eq!(issue.install_command, opencode.install_command);
-
-        let issue = doctor_version_issue(&gate, &ver("0.37.0"), false)
-            .expect("a below-floor adapter must produce a version issue");
-        assert!(issue.reason.contains("0.37.0"), "{}", issue.reason);
-        assert!(
-            issue.reason.contains(gate.min_version),
-            "the reason must name the required floor: {}",
-            issue.reason
-        );
-        assert_eq!(issue.install_command, gate.install_command);
     }
 
     #[test]

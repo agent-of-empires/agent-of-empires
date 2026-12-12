@@ -161,6 +161,9 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
+    let _adapter_lease = crate::session::get_app_dir()
+        .ok()
+        .and_then(|dir| crate::acp::adapters::hold_version_lease(&dir, &args.agent_argv));
 
     if let Ok(dir) = crate::session::get_app_dir() {
         let mut poll =

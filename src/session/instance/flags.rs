@@ -66,43 +66,44 @@ impl SandboxLoginRequired {
     pub const CODE: &'static str = "sandbox_login_required";
 
     /// The `aoe sandbox login` invocation that logs the launch's file in, quoted for a shell.
-    /// A value starting with `-` is joined to its flag (`--tool=-x`), which clap would
-    /// otherwise read as a flag of its own.
     pub fn login_command(&self) -> String {
-        fn flag(line: &mut String, short: Option<&str>, long: &str, value: &str) {
-            let quoted = shell_words::quote(value);
-            match short {
-                Some(short) if !value.starts_with('-') => {
-                    line.push_str(&format!(" {short} {quoted}"));
-                }
-                _ if value.starts_with('-') => line.push_str(&format!(" {long}={quoted}")),
-                _ => line.push_str(&format!(" {long} {quoted}")),
-            }
-        }
-        let mut line = String::from("aoe sandbox login");
-        if let Some(profile) = self
-            .profile
-            .as_ref()
-            .filter(|profile| **profile != crate::session::config::effective_profile(""))
-        {
-            flag(&mut line, Some("-p"), "--profile", profile);
-        }
-        flag(&mut line, None, "--tool", &self.tool);
-        if let Some(command) = &self.command {
-            flag(&mut line, None, "--command", command);
-        }
-        line
+        sandbox_login_command(self.profile.as_deref(), &self.tool, self.command.as_deref())
     }
-}
 
-impl SandboxLoginRequired {
     /// The cause a launch error carries to clients that act on it.
     pub fn startup_cause(&self) -> crate::acp::state::StartupCause {
         crate::acp::state::StartupCause::SandboxLoginRequired {
+            tool: Some(self.tool.clone()),
             command: self.command.clone(),
             profile: self.profile.clone(),
         }
     }
+}
+
+/// `aoe sandbox login` for `tool`, quoted for a shell. A value starting with `-` is joined
+/// to its flag (`--tool=-x`), which clap would otherwise read as a flag of its own.
+pub fn sandbox_login_command(profile: Option<&str>, tool: &str, command: Option<&str>) -> String {
+    fn flag(line: &mut String, short: Option<&str>, long: &str, value: &str) {
+        let quoted = shell_words::quote(value);
+        match short {
+            Some(short) if !value.starts_with('-') => {
+                line.push_str(&format!(" {short} {quoted}"));
+            }
+            _ if value.starts_with('-') => line.push_str(&format!(" {long}={quoted}")),
+            _ => line.push_str(&format!(" {long} {quoted}")),
+        }
+    }
+    let mut line = String::from("aoe sandbox login");
+    if let Some(profile) =
+        profile.filter(|profile| *profile != crate::session::config::effective_profile(""))
+    {
+        flag(&mut line, Some("-p"), "--profile", profile);
+    }
+    flag(&mut line, None, "--tool", tool);
+    if let Some(command) = command {
+        flag(&mut line, None, "--command", command);
+    }
+    line
 }
 
 impl std::fmt::Display for SandboxLoginRequired {

@@ -190,6 +190,9 @@ pub struct SessionNotice {
 /// Key of the notice a `neutral_boot` fallback posts; it lasts as long as the degraded session.
 pub const PROXY_DEGRADED_NOTICE_KEY: &str = "proxy-degraded";
 
+/// Key of the notice that reports installing aoe's pinned adapter at a Session start.
+pub const ADAPTER_SETUP_NOTICE_KEY: &str = "adapter-setup";
+
 /// A keyed notice keeps one id across updates; others are minted from the seq.
 pub fn notice_id(key: Option<&str>, seq: u64) -> String {
     match key {
@@ -356,10 +359,12 @@ pub struct ConfigOptionSwitchFailure {
 pub enum StartupCause {
     /// The sandboxed Session's container no longer exists, so a respawn can't reach it.
     ContainerMissing,
-    /// The launch waits for the sandbox login. `command` and `profile` are what its
-    /// `aoe sandbox login` needs, as the 409 body carries them: the session's profile and, only
-    /// when it matters, its command.
+    /// The launch waits for the sandbox login. `tool`, `command` and `profile` are what its
+    /// `aoe sandbox login` needs: the session's tool and profile and, only when it matters,
+    /// its command.
     SandboxLoginRequired {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,9 +372,38 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
+    /// aoe could not install its pinned copy of the adapter.
+    AdapterSetupFailed { adapter: String },
+    /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
+    AgentCliMissing { agent: String },
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
     Unknown,
+}
+
+impl StartupCause {
+    /// How to fix this cause, usually a command, if aoe knows one.
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::SandboxLoginRequired {
+                tool: Some(tool),
+                command,
+                profile,
+            } => Some(crate::session::sandbox_login_command(
+                profile.as_deref(),
+                tool,
+                command.as_deref(),
+            )),
+            Self::AdapterSetupFailed { adapter } => Some(format!(
+                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            )),
+            Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
+            Self::SandboxLoginRequired { tool: None, .. }
+            | Self::ContainerMissing
+            | Self::SandboxLoginUnsupported
+            | Self::Unknown => None,
+        }
+    }
 }
 
 impl Event {
@@ -1595,7 +1629,10 @@ impl AcpState {
                 self.rate_limit = None;
                 // A degraded worker re-asserts the notice after assignment.
                 let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
-                self.session_notices.retain(|n| n.id != degraded);
+                // A failed install is stale once a start succeeds, even one another Session installed for.
+                let setup = notice_id(Some(ADAPTER_SETUP_NOTICE_KEY), 0);
+                self.session_notices
+                    .retain(|n| n.id != degraded && !(n.id == setup && n.severity == "error"));
                 self.heal_sidebar_phase();
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
@@ -2548,6 +2585,23 @@ mod tests {
     }
 
     #[test]
+    fn assignment_retires_a_failed_adapter_install_but_keeps_a_finished_one() {
+        let setup = |severity: &str, title: &str| Event::SessionNotice {
+            severity: severity.into(),
+            title: title.into(),
+            description: None,
+            key: Some(ADAPTER_SETUP_NOTICE_KEY.into()),
+        };
+        let assigned = || Event::AcpSessionAssigned {
+            acp_session_id: "a".into(),
+        };
+        let failed = applied([setup("error", "Couldn't install x."), assigned()]);
+        assert!(failed.session_notices.is_empty());
+        let installed = applied([setup("info", "Installed x."), assigned()]);
+        assert_eq!(installed.session_notices[0].title, "Installed x.");
+    }
+
+    #[test]
     fn keyed_session_notice_replaces_in_place() {
         let keyed = |description: &str| Event::SessionNotice {
             severity: "error".into(),
@@ -2829,6 +2883,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
@@ -2842,6 +2897,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginRequired {
+                        tool: None,
                         command: None,
                         profile: None,
                     }),

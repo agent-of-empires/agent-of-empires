@@ -10020,6 +10020,7 @@ blocked_markers = ["reached the concurrent session limit"]
         assert_eq!(
             *cause,
             Some(crate::acp::state::StartupCause::SandboxLoginRequired {
+                tool: Some(blocked.tool.clone()),
                 command: Some("claude".to_string()),
                 profile: Some(crate::session::config::effective_profile("")),
             })

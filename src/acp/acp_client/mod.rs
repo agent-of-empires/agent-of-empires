@@ -55,6 +55,7 @@ pub(crate) use pre_assignment::CarriedPrompts;
 pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
 pub use resolve_command::{
+    adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
@@ -647,7 +648,10 @@ impl AcpClient {
 
     /// Launch an agent: a detached runner when `socket_path` is set, else an
     /// in-proc stdio subprocess (tests).
-    pub async fn spawn(config: SpawnConfig, session_id: AcpSessionId) -> Result<Self, AcpError> {
+    pub async fn spawn(
+        mut config: SpawnConfig,
+        session_id: AcpSessionId,
+    ) -> Result<Self, AcpError> {
         if config
             .launch_lease
             .as_ref()
@@ -668,6 +672,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);

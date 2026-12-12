@@ -633,6 +633,7 @@ mod tests {
         assert_eq!(
             *cause,
             Some(StartupCause::SandboxLoginRequired {
+                tool: Some("claude".to_string()),
                 command: Some("my claude".to_string()),
                 profile: Some("work".to_string()),
             })
@@ -641,7 +642,7 @@ mod tests {
         let wire = serde_json::to_value(&frames[1].2).unwrap();
         assert_eq!(
             wire["AgentStartupError"]["cause"],
-            serde_json::json!({ "kind": "sandbox_login_required" }),
+            serde_json::json!({ "kind": "sandbox_login_required", "tool": "claude" }),
             "{wire}"
         );
     }

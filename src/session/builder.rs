@@ -1471,6 +1471,11 @@ pub mod structured {
         {
             return Ok(());
         }
+        if let Some(reason) = pinned_block(&command, config, host_environment) {
+            return Err(StructuredChoiceError::AdapterMissing(format!(
+                "{reason}. Or turn Structured off for a terminal session."
+            )));
+        }
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
@@ -1528,23 +1533,6 @@ pub mod structured {
         Ok(spec.command)
     }
 
-    /// The adapter command a create with `agent` and no command override launches, for an
-    /// install offer that must fix the same binary the create checks.
-    pub fn launched_adapter_command(
-        agent: &str,
-        config: &crate::session::Config,
-    ) -> Option<String> {
-        let choice = StructuredChoice {
-            tool: agent,
-            agent_name: None,
-            command_override: "",
-            sandboxed: false,
-            project_path: None,
-            preparation_hooks: &|| false,
-        };
-        launched_adapter(&choice, agent, config).ok()
-    }
-
     /// Whether `agent` is ACP-capable and its adapter passes the create check, for the agent
     /// list. No launch directory is searched, so relative PATH entries pass and the list is
     /// never stricter than a create. `preparation_hooks` is the create's hook question.
@@ -1589,6 +1577,20 @@ pub mod structured {
         )
     }
 
+    /// Why a pinned adapter can't start here, `None` for one that can or isn't pinned.
+    fn pinned_block(
+        command: &str,
+        config: &crate::session::Config,
+        host_environment: &[(String, String)],
+    ) -> Option<String> {
+        crate::acp::adapters::is_bundled(command).then_some(())?;
+        crate::acp::adapters::pinned_launch_block(
+            command,
+            host_environment,
+            config.acp.auto_install_adapters,
+        )
+    }
+
     fn adapter_reachable_with(
         command: &str,
         project_path: Option<&std::path::Path>,
@@ -1609,6 +1611,9 @@ pub mod structured {
             // directory that doesn't exist yet may still gain it.
             return command.contains("${")
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
+        }
+        if crate::acp::adapters::is_bundled(command) {
+            return pinned_block(command, config, host_environment).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(command, app_dir.as_deref()).is_ok() {

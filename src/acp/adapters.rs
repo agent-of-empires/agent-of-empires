@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::acp::node::{NodeSource, ResolvedNode};
 
@@ -15,6 +15,16 @@ pub struct BundledAdapter {
     /// `(relative path, bytes)`.
     sources: &'static [(&'static str, &'static [u8])],
     entry: Option<&'static str>,
+    /// The user's own agent CLI the adapter drives in place of the copy its
+    /// optional dependencies would bundle.
+    agent_cli: Option<AgentCli>,
+}
+
+pub struct AgentCli {
+    pub binary: &'static str,
+    /// The variable that points the adapter at the CLI.
+    pub env: &'static str,
+    pub display_name: &'static str,
 }
 
 pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
@@ -26,6 +36,11 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         ),
         sources: &[],
         entry: None,
+        agent_cli: Some(AgentCli {
+            binary: "claude",
+            env: "CLAUDE_CODE_EXECUTABLE",
+            display_name: "Claude Code",
+        }),
     },
     BundledAdapter {
         binary: "codex-acp",
@@ -33,6 +48,11 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         package_lock: include_bytes!("../../acp-worker/adapters/codex-acp/package-lock.json"),
         sources: &[],
         entry: None,
+        agent_cli: Some(AgentCli {
+            binary: "codex",
+            env: "CODEX_PATH",
+            display_name: "Codex CLI",
+        }),
     },
     BundledAdapter {
         binary: "pi-acp",
@@ -40,6 +60,7 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         package_lock: include_bytes!("../../acp-worker/adapters/pi-acp/package-lock.json"),
         sources: &[],
         entry: None,
+        agent_cli: None,
     },
     BundledAdapter {
         binary: crate::acp::install_hints::AOE_AGENT_BINARY,
@@ -80,6 +101,7 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
             ),
         ],
         entry: Some("src/index.ts"),
+        agent_cli: None,
     },
 ];
 
@@ -87,6 +109,9 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
 pub const DEFAULT_ADAPTER: &str = "claude-agent-acp";
 
 const DIGEST_FILE: &str = ".aoe-lock-digest";
+/// Locked shared by each runner using a version dir, so an install removes
+/// only versions nothing runs from.
+const LEASE_FILE: &str = ".aoe-lease";
 
 /// Staging and backup dirs older than this are assumed to be crash
 /// leftovers and swept.
@@ -110,6 +135,13 @@ pub enum AdapterError {
         major: u32,
         minor: u32,
         found: String,
+    },
+    #[error("{0}")]
+    Node(#[from] crate::acp::node::NodeError),
+    #[error("{display_name} isn't installed: `{binary}` is not on PATH. Install it, then retry")]
+    AgentCliMissing {
+        display_name: &'static str,
+        binary: &'static str,
     },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -139,6 +171,14 @@ pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
     BUNDLED_ADAPTERS.iter().find(|a| a.binary == binary)
 }
 
+/// `package@version` for an adapter's single pinned npm dependency.
+pub fn pinned_npm_spec(binary: &str) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(lookup(binary)?.package_json).ok()?;
+    let deps = manifest["dependencies"].as_object()?;
+    let (name, version) = deps.iter().next().filter(|_| deps.len() == 1)?;
+    Some(format!("{name}@{}", version.as_str()?))
+}
+
 pub fn is_bundled(binary: &str) -> bool {
     lookup(binary).is_some()
 }
@@ -148,9 +188,13 @@ pub fn bundled_adapters_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("acp-worker").join("adapters")
 }
 
-/// This adapter's own npm prefix.
+/// The npm prefix of this build's version of the adapter. Each version gets
+/// its own dir, so a reinstall never pulls files from under a running worker.
 fn adapter_dir(app_dir: &Path, binary: &str) -> PathBuf {
-    bundled_adapters_dir(app_dir).join(binary)
+    let version = lookup(binary).map(install_digest).unwrap_or_default();
+    bundled_adapters_dir(app_dir)
+        .join(binary)
+        .join(&version[..version.len().min(16)])
 }
 
 fn bin_dir(app_dir: &Path, binary: &str) -> PathBuf {
@@ -176,6 +220,9 @@ pub fn bundled_adapter_bin(app_dir: &Path, binary: &str) -> Option<PathBuf> {
 fn install_digest(adapter: &BundledAdapter) -> String {
     let mut bytes: Vec<u8> = Vec::with_capacity(adapter.package_lock.len());
     bytes.extend_from_slice(adapter.package_lock);
+    if adapter.agent_cli.is_some() {
+        bytes.extend_from_slice(b"omit=optional\0");
+    }
     for (path, contents) in adapter.sources {
         bytes.extend_from_slice(path.as_bytes());
         bytes.push(0);
@@ -207,34 +254,15 @@ pub fn runtime_is_ready(app_dir: &Path, binary: &str) -> bool {
     if !installation_is_current(app_dir, binary) {
         return false;
     }
-    if !ships_sources(binary) {
-        return true;
-    }
-    match crate::acp::node::resolve_for("", app_dir, true) {
-        Ok(node) => crate::acp::node::supports_strip_types(&node.version),
-        Err(_) => false,
-    }
-}
-
-/// The Node an in-tree adapter would launch with, when it cannot run the
-/// adapter's sources: the version string, for the refusal message.
-pub fn runtime_too_old_for(app_dir: &Path, binary: &str) -> Option<String> {
-    ships_sources(binary).then_some(())?;
-    let node = crate::acp::node::resolve_for("", app_dir, true).ok()?;
-    (!crate::acp::node::supports_strip_types(&node.version)).then_some(node.version)
+    // Every adapter's npm launcher needs a Node; in-tree sources need a newer one.
+    let sources = ships_sources(binary);
+    crate::acp::node::resolve_for("", app_dir, sources)
+        .is_ok_and(|node| !sources || crate::acp::node::supports_strip_types(&node.version))
 }
 
 /// Whether `binary` is an in-tree adapter that runs from TypeScript sources.
 pub fn ships_sources(binary: &str) -> bool {
     lookup(binary).is_some_and(|a| !a.sources.is_empty())
-}
-
-pub fn installed_copy_is_stale(app_dir: &Path, binary: &str) -> bool {
-    lookup(binary).is_some_and(|adapter| {
-        !adapter.sources.is_empty()
-            && bundled_adapter_bin(app_dir, binary).is_some()
-            && !installation_is_current(app_dir, binary)
-    })
 }
 
 /// True when a complete, current install of `binary` is present: the digest
@@ -274,13 +302,24 @@ pub fn install(
         });
     }
 
-    let parent = bundled_adapters_dir(app_dir);
+    let parent = bundled_adapters_dir(app_dir).join(binary);
     std::fs::create_dir_all(&parent)?;
+    // `aoe acp doctor --fix` and the Daemon can install at once.
+    let install_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join(".install.lock"))?;
+    install_lock.lock()?;
+    if installation_is_current(app_dir, binary) {
+        return Ok(());
+    }
+    sweep_stale(&bundled_adapters_dir(app_dir));
     sweep_stale(&parent);
 
     // Build in a sibling temp dir, then publish by rename so readers never
     // see a half-built node_modules.
-    let tmp = parent.join(format!("{binary}.tmp.{}", std::process::id()));
+    let tmp = parent.join(format!(".tmp.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
@@ -294,8 +333,8 @@ pub fn install(
         std::fs::write(target, contents)?;
     }
 
-    let (program, args) =
-        npm_ci_argv(node).ok_or_else(|| AdapterError::NpmUnavailable(node.path.clone()))?;
+    let (program, args) = npm_ci_argv(node, adapter.agent_cli.is_some())
+        .ok_or_else(|| AdapterError::NpmUnavailable(node.path.clone()))?;
     info!(
         target: "acp.adapters",
         adapter = binary,
@@ -352,9 +391,126 @@ pub fn install(
         format!("{}\n", install_digest(adapter)),
     )?;
 
-    publish(&tmp, &adapter_dir(app_dir, binary))?;
+    let final_dir = adapter_dir(app_dir, binary);
+    // Anything here failed the digest check, so it is an incomplete install.
+    let _ = std::fs::remove_dir_all(&final_dir);
+    std::fs::rename(&tmp, &final_dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp);
+    })?;
     info!(target: "acp.adapters", adapter = binary, "installed");
+    remove_unused_versions(&parent, &final_dir, binary);
     Ok(())
+}
+
+/// Make `binary`'s pinned copy ready to launch, downloading Node first when
+/// none can run it. The one install path: spawn, `doctor --fix` and `aoe
+/// setup` all call it. Network steps are bounded by `timeout`.
+pub async fn ensure(
+    app_dir: &Path,
+    binary: &'static str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), AdapterError> {
+    static ENSURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serialized = ENSURING.lock().await;
+    if runtime_is_ready(app_dir, binary) {
+        return Ok(());
+    }
+    let sources = ships_sources(binary);
+    let dir = app_dir.to_path_buf();
+    let resolved =
+        tokio::task::spawn_blocking(move || crate::acp::node::resolve_for("", &dir, sources))
+            .await
+            .map_err(std::io::Error::other)?;
+    // Startup resolves the override first too, so a download would not reach it.
+    let overridden = std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty());
+    let usable =
+        |node: &ResolvedNode| !sources || crate::acp::node::supports_strip_types(&node.version);
+    let node = match resolved {
+        Ok(node) if usable(&node) => node,
+        Ok(node) if overridden => {
+            return Err(AdapterError::NodeTooOld {
+                adapter: binary.to_string(),
+                major: crate::acp::node::MIN_NODE_MAJOR,
+                minor: crate::acp::node::MIN_NODE_MINOR,
+                found: node.version,
+            });
+        }
+        Ok(_) => crate::acp::node::download(app_dir, timeout).await?,
+        Err(
+            crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
+        ) if !overridden => crate::acp::node::download(app_dir, timeout).await?,
+        Err(e) => return Err(e.into()),
+    };
+    let dir = app_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || install(&dir, &node, binary, timeout))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// `AOE_ACP_ADAPTERS_DIR` holds prebuilt pinned adapters, one executable per
+/// binary name. When set, aoe runs those and never installs its own.
+pub fn prebuilt_dir() -> Option<PathBuf> {
+    std::env::var_os("AOE_ACP_ADAPTERS_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Why a Session start can't run `binary`'s pinned adapter, or `None` when it
+/// can: from the prebuilt dir, or aoe's own install, which a start makes while
+/// `auto_install` is on, once the agent CLI it drives is found.
+pub fn pinned_launch_block(
+    binary: &str,
+    environment: &[(String, String)],
+    auto_install: bool,
+) -> Option<String> {
+    if let Some(dir) = prebuilt_dir() {
+        return (!dir.join(binary).is_file()).then(|| {
+            format!(
+                "`{binary}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
+                dir.display()
+            )
+        });
+    }
+    if let Err(error) = agent_cli_env(binary, environment) {
+        return Some(error.to_string());
+    }
+    let installed =
+        || crate::session::get_app_dir().is_ok_and(|dir| runtime_is_ready(&dir, binary));
+    (!auto_install && !installed()).then(|| {
+        format!(
+            "aoe's copy of `{binary}` isn't installed, and acp.auto_install_adapters is off. \
+             Install it with: aoe acp doctor --fix --adapter {binary}"
+        )
+    })
+}
+
+/// The `(variable, path)` that points `binary` at the user's agent CLI, or
+/// `None` for an adapter that drives no external CLI. Looks on the PATH set in
+/// `environment`, then the Daemon's PATH and node-manager dirs.
+pub fn agent_cli_env(
+    binary: &str,
+    environment: &[(String, String)],
+) -> Result<Option<(&'static str, PathBuf)>, AdapterError> {
+    let Some(cli) = lookup(binary).and_then(|a| a.agent_cli.as_ref()) else {
+        return Ok(None);
+    };
+    // A path the user set for the CLI wins over any lookup.
+    if let Some((_, path)) = environment.iter().rev().find(|(key, _)| key == cli.env) {
+        return Ok(Some((cli.env, PathBuf::from(path))));
+    }
+    // The Session's PATH comes first, as it would for the adapter's own lookup.
+    let configured = environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .and_then(|(_, path)| which::which_in(cli.binary, Some(path), "/").ok());
+    configured
+        .or_else(|| crate::acp::acp_client::find_agent_binary(cli.binary))
+        .map(|path| Some((cli.env, path)))
+        .ok_or(AdapterError::AgentCliMissing {
+            display_name: cli.display_name,
+            binary: cli.binary,
+        })
 }
 
 /// The launcher for an in-tree agent: `node --experimental-strip-types`
@@ -384,14 +540,15 @@ fn write_entry_wrapper(install_dir: &Path, binary: &str, entry: &str) -> std::io
     Ok(())
 }
 
-/// Build the argv for `npm ci`, run from the target dir.
-pub fn npm_ci_argv(node: &ResolvedNode) -> Option<(PathBuf, Vec<String>)> {
+/// Build the argv for `npm ci`, run from the target dir. `omit_optional`
+/// skips the agent CLI an adapter's optional dependencies would bundle.
+fn npm_ci_argv(node: &ResolvedNode, omit_optional: bool) -> Option<(PathBuf, Vec<String>)> {
     let ci_flags = || {
-        vec![
-            "ci".to_string(),
-            "--no-audit".to_string(),
-            "--no-fund".to_string(),
-        ]
+        let mut flags: Vec<String> = ["ci", "--no-audit", "--no-fund"].map(Into::into).into();
+        if omit_optional {
+            flags.push("--omit=optional".into());
+        }
+        flags
     };
     if matches!(node.source, NodeSource::Bundled) {
         // `<root>/bin/node` -> `<root>`.
@@ -413,25 +570,74 @@ pub fn npm_ci_argv(node: &ResolvedNode) -> Option<(PathBuf, Vec<String>)> {
     Some((npm, ci_flags()))
 }
 
-/// Move a completed staging dir into place.
-fn publish(tmp: &Path, final_dir: &Path) -> std::io::Result<()> {
-    if !final_dir.exists() {
-        return std::fs::rename(tmp, final_dir);
-    }
-    let backup = final_dir.with_extension(format!("old.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&backup);
-    std::fs::rename(final_dir, &backup)?;
-    match std::fs::rename(tmp, final_dir) {
-        Ok(()) => {
-            let _ = std::fs::remove_dir_all(&backup);
-            Ok(())
+/// Hold a shared lease on the version dir `argv` runs from, for as long as the
+/// returned file lives. `None` for anything outside aoe's installs.
+pub fn hold_version_lease(app_dir: &Path, argv: &[String]) -> Option<std::fs::File> {
+    let root = bundled_adapters_dir(app_dir);
+    let version_dir = argv.iter().find_map(|arg| {
+        let rest = Path::new(arg).strip_prefix(&root).ok()?;
+        let mut parts = rest.components();
+        let (binary, version) = (parts.next()?, parts.next()?);
+        Some(root.join(binary).join(version))
+    })?;
+    let lease = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(version_dir.join(LEASE_FILE))
+        .ok()?;
+    lease.lock_shared().ok()?;
+    Some(lease)
+}
+
+/// Remove `binary`'s other versions that no runner holds, and the flat layout
+/// aoe used before versions, once no worker runs that adapter.
+fn remove_unused_versions(parent: &Path, current: &Path, binary: &str) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let legacy_in_use = || {
+        crate::process::worker_registry::list()
+            .map(|workers| workers.iter().any(|w| w.agent_name == binary))
+            .unwrap_or(true)
+    };
+    let mut legacy_checked = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == current || name.starts_with(".tmp.") || name == ".install.lock" {
+            continue;
         }
-        Err(e) => {
-            if let Err(error) = std::fs::rename(&backup, final_dir) {
-                error!(target: "acp.adapters", %error, backup = %backup.display(), "failed to restore adapter backup");
+        let is_version = path.join(DIGEST_FILE).is_file() || path.join(LEASE_FILE).is_file();
+        // Held through the removal, so no runner can lease the version midway.
+        let mut _held = None;
+        let removable = if is_version {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .open(path.join(LEASE_FILE))
+            {
+                Ok(lease) => {
+                    lease.try_lock().is_ok() && {
+                        _held = Some(lease);
+                        true
+                    }
+                }
+                Err(_) => true,
             }
-            let _ = std::fs::remove_dir_all(tmp);
-            Err(e)
+        } else {
+            !*legacy_checked.get_or_insert_with(legacy_in_use)
+        };
+        if !removable {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            warn!(target: "acp.adapters", path = %path.display(), %error, "failed to remove an old adapter version");
         }
     }
 }
@@ -575,10 +781,13 @@ mod tests {
             version: "v22.21.0".to_string(),
             source: NodeSource::Bundled,
         };
-        let (program, args) = npm_ci_argv(&node).unwrap();
+        let (program, args) = npm_ci_argv(&node, true).unwrap();
         assert_eq!(program, node_bin);
         assert_eq!(args[0], npm_cli.to_string_lossy());
-        assert_eq!(&args[1..], &["ci", "--no-audit", "--no-fund"]);
+        assert_eq!(
+            &args[1..],
+            &["ci", "--no-audit", "--no-fund", "--omit=optional"]
+        );
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -647,57 +856,50 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir))
+        let staged: Vec<_> = std::fs::read_dir(bundled_adapters_dir(&app_dir).join("codex-acp"))
             .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name() != ".install.lock")
             .collect();
         assert!(staged.is_empty(), "{staged:?}");
     }
 
+    /// An install removes an old version only once no runner holds its lease,
+    /// and never a concurrent install's staging dir.
     #[test]
-    fn publish_and_sweep_keep_the_live_install() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-
-        // Fresh: rename into a path that does not exist yet.
-        let staging = root.join("a.tmp.1");
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("marker"), b"new").unwrap();
-        let final_dir = root.join("a");
-        publish(&staging, &final_dir).unwrap();
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"new");
-        assert!(!staging.exists());
-
-        let staging2 = root.join("a.tmp.2");
-        std::fs::create_dir_all(&staging2).unwrap();
-        std::fs::write(staging2.join("marker"), b"newer").unwrap();
-        publish(&staging2, &final_dir).unwrap();
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"newer");
-        assert!(!staging2.exists());
-        // No backup dir left behind.
-        assert!(!std::fs::read_dir(root)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".old.")));
-
-        let missing = root.join("a.tmp.absent");
-        assert!(publish(&missing, &final_dir).is_err());
-        assert_eq!(std::fs::read(final_dir.join("marker")).unwrap(), b"newer");
-
-        // The stale sweep spares fresh dirs and the real install.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let fresh_tmp = root.join("claude-agent-acp.tmp.999");
-        let fresh_old = root.join("claude-agent-acp.old.999");
-        let installed = root.join("claude-agent-acp");
-        for d in [&fresh_tmp, &fresh_old, &installed] {
-            std::fs::create_dir_all(d).unwrap();
+    #[serial_test::serial]
+    fn old_versions_go_once_no_runner_leases_them() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let binary = "claude-agent-acp";
+        let parent = bundled_adapters_dir(&app_dir).join(binary);
+        let version = |name: &str| {
+            let dir = parent.join(name);
+            std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+            std::fs::write(dir.join(DIGEST_FILE), name).unwrap();
+            dir
+        };
+        let (current, leased, unused) = (version("current"), version("leased"), version("unused"));
+        let legacy = parent.join("node_modules");
+        let staging = parent.join(".tmp.999");
+        for dir in [&legacy, &staging] {
+            std::fs::create_dir_all(dir).unwrap();
         }
+        let argv = [leased
+            .join("node_modules/.bin")
+            .join(binary)
+            .to_string_lossy()
+            .into_owned()];
+        let lease = hold_version_lease(&app_dir, &argv).expect("a runner leases its version");
 
-        sweep_stale(root);
+        remove_unused_versions(&parent, &current, binary);
+        sweep_stale(&parent);
+        assert!(current.exists() && leased.exists() && staging.exists());
+        assert!(!unused.exists() && !legacy.exists());
 
-        assert!(fresh_tmp.exists(), "a concurrent install's staging dir");
-        assert!(fresh_old.exists(), "a concurrent install's backup dir");
-        assert!(installed.exists(), "the real install must never be swept");
+        drop(lease);
+        remove_unused_versions(&parent, &current, binary);
+        assert!(!leased.exists());
     }
 
     /// Every relative import reachable from an in-tree adapter's entry must be
@@ -778,6 +980,57 @@ mod tests {
                 "{}: entry {entry} is not among its own sources",
                 adapter.binary
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn the_sessions_cli_wins_over_the_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [session_bin, daemon_bin] = ["session", "daemon"].map(|dir| {
+            let bin = tmp.path().join(dir);
+            std::fs::create_dir(&bin).unwrap();
+            crate::session::test_support::write_stub_adapter(&bin, "claude");
+            bin
+        });
+        let _env =
+            crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &daemon_bin);
+        let path = session_bin.to_string_lossy().into_owned();
+        let found = |environment: &[(&str, &str)]| {
+            let environment: Vec<(String, String)> = environment
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            agent_cli_env("claude-agent-acp", &environment)
+                .unwrap()
+                .map(|(_, path)| path)
+        };
+        assert_eq!(found(&[]), Some(daemon_bin.join("claude")));
+        assert_eq!(found(&[("PATH", &path)]), Some(session_bin.join("claude")));
+        assert_eq!(
+            found(&[("PATH", &path), ("CLAUDE_CODE_EXECUTABLE", "/opt/claude")]),
+            Some(PathBuf::from("/opt/claude")),
+            "an explicit path wins over any lookup"
+        );
+        assert_eq!(agent_cli_env("aoe-agent", &[]).unwrap(), None);
+    }
+
+    /// Without `libc`, `npm ci` installs the glibc and musl agent builds side by side.
+    #[test]
+    fn musl_lock_entries_keep_their_libc() {
+        for adapter in BUNDLED_ADAPTERS {
+            let lock: serde_json::Value = serde_json::from_slice(adapter.package_lock).unwrap();
+            let packages = lock["packages"].as_object().unwrap();
+            for (key, entry) in packages {
+                let Some(glibc_key) = key.strip_suffix("-musl") else {
+                    continue;
+                };
+                assert_eq!(entry["libc"], serde_json::json!(["musl"]), "{key}");
+                if let Some(glibc) = packages.get(glibc_key) {
+                    assert_eq!(glibc["libc"], serde_json::json!(["glibc"]), "{glibc_key}");
+                }
+            }
         }
     }
 

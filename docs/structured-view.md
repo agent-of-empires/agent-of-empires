@@ -18,21 +18,21 @@ aoe ships an ACP registry entry for each tool whose ACP server we've verified. F
 
 | Agent | ACP adapter | Install | Auth |
 |-------|-------------|---------|------|
-| `claude` | `claude-agent-acp` (Zed, recent version required) | `npm install -g @agentclientprotocol/claude-agent-acp@latest` | `claude auth login`, or `ANTHROPIC_API_KEY` |
-| `codex` | `codex-acp` (ACP) | `npm install -g @agentclientprotocol/codex-acp@latest` | `OPENAI_API_KEY`, or `codex login` (`codex login --device-auth` in a Container) |
+| `claude` | `claude-agent-acp` (aoe installs it) | Claude Code (`claude` on `PATH`) | `claude auth login`, or `ANTHROPIC_API_KEY` |
+| `codex` | `codex-acp` (aoe installs it) | Codex CLI (`codex` on `PATH`) | `OPENAI_API_KEY`, or `codex login` (`codex login --device-auth` in a Container) |
 | `opencode` | `opencode acp` (native, ≥1.16.0 recommended) | `curl -fsSL https://opencode.ai/install \| bash` | `opencode auth` / provider env |
 | `gemini` (deprecated) | `gemini --acp` (native) | `npm install -g @google/gemini-cli` | `GEMINI_API_KEY`, OAuth, or Vertex |
 | `vibe` | `vibe-acp` (native) | see [mistral-vibe](https://github.com/mistralai/mistral-vibe) | Mistral API key |
-| `pi` | `pi-acp` (adapter) | `npm install -g pi-acp` (plus `@earendil-works/pi-coding-agent`) | `pi-acp --terminal-login`, or provider env |
+| `pi` | `pi-acp` (aoe installs it) | `@earendil-works/pi-coding-agent` | the `pi` CLI's own login, or provider env |
 | `omp` | `omp acp` (native) | `curl -fsSL https://omp.sh/install \| sh` | provider environment or OMP login |
 | `kimi` | `kimi acp` (native) | `curl -fsSL https://code.kimi.com/kimi-code/install.sh \| bash` | `kimi login`, or provider env |
 | `prime-agent` | `prime-agent --mode acp` (native 0.10.x) | `curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh \| sh` | `/login` once, or provider env |
-| `aoe-agent` (default) | bundled (Vercel AI SDK 7, runs on the resolved Node) | `aoe setup`, or `aoe acp doctor --fix --adapter aoe-agent`, installs it into the data dir; nothing to install globally | provider env vars, or Otari via `OTARI_API_KEY` |
+| `aoe-agent` (default) | bundled (Vercel AI SDK 7, runs on the resolved Node) | nothing: aoe installs it into the data dir at the first Session, or `aoe setup` does | provider env vars, or Otari via `OTARI_API_KEY` |
 
 
 Gemini CLI is deprecated upstream for individual accounts since 2026-06-18. Enterprise and API-key authentication remain valid; Antigravity CLI is the replacement for consumer accounts.
 
-The global npm installs above are optional. `aoe acp doctor --fix` can install Claude, Codex, Pi and `aoe-agent` adapters into the data directory; use `--adapter <name>` or `--all-adapters` to choose. See [Requirements](#requirements).
+aoe pins the Claude, Codex, Pi and `aoe-agent` adapters and installs its own copy into the data directory the first time a Session needs one, downloading Node when none fits. It never runs a copy from your `PATH`; to run your own build, add a custom agent under `session.custom_agents` and point its `session.agent_acp_cmd` entry at the build. The Claude and Codex adapters drive the `claude` and `codex` CLIs you already have. Installing needs the network: on a host that will be offline, run `aoe acp doctor --fix --all-adapters` while it still has access, and set `acp.auto_install_adapters = false` so a Session start never tries to download. A package that ships the adapters prebuilt sets `AOE_ACP_ADAPTERS_DIR` to the directory holding their executables; aoe then runs those and installs nothing. See [Requirements](#requirements).
 
 Tools outside the registry (cursor, copilot, droid, hermes, kiro, qwen, antigravity and settl) use terminal view. Custom agents opt in with `agent_acp_cmd`, or inherit a supported base adapter through `agent_detect_as`. The inherited adapter does not execute the wrapper; pass account overrides explicitly. See [Configuration](guides/configuration.md#running-a-custom-agent-in-the-structured-view).
 
@@ -129,25 +129,23 @@ aoe add . --agent codex --model gpt-5
 aoe add . --agent codex --effort high
 ```
 
-`--agent` implies structured view and refuses an uninstalled adapter with an install hint. `--structured-view` without `--agent` can fall back to terminal view with a warning. If you decline the repository hooks needed to find the adapter, creation is refused instead. The TUI and the web dashboard refuse such a session with the same hint before anything is created. The web wizard also disables Structured view ahead of time, saying the Agent's ACP adapter isn't installed where the Daemon runs and offering its install command, when the server reports that the selected Profile and project would refuse it (counting both their hooks), Sandbox is off and there is no command override. Until the server answers for a newly chosen project, Structured view stays available for an agent that is ACP-capable without the repository, and the create's own check decides; an agent that only the repository's `agent_detect_as` makes ACP-capable shows Structured view as unavailable until the answer arrives. An adapter counts as installed when aoe finds it, when it is on the PATH set by [`environment`](guides/configuration.md#host-environment), or when a `before_session` hook is configured, or an `on_create` or `on_launch` hook will run first (the profile's, or the repository's unless this create skips it), since any of them may set PATH or install the adapter. A relative PATH entry is searched from the session's directory; for a new worktree or scratch session, which doesn't exist yet when the check runs, it counts. Sandboxed sessions skip the check, since the adapter runs inside the container, whose image must bundle it.
+`--agent` implies structured view and refuses an uninstalled adapter with an install hint. `--structured-view` without `--agent` can fall back to terminal view with a warning. If you decline the repository hooks needed to find the adapter, creation is refused instead. The TUI and the web dashboard refuse such a session with the same hint before anything is created. The web wizard also disables Structured view ahead of time, saying the Agent's ACP adapter isn't installed where the Daemon runs and offering its install command (or, for an adapter aoe installs, that the Agent isn't ready and `aoe acp doctor` says why), when the server reports that the selected Profile and project would refuse it (counting both their hooks), Sandbox is off and there is no command override. Until the server answers for a newly chosen project, Structured view stays available for an agent that is ACP-capable without the repository, and the create's own check decides; an agent that only the repository's `agent_detect_as` makes ACP-capable shows Structured view as unavailable until the answer arrives. An adapter aoe pins counts as installed when the agent CLI it drives is found, since a Session start installs aoe's copy; with `acp.auto_install_adapters` off, aoe's copy must already be installed. Any other adapter counts as installed when aoe finds it, when it is on the PATH set by [`environment`](guides/configuration.md#host-environment), or when a `before_session` hook is configured, or an `on_create` or `on_launch` hook will run first (the profile's, or the repository's unless this create skips it), since any of them may set PATH or install the adapter. A relative PATH entry is searched from the session's directory; for a new worktree or scratch session, which doesn't exist yet when the check runs, it counts. Sandboxed sessions skip the check, since the adapter runs inside the container, whose image must bundle it.
 
 ## Requirements
 
 - Node.js 22+ on `PATH` (the structured view spawns an ACP agent subprocess); `aoe-agent` needs 22.6+ for `--experimental-strip-types` and declares `engines.node: >=22.6.0`.
 - For Claude Code, a `claude auth login` session.
 
-If Node is missing or too old, the session falls back to the terminal view with an actionable warning. Verify with `aoe acp doctor`:
+For the adapters aoe pins, a Session start downloads a Node when none fits. For other adapters, a missing or too old Node makes the session fall back to the terminal view with an actionable warning. Verify with `aoe acp doctor`:
 
 ```bash
 aoe acp doctor                                  # reports Node + each configured agent's reachability
-aoe acp doctor --fix                            # download bundled Node if missing, then install claude-agent-acp
+aoe acp doctor --fix                            # install claude-agent-acp now, not at the first Session
 aoe acp doctor --fix --adapter codex-acp        # install a specific adapter instead
 aoe acp doctor --fix --all-adapters            # install every bundled adapter
 ```
 
-`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapters/<adapter>/` using bundled Node's npm, without sudo or a global npm install. It installs only `claude-agent-acp` by default; use `--adapter` or `--all-adapters` for others. `aoe-agent` sources ship in the binary and its dependencies install the same way.
-
-An adapter already on your `PATH` normally wins, so a manual global install keeps working. The exception is a `PATH` copy below the version floor aoe requires: rather than spawn a binary the agent handshake would reject, aoe uses the pinned bundled copy and logs the substitution. `doctor --fix` tells you when your `PATH` copy is the stale one.
+`--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapters/<adapter>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
 It exits 1 if Node is missing, 2 if some agents are unreachable, else 0. Pass `--json` for machine-readable output. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 

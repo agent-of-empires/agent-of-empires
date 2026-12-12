@@ -163,12 +163,14 @@ fn refuse_unresolved_adapter(
     let Some(reason) = unresolved.filter(|reason| **reason != Unresolved::NotBare) else {
         return Ok(());
     };
-    if on_agent_path(
-        &config.spec.command,
-        &config.cwd,
-        agent_environment,
-        inherited_path,
-    ) {
+    if *reason == Unresolved::NotFound
+        && on_agent_path(
+            &config.spec.command,
+            &config.cwd,
+            agent_environment,
+            inherited_path,
+        )
+    {
         return Ok(());
     }
     Err(AcpError::unresolved_adapter_spawn_error(
@@ -1025,32 +1027,25 @@ mod tests {
         // test process's.
         let agent_bin = cwd.path().join("agent-bin");
         std::fs::create_dir(&agent_bin).unwrap();
-        let adapter = agent_bin.join("codex-acp");
+        let adapter = agent_bin.join("gemini");
         std::fs::write(&adapter, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A pinned adapter's name on PATH never stands in for aoe's own copy.
+        std::fs::copy(&adapter, agent_bin.join("claude-agent-acp")).unwrap();
         let empty_bin = cwd.path().join("empty-bin");
         std::fs::create_dir(&empty_bin).unwrap();
         let (found, empty) = (agent_bin.to_str().unwrap(), empty_bin.to_str().unwrap());
         let hint = |cmd: &str| Some(crate::acp::install_hints::install_hint_for(cmd).unwrap());
         let missing = Some(Unresolved::NotFound);
-        let stale = "aoe acp doctor --fix --adapter aoe-agent";
-        let old_node = "needs Node 22.6 or newer to run its sources; found v22.1.0. Upgrade Node";
         let cases: [(
             &str,
             Option<Unresolved>,
             &[&str],
             Option<&str>,
             Option<&str>,
-        ); 15] = [
+        ); 11] = [
             // (command, why it didn't resolve, configured PATHs, inherited PATH, expected error text)
-            ("codex-acp", missing.clone(), &[], None, hint("codex-acp")),
-            (
-                "claude-agent-acp",
-                missing.clone(),
-                &[],
-                None,
-                hint("claude-agent-acp"),
-            ),
+            ("gemini", missing.clone(), &[], None, hint("gemini")),
             (
                 "aoe-test-unknown-adapter",
                 missing.clone(),
@@ -1059,75 +1054,40 @@ mod tests {
                 Some("binary `aoe-test-unknown-adapter` not found"),
             ),
             // Resolved, or sandboxed.
-            ("codex-acp", None, &[], None, None),
+            ("gemini", None, &[], None, None),
             (
-                "/opt/agents/codex-acp",
+                "/opt/agents/gemini",
                 Some(Unresolved::NotBare),
                 &[],
                 None,
                 None,
             ),
-            // A bundled copy aoe refuses needs a reinstall or a newer Node, not an install.
             (
-                "aoe-agent",
-                Some(Unresolved::StaleBundle),
-                &[],
+                "claude-agent-acp",
+                Some(Unresolved::NotInstalled),
+                &[found],
                 None,
-                Some(stale),
+                Some("aoe acp doctor --fix --adapter claude-agent-acp"),
             ),
-            (
-                "aoe-agent",
-                Some(Unresolved::NodeTooOld("v22.1.0".into())),
-                &[],
-                None,
-                Some(old_node),
-            ),
-            ("codex-acp", missing.clone(), &[found], None, None),
-            (
-                "codex-acp",
-                missing.clone(),
-                &[empty],
-                None,
-                hint("codex-acp"),
-            ),
+            ("gemini", missing.clone(), &[found], None, None),
+            ("gemini", missing.clone(), &[empty], None, hint("gemini")),
             // The last configured PATH wins, as the runner applies them in order.
             (
-                "codex-acp",
+                "gemini",
                 missing.clone(),
                 &[found, empty],
                 None,
-                hint("codex-acp"),
+                hint("gemini"),
             ),
-            ("codex-acp", missing.clone(), &[], Some("agent-bin"), None),
+            ("gemini", missing.clone(), &[], Some("agent-bin"), None),
             (
-                "codex-acp",
+                "gemini",
                 missing.clone(),
                 &[empty],
                 Some(found),
-                hint("codex-acp"),
+                hint("gemini"),
             ),
-            (
-                "codex-acp",
-                missing.clone(),
-                &[],
-                Some(empty),
-                hint("codex-acp"),
-            ),
-            // A copy on the adapter's PATH wins over a refused bundle.
-            (
-                "codex-acp",
-                Some(Unresolved::StaleBundle),
-                &[found],
-                None,
-                None,
-            ),
-            (
-                "codex-acp",
-                Some(Unresolved::NodeTooOld("v22.1.0".into())),
-                &[empty],
-                None,
-                Some("needs Node 22.6 or newer"),
-            ),
+            ("gemini", missing.clone(), &[], Some(empty), hint("gemini")),
         ];
         for (command, unresolved, configured, inherited, expected) in cases {
             let label = format!(
@@ -1168,23 +1128,7 @@ mod tests {
                     assert!(!msg.contains("restart `aoe serve`"), "{label}: {msg}");
                 }
             }
-            if matches!(
-                unresolved,
-                Some(Unresolved::StaleBundle | Unresolved::NodeTooOld(_))
-            ) {
-                let msg = got.unwrap_or_default();
-                assert!(!msg.contains("Install with:"), "{label}: {msg}");
-            }
         }
-        // Each adapter gets its own command, not another adapter's.
-        let mut config =
-            super::super::test_helpers::env_test_spawn_config(cwd.path().to_path_buf());
-        config.spec.command = "codex-acp".into();
-        let msg = format!(
-            "{:?}",
-            refuse_unresolved_adapter(&config, Some(&Unresolved::NotFound), &[], None)
-        );
-        assert!(!msg.contains(hint("claude-agent-acp").unwrap()), "{msg}");
     }
 
     #[tokio::test]

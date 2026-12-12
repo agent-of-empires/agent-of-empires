@@ -252,6 +252,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
+    async fn adapter_to_install(&self, config: &SpawnConfig) -> Option<&'static str> {
+        if !self.installs_adapters {
+            return None;
+        }
+        crate::acp::acp_client::adapter_needing_setup(config).await
+    }
+
     /// Spawn body, run under the reservation from `begin_resume`.
     pub(crate) async fn spawn_inner(
         &self,
@@ -264,6 +271,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         {
             return Err(SupervisorError::NativeStoreUnavailable);
         }
+        self.sink.launch_started(&req.session_id);
         let lease = reservation.lease().clone();
         if req.launch_admission.is_none() {
             match await_resume_to_completion(
@@ -312,6 +320,51 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         };
+        if let Some(adapter) = self.adapter_to_install(&config).await {
+            if reservation.cancellation().is_cancelled() {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
+            }
+            // A missing agent CLI fails the start anyway, so check it before downloading.
+            if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
+                publish_rejection(&error, |event| {
+                    self.publish_next(session_id, &event);
+                });
+                return Err(SupervisorError::Acp(error));
+            }
+            let notice = |severity: &str, title: String| Event::SessionNotice {
+                severity: severity.into(),
+                title,
+                description: None,
+                key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
+            };
+            self.publish_next(
+                session_id,
+                &notice("info", format!("Installing {adapter}…")),
+            );
+            // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+            // timeout, and the install lock serializes whatever starts next.
+            let install = crate::acp::acp_client::install_pinned_adapter(adapter);
+            match await_resume(reservation.cancellation(), install).await {
+                Ok(Ok(())) => {
+                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                }
+                Ok(Err(error)) => {
+                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    self.publish_next(session_id, &failed);
+                    publish_rejection(&error, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                    return Err(SupervisorError::Acp(error));
+                }
+                Err(()) => {
+                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    self.publish_next(session_id, &stopped);
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            }
+        }
         if !config.uses_native_prime() {
             lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         }
@@ -1242,6 +1295,18 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             });
             publish(Event::startup_error(payload.message.clone()));
         }
+        AcpError::AgentCliMissing { agent, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
+                agent: agent.clone(),
+            }),
+        }),
+        AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
+            message: err.to_string(),
+            cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
+                adapter: adapter.clone(),
+            }),
+        }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
             publish(Event::RateLimit {

@@ -6450,20 +6450,18 @@ async fn create_takes_the_bundled_agent_only_in_structured_view() {
         if let Some(view) = view {
             body["view"] = view.into();
         }
-        let (status, json) = post_create(&state, body).await;
+        let (status, bytes) = post_create_bytes(&state, body).await;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         match refused_as {
             Some(message) => {
                 assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
                 assert_eq!(json["message"], message);
             }
-            // No adapter is installed here, so only the view and identity checks are in question.
-            None => {
-                assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}");
-                assert_ne!(
-                    json["message"], "aoe-agent runs only in Structured view",
-                    "{json}"
-                );
-            }
+            // Past validation, this bare test app may still fail to provision the session.
+            None => assert!(
+                status != axum::http::StatusCode::BAD_REQUEST || json["error"] == "create_failed",
+                "{status}: {json}"
+            ),
         }
     }
 }
@@ -14585,12 +14583,14 @@ done
     .unwrap();
     crate::session::test_support::write_stub_adapter(&bin, "claude-agent-acp");
     let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
     let _env = isolate_home(tmp.path())
         .and_set("CLAUDE_CONFIG_DIR", &claude)
-        .and_set("PATH", path);
+        .and_set("PATH", path)
+        .and_set("AOE_ACP_ADAPTERS_DIR", &bin);
     let store = claude.join("projects").join("-proj");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(

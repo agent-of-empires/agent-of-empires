@@ -6,8 +6,7 @@ use crate::server::api::{api_error, find_instance};
 
 use super::*;
 
-/// Serializes the Daemon's installs: `install-agent`'s `npm install -g` into one global prefix,
-/// and `install_adapter`'s Node download and `npm ci`. Network and npm steps are bounded by
+/// Serializes `install-agent`'s `npm install -g` into one global prefix. Bounded by
 /// `INSTALL_TIMEOUT`, so a stalled registry cannot hold the lock.
 static INSTALL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -47,21 +46,6 @@ pub struct InstallAgentResponse {
 
 fn install_timed_out(message: &str) -> Response {
     api_error(StatusCode::GATEWAY_TIMEOUT, "install_timeout", message)
-}
-
-/// The refusal for a failed `adapters::install`; a timeout is one the form offers to retry.
-fn adapter_install_failure(e: crate::acp::adapters::AdapterError) -> Response {
-    match e {
-        crate::acp::adapters::AdapterError::NpmTimedOut(limit) => install_timed_out(&format!(
-            "`npm ci` did not finish within {}s.",
-            limit.as_secs()
-        )),
-        e => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "install_failed",
-            format!("{e}. npm's output is in the aoe log (`aoe logs`)."),
-        ),
-    }
 }
 
 /// Run a bounded install command; `kill_on_drop` reaps it on timeout.
@@ -219,7 +203,7 @@ pub async fn agent_install_info(
         sandboxed: instance.is_sandboxed(),
         container_install_command: package
             .filter(|_| instance.is_sandboxed())
-            .map(|package| container_install_argv(&id, package).join(" ")),
+            .map(|package| container_install_argv(&id, &package).join(" ")),
         agent,
     })
     .into_response()
@@ -322,9 +306,9 @@ pub async fn install_agent(
     let _guard = inst_lock.lock().await;
 
     let installed = if instance.is_sandboxed() {
-        install_in_container(&id, package).await
+        install_in_container(&id, &package).await
     } else {
-        install_on_host(package).await
+        install_on_host(&package).await
     };
     let output = match installed {
         Ok(output) => output,
@@ -359,254 +343,9 @@ pub async fn install_agent(
     .into_response()
 }
 
-#[derive(Serialize)]
-pub struct InstallAdapterResponse {
-    pub agent: String,
-    pub adapter: String,
-}
-
-/// `POST /api/acp/agents/{agent}/install`: install an Agent's pinned ACP adapter
-/// into the app dir, as `aoe acp doctor --fix --adapter` does: `npm ci` from aoe's
-/// own lockfile, downloading Node first when none fits. Nothing global changes,
-/// so unlike `install-agent` it needs no `acp.allow_agent_install`. Elevated.
-pub async fn install_adapter(
-    State(state): State<Arc<AppState>>,
-    Path(agent): Path<String>,
-) -> impl IntoResponse {
-    if let Some(resp) = crate::server::api::read_only_block(&state) {
-        return resp;
-    }
-    if state.cityhall_mode {
-        return crate::server::api::cityhall_response();
-    }
-    if !crate::acp::agent_policy::AgentPolicy::load().allows(&agent) {
-        return api_error(
-            StatusCode::FORBIDDEN,
-            "agent_not_allowed",
-            format!("Structured view isn't allowed for `{agent}` on this machine."),
-        );
-    }
-    let command = match state.acp_supervisor.resolve_agent(&agent).await {
-        Ok(spec) => spec.command,
-        Err(e) => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "agent_resolve_failed",
-                format!("could not resolve agent `{agent}`: {e}"),
-            );
-        }
-    };
-    let Some(adapter) = std::path::Path::new(&command)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(crate::acp::adapters::lookup)
-        .map(|a| a.binary)
-    else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "not_installable",
-            format!("`{agent}`'s adapter isn't one aoe can install."),
-        );
-    };
-    let app_dir = match crate::session::get_app_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "app_dir_unavailable",
-                e.to_string(),
-            );
-        }
-    };
-    let install_guard = INSTALL_LOCK.lock().await;
-    let probe_dir = app_dir.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let sources = crate::acp::adapters::ships_sources(adapter);
-        crate::acp::node::resolve_for("", &probe_dir, sources)
-    })
-    .await
-    .unwrap_or_else(|e| Err(std::io::Error::other(e).into()));
-    let node = match resolved {
-        Ok(node) => node,
-        // Startup resolves the override first too, so a download here would not reach it.
-        Err(crate::acp::node::NodeError::TooOld { path, found, min })
-            if std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty()) =>
-        {
-            return api_error(
-                StatusCode::CONFLICT,
-                "node_override_too_old",
-                format!(
-                    "AOE_ACP_NODE points at {} (Node {found}); Structured view needs Node {min} \
-                     or newer. Point it at a newer Node or unset it, then restart aoe serve.",
-                    path.display()
-                ),
-            );
-        }
-        Err(
-            crate::acp::node::NodeError::NoNode(_) | crate::acp::node::NodeError::TooOld { .. },
-        ) => match crate::acp::node::download(&app_dir, Some(INSTALL_TIMEOUT)).await {
-            Ok(node) => node,
-            Err(crate::acp::node::NodeError::FetchTimedOut(limit)) => {
-                return install_timed_out(&format!(
-                    "Downloading Node did not finish within {}s.",
-                    limit.as_secs()
-                ));
-            }
-            Err(e) => {
-                return api_error(
-                    StatusCode::BAD_GATEWAY,
-                    "node_download_failed",
-                    format!("Couldn't download Node: {e}"),
-                );
-            }
-        },
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "node_unavailable",
-                e.to_string(),
-            );
-        }
-    };
-    let dir = app_dir.clone();
-    let installed = tokio::task::spawn_blocking(move || {
-        // Held by the install itself, so a dropped request can't free it while npm runs.
-        let _install_guard = install_guard;
-        crate::acp::adapters::install(&dir, &node, adapter, Some(INSTALL_TIMEOUT))
-    })
-    .await;
-    match installed {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return adapter_install_failure(e),
-        Err(e) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "install_failed",
-                e.to_string(),
-            );
-        }
-    }
-    for id in state
-        .acp_supervisor
-        .incompatible_sessions_for_binary(&command)
-        .await
-    {
-        state.acp_supervisor.request_respawn(&id);
-    }
-    Json(InstallAdapterResponse {
-        agent,
-        adapter: adapter.to_string(),
-    })
-    .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Refusals come before any install: read-only, CityHall, an unknown Agent,
-    /// and an adapter aoe doesn't pin.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn install_adapter_refuses_before_running_npm() {
-        let _guard = crate::session::test_support::isolate_app_dir();
-        use crate::server::test_support::*;
-        for (state, agent, status, code) in [
-            (
-                build_test_app_state_configured(vec![], |s| s.read_only = true),
-                "claude",
-                StatusCode::FORBIDDEN,
-                "read_only",
-            ),
-            (
-                build_test_app_state_cityhall(vec![]),
-                "claude",
-                StatusCode::FORBIDDEN,
-                "cityhall_mode",
-            ),
-            (
-                build_test_app_state(vec![]),
-                "no-such-agent",
-                StatusCode::BAD_REQUEST,
-                "agent_resolve_failed",
-            ),
-            (
-                build_test_app_state(vec![]),
-                "opencode",
-                StatusCode::BAD_REQUEST,
-                "not_installable",
-            ),
-        ] {
-            let resp = install_adapter(State(state), Path(agent.to_string()))
-                .await
-                .into_response();
-            assert_eq!(resp.status(), status, "{agent} {code}");
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"], code, "{agent}");
-        }
-    }
-
-    /// A too-old `AOE_ACP_NODE` is refused rather than worked around with a download that
-    /// adapter startup would never use.
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn install_adapter_refuses_a_too_old_node_override() {
-        use std::os::unix::fs::PermissionsExt;
-        let _guard = crate::session::test_support::isolate_app_dir();
-        let bin = tempfile::tempdir().unwrap();
-        let script = bin.path().join("node.sh");
-        let node = bin.path().join("node");
-        std::fs::write(&script, "#!/bin/sh\necho v18.0.0\n").unwrap();
-        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
-        assert!(std::process::Command::new("cp")
-            .arg(&script)
-            .arg(&node)
-            .status()
-            .unwrap()
-            .success());
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
-        let state = crate::server::test_support::build_test_app_state(vec![]);
-        let resp = install_adapter(State(state), Path("claude".to_string()))
-            .await
-            .into_response();
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"], "node_override_too_old");
-    }
-
-    /// A timed-out `npm ci` is a retryable `install_timeout`; any other failure stays `install_failed`.
-    #[tokio::test]
-    async fn adapter_install_failures_tell_a_timeout_apart() {
-        use crate::acp::adapters::AdapterError;
-        for (error, status, code) in [
-            (
-                AdapterError::NpmTimedOut(INSTALL_TIMEOUT),
-                StatusCode::GATEWAY_TIMEOUT,
-                "install_timeout",
-            ),
-            (
-                AdapterError::NpmFailed("exit status: 1".into()),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "install_failed",
-            ),
-        ] {
-            let resp = adapter_install_failure(error);
-            assert_eq!(resp.status(), status, "{code}");
-            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"], code);
-        }
-    }
 
     /// The banner's install command and Agent name come from the session's
     /// resolved adapter, not the session's tool or a hardcoded Claude package.
@@ -659,7 +398,7 @@ mod tests {
         .unwrap();
         let claude_npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
         let in_container =
-            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@latest";
+            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@0.103.0";
         // Installs are off; the sandboxed session's container never ran, which wins.
         for (id, agent, name, command, npm, sandboxed, container) in [
             (

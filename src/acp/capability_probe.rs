@@ -74,6 +74,14 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
         base_host_environment: Vec::new(),
     };
 
+    // A blind probe never downloads: pinned adapters install at a Session's first start.
+    if crate::acp::acp_client::adapter_needing_setup(&config)
+        .await
+        .is_some()
+    {
+        return Ok(false);
+    }
+
     // Probe-scoped id so it never collides with a real structured-view worker.
     let session_id = AcpSessionId(format!("__probe__{agent}"));
 

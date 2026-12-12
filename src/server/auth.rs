@@ -288,15 +288,6 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
-    // Installs an Agent's ACP adapter, running npm on the host.
-    if method == Method::POST
-        && path
-            .strip_prefix("/api/acp/agents/")
-            .is_some_and(|rest| rest.ends_with("/install"))
-    {
-        return true;
-    }
-
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -1682,7 +1673,6 @@ mod tests {
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
-            (Method::POST, "/api/acp/agents/claude/install"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),

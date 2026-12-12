@@ -290,6 +290,8 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    /// Off under a test launcher, which spawns no real adapter.
+    installs_adapters: bool,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a
     /// per-agent lock so a lazy adapter install is not raced.
@@ -622,6 +624,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             next_stop_request_id: AtomicU64::new(1),
             process_control: Arc::new(SystemProcessControl::default()),
             launcher: Arc::new(|config, session_id| Box::pin(AcpClient::spawn(config, session_id))),
+            installs_adapters: true,
             native_admission_required: false,
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),

@@ -8,6 +8,12 @@ use thiserror::Error;
 pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
+    /// aoe could not set up its pinned copy of `adapter`, or the agent CLI it drives.
+    #[error("Couldn't set up `{adapter}`: {message}")]
+    AdapterSetup { adapter: String, message: String },
+    /// The agent CLI a pinned adapter drives, such as `claude`, isn't installed.
+    #[error("{message}")]
+    AgentCliMissing { agent: String, message: String },
     /// Its own variant because POSIX cannot tell a missing cwd from a missing
     /// binary at the libc level, and the UI needs a different banner (#1089).
     #[error("project path no longer exists: {path}")]
@@ -98,8 +104,7 @@ impl AcpError {
         AcpError::Spawn(format!("{err} (command `{spawn_command}`)"))
     }
 
-    /// Why a bare adapter name could not launch. A bundled copy aoe refuses
-    /// needs a reinstall or a newer Node, not the adapter's install command.
+    /// Why a bare adapter name could not launch.
     pub(super) fn unresolved_adapter_spawn_error(
         err: &std::io::Error,
         config: &super::SpawnConfig,
@@ -111,22 +116,33 @@ impl AcpError {
             Unresolved::NotBare | Unresolved::NotFound => {
                 Self::missing_binary_spawn_error(err, command, configured_path_source(config))
             }
-            Unresolved::StaleBundle => AcpError::Spawn(format!(
-                "aoe's bundled ACP adapter `{command}` predates this aoe build, so it is \
-                 refused until it is reinstalled. Reinstall it with: \
-                 aoe acp doctor --fix --adapter {command}"
-            )),
-            Unresolved::NodeTooOld(found) => {
-                let too_old = crate::acp::adapters::AdapterError::NodeTooOld {
-                    adapter: command.to_string(),
-                    major: crate::acp::node::MIN_NODE_MAJOR,
-                    minor: crate::acp::node::MIN_NODE_MINOR,
-                    found: found.clone(),
-                };
+            // doctor never replaces an AOE_ACP_NODE override, so name that first.
+            Unresolved::NodeTooOld
+                if std::env::var_os("AOE_ACP_NODE").is_some_and(|v| !v.is_empty()) =>
+            {
                 AcpError::Spawn(format!(
-                    "{too_old}. Upgrade Node, or point AOE_ACP_NODE at a newer one, then retry"
+                    "`{command}` needs Node {}.{} or newer, and AOE_ACP_NODE doesn't point at \
+                     one. Update or unset it, then retry",
+                    crate::acp::node::MIN_NODE_MAJOR,
+                    crate::acp::node::MIN_NODE_MINOR
                 ))
             }
+            Unresolved::NodeTooOld => AcpError::Spawn(format!(
+                "`{command}` needs Node {}.{} or newer. Run aoe acp doctor --fix --adapter \
+                 {command}, which downloads it",
+                crate::acp::node::MIN_NODE_MAJOR,
+                crate::acp::node::MIN_NODE_MINOR
+            )),
+            Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
+                Some(dir) => AcpError::Spawn(format!(
+                    "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
+                    dir.display()
+                )),
+                None => AcpError::Spawn(format!(
+                    "aoe's copy of `{command}` isn't installed, and acp.auto_install_adapters \
+                     is off. Install it with: aoe acp doctor --fix --adapter {command}"
+                )),
+            },
         }
     }
 
