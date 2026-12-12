@@ -1112,11 +1112,40 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
   return row;
 }
 
+/**
+ * Put a placeholder start before each terminal row whose start is not held, as the server does for a completion
+ * without one: a resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
+ */
+function withMissingStarts(rows: ActivityRow[], held: Map<string, number>): ActivityRow[] {
+  const seen = new Set<string>();
+  const out: ActivityRow[] = [];
+  for (const row of rows) {
+    const id = row.toolCallId;
+    const startId = `start-${id}`;
+    const terminal = row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped";
+    if (id && terminal && !held.has(startId) && !seen.has(startId)) {
+      seen.add(startId);
+      out.push({
+        id: startId,
+        kind: "tool_start",
+        text: "tool call",
+        toolCallId: id,
+        tool: { id, name: "tool call", kind: "other", args_preview: "", started_at: row.at },
+        at: row.at,
+      });
+    }
+    seen.add(row.id);
+    out.push(row);
+  }
+  return out;
+}
+
 /** Merge server rows by id, appending unseen ones. */
 export function mergeServerRows(existing: ActivityRow[], incoming: ActivityRow[]): ActivityRow[] {
   if (incoming.length === 0) return existing;
   const indexById = new Map<string, number>();
   existing.forEach((r, i) => indexById.set(r.id, i));
+  incoming = withMissingStarts(incoming, indexById);
   let out = existing;
   const ensureCopy = () => {
     if (out === existing) out = existing.slice();
@@ -1148,6 +1177,7 @@ export function mergeSnapshotRows(
   if (snapshot.length === 0) return existing;
   const indexById = new Map<string, number>();
   existing.forEach((r, i) => indexById.set(r.id, i));
+  snapshot = withMissingStarts(snapshot, indexById);
   const anyPresent = snapshot.some((r) => indexById.has(r.id));
   const out = existing.slice();
   const after = new Map<number, ActivityRow[]>();
