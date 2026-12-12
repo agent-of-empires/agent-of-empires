@@ -4919,9 +4919,24 @@
       "id": "acp.lost-queued-response",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-lost-queued-response.spec.ts", "src/hooks/acpSession/reducer.test.ts"],
-      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "#5401: a prompt the daemon queued whose POST response never reaches the tab clears the busy Stop button and the ghost user bubble once the queue lists it, and the prompt shows once."
+      "specs": [
+        "tests/acp-lost-queued-response.spec.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/PromptStrips.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useAcpSession.ts"
+      ],
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. An accepted submission clears its draft even if its queue row has since drained. Reopening preserves a pending edit and reconciliation keeps the latest text. If reconciliation fails after the server accepts the POST, the client reports the error and follows the server's row through drain. An intentional repeat gets a new ID."
+    },
+    {
+      "id": "acp.prompt-idempotency",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-prompt-idempotency.spec.ts"],
+      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart. GET /queue marks the held row, Send now and edits are blocked, and dropping the marked row lets the follow-up drain. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
     },
     {
       "id": "acp.queued-strip-tooltip",
@@ -4942,7 +4957,8 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "The queue strip explains an unconfirmed delivery, leaves the held row removable, and disables Send now while it holds the queue."
     },
     {
       "id": "acp.submit-repins-transcript",
@@ -6048,7 +6064,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+      "notes": "Overlapping queue lists wait for a bulk DELETE to settle and refresh (#6279). Held rows stay visible until Clear all succeeds. A failed clear reports the error and reloads the queue."
     },
     {
       "id": "acp.story.queue-recall-arrow",
@@ -6059,7 +6075,8 @@
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "Keyboard recall skips held rows. The editor keeps its draft if the row becomes held or the save is refused. Only one explicit save per row can be in flight, and an accepted edit clears only the draft it saved."
     },
     {
       "id": "acp.story.composer-toolbar-insert",
@@ -7120,7 +7137,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
-      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
     },
     {
       "id": "sidebar.list-options-name",

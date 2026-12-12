@@ -1643,6 +1643,16 @@ pub struct QueuedPromptEntry {
     pub origin: PromptOrigin,
 }
 
+/// A row returned by GET /queue, with its delivery state derived by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedPromptView {
+    #[serde(flatten)]
+    pub entry: QueuedPromptEntry,
+    /// Delivery is unconfirmed. Removing this row lets the queue continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+}
+
 /// Ephemeral worker lifecycle; never persisted to the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -6,7 +6,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
-    Agent, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, UntypedMessage,
+    Agent, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, UntypedMessage,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -573,37 +573,76 @@ impl Drop for CancelOrderedRequest {
     }
 }
 
-/// Preserve response-before-callback ordering and the foreground waiter's cancellation.
+#[derive(Debug)]
+pub(super) enum SessionRequestError {
+    Refused(agent_client_protocol::Error),
+    Unconfirmed(agent_client_protocol::Error),
+}
+
+impl SessionRequestError {
+    pub(super) fn into_acp_error(self) -> agent_client_protocol::Error {
+        match self {
+            Self::Refused(error) | Self::Unconfirmed(error) => error,
+        }
+    }
+}
+
+/// Resolve the minted identity before dispatching the adapter's subsequent callbacks.
 pub(super) async fn ordered_session_request<Req>(
     connection: &ConnectionTo<Agent>,
     ingress: &Arc<SessionIngress>,
     generation: u64,
     request: Req,
     native_id: fn(&Req::Response) -> SessionId,
-) -> agent_client_protocol::Result<Req::Response>
+    through_runner: bool,
+) -> Result<Req::Response, SessionRequestError>
 where
     Req: JsonRpcRequest,
     Req::Response: Send + 'static,
 {
-    let sent = connection.send_request(request);
+    // Decode after receiving the raw success, so a malformed success cannot look like a refusal.
+    let request = request
+        .to_untyped_message()
+        .map_err(SessionRequestError::Refused)?;
+    let method = request.method().to_owned();
+    let prepared = connection.prepare_request(request);
     let settled = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOrderedRequest {
         connection: connection.clone(),
-        id: sent.id().clone(),
+        id: prepared.id().clone(),
         settled: settled.clone(),
     };
     let ingress = ingress.clone();
     let (tx, rx) = oneshot::channel();
-    sent.on_receiving_result(move |result| async move {
-        settled.store(true, Ordering::Release);
-        if let Ok(response) = result.as_ref() {
-            ingress.resolve(Some(generation), native_id(response));
-        }
-        let _ = tx.send(result);
-        Ok(())
-    })?;
-    rx.await
-        .map_err(|_| acp_internal_error("session response waiter closed".into()))?
+    prepared
+        .on_receiving_result(move |result| async move {
+            settled.store(true, Ordering::Release);
+            let result = match result {
+                Ok(value) => Req::Response::from_json(&method, value)
+                    .map_err(SessionRequestError::Unconfirmed),
+                Err(mut error) => {
+                    if agent_client_protocol::is_connection_terminated(&error)
+                        || agent_client_protocol::is_incoming_transport_closed(&error)
+                        || (through_runner && super::control::take_reset_unconfirmed(&mut error))
+                    {
+                        Err(SessionRequestError::Unconfirmed(error))
+                    } else {
+                        Err(SessionRequestError::Refused(error))
+                    }
+                }
+            };
+            if let Ok(response) = result.as_ref() {
+                ingress.resolve(Some(generation), native_id(response));
+            }
+            let _ = tx.send(result);
+            Ok(())
+        })
+        .map_err(SessionRequestError::Refused)?;
+    rx.await.map_err(|_| {
+        SessionRequestError::Unconfirmed(acp_internal_error(
+            "session response waiter closed".into(),
+        ))
+    })?
 }
 
 #[cfg(test)]

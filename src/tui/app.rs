@@ -2579,72 +2579,43 @@ impl App {
                 .insert(session_id.to_owned(), pending);
             return;
         }
-        let (completed, draft) = pending.into_parts();
-        let mut unsent = completed;
-        // Text the composer holds when the row opens is the reader's own: it was
-        // typed after the last frozen segment. Replaying onto it would submit
-        // both as one prompt, and a blocked send would take it away, so it waits
-        // in the draft the replay ends on.
-        let mut draft = draft;
-        // Set when an Enter brought no submit; the rest then lands in the
-        // composer instead of being submitted.
-        let mut stopped = false;
-        {
-            let view = self
-                .home
-                .structured_preview
-                .as_mut()
-                .expect("checked above");
-            // A refused send is back in the composer and had its own Enter, so
-            // it becomes the next segment: pasting the one after it onto that
-            // text would submit both as one prompt. Text the reader edited since
-            // is their own draft and stays where it is.
-            if view.last_submit_rejected() {
-                let restored = view.take_restored_prompt();
-                if !restored.is_empty() {
-                    unsent.insert(0, restored);
+        let (mut unsent, mut draft) = pending.into_parts();
+        let view = self
+            .home
+            .structured_preview
+            .as_mut()
+            .expect("checked above");
+
+        // A restored submit owns its original Enter. The later draft waits for replay.
+        if view.last_submit_rejected() {
+            if let Some(restored) = view.take_restored_prompt() {
+                unsent.insert(0, restored);
+            }
+        }
+        let mut held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
+            held.append(draft, "\n");
+            draft = held;
+        }
+        while let Some(segment) = unsent.first().cloned() {
+            let accepted = view.accepted_submits();
+            view.submit_replayed_segment(segment).await;
+            if view.accepted_submits() == accepted {
+                let restored = view.take_unsubmitted_draft();
+                if restored.id.is_some() {
+                    unsent[0] = restored;
                 }
+                break;
             }
-            let held = view.take_held_text();
-            if !held.trim().is_empty() {
-                // Verbatim, so a leading indent or a trailing space survives,
-                // but the two were typed into different composers: a newline
-                // keeps them from being spliced into one word.
-                draft = if draft.is_empty() {
-                    held
-                } else {
-                    format!("{held}\n{draft}")
-                };
-            }
-            // Each segment was frozen when its Enter fell, so replaying them in
-            // order submits exactly what the user had typed before each Enter.
-            while let Some(segment) = unsent.first().cloned() {
-                let accepted = view.accepted_submits();
-                view.submit_replayed_segment(&segment).await;
-                if view.accepted_submits() == accepted {
-                    // Refused or held by the submit lock: the view put the
-                    // segment back in its composer. Take that copy so `unsent`
-                    // is its only owner.
-                    view.take_unsubmitted_text();
-                    stopped = true;
-                    break;
-                }
-                unsent.remove(0);
-            }
-            // A stopped replay shows everything unsent, in order, in the
-            // composer.
-            let text = if stopped {
-                [unsent.join("\n"), draft]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                draft
-            };
-            if !text.is_empty() {
-                view.paste_text_with_file_load(&text).await;
-            }
+            unsent.remove(0);
+        }
+        let mut remaining = crate::tui::structured_view::PromptDraft::default();
+        for segment in unsent {
+            remaining.append(segment, "\n");
+        }
+        remaining.append(draft, "\n");
+        if !remaining.text.is_empty() {
+            view.paste_draft(remaining).await;
         }
     }
 
@@ -4434,7 +4405,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.structured_mount = Some((ids[0].clone(), rx));
         app.open_structured_view(&ids[0]).await.unwrap();
-        app.route_pasted_text("refused").await;
+        app.route_pasted_text("  refused  ").await;
         assert!(app.hold_key_for_pending_structured_view(&KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -4452,15 +4423,9 @@ mod tests {
             ["refused".to_string()]
         );
 
-        assert_eq!(
-            app.home
-                .structured_preview
-                .as_ref()
-                .expect("mounted")
-                .composer_text(),
-            "refused",
-            "the refused prompt waits in the composer"
-        );
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.composer_text(), "refused");
+        let first_id = view.retry_prompt_id_for_test().unwrap().to_owned();
         assert!(!app
             .home
             .pending_paste_for_structured_view
@@ -4483,13 +4448,33 @@ mod tests {
         app.home.selected_session = Some(ids[0].clone());
         app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
         app.drain_pending_paste_for_structured_view(&ids[0]).await;
-        let view = app.home.structured_preview.as_ref().expect("mounted");
+        let view = app.home.structured_preview.as_mut().expect("mounted");
         assert!(view.submitted_prompts().is_empty());
         assert_eq!(view.composer_text(), "refused");
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
+        view.handle_event(crossterm::event::Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await
+        .unwrap();
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
         assert!(!app
             .home
             .pending_paste_for_structured_view
             .contains_key(&ids[0]));
+
+        app.home.close_structured_preview();
+        app.home
+            .pending_paste_for_structured_view
+            .get_mut(&ids[0])
+            .unwrap()
+            .submit();
+        app.home.structured_preview = Some(EmbeddedView::for_test(&ids[0]));
+        app.drain_pending_paste_for_structured_view(&ids[0]).await;
+        let view = app.home.structured_preview.as_ref().expect("mounted");
+        assert_eq!(view.submitted_prompts(), ["refused"]);
+        assert_eq!(view.retry_prompt_id_for_test(), Some(first_id.as_str()));
     }
 
     /// Text edited after a refusal is the reader's draft, not the refused

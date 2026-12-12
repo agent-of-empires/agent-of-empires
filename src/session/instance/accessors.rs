@@ -54,6 +54,7 @@ impl Instance {
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
+            prompt_receipts: None,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,

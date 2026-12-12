@@ -113,6 +113,7 @@ function sendNotification(method, params) {
   send({ jsonrpc: "2.0", method, params });
 }
 
+let newSessionRequests = 0;
 let nextOutboundId = 1;
 const pendingOutbound = new Map();
 
@@ -496,6 +497,28 @@ async function handleRequest(msg) {
 
     case "session/new":
     case "session/load": {
+      if (method === "session/new" && ++newSessionRequests === 2) {
+        if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
+          process.exit(0);
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "refused") {
+          sendError(id, -32001, "adapter refused the reset");
+          return;
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "malformed") {
+          sendResult(id, { sessionId: false });
+          return;
+        }
+        if (process.env.FAKE_ACP_RESET_REPLY === "conflicting") {
+          send({
+            jsonrpc: "2.0",
+            id,
+            result: { sessionId: makeSessionId() },
+            error: { code: -32001, message: "contradictory reset reply" },
+          });
+          return;
+        }
+      }
       // FAKE_ACP_STALL_NEW names a marker file with a line per stall: the first FAKE_ACP_STALL_NEW_TIMES
       // (default 1) session/new calls append one and never answer.
       const stallMarker = process.env.FAKE_ACP_STALL_NEW;

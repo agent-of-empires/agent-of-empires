@@ -810,7 +810,7 @@ impl McpServer {
             origin: crate::daemon::PromptOrigin::Mcp,
         };
         match submit_prompt(&self.state, &sender_of(context), id, submission).await {
-            Ok(submitted) => match submitted.dispatch {
+            Ok(PromptSubmitted::Accepted { dispatch, .. }) => match dispatch {
                 PromptDispatch::Queued { .. } => {
                     (true, PromptDelivery::PendingInitialTurn, None, None)
                 }
@@ -818,6 +818,7 @@ impl McpServer {
                     (true, PromptDelivery::Sent, None, None)
                 }
             },
+            Ok(PromptSubmitted::Replayed(_)) => unreachable!("MCP sends have no submission id"),
             // The create stands; the caller can `send` the prompt to the session it made.
             Err(error) => {
                 let refused = prompt_refusal(id, error);
@@ -1285,7 +1286,15 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
 }
 
 fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
-    let (disposition, reason) = match submitted.dispatch {
+    let PromptSubmitted::Accepted {
+        dispatch,
+        queued_id,
+        seq,
+    } = submitted
+    else {
+        unreachable!("MCP sends have no submission id");
+    };
+    let (disposition, reason) = match dispatch {
         PromptDispatch::Sent => (Disposition::Sent, None),
         PromptDispatch::Steered => (Disposition::Steered, None),
         PromptDispatch::Queued { reason } => (
@@ -1298,8 +1307,8 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
     SendOutcome {
         disposition,
         reason,
-        queued_id: submitted.queued_id,
-        seq: submitted.seq,
+        queued_id,
+        seq,
     }
 }
 
@@ -1347,6 +1356,10 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::ModeApplication(e)) => {
             tool_error("send_failed", e.to_string())
         }
+        PromptSubmitError::InvalidPromptId(message) => tool_error("invalid_request", message),
+        PromptSubmitError::Turn(e @ SendTurnError::PromptReceipt { .. }) => {
+            tool_error("send_failed", e.to_string())
+        }
         // Unreachable for a user caller that names no queue row and allows revival, and
         // `StopFenced` only follows a foreground-origin prompt.
         PromptSubmitError::StopFenced
@@ -1357,6 +1370,7 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))
         | PromptSubmitError::QueuedPromptGone
         | PromptSubmitError::QueuedPromptChanged
+        | PromptSubmitError::QueueDeliveryUnknown
         | PromptSubmitError::QueuedAttachmentsMissing => {
             tool_error("send_failed", "The prompt was refused")
         }

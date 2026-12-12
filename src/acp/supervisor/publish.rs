@@ -190,7 +190,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             None => self.profile_for_session(session_id, &text).await,
         };
         let is_clear = profile.is_clear_command(&text);
-        let disposition = if is_clear && profile.clear_requires_driven_reset {
+        let disposition = if profile.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -271,7 +271,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The session's agent profile, read from its worker or registry record. A session with
     /// neither predates the key and runs `claude`.
-    async fn profile_for_session(
+    pub(crate) async fn profile_for_session(
         &self,
         session_id: &str,
         text: &str,

@@ -39,6 +39,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
             .prompt(
                 &session.id,
                 &args.message,
+                None,
                 args.no_revive,
                 crate::daemon::PromptOrigin::Cli,
             )
@@ -47,6 +48,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
                 PromptDispositionWire::Sent => "Sent",
                 PromptDispositionWire::Steered => "Steered into",
                 PromptDispositionWire::Queued => "Queued",
+                PromptDispositionWire::Replayed => "Already accepted",
             })
     } else {
         client

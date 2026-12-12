@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use super::state::{StructuredViewState, ToastKind};
 use super::{
     apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, ViewSetup,
+    PluginPoll, PromptDraft, ViewSetup,
 };
 use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
@@ -495,34 +495,35 @@ impl EmbeddedView {
         self.state.composer.lines().join("\n")
     }
 
-    /// Take the prompt a refused send restored to the composer, so the replay
-    /// submits it on its own Enter instead of appending the next segment to it.
-    /// Empty once the composer holds anything else: that is the reader's own
-    /// draft, not the refused segment.
-    pub(crate) fn take_restored_prompt(&mut self) -> String {
-        let restored = self.state.restored_prompt.take();
+    /// Take back an unchanged draft from an earlier submit.
+    pub(in crate::tui) fn take_restored_prompt(&mut self) -> Option<PromptDraft> {
         self.state.submit_rejected = false;
-        match restored {
-            Some(text) if text == self.state.composer.lines().join("\n") => {
-                self.state.take_composer_text()
-            }
-            _ => String::new(),
+        let restored = self
+            .state
+            .restored_prompt
+            .take()
+            .filter(|prompt| prompt.text == self.state.composer.lines().join("\n"))?;
+        self.state.take_composer_raw();
+        Some(restored)
+    }
+
+    /// Park the draft with its submission ID while the preview is away.
+    pub(in crate::tui) fn take_held_draft(&mut self) -> PromptDraft {
+        let text = self.state.take_composer_raw();
+        let id = self.state.take_retry_id(&text);
+        PromptDraft { text, id }
+    }
+
+    pub(in crate::tui) async fn paste_draft(&mut self, draft: PromptDraft) {
+        self.paste_text_with_file_load(&draft.text).await;
+        if draft.id.is_some() && draft.text == self.state.composer.lines().join("\n") {
+            self.state.restored_prompt = Some(draft);
         }
     }
 
-    /// Drain the composer into the caller's buffer, whitespace intact. The
-    /// replay parks text the composer already holds, so it lands on an empty
-    /// composer and a blocked send takes only the segment it pasted.
-    pub(crate) fn take_held_text(&mut self) -> String {
-        self.state.take_composer_raw()
-    }
-
-    /// Submit one frozen replay segment as its own prompt. A paste can open the
-    /// `/` or `@` completion pickers, whose Enter accepts the completion instead
-    /// of sending, so the segment goes through the composer's submit path
-    /// directly and the picker never sees the key.
-    pub(crate) async fn submit_replayed_segment(&mut self, segment: &str) {
-        self.paste_text_with_file_load(segment).await;
+    /// Submit a frozen Enter directly so a completion picker cannot claim it.
+    pub(in crate::tui) async fn submit_replayed_segment(&mut self, segment: PromptDraft) {
+        self.paste_draft(segment).await;
         let text = self.state.take_composer_text();
         // The submit lock holds the segment as a draft, matching a live Enter.
         if self.state.in_flight {
@@ -532,13 +533,14 @@ impl EmbeddedView {
         super::send_prompt_now(&mut self.state, &mut self.toast_deadline, &text).await;
     }
 
-    /// Take back whatever the view left in its composer after an Enter it did not
-    /// submit, whether the daemon refused it or the submit lock held it, so the
-    /// caller's buffer is the segment's only owner.
-    pub(crate) fn take_unsubmitted_text(&mut self) {
-        self.state.take_composer_text();
+    pub(in crate::tui) fn take_unsubmitted_draft(&mut self) -> PromptDraft {
         self.state.submit_rejected = false;
-        self.state.restored_prompt = None;
+        self.take_held_draft()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_prompt_id_for_test(&self) -> Option<&str> {
+        self.state.restored_prompt.as_ref()?.id.as_deref()
     }
 
     /// Accept the next `count` submits without a daemon, holding the submit lock
@@ -695,6 +697,9 @@ impl EmbeddedView {
     /// index when the paste leaves an open `@`-mention, so a paste forwarded from
     /// the home view lands in the same state a direct one would.
     pub async fn paste_text_with_file_load(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.state.restored_prompt = None;
+        }
         super::paste_into_composer(&mut self.state, text);
         super::ensure_files_loaded(&mut self.state, &mut self.toast_deadline).await;
     }

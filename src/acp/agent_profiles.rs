@@ -116,6 +116,10 @@ impl AgentProfile {
         matches_alias(&self.clear_aliases, text)
     }
 
+    pub(crate) fn drives_reset(&self, text: &str) -> bool {
+        self.clear_requires_driven_reset && self.is_clear_command(text)
+    }
+
     /// Same matching for the compact-conversation aliases.
     pub fn is_compact_command(&self, text: &str) -> bool {
         matches_alias(&self.compact_aliases, text)

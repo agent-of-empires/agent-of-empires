@@ -18,6 +18,16 @@ pub enum PromptDispatch {
 
 pub use aoe_daemon_client::QueueReason;
 
+/// Durable outcome of a submitted ID after it leaves the queue or starts dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptReceipt {
+    /// The daemon began the handoff, but has no durable confirmation of its outcome.
+    DeliveryUnknown,
+    Delivered,
+    Cleared,
+}
+
 /// Worker-liveness inputs the endpoint already computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLiveness {
