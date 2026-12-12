@@ -10,9 +10,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-/// The user's own system/global `core.sshCommand` and `credential.helper`,
-/// as lowercase `(key, value)` pairs. `None` when git cannot answer within the
-/// deadline (a stalled `include.path`, or the caller's `deadline`) or fails to spawn.
+/// The user's own system/global `core.sshCommand` and credential helpers,
+/// URL-scoped ones included, as `(key, value)` pairs in config order. A URL with
+/// a `=` is left out: `-c` would split there and git would refuse to run. `None`
+/// when git cannot answer within the deadline (a stalled `include.path`, or the
+/// caller's `deadline`) or fails to spawn.
 fn discover_user_config(
     envs: &[(&str, &Path)],
     deadline: Option<Instant>,
@@ -26,7 +28,7 @@ fn discover_user_config(
             "--includes",
             "--null",
             "--get-regexp",
-            r"^(core\.sshcommand|credential\.helper)$",
+            r"^(core\.sshcommand|credential\.([^=]*\.)?helper)$",
         ])
         .envs(envs.iter().copied())
         .stdin(Stdio::null());
@@ -52,28 +54,17 @@ fn discover_user_config(
 /// `-c` overrides that pin what a repo-local config could use to run code on
 /// the host: repo values never apply, the user's own do.
 fn build_hardening_args(user: &[(String, String)]) -> Vec<String> {
-    let values = |key: &str| -> Vec<String> {
-        user.iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .collect()
-    };
     let mut kv = vec![
         "core.fsmonitor=false".to_owned(),
         "protocol.ext.allow=never".to_owned(),
+        // An empty `credential.helper` resets the list the repo config built up,
+        // which git shares with `credential.<url>.helper`.
+        "credential.helper=".to_owned(),
     ];
-    let ssh = values("core.sshcommand");
-    if ssh.is_empty() {
+    if !user.iter().any(|(key, _)| key == "core.sshcommand") {
         kv.push("core.sshCommand=ssh".to_owned());
     }
-    kv.extend(ssh.into_iter().map(|v| format!("core.sshCommand={v}")));
-    // An empty `credential.helper` resets the list the repo config built up.
-    kv.push("credential.helper=".to_owned());
-    kv.extend(
-        values("credential.helper")
-            .into_iter()
-            .map(|v| format!("credential.helper={v}")),
-    );
+    kv.extend(user.iter().map(|(key, value)| format!("{key}={value}")));
     kv.into_iter()
         .flat_map(|kv| ["-c".to_owned(), kv])
         .collect()
