@@ -349,7 +349,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -2312,8 +2312,15 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
 }
 
 /** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
+  try {
+    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
+    if (res.status === 204) return "cleared";
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
+  } catch {
+    // The request may have reached the daemon.
+  }
+  return "uncertain";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---

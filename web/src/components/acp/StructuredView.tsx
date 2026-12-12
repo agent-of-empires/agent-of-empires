@@ -618,6 +618,8 @@ function ComposerDock({
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
           turnActive={state.turnActive}
           enqueuePrompt={ctx.sendPrompt}
+          queueClearState={ctx.queueClearState}
+          resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
           setPendingAttachments={ctx.setPendingAttachments}
