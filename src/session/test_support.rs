@@ -4,6 +4,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
+/// The stack for a body whose launch path is deeper than a test thread's default stack.
+const LARGE_TEST_STACK: usize = 16 * 1024 * 1024;
+
+/// Runs `body` on its own thread with [`LARGE_TEST_STACK`], and resumes its panic here.
+pub(crate) fn on_large_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(LARGE_TEST_STACK)
+        .spawn(body)
+        .expect("test thread starts")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 pub(crate) fn lock_reporting_contention<'a, T>(
     lock: &'a std::sync::Mutex<T>,
     contended: impl FnOnce(),
