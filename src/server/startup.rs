@@ -1281,8 +1281,20 @@ pub(crate) async fn start_server(
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
     // Seed structured sessions' status before workers start; quiet sessions
-    // without a usable checkpoint finish in the background.
-    drop(seed_acp_statuses(state.clone()).await);
+    // without a usable checkpoint finish in the background, then the connect
+    // seeds warm, so the boot fold of a session is not repeated.
+    let boot_seed = seed_acp_statuses(state.clone()).await;
+    crate::task_util::spawn_supervised(
+        "acp.warm_connect_seeds",
+        crate::task_util::PanicPolicy::Log,
+        {
+            let state = state.clone();
+            async move {
+                let _ = boot_seed.await;
+                super::acp_ws::warm_connect_seeds(state).await;
+            }
+        },
+    );
     let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
     let mut failed_repairs = std::collections::HashSet::new();
     if !state.read_only {

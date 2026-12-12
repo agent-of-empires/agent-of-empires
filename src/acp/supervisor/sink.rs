@@ -149,6 +149,8 @@ struct Persister {
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+    /// Runs transcript rung builds off the writer thread; none outside a runtime.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct Publication {
@@ -177,6 +179,7 @@ impl ChannelSink {
             tx,
             event_store,
             control_cache,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         });
         let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
@@ -498,6 +501,9 @@ impl Persister {
                         self.control_cache.rearm_checkpoint(&session_id, &due);
                     }
                 }
+                if stored {
+                    self.submit_transcript_rung(&session_id, seq);
+                }
             }
             Job::Flush(done) => {
                 let _ = done.send(());
@@ -505,6 +511,26 @@ impl Persister {
             #[cfg(test)]
             Job::Test(run) => run(),
         }
+    }
+
+    /// Start a transcript rung build every interval, without waiting on it:
+    /// this thread writes every session's events.
+    fn submit_transcript_rung(&self, session_id: &str, seq: u64) {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        if !seq.is_multiple_of(CHECKPOINT_INTERVAL) || !self.event_store.keeps_full_history() {
+            return;
+        }
+        let cache = Arc::clone(&self.control_cache);
+        let store = Arc::clone(&self.event_store);
+        let session_id = session_id.to_string();
+        drop(runtime.spawn_blocking(move || {
+            if let Err(e) = cache.ensure_transcript_rung(&store, &session_id) {
+                tracing::warn!(target: "acp.event_store", session = %session_id, "build a transcript rung: {e:#}");
+            }
+        }));
     }
 
     fn publish_tagged(
@@ -595,6 +621,28 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    /// The writer starts a transcript rung build at each interval and moves on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_builds_a_transcript_rung_each_interval() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 0).unwrap());
+        let (tx, _rx) = broadcast::channel(16);
+        let sink = ChannelSink::new(tx, store.clone(), Arc::new(ControlStateCache::new()));
+        for seq in 1..=CHECKPOINT_INTERVAL {
+            sink.publish("s-1", seq, &crate::acp::state::test_support::chunk("x"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store
+            .load_transcript_checkpoint("s-1", CHECKPOINT_INTERVAL)
+            .unwrap()
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "no rung was built");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 
     #[test]
     fn a_warm_fold_checkpoints_when_its_turn_ends() {

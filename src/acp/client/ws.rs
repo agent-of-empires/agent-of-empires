@@ -82,7 +82,15 @@ pub enum WsMessage {
     /// Connect (and reconnect) snapshot of the server-folded transcript
     /// rows. The consumer reconciles these into its row buffer by id, so an
     /// overlap with an initial `?view=rows` replay is idempotent.
-    TranscriptSnapshot(Vec<TranscriptRow>),
+    /// `rows` are what the events in `(base_seq, seq]` render. With
+    /// `has_more_history` the consumer drops the rows it holds and pages the
+    /// older ones over `?view=rows&before=`; without it, it keeps them.
+    TranscriptSnapshot {
+        rows: Vec<TranscriptRow>,
+        seq: u64,
+        base_seq: u64,
+        has_more_history: bool,
+    },
     /// One incremental row change the server folded from a live event.
     /// Boxed: a `Patch` carries a full `TranscriptRow`, which would otherwise
     /// bloat every `WsMessage` (and the `EmbeddedEvent` that wraps it).
@@ -174,34 +182,43 @@ impl WsHandle {
 }
 
 /// Connect to the structured view broadcast stream for `session_id` starting
-/// after `since` (use `0` for full replay). Returns a handle whose
-/// `recv()` yields decoded messages until the stream ends or errors.
+/// after `since` (use `0` for full replay), with every frame after it however
+/// far behind it is. Returns a handle whose `recv()` yields decoded messages
+/// until the stream ends or errors.
 pub async fn connect(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
 ) -> Result<WsHandle, WsError> {
-    connect_with(endpoint, session_id, since, true).await
+    let query = format!("since={since}&frames=1&bounded=0&protocol={RUNTIME_PROTOCOL_VERSION}");
+    open(endpoint, session_id, &query).await
 }
 
 /// [`connect`], with control over whether the server forwards the raw event
 /// frames. A consumer that renders only the folded projections (the native
-/// structured view since Tier 1.3) passes `forward_frames: false` so a long
-/// session's whole event history is not shipped on every open; the server
-/// still folds it to build the connect snapshots.
+/// structured view since Tier 1.3) passes `forward_frames: false` so the
+/// replayed events are not shipped on every open.
 pub async fn connect_with(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
     forward_frames: bool,
 ) -> Result<WsHandle, WsError> {
-    let session_id = crate::daemon::transport::path_segment(session_id)?;
-    let path = format!("/sessions/{session_id}/acp/ws");
     let query = format!(
         "since={since}&frames={}&protocol={RUNTIME_PROTOCOL_VERSION}",
         u8::from(forward_frames)
     );
-    match connect_session(endpoint, &path, &query).await {
+    open(endpoint, session_id, &query).await
+}
+
+async fn open(
+    endpoint: &DaemonEndpoint,
+    session_id: &str,
+    query: &str,
+) -> Result<WsHandle, WsError> {
+    let session_id = crate::daemon::transport::path_segment(session_id)?;
+    let path = format!("/sessions/{session_id}/acp/ws");
+    match connect_session(endpoint, &path, query).await {
         Ok(NativeSocket::Unix(stream)) => start_reader(*stream).await,
         Ok(NativeSocket::Tcp(stream)) => start_reader(*stream).await,
         Err(WsError::Rejected {
@@ -426,6 +443,11 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
     #[derive(serde::Deserialize)]
     struct TranscriptSnapshotFrame {
         rows: Vec<TranscriptRow>,
+        seq: u64,
+        #[serde(default)]
+        base_seq: u64,
+        #[serde(default)]
+        has_more_history: bool,
     }
     #[derive(serde::Deserialize)]
     struct TranscriptDeltaFrame {
@@ -453,7 +475,12 @@ fn parse_text(raw: &str) -> Result<Option<WsMessage>, WsError> {
             Some("transcript_snapshot") => {
                 let frame: TranscriptSnapshotFrame =
                     serde_json::from_str(raw).map_err(|_| WsError::Parse)?;
-                return Ok(Some(WsMessage::TranscriptSnapshot(frame.rows)));
+                return Ok(Some(WsMessage::TranscriptSnapshot {
+                    rows: frame.rows,
+                    seq: frame.seq,
+                    base_seq: frame.base_seq,
+                    has_more_history: frame.has_more_history,
+                }));
             }
             Some("transcript_delta") => {
                 let frame: TranscriptDeltaFrame =

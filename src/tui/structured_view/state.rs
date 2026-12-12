@@ -42,6 +42,8 @@ pub struct StructuredViewState {
     /// Row the last frame painted at the top of the transcript. Interior-mutable:
     /// the render borrows the state immutably.
     top_row: RefCell<Option<ScrollAnchor>>,
+    /// Row the last frame would paint at the top with the pane scrolled to the top.
+    head_row: RefCell<Option<ScrollAnchor>>,
     /// Row to find again after the projection changes height above the reader,
     /// set by a thought toggle taken while they are scrolled back.
     scroll_anchor: RefCell<Option<ScrollAnchor>>,
@@ -219,15 +221,23 @@ pub struct ScrollAnchor {
 }
 
 impl StructuredViewState {
-    /// Remember the row the frame painted at the top of the transcript.
-    pub fn note_top_row(&self, row: Option<ScrollAnchor>) {
+    /// Remember the row the frame painted at the top of the pane, and the one it
+    /// would paint there scrolled to the top.
+    pub fn note_top_row(&self, row: Option<ScrollAnchor>, head: Option<ScrollAnchor>) {
         *self.top_row.borrow_mut() = row;
+        *self.head_row.borrow_mut() = head;
     }
 
-    /// Hold onto that row so the next projection can put it back under the
-    /// reader, for a toggle that grows the transcript above them.
+    /// Hold onto the top row so the next projection can put it back under the
+    /// reader. At offset 0 that is the head row: the scroll there may not have
+    /// painted yet.
     pub fn anchor_scroll_to_top_line(&self) {
-        *self.scroll_anchor.borrow_mut() = self.top_row.borrow().clone();
+        let row = if self.scroll_offset.get() == 0 {
+            &self.head_row
+        } else {
+            &self.top_row
+        };
+        *self.scroll_anchor.borrow_mut() = row.borrow().clone();
     }
 
     /// The row the next frame should scroll back to, if any.
@@ -462,6 +472,7 @@ impl StructuredViewState {
             focus: Focus::Composer,
             scroll_offset: Cell::new(u16::MAX), // stick to bottom; render clamps to the last row
             top_row: RefCell::new(None),
+            head_row: RefCell::new(None),
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
