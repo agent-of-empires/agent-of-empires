@@ -4,7 +4,11 @@
 import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
-const PREFIX = "terminal:compose-draft:";
+const PREFIX = "terminal:compose-draft-v2:";
+// Drafts stored as plain text before ids, which a page still on that code goes on writing. Never read or written here,
+// so this page can't hide or clear such a draft; only the orphan sweep removes them. That page never reads PREFIX's
+// keys, since none starts with this one.
+const OLD_PREFIX = "terminal:compose-draft:";
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
   return `${PREFIX}${sessionId}:${surface}:${terminalIndex}`;
@@ -22,15 +26,22 @@ function subscribe(cb: () => void): () => void {
   };
 }
 
-// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them.
-// `over` is what storage held at the refusal: an event announcing that value is a write this page already saw.
+// A stored draft is `<id>\u001f<text>` with a fresh id per write, so every later write changes the stored value, even
+// one that puts back the same text or clears it (an empty text).
+const SEP = "\u001f";
+
+// Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
+// the value storage held at the refusal.
 const unstored = new Map<string, { text: string; over: string | null }>();
-// Another tab's write supersedes this page's copy, so a stale sheet compares against that write rather than its own.
+// Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
+// With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
 // Registered here rather than in `subscribe`, so it runs with no sheet or Draft button mounted.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
-    if (e.key === null) unstored.clear();
-    else if (e.key.startsWith(PREFIX) && e.newValue !== unstored.get(e.key)?.over) unstored.delete(e.key);
+    if (e.key === null) return unstored.clear();
+    const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
+    if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
+      unstored.delete(e.key);
   });
 // A fresh token on every write and every opening of the sheet, so a discard's Undo can tell it is stale. Tokens
 // rather than counts, so dropping a key's entry can't let an old Undo match a later one.
@@ -46,16 +57,20 @@ function bump(key: string): void {
 }
 
 export function getComposeDraft(key: string): string {
-  return unstored.get(key)?.text ?? safeGetItem(key) ?? "";
+  const stored = safeGetItem(key);
+  return unstored.get(key)?.text ?? (stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1));
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
 export function setComposeDraft(key: string, text: string): boolean {
   bump(key);
-  // A removal storage refuses leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = text.trim() ? safeSetItem(key, text) : safeRemoveItem(key);
+  const kept = text.trim() ? text : "";
+  const record = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${SEP}${kept}`;
+  // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
+  // leaves the old text there, so an empty entry here hides it until a reload.
+  const stored = safeSetItem(key, record) || (!kept && safeRemoveItem(key));
   if (stored) unstored.delete(key);
-  else unstored.set(key, { text: text.trim() ? text : "", over: safeGetItem(key) });
+  else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
 }
@@ -104,7 +119,11 @@ export function useComposeDraftSaved(key: string): boolean {
 
 // `<session_id>:<surface>:<index>`, read from the right in case an id holds a colon.
 function sessionOf(key: string): string {
-  return key.slice(PREFIX.length).split(":").slice(0, -2).join(":");
+  return key
+    .slice((key.startsWith(PREFIX) ? PREFIX : OLD_PREFIX).length)
+    .split(":")
+    .slice(0, -2)
+    .join(":");
 }
 
 /** Removes the drafts of Sessions not in `activeSessionIds`. */
@@ -113,7 +132,7 @@ export function sweepOrphanComposeDrafts(activeSessionIds: ReadonlySet<string>):
   try {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
-      if (!key?.startsWith(PREFIX)) continue;
+      if (!key?.startsWith(PREFIX) && !key?.startsWith(OLD_PREFIX)) continue;
       if (!activeSessionIds.has(sessionOf(key))) stale.push(key);
     }
   } catch {
