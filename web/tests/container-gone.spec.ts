@@ -4,7 +4,7 @@ import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
-import { wizard } from "./helpers/wizard";
+import { showMoreOptions, wizard } from "./helpers/wizard";
 
 const TITLE = "story-container-gone";
 const MESSAGE = "This Session's sandbox container is gone. Recreate it or start a new Session and container.";
@@ -101,14 +101,17 @@ test.describe("at 375px", () => {
     await expect(composer(page)).toBeEnabled();
   });
 
-  test("New Session opens the wizard for this Project, Agent and Group in Structured view", async ({ page }) => {
+  test("New Session opens the wizard for this Project and Agent in Structured view, with Group empty", async ({
+    page,
+  }) => {
     const { banner } = await openGoneSession(page);
     await banner.getByRole("button", { name: "New Session in story-container-gone" }).click();
     const w = wizard(page);
+    await showMoreOptions(page);
     await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", `/tmp/${TITLE}`);
     await expect(w.getByTestId("wizard-agent-row")).toContainText("claude");
     await expect(w.getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "true");
-    await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("infra");
+    await expect(w.getByRole("combobox", { name: "Group" })).toHaveValue("");
     await expect(w.locator("#wizard-title")).toHaveValue("");
   });
 });
