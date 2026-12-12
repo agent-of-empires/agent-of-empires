@@ -1408,9 +1408,12 @@ one stream the pane forwards.
 runtime whose agent integration declares `session.transcript.provide`, and
 `none` where nothing feeds one. `prompt` and `plan` name `worker` where the
 Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
-`approvals` is `control` on a `worker` runtime and `none` otherwise: a pane
-integration's prompt is read and answered by the TUI in process, so the Daemon
-serves no approval path a Client could reach. `keys` is false, because a
+`approvals` is `control` on a `worker` runtime, `plugin` on a `pane` runtime
+whose agent integration declares `replies = true`, and `none` where nothing
+answers one. A `plugin` approval is published on the Session row's
+`pending_approvals` under a nonce, and answered with
+`POST /api/sessions/{id}/acp/approvals/{nonce}`: the Daemon writes the plugin's
+reply file and sends its declared keys into the pane. `keys` is false, because a
 structured surface carries no raw keys.
 
 **Responses**

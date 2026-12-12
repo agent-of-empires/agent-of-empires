@@ -263,7 +263,7 @@ sandbox = "yolo_only"
 
 ### Report and reply files
 
-The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds.
+The provider writes `integration-<plugin id>.json` in the session's private hook directory, `/tmp/aoe-hooks-<effective uid>/<instance id>/`. A sandboxed session has only that one directory bind-mounted, at `/tmp/aoe-hooks/<instance id>`, and the launch sets `AOE_INTEGRATION_DIR` to that path so a provider inside the container writes where the host reads. AoE reads that report and writes `integration-<plugin id>.reply.json` in the same directory after the user responds. The daemon publishes an `Approval` from that report on the session row under a nonce, and answers `POST /api/sessions/{id}/acp/approvals/{nonce}` by writing the reply file and sending the report's `reply_keys` into the pane, so every client can answer the prompt the tui draws, not only the one that read the file.
 
 Both files must be regular files. The reply file, and the report of a host launch, must be owned by the host's effective uid with exact mode `0600`. Reports are limited to 64 KiB and rejected when their modification time is more than 15 seconds old or in the future. Providers should refresh reports at least every 15 seconds. `writer_pid` must identify a live process while a host report is consumed.
 

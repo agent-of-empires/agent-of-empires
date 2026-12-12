@@ -3267,28 +3267,27 @@ impl HomeView {
                                 session_id,
                                 snapshot,
                             } => {
-                                let Some(instance) = self.get_instance(&session_id) else {
+                                if self.get_instance(&session_id).is_none() {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
                                         "The session is no longer available. The response was not sent.",
                                     ));
                                     return None;
-                                };
-                                let response = aoe_plugin_api::agent_integration::AgentIntegrationResponse::Approval {
-                                    choice: match choice {
-                                        crate::tui::dialogs::PermissionResponseChoice::Allow => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Allow,
-                                        crate::tui::dialogs::PermissionResponseChoice::AllowAlways => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::AllowAlways,
-                                        crate::tui::dialogs::PermissionResponseChoice::Deny => aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
-                                    },
-                                };
-                                if let Err(error) = crate::plugin::agent_integration::respond(
-                                    instance, &snapshot, response,
-                                ) {
+                                }
+                                let Some(prompt) = snapshot.prompt.as_ref() else {
                                     self.info_dialog = Some(InfoDialog::new(
                                         "Response Not Sent",
-                                        &error.to_string(),
+                                        "The provider no longer has a pending prompt. The response was not sent.",
                                     ));
-                                }
+                                    return None;
+                                };
+                                // The Daemon owns the reply: it publishes this prompt under a
+                                // nonce and writes the plugin's reply file itself, so the
+                                // snapshot only had to draw the dialog.
+                                let nonce = crate::plugin::agent_integration::prompt_nonce(
+                                    &snapshot, prompt,
+                                );
+                                self.resolve_structured_approval(session_id, nonce, choice);
                             }
                         }
                     }
