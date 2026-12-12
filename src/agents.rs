@@ -1835,6 +1835,13 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    native_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
@@ -1902,6 +1909,23 @@ mod tests {
         assert!(!matches(
             " \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm \u{b7} Esc to cancel"
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
+        }
     }
 
     /// A structured session on the host OMP adapter can return to its terminal

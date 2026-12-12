@@ -632,7 +632,7 @@ pub(super) fn session_tool_identity(
     }
 }
 
-pub(super) fn validate_session_tool_identity(
+pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,

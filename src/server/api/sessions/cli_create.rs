@@ -62,6 +62,20 @@ pub(crate) fn resolve_cli_parent<'a>(
     Ok(parent)
 }
 
+pub(crate) fn unknown_agent_message<'a>(
+    description: &str,
+    custom_agents: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut names = crate::agents::agent_names();
+    names.extend(custom_agents);
+    names.sort_unstable();
+    names.dedup();
+    format!(
+        "{description}\nSupported built-in and configured custom agents: {}",
+        names.join(", ")
+    )
+}
+
 pub(super) async fn resolve_cli_creation(
     state: &super::AppState,
     mut body: CreateSessionBody,
@@ -264,13 +278,9 @@ fn resolve_host_creation(
         "--generated-name does not apply to a workspace"
     );
     let unknown_tool = |description: &str| {
-        let mut names = crate::agents::agent_names();
-        names.extend(config.session.custom_agents.keys().map(String::as_str));
-        names.sort_unstable();
-        names.dedup();
-        format!(
-            "{description}\nSupported built-in and configured custom agents: {}",
-            names.join(", ")
+        unknown_agent_message(
+            description,
+            config.session.custom_agents.keys().map(String::as_str),
         )
     };
     let configured_custom_agents: Vec<&str> = config

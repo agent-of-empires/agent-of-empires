@@ -40,7 +40,7 @@ pub struct ProjectQuery {
     /// Profile whose registry entries to resolve; defaults to the served profile.
     #[serde(default)]
     pub profile: Option<String>,
-    /// Client-anchored path for a remove, matched alongside the name.
+    /// Client-anchored path for an update or remove, matched after the name.
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -151,6 +151,7 @@ async fn commit_project(
     mutate: impl FnOnce(
             &str,
             ProjectScope,
+            &str,
         ) -> Result<projects::ProjectCommit<ProjectChange<usize>>, RegistryError>
         + Send
         + 'static,
@@ -193,21 +194,27 @@ async fn commit_project(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .inventory = loaded.inventory;
     }
+    let metadata = state.canonical_metadata.read().await;
+    let default_profile = metadata.default_profile.clone();
     let selected_profile = if profile.is_some() || scope == ProjectScope::Profile {
-        match profile_index(
-            &state.canonical_metadata.read().await.profiles,
-            profile.as_deref(),
-        ) {
+        match profile_index(&metadata.profiles, profile.as_deref()) {
             Ok(index) => Some(index),
             Err(response) => return response,
         }
     } else {
         None
     };
+    drop(metadata);
     let worker_state = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         let result = (|| -> Result<_, RegistryError> {
-            let commit = mutate(profile.as_deref().unwrap_or(""), scope)?;
+            let profile = profile.as_deref().unwrap_or("");
+            let validation_profile = if profile.is_empty() {
+                default_profile.as_str()
+            } else {
+                profile
+            };
+            let commit = mutate(profile, scope, validation_profile)?;
             let metadata = worker_state.canonical_metadata.blocking_read();
             let shared_global = commit.target.same_target(&projects::open_registry(None)?)?;
             let mut shared_profiles = Vec::new();
@@ -257,6 +264,9 @@ async fn commit_project(
             return project_error(StatusCode::NOT_FOUND, "not_found", &message)
         }
         Err(RegistryError::Forbidden(_)) => return elevation_required(),
+        Err(RegistryError::Invalid(message)) => {
+            return project_error(StatusCode::BAD_REQUEST, "validation_failed", &message)
+        }
         Err(RegistryError::Other(error)) => {
             tracing::error!(target: "http.api.projects", %error, "project registry commit failed");
             *state.canonical_health.write().await = RuntimeHealth::Degraded {
@@ -394,7 +404,7 @@ pub(super) async fn set_mcp_toggle(
         project.scope,
         Some(crate::session::config::effective_profile(&profile)),
         StatusCode::OK,
-        move |profile, scope| {
+        move |profile, scope, _| {
             projects::set_mcp_toggle(profile, scope, &project.path, key, enabled)
                 .map(|commit| commit.map_result(ProjectChange::Current))
         },
@@ -427,6 +437,7 @@ pub async fn create_project(
     if let Some(response) = invalid_mcp_toggle_keys(body.overrides.mcp_toggles.keys()) {
         return response;
     }
+    body.overrides.default_tool = projects::normalize_default_tool(body.overrides.default_tool);
     body.overrides.plugin_settings.retain(|_, settings| {
         settings.retain(|_, value| !value.is_null());
         !settings.is_empty()
@@ -508,7 +519,17 @@ pub async fn create_project(
         scope,
         (!profile.is_empty()).then_some(profile),
         StatusCode::CREATED,
-        move |profile, scope| {
+        move |profile, scope, validation_profile| {
+            let mut project = project;
+            if let Some(tool) = project.overrides.default_tool.take() {
+                let resolved = resolve_project_tool(
+                    &tool,
+                    validation_profile,
+                    std::path::Path::new(&project.path),
+                )
+                .map_err(RegistryError::Invalid)?;
+                project.overrides.default_tool = Some(resolved);
+            }
             projects::add_guarded(profile, scope, project, allow_override, |effect| {
                 if elevated || (!sets_access && effect.is_noop()) {
                     Ok(())
@@ -552,7 +573,7 @@ pub async fn delete_project(
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
+        move |profile, scope, _| {
             projects::remove_guarded(
                 profile,
                 scope,
@@ -798,6 +819,43 @@ fn parse_project_patch(
     })
 }
 
+fn resolve_project_tool(
+    tool: &str,
+    profile: &str,
+    project_path: &std::path::Path,
+) -> Result<String, String> {
+    if super::sessions::validate_session_tool_identity(tool, profile, project_path) {
+        return Ok(tool.to_string());
+    }
+    if let Some(name) = crate::agents::canonical_agent_name(tool) {
+        return Ok(name.to_string());
+    }
+    let config =
+        crate::session::config::repo_config::resolve_config_with_repo(profile, project_path)
+            .map_err(|error| {
+                crate::logging::redact(&format!(
+                    "Can't check tool '{tool}': the configuration did not load: {error:#}"
+                ))
+            })?;
+    let custom_agents = config
+        .session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| !command.trim().is_empty())
+        .map(|(name, _)| name.as_str());
+    if let Some(name) = crate::plugin::agent_integration::resolve_declared_tool(
+        &crate::plugin::registry(),
+        tool,
+        custom_agents.clone(),
+    ) {
+        return Ok(name);
+    }
+    Err(super::sessions::unknown_agent_message(
+        &format!("Unknown tool: {tool}"),
+        custom_agents,
+    ))
+}
+
 #[tracing::instrument(target = "http.api.projects", skip_all)]
 pub async fn update_project(
     State(state): State<Arc<AppState>>,
@@ -843,14 +901,35 @@ pub async fn update_project(
     if let Err(message) = validate_plugin_settings(&patch.plugin_settings) {
         return project_error(StatusCode::BAD_REQUEST, "bad_plugin_setting", &message);
     }
+    let anchored_path = query.path;
     commit_project(
         state,
         scope,
         query.profile,
         StatusCode::OK,
-        move |profile, scope| {
-            projects::update(profile, scope, &name, patch)
-                .map(|commit| commit.map_result(ProjectChange::Current))
+        move |profile, scope, validation_profile| {
+            projects::update_guarded(
+                profile,
+                scope,
+                &name,
+                anchored_path.as_deref(),
+                patch,
+                |entry, patch| {
+                    if let Some(Some(tool)) = &patch.default_tool {
+                        if entry.overrides.default_tool.as_deref() != Some(tool.as_str()) {
+                            let resolved = resolve_project_tool(
+                                tool,
+                                validation_profile,
+                                std::path::Path::new(&entry.path),
+                            )
+                            .map_err(RegistryError::Invalid)?;
+                            patch.default_tool = Some(Some(resolved));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
     .await
@@ -858,7 +937,11 @@ pub async fn update_project(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_project_patch;
+    use super::{
+        create_project, parse_project_patch, projects, update_project, AppState, Arc,
+        CreateProjectBody, Json, Path, ProjectQuery, ProjectScope, Query, Response, State,
+        StatusCode,
+    };
     use crate::session::ProjectOverrides;
     use serde_json::json;
 
@@ -1789,5 +1872,413 @@ mod tests {
         }
         assert!(!crate::session::get_profile_dir_path("missing")?.exists());
         Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_project_tool_accepts_known_agents_by_their_name_and_refuses_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path()),
+            ("XDG_CONFIG_HOME", home.path()),
+            ("USERPROFILE", home.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let manifest = r#"id = "acme.project-tool"
+name = "Project tool"
+version = "1.0.0"
+api_version = 21
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "plugin-helper"
+command = "true"
+provider_versions = ["^18"]
+[agent_integrations.launch]
+aliases = ["helper-alias"]
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.project-tool");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            for (name, command) in [
+                ("my-agent", "true"),
+                ("github-copilot", "true"),
+                ("blank-agent", "  "),
+            ] {
+                config
+                    .session
+                    .custom_agents
+                    .insert(name.into(), command.into());
+            }
+            config.plugins.insert(
+                "acme.project-tool".into(),
+                crate::session::PluginConfig {
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["session.integration".into()],
+                        env_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        for profile in ["default", "b"] {
+            crate::session::create_profile(profile).unwrap();
+        }
+        crate::session::update_profile_config("b", |config| {
+            config.overrides.insert(
+                "session".into(),
+                json!({ "custom_agents": { "b-agent": "true" } }),
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        for (tool, profile, resolved) in [
+            ("claude", "default", "claude"),
+            ("my-agent", "default", "my-agent"),
+            ("plugin-helper", "default", "plugin-helper"),
+            ("helper-alias", "default", "plugin-helper"),
+            ("Plugin-Helper", "default", "plugin-helper"),
+            ("open-code", "default", "opencode"),
+            ("Claude", "default", "claude"),
+            ("github-copilot", "default", "github-copilot"),
+            ("b-agent", "b", "b-agent"),
+        ] {
+            assert_eq!(
+                super::resolve_project_tool(tool, profile, &repo),
+                Ok(resolved.to_string()),
+                "{tool} against {profile}"
+            );
+        }
+        for (tool, profile) in [
+            ("nope", "default"),
+            ("my-claude", "default"),
+            ("blank-agent", "default"),
+            ("b-agent", "default"),
+        ] {
+            let message = super::resolve_project_tool(tool, profile, &repo)
+                .expect_err(&format!("{tool} against {profile} must be refused"));
+            assert!(
+                message.starts_with(&format!("Unknown tool: {tool}\n")),
+                "{message}"
+            );
+            let (_, listed) = message
+                .split_once("Supported built-in and configured custom agents: ")
+                .unwrap_or_else(|| panic!("no agent list in: {message}"));
+            let listed: Vec<&str> = listed.split(", ").collect();
+            assert!(listed.contains(&"claude") && listed.contains(&"my-agent"));
+            assert!(!listed.contains(&"blank-agent") && !listed.contains(&"b-agent"));
+        }
+
+        let broken = home.path().join("broken");
+        std::fs::create_dir_all(broken.join(".agent-of-empires")).unwrap();
+        std::fs::write(broken.join(".agent-of-empires/config.toml"), "[session\n").unwrap();
+        let message = super::resolve_project_tool("my-agent", "default", &broken).unwrap_err();
+        assert!(
+            message.starts_with("Can't check tool 'my-agent': the configuration did not load")
+                && message.contains("config.toml")
+                && !message.contains("Unknown tool"),
+            "{message}"
+        );
+    }
+
+    struct ToolFixture {
+        home: tempfile::TempDir,
+        state: Arc<AppState>,
+        _home: crate::session::test_support::HomeGuard,
+    }
+
+    impl ToolFixture {
+        async fn new() -> Self {
+            let home = tempfile::TempDir::new().unwrap();
+            let guard = crate::session::test_support::isolate_home(home.path());
+            crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+            crate::session::create_profile("other").unwrap();
+            crate::session::set_default_profile("other").unwrap();
+            crate::session::update_config(|config| {
+                config
+                    .session
+                    .custom_agents
+                    .insert("my-agent".into(), "true".into());
+            })
+            .unwrap();
+            for (profile, agent) in [("test", "test-agent"), ("other", "other-agent")] {
+                crate::session::update_profile_config(profile, |config| {
+                    config.overrides.insert(
+                        "session".into(),
+                        json!({ "custom_agents": { agent: "true" } }),
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let state =
+                crate::server::test_support::build_test_app_state_configured(Vec::new(), |_| {});
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            Self {
+                home,
+                state,
+                _home: guard,
+            }
+        }
+
+        fn dir(&self, name: &str) -> std::path::PathBuf {
+            let path = self.home.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn add(&self, name: &str) -> std::path::PathBuf {
+            use crate::session::{Project, ProjectScope};
+            let path = self.dir(name);
+            projects::add(
+                "test",
+                ProjectScope::Global,
+                Project::new(name, path.to_string_lossy(), ProjectScope::Global),
+                false,
+            )
+            .unwrap();
+            path
+        }
+
+        fn has(&self, name: &str) -> bool {
+            projects::load_global()
+                .unwrap()
+                .iter()
+                .any(|project| project.name == name)
+        }
+
+        fn stored_tool(&self, name: &str) -> Option<String> {
+            projects::load_global()
+                .unwrap()
+                .into_iter()
+                .find(|project| project.name == name)
+                .and_then(|project| project.overrides.default_tool)
+        }
+
+        fn set_stored_tool(&self, name: &str, tool: &str) {
+            projects::update_overrides("test", ProjectScope::Global, name, |overrides| {
+                overrides.default_tool = Some(tool.into());
+            })
+            .unwrap();
+        }
+
+        async fn patch(
+            &self,
+            name: &str,
+            profile: Option<&str>,
+            path: Option<&std::path::Path>,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let response = update_project(
+                State(self.state.clone()),
+                Path(name.to_string()),
+                Query(ProjectQuery {
+                    scope: Some("global".into()),
+                    profile: profile.map(str::to_owned),
+                    path: path.map(|path| path.to_string_lossy().into_owned()),
+                }),
+                None,
+                None,
+                Ok(Json(body)),
+            )
+            .await;
+            read_json(response).await
+        }
+
+        async fn post(
+            &self,
+            name: &str,
+            profile: &str,
+            tool: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let body: CreateProjectBody = serde_json::from_value(json!({
+                "path": self.dir(name),
+                "name": name,
+                "profile": profile,
+                "scope": "global",
+                "overrides": { "default_tool": tool },
+            }))
+            .unwrap();
+            read_json(create_project(State(self.state.clone()), None, None, Ok(Json(body))).await)
+                .await
+        }
+    }
+
+    async fn read_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn patch_refuses_an_unknown_default_tool_and_stores_a_known_one_by_its_agent_name() {
+        let fx = ToolFixture::new().await;
+        fx.add("demo");
+
+        for (tool, status, stored) in [
+            ("nope", StatusCode::BAD_REQUEST, None),
+            ("open-code", StatusCode::OK, Some("opencode")),
+        ] {
+            let (code, body) = fx
+                .patch(
+                    "demo",
+                    Some("test"),
+                    None,
+                    json!({"overrides": {"default_tool": tool}}),
+                )
+                .await;
+            assert_eq!(code, status, "{tool}: {body}");
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(body["error"], "validation_failed", "{tool}");
+                assert!(
+                    body["message"].as_str().unwrap().contains(tool),
+                    "{tool}: {body}"
+                );
+            }
+            assert_eq!(fx.stored_tool("demo").as_deref(), stored, "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn patch_only_checks_a_default_tool_that_it_sets_to_a_new_value() {
+        let fx = ToolFixture::new().await;
+        fx.add("demo");
+        fx.set_stored_tool("demo", "gone");
+
+        let (code, body) = fx
+            .patch(
+                "demo",
+                Some("test"),
+                None,
+                json!({"overrides": {"default_tool": "also-gone"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(fx.stored_tool("demo").as_deref(), Some("gone"));
+
+        for (patch, stored) in [
+            (json!({"pinned": true}), Some("gone")),
+            (json!({"overrides": {"default_tool": "gone"}}), Some("gone")),
+            (json!({"overrides": {"default_tool": null}}), None),
+        ] {
+            let (code, body) = fx.patch("demo", Some("test"), None, patch.clone()).await;
+            assert_eq!(code, StatusCode::OK, "{patch}: {body}");
+            assert_eq!(fx.stored_tool("demo").as_deref(), stored, "{patch}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn patch_matches_a_name_before_the_anchored_path_and_not_found_wins_over_validation() {
+        let fx = ToolFixture::new().await;
+        let beta = fx.add("beta");
+        fx.add("alpha");
+
+        let (code, body) = fx
+            .patch(
+                "nobody",
+                Some("test"),
+                Some(&beta),
+                json!({"overrides": {"default_tool": "my-agent"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "the anchored path finds beta: {body}");
+        assert_eq!(fx.stored_tool("beta").as_deref(), Some("my-agent"));
+        assert_eq!(fx.stored_tool("alpha"), None);
+
+        let (code, body) = fx
+            .patch(
+                "alpha",
+                Some("test"),
+                Some(&beta),
+                json!({"overrides": {"default_tool": "opencode"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(fx.stored_tool("alpha").as_deref(), Some("opencode"));
+        assert_eq!(fx.stored_tool("beta").as_deref(), Some("my-agent"));
+
+        let ghost = fx.home.path().join("ghost");
+        let (code, body) = fx
+            .patch(
+                "ghost",
+                Some("test"),
+                Some(&ghost),
+                json!({"overrides": {"default_tool": "nope"}}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["message"], "No project 'ghost' in global scope");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn post_trims_the_default_tool_and_refuses_an_unknown_one_without_adding_the_project() {
+        let fx = ToolFixture::new().await;
+
+        for (name, tool, status, stored) in [
+            ("padded", "  claude  ", StatusCode::CREATED, Some("claude")),
+            ("blank", "   ", StatusCode::CREATED, None),
+            ("alias", "open-code", StatusCode::CREATED, Some("opencode")),
+            ("typo", "nope", StatusCode::BAD_REQUEST, None),
+        ] {
+            let (code, body) = fx.post(name, "test", json!(tool)).await;
+            assert_eq!(code, status, "{tool:?}: {body}");
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(body["error"], "validation_failed", "{tool:?}");
+                assert!(!fx.has(name), "{tool:?} must add nothing");
+            } else {
+                assert_eq!(fx.stored_tool(name).as_deref(), stored, "{tool:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_global_default_tool_is_checked_against_the_default_profile_not_the_served_one() {
+        let fx = ToolFixture::new().await;
+        fx.add("demo");
+
+        for (profile, tool, status) in [
+            (None, "test-agent", StatusCode::BAD_REQUEST),
+            (Some("test"), "other-agent", StatusCode::BAD_REQUEST),
+            (Some("test"), "test-agent", StatusCode::OK),
+            (None, "other-agent", StatusCode::OK),
+        ] {
+            let (code, body) = fx
+                .patch(
+                    "demo",
+                    profile,
+                    None,
+                    json!({"overrides": {"default_tool": tool}}),
+                )
+                .await;
+            assert_eq!(code, status, "{tool} against {profile:?}: {body}");
+        }
+
+        for (name, tool, status) in [
+            ("posted-test", "test-agent", StatusCode::BAD_REQUEST),
+            ("posted-other", "other-agent", StatusCode::CREATED),
+        ] {
+            let (code, body) = fx.post(name, "", json!(tool)).await;
+            assert_eq!(code, status, "POST {tool} with no profile: {body}");
+            assert_eq!(fx.has(name), status == StatusCode::CREATED, "{tool}");
+        }
     }
 }

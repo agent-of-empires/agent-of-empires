@@ -34,8 +34,9 @@ use crate::session::Instance;
 use crate::session::{GroupTree, Storage};
 
 /// Wire version with physical profile aliases, listed membership, session
-/// ignore state, and diff base overrides with their generations.
-pub(crate) const PROTOCOL_VERSION: u16 = 6;
+/// ignore state, diff base overrides with their generations, and project
+/// default tools.
+pub(crate) const PROTOCOL_VERSION: u16 = 7;
 /// Whole-connection budget shared by both transports and the read client.
 pub(crate) const CONNECTION_BUDGET: Duration = Duration::from_secs(15);
 /// Shared incoming and outgoing frame/message ceiling for both transports.
@@ -566,6 +567,7 @@ fn build_snapshot(
                     path: project.path,
                     scope: ProjectScope::Global,
                     default_base_branch: project.default_base_branch,
+                    default_tool: project.overrides.default_tool,
                     registered: true,
                 })
                 .collect::<Vec<_>>(),
@@ -755,6 +757,7 @@ fn load_profile_projects(name: &str) -> Result<Vec<ProjectRead>, ()> {
                     path: project.path,
                     scope: ProjectScope::Profile,
                     default_base_branch: project.default_base_branch,
+                    default_tool: project.overrides.default_tool,
                     registered: true,
                 })
                 .collect()
@@ -920,6 +923,7 @@ fn add_session_projects(
             path,
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: false,
         });
     }
