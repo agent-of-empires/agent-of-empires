@@ -686,6 +686,9 @@ done
 
     #[tokio::test]
     async fn native_identity_rolls_back_buffered_updates_after_failed_reset() {
+        use crate::acp::acp_client::CancelClaim;
+        use crate::acp::state::TurnIdentity;
+
         for same_id in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let script = write_early_identity_agent(temp.path());
@@ -705,8 +708,19 @@ done
             )
             .await
             .unwrap();
-            client.send_prompt("before", &[]).await.unwrap();
-            identity_events_until_stop(&mut client).await;
+            let owner_before_reset = if same_id {
+                events_until(
+                    &mut client,
+                    |e| matches!(e, Event::AgentMessageChunk { text, .. } if text == "early-1"),
+                )
+                .await;
+                Some(client.turns().current().expect("agent-initiated turn"))
+            } else {
+                client.send_prompt("before", &[]).await.unwrap();
+                identity_events_until_stop(&mut client).await;
+                assert!(client.turns().current().is_none());
+                None
+            };
             assert!(matches!(
                 client.reset_session("/new").await.unwrap(),
                 ResetSessionOutcome::Failed { .. }
@@ -717,6 +731,25 @@ done
                 event,
                 Event::SessionCleared | Event::AcpSessionAssigned { .. }
             )));
+            assert!(matches!(
+                events.last(),
+                Some(Event::Stopped { reason }) if reason == "session_reset_failed"
+            ));
+            let owner = owner_before_reset
+                .or_else(|| {
+                    events.iter().find_map(|event| match event {
+                        &Event::TurnStarted {
+                            generation,
+                            ordinal,
+                        } => Some(TurnIdentity {
+                            generation,
+                            ordinal,
+                        }),
+                        _ => None,
+                    })
+                })
+                .expect("turn in the retained session");
+            assert_eq!(client.turns().claim_stop(owner).0, CancelClaim::Stale);
             client.send_prompt("after", &[]).await.unwrap();
             assert_eq!(
                 identity_texts(&identity_events_until_stop(&mut client).await),

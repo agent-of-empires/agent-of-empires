@@ -1872,7 +1872,7 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    fn clear_turn_token(&mut self) {
+    pub(crate) fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
     }

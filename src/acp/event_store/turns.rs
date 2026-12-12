@@ -8,7 +8,9 @@ use super::{
     decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
-use crate::acp::state::{BackgroundTaskLaunch, Event, Plan, SubagentRecord, WorkflowAgents};
+use crate::acp::state::{
+    BackgroundTaskLaunch, Event, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
+};
 use crate::events;
 
 /// A background agent silent this long without completing no longer holds a turn open.
@@ -847,6 +849,14 @@ impl EventStore {
 
     /// Read the inputs the terminal-repair pass decides on.
     pub fn terminal_repair_probe(&self, session_id: &str) -> Option<TerminalRepairProbe> {
+        self.terminal_repair_probe_with_turn(session_id)
+            .map(|(probe, _)| probe)
+    }
+
+    pub(crate) fn terminal_repair_probe_with_turn(
+        &self,
+        session_id: &str,
+    ) -> Option<(TerminalRepairProbe, Option<TurnIdentity>)> {
         let conn = self.conn();
         let latest_seq = logged(
             conn.query_row(
@@ -862,27 +872,50 @@ impl EventStore {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT event_json, created_at FROM acp_events
-                 WHERE session_id = ? AND discriminant NOT IN ({placeholders})
-                 ORDER BY seq DESC
+            "SELECT activity.event_json, activity.created_at, (
+                    SELECT started.event_json FROM acp_events AS started
+                    WHERE started.session_id = activity.session_id
+                      AND started.discriminant = 'TurnStarted'
+                      AND started.seq < activity.seq
+                    ORDER BY started.seq DESC LIMIT 1
+                 )
+                 FROM acp_events AS activity
+                 WHERE activity.session_id = ? AND activity.discriminant NOT IN ({placeholders})
+                 ORDER BY activity.seq DESC
                  LIMIT 1"
         );
         let bind =
             std::iter::once(session_id).chain(NON_SUBSTANTIVE_EVENT_DISCRIMINANTS.iter().copied());
-        let (json, substantive_at_ms): (String, i64) = logged(
+        let (json, substantive_at_ms, start): (String, i64, Option<String>) = logged(
             conn.query_row(&sql, rusqlite::params_from_iter(bind), |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional(),
             "terminal_repair_probe substantive event",
             session_id,
         )
         .flatten()?;
-        Some(TerminalRepairProbe {
-            latest_seq: latest_seq as u64,
-            substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
-            substantive_at_ms,
-        })
+        let owner = match start
+            .as_deref()
+            .and_then(|json| decode_logged(json, session_id, "terminal_repair_probe turn start"))
+        {
+            Some(Event::TurnStarted {
+                generation,
+                ordinal,
+            }) => Some(TurnIdentity {
+                generation,
+                ordinal,
+            }),
+            _ => None,
+        };
+        Some((
+            TerminalRepairProbe {
+                latest_seq: latest_seq as u64,
+                substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
+                substantive_at_ms,
+            },
+            owner,
+        ))
     }
 
     /// True when the current turn epoch has a `ToolCallStarted` with no

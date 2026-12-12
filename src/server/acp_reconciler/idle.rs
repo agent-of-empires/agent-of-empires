@@ -72,7 +72,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         }
         let probe = query_store(&state.acp_event_store, &id, "terminal-repair", |s, id| {
             (
-                s.terminal_repair_probe(id),
+                s.terminal_repair_probe_with_turn(id),
                 s.has_in_flight_turn(id),
                 s.has_open_tool_call_in_epoch(id),
                 !s.unresolved_approval_nonces(id).is_empty()
@@ -80,7 +80,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             )
         })
         .await;
-        let Some((Some(latest), in_flight, open_tool, awaiting_user)) = probe else {
+        let Some((Some((latest, owner)), in_flight, open_tool, awaiting_user)) = probe else {
             continue;
         };
         // Same condition as `acp_client`'s `LifecycleSignal::TerminalUsage`.
@@ -118,6 +118,9 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             "inferred_prompt_complete",
             latest.latest_seq,
         ) {
+            if let Some(owner) = owner {
+                state.acp_supervisor.end_tracked_turn(&id, owner).await;
+            }
             tracing::info!(
                 target: "acp.supervisor",
                 session = %id,
@@ -876,6 +879,65 @@ mod tests {
                     "{name}: resumes with a bare continuation"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_repair_retires_only_the_owner_of_the_cost_event() {
+        use crate::acp::acp_client::CancelClaim;
+        use crate::acp::state::TurnIdentity;
+
+        let start = |identity: TurnIdentity| Event::TurnStarted {
+            generation: identity.generation,
+            ordinal: identity.ordinal,
+        };
+        for newer_turn in [false, true] {
+            let id = "acp-repair-owner";
+            let (_home, state, _project) = super::super::test_fixtures::test_state(id);
+            state.instances.write().await[0].status = crate::session::Status::Running;
+            let sup = &state.acp_supervisor;
+            sup.test_insert_worker_cmd_recording(id).await;
+            let turns = sup.test_turns(id).await;
+            turns.set_generation(sup.running_lease(id).unwrap().epoch());
+            let owner = turns.begin_for_test();
+            let newer = newer_turn.then(|| turns.begin_for_test());
+            assert_eq!(
+                sup.live_turn_identity(id).await,
+                Some(newer.unwrap_or(owner))
+            );
+
+            let store = &state.acp_event_store;
+            let at_ms = Timestamp::now().as_millis() - 120_000;
+            let events = [
+                Some(start(owner)),
+                Some(Event::UsageUpdated {
+                    usage: SessionUsage {
+                        used: 1,
+                        size: 10,
+                        cost: Some(UsageCost {
+                            amount: 0.1,
+                            currency: "USD".into(),
+                        }),
+                    },
+                }),
+                newer.map(start),
+            ];
+            for (seq, event) in (1..).zip(events.into_iter().flatten()) {
+                store.record_at(id, seq, &event, at_ms).unwrap();
+            }
+            let last_seq = store.highest_seq(id);
+            sup.hydrate_seqs([(id.to_string(), last_seq)]);
+
+            repair_missing_terminal(&state).await;
+
+            assert!(matches!(
+                store.replay_from(id, last_seq).as_slice(),
+                [(seq, Event::Stopped { reason })]
+                    if *seq == last_seq + 1 && reason == "inferred_prompt_complete"
+            ));
+            assert_eq!(sup.live_turn_identity(id).await, newer);
+            assert_eq!(turns.begin_cancel(Some(owner)), CancelClaim::Stale);
         }
     }
 

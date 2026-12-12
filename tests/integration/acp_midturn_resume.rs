@@ -21,8 +21,8 @@
 
 use std::time::{Duration, Instant};
 
-use agent_of_empires::acp::acp_client::AcpClient;
-use agent_of_empires::acp::state::{AcpSessionId, Event};
+use agent_of_empires::acp::acp_client::{AcpClient, CancelClaim};
+use agent_of_empires::acp::state::{AcpSessionId, Event, TurnIdentity};
 
 use crate::common::{shim_ready, spawn_runner_with_shim};
 
@@ -77,15 +77,33 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
     .await
     .expect("attach in_flight=true");
 
-    let stopped =
-        drain_for_stopped_reason(&mut client, Instant::now() + Duration::from_secs(3)).await;
+    let (identity, stopped) = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut identity = None;
+        loop {
+            match client.next_event().await.expect("reattach event stream") {
+                Event::TurnStarted {
+                    generation,
+                    ordinal,
+                } => {
+                    identity = Some(TurnIdentity {
+                        generation,
+                        ordinal,
+                    })
+                }
+                Event::Stopped { reason } => {
+                    break (identity.expect("adopted turn started"), reason)
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("resume idle terminal");
+    let (claim, _) = client.turns().claim_stop(identity);
     let _ = client.shutdown().await;
 
-    assert_eq!(
-        stopped.as_deref(),
-        Some("reattach_idle"),
-        "resume-idle watchdog must synthesize a Stopped event"
-    );
+    assert_eq!(stopped, "reattach_idle");
+    assert_eq!(claim, CancelClaim::Stale);
 }
 
 #[tokio::test]

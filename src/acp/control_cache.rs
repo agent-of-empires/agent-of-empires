@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::event_store::{CheckpointWrite, EventStore, StoredCheckpoint};
+use super::event_store::{last_replay_gap_end, CheckpointWrite, EventStore, StoredCheckpoint};
 use super::state::{AcpSessionId, AcpState, AgentName, Event, FOLD_VERSION};
 use crate::session::Status;
 
@@ -20,6 +20,7 @@ struct Cached {
     /// Seq of the last checkpoint taken, restored or written.
     checkpointed_seq: u64,
     checkpoint_due: bool,
+    replay_boundary: Option<u64>,
 }
 
 /// A checkpoint to persist, taken under the session's lock.
@@ -222,19 +223,52 @@ impl ControlStateCache {
         session_id: &str,
         hydrate: impl FnOnce(&CheckpointGate) -> (AcpState, u64, u64),
     ) -> AcpState {
+        self.get_or_hydrate_with_replay_boundary(session_id, |gate| {
+            let (state, last_seq, checkpointed_seq) = hydrate(gate);
+            (state, last_seq, checkpointed_seq, None)
+        })
+        .0
+    }
+
+    pub(crate) fn hydrate_from_store(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+        agent: AgentName,
+        model: Option<String>,
+    ) -> (AcpState, Option<u64>) {
+        let mark = self.unresolved_mark(session_id);
+        self.get_or_hydrate_with_replay_boundary(session_id, |gate| {
+            let cold = fold_cold(store, session_id, agent, model, mark);
+            let replay_boundary = cold.replay_boundary;
+            let (state, last_seq, checkpointed_seq, at_mark) =
+                checkpoint_cold(store, session_id, gate, cold);
+            if let (Some(seq), Some(status)) = (mark, at_mark) {
+                self.resolve_mark(session_id, seq, status);
+            }
+            (state, last_seq, checkpointed_seq, replay_boundary)
+        })
+    }
+
+    fn get_or_hydrate_with_replay_boundary(
+        &self,
+        session_id: &str,
+        hydrate: impl FnOnce(&CheckpointGate) -> (AcpState, u64, u64, Option<u64>),
+    ) -> (AcpState, Option<u64>) {
         let slot = self.slot(session_id);
         let mut guard = lock(&slot.fold);
         if let Some(cached) = guard.as_ref() {
-            return cached.state.clone();
+            return (cached.state.clone(), cached.replay_boundary);
         }
-        let (state, last_seq, checkpointed_seq) = hydrate(&slot.gate);
+        let (state, last_seq, checkpointed_seq, replay_boundary) = hydrate(&slot.gate);
         *guard = Some(Cached {
             state: state.clone(),
             last_seq,
             checkpointed_seq,
             checkpoint_due: false,
+            replay_boundary,
         });
-        state
+        (state, replay_boundary)
     }
 
     /// Whether the session has a hydrated fold, with no locking beyond the
@@ -302,6 +336,8 @@ struct ColdFold {
     last_seq: u64,
     /// Seq of the checkpoint it restored (0 for none).
     since: u64,
+    /// Starts before the contiguous replay tail require live confirmation.
+    replay_boundary: Option<u64>,
     at_mark: Option<Status>,
     write: bool,
 }
@@ -338,6 +374,7 @@ fn fold_cold(
                 state: fresh(),
                 last_seq: 0,
                 since: 0,
+                replay_boundary: None,
                 at_mark: None,
                 write: false,
             };
@@ -345,6 +382,9 @@ fn fold_cold(
     };
     let (mut state, since) = restored.unwrap_or_else(|| (fresh(), 0));
     let from_checkpoint = since > 0;
+    // A checkpoint may itself summarize a replay with a gap.
+    let replay_boundary = last_replay_gap_end(since, &events)
+        .or_else(|| from_checkpoint.then(|| since.saturating_add(1)));
     let replayed = events.len() as u64;
     let mut last_seq = since;
     let mark = mark.filter(|at| since <= *at);
@@ -382,6 +422,7 @@ fn fold_cold(
         state,
         last_seq,
         since,
+        replay_boundary,
         at_mark,
         write,
     }
@@ -448,6 +489,7 @@ fn checkpoint_cold(
         since,
         at_mark,
         write,
+        ..
     } = cold;
     let mut checkpointed = since;
     if write {
