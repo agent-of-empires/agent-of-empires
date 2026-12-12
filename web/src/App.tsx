@@ -2602,6 +2602,7 @@ function AppContent({
                           active={active}
                           selected={selected}
                           feedOnly={session.view !== "structured"}
+                          paneApprovals={session.pending_approvals}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}

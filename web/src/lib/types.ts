@@ -18,6 +18,17 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Mirrors `PendingApproval` in aoe-daemon-client: what a Session row says is pending. */
+export interface PendingApprovalSummary {
+  nonce: string;
+  tool_name: string;
+  /** The tool call or action, as the Daemon summarized it. */
+  target: string;
+  destructive: boolean;
+  /** The options are answers rather than allow and deny, so a card must not answer them. */
+  choice: boolean;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
@@ -104,6 +115,12 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
+  /**
+   * Approvals the Daemon published for this Session: a running worker's, or a pane
+   * Session's plugin approval, which `POST /api/sessions/{id}/acp/approvals/{nonce}`
+   * answers through the plugin.
+   */
+  pending_approvals?: PendingApprovalSummary[];
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;

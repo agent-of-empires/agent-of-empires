@@ -22,6 +22,8 @@ import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
 import { ApprovalCard } from "./ApprovalCard";
+import { PaneApprovals } from "./PaneApprovals";
+import type { PendingApprovalSummary } from "../../lib/types";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
@@ -100,6 +102,14 @@ interface Props {
    * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
    */
   feedOnly?: boolean;
+  /**
+   * A pane Session's approval, which the Daemon publishes on the row and answers
+   * through the agent's plugin. A pane has no control stream, so this is the only
+   * place its card can be drawn.
+   */
+  paneApprovals?: PendingApprovalSummary[];
+  /** The card's own answer landed, before the row stops publishing it. */
+  onPaneApprovalResolved?: (nonce: string) => void;
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -393,6 +403,15 @@ function AcpChrome({
                   </div>
                 ) : null}
               </ThreadPrimitive.If>
+
+              {view.feedOnly ? (
+                <PaneApprovals
+                  sessionId={view.sessionId}
+                  approvals={view.paneApprovals ?? []}
+                  readOnly={readOnly}
+                  onResolved={view.onPaneApprovalResolved}
+                />
+              ) : null}
 
               {state.pendingApprovals.map((approval) => (
                 <ApprovalCard

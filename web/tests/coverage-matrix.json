@@ -2,6 +2,14 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "acp.pane-approval",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": ["src/components/acp/PaneApprovals.test.tsx"],
+      "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, and refuses to answer on a read-only server. What it does not establish is a rendered round trip against a live pane: the fixtures answer fetch, not a plugin."
+    },
+    {
       "id": "agent.per-device-surface",
       "kind": "vitest",
       "risk": "medium",
