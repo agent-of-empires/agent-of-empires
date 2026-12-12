@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
+import { usePluginUiEntries, usePluginUiGeneration } from "../lib/pluginUiContext";
 import {
   cardSessionIds,
   hasStructuredSurface,
   resolveSurface,
+  sessionRuntime,
   type ResolvedSurface,
   type Surface,
   type SurfacePreference,
@@ -18,42 +20,72 @@ const RETRY_MS = 1_000;
 const MAX_ATTEMPTS = 3;
 
 interface SurfaceReadState {
-  key: string;
+  identity: string;
   read: SurfaceRead;
   document: SessionSurfaces | null;
 }
 
+/** What to read, and how many attempts it has taken. */
+interface ReadCursor {
+  identity: string | null;
+  trigger: string;
+  attempt: number;
+}
+
 /**
- * One Session's surface document, re-read when the Session, its runtime, its agent or a
- * failed attempt changes. The document turns on the runtime and the agent's declaration, so
- * those three are its identity; a read that failed is retried on its own because a lost
- * connection must not leave the panel on a surface this Session does not serve.
+ * The plugins the document's declaration comes from. Every poll delivers fresh entries, so
+ * this is a string: it re-reads when a plugin is installed or removed, not on each poll.
+ */
+function pluginKey(entries: readonly { plugin_id: string }[]): string {
+  return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
+}
+
+/**
+ * One Session's surface document. The identity is the Session, its runtime and its agent, so
+ * a poll that changes only the status cannot re-read and a read for another Session says
+ * nothing about this one. The trigger is the active plugin set, which makes a document stale
+ * without making it wrong: until a re-read answers, the last one still stands, so one lost
+ * poll does not take this device's cards away. A failed read is retried.
  */
 export function useSessionSurfaces(session: SessionResponse | null): {
   document: SessionSurfaces | null;
   read: SurfaceRead;
 } {
-  const key = session === null ? null : `${session.id}\u0000${session.view ?? ""}\u0000${session.tool ?? ""}`;
-  const [attempt, setAttempt] = useState(0);
+  const plugins = usePluginUiEntries();
+  const generation = usePluginUiGeneration();
+  const identity =
+    session === null
+      ? null
+      : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
+  const trigger = `${pluginKey(plugins)}\u0000${generation}`;
+  const id = session?.id ?? null;
+  const [cursor, setCursor] = useState<ReadCursor>({ identity, trigger, attempt: 0 });
+  // A new identity or plugin set starts its own retries.
+  if (cursor.identity !== identity || cursor.trigger !== trigger) setCursor({ identity, trigger, attempt: 0 });
   const [state, setState] = useState<SurfaceReadState | null>(null);
   useEffect(() => {
-    if (!session || !key) return;
+    if (!id || !identity) return;
     const controller = new AbortController();
     let retry: ReturnType<typeof setTimeout> | undefined;
-    void fetchSessionSurfaces(session.id, controller.signal).then((document) => {
+    void fetchSessionSurfaces(id, controller.signal).then((document) => {
       if (controller.signal.aborted) return;
-      setState({ key, read: document ? "ready" : "failed", document });
-      if (!document && attempt + 1 < MAX_ATTEMPTS) {
-        retry = setTimeout(() => setAttempt((count) => count + 1), RETRY_MS);
+      setState((previous) =>
+        document
+          ? { identity, read: "ready", document }
+          : previous && previous.identity === identity && previous.document
+            ? previous
+            : { identity, read: "failed", document: null },
+      );
+      if (!document && cursor.attempt + 1 < MAX_ATTEMPTS) {
+        retry = setTimeout(() => setCursor((current) => ({ ...current, attempt: current.attempt + 1 })), RETRY_MS);
       }
     });
     return () => {
       controller.abort();
       if (retry !== undefined) clearTimeout(retry);
     };
-  }, [session, key, attempt]);
-  // A read for another Session or runtime says nothing about this one.
-  if (state && state.key === key) return { document: state.document, read: state.read };
+  }, [id, identity, cursor]);
+  if (state && state.identity === identity) return { document: state.document, read: state.read };
   return { document: null, read: "pending" };
 }
 
@@ -68,6 +100,8 @@ export function useSurfacePreference(): [SurfacePreference, (next: SurfacePrefer
 }
 
 export interface DeviceSurface extends ResolvedSurface {
+  /** This device's default surface, which every Session it draws cards for follows. */
+  preference: SurfacePreference;
   /** False where the runtime serves one surface, so the dashboard offers no choice. */
   canChoose: boolean;
   /** The pane Sessions this device has drawn as cards, for the stack's keep-alive. */
@@ -77,18 +111,29 @@ export interface DeviceSurface extends ResolvedSurface {
 
 /** The surface this device draws for a Session, and the way to choose another. */
 export function useDeviceSurface(session: SessionResponse | null): DeviceSurface {
-  const view = session?.view === "structured" ? "structured" : "terminal";
+  const view = sessionRuntime(session ?? {});
   const { document, read } = useSessionSurfaces(session);
   const [preference, setPreference] = useSurfacePreference();
-  const resolved = useMemo(() => resolveSurface(document, preference, view, read), [document, preference, view, read]);
+  // What this device last drew, so a re-read keeps the panel instead of swapping it while
+  // the document is in flight. Keyed by Session: another Session's surface says nothing.
+  const [drawn, setDrawn] = useState<{ sessionId: string | null; surface: Surface } | null>(null);
+  const sessionId = session?.id ?? null;
+  const lastDrawn = drawn?.sessionId === sessionId ? drawn.surface : null;
+  const resolved = useMemo(
+    () => resolveSurface(document, preference, view, read, lastDrawn),
+    [document, preference, view, read, lastDrawn],
+  );
   // Remembered from what was drawn, so the choice outlives this render's document.
   const [cardSessions, setCardSessions] = useState<ReadonlySet<string>>(() => new Set());
   // Adjusting state from a resolved surface, not from an effect: React re-renders at once and
   // the remembered set never lags the panel this device is actually showing.
-  const remembered = cardSessionIds(cardSessions, session, resolved.surface);
+  const remembered = cardSessionIds(cardSessions, session, resolved.surface, read === "ready");
   if (remembered !== cardSessions) setCardSessions(remembered);
+  if (read === "ready" && (drawn?.sessionId !== sessionId || drawn.surface !== resolved.surface)) {
+    setDrawn({ sessionId, surface: resolved.surface });
+  }
   // Both surfaces exist only on a pane runtime whose plugin feeds a transcript.
   const canChoose = !!document && document.terminal !== null && hasStructuredSurface(document);
   const choose = useCallback((surface: Surface) => setPreference(preferenceFor(surface, view)), [setPreference, view]);
-  return { ...resolved, canChoose, cardSessions, choose };
+  return { ...resolved, preference, canChoose, cardSessions, choose };
 }

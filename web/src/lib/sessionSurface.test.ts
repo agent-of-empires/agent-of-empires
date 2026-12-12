@@ -5,7 +5,10 @@ import {
   cardSessionIds,
   defaultSurface,
   hasStructuredSurface,
+  preferredSurface,
   resolveSurface,
+  selectionRaisesKeyboard,
+  sessionRuntime,
   structuredCandidates,
 } from "./sessionSurface";
 import type { SessionResponse } from "./types";
@@ -39,10 +42,19 @@ describe("resolveSurface", () => {
     }
   });
 
-  it("holds this device's chosen surface while the read is in flight", () => {
-    // Falling back to the runtime default here would swap the panel and remount a terminal for a frame.
-    expect(resolveSurface(null, "structured", "terminal").surface).toBe("structured");
-    expect(resolveSurface(null, "terminal", "structured").surface).toBe("terminal");
+  it("draws the runtime's own surface while the read is in flight", () => {
+    // A preference is not knowledge: until the document answers, a pinned "cards" must not put
+    // feed-only cards on a pane that may serve no transcript.
+    expect(resolveSurface(null, "structured", "terminal").surface).toBe("terminal");
+    expect(resolveSurface(null, "terminal", "structured").surface).toBe("structured");
+  });
+
+  it("keeps the surface this device already drew while a re-read is in flight", () => {
+    // Re-reading after a plugin change must not swap the panel for a frame.
+    expect(resolveSurface(null, "structured", "terminal", "pending", "structured").surface).toBe("structured");
+    expect(resolveSurface(null, "terminal", "terminal", "pending", "terminal").surface).toBe("terminal");
+    // A failed read is not a read in flight, so the runtime's rule stands even then.
+    expect(resolveSurface(null, "structured", "terminal", "failed", "structured").surface).toBe("terminal");
   });
 
   it("draws the surface this device asked for when the runtime serves it", () => {
@@ -93,8 +105,8 @@ describe("resolveSurface", () => {
   });
 
   it("returns to the runtime's own surface when the read failed", () => {
-    // A preference is not knowledge: a failed read cannot say the Session has cards, and a
-    // terminal exists on every pane, so the panel must not stay on a surface nothing serves.
+    // A failed read cannot say the Session has cards, and a terminal exists on every pane, so
+    // the panel must not stay on a surface nothing serves.
     expect(resolveSurface(null, "structured", "terminal", "failed")).toEqual({
       surface: "terminal",
       wanted: "terminal",
@@ -107,6 +119,35 @@ describe("resolveSurface", () => {
     expect(hasStructuredSurface(worker)).toBe(true);
     expect(hasStructuredSurface(pane("plugin"))).toBe(true);
     expect(hasStructuredSurface(pane("none"))).toBe(false);
+  });
+});
+
+describe("preferredSurface", () => {
+  it("follows the runtime under auto and the preference otherwise", () => {
+    expect(preferredSurface("auto", "terminal")).toBe("terminal");
+    expect(preferredSurface("auto", "structured")).toBe("structured");
+    expect(preferredSurface("structured", "terminal")).toBe("structured");
+    expect(preferredSurface("terminal", "structured")).toBe("terminal");
+  });
+
+  it("reads a Session's runtime as one of the two surfaces", () => {
+    expect(sessionRuntime({ view: "structured" })).toBe("structured");
+    expect(sessionRuntime({ view: "terminal" })).toBe("terminal");
+    expect(sessionRuntime({})).toBe("terminal");
+  });
+});
+
+describe("selectionRaisesKeyboard", () => {
+  it.each<[string, "terminal" | "structured", "auto" | "terminal" | "structured", boolean]>([
+    // A terminal always has an input.
+    ["pane on its terminal", "terminal", "auto", true],
+    ["worker preferring the terminal", "structured", "terminal", true],
+    // A worker's cards carry a composer.
+    ["worker preferring cards", "structured", "structured", true],
+    // A pane's plugin-fed cards carry none, so keys would wait for a terminal that is not drawn.
+    ["pane on cards", "terminal", "structured", false],
+  ])("%s", (_name, view, preference, expected) => {
+    expect(selectionRaisesKeyboard({ view }, preference)).toBe(expected);
   });
 });
 
@@ -127,15 +168,19 @@ describe("cardSessionIds", () => {
   const paneSession = { id: "p", view: "terminal" } as SessionResponse;
   const worker = { id: "w", view: "structured" } as SessionResponse;
 
-  it("remembers a pane drawn as cards, once", () => {
-    const remembered = cardSessionIds(new Set(), paneSession, "structured");
+  it("remembers a pane drawn as cards from an answered document, once", () => {
+    const remembered = cardSessionIds(new Set(), paneSession, "structured", true);
     expect([...remembered]).toEqual(["p"]);
-    expect(cardSessionIds(remembered, paneSession, "structured")).toBe(remembered);
+    expect(cardSessionIds(remembered, paneSession, "structured", true)).toBe(remembered);
   });
 
   it("forgets nothing for a pane drawn as a terminal or a worker", () => {
-    expect(cardSessionIds(new Set(), paneSession, "terminal").size).toBe(0);
-    expect(cardSessionIds(new Set(), worker, "structured").size).toBe(0);
-    expect(cardSessionIds(new Set(), null, "structured").size).toBe(0);
+    expect(cardSessionIds(new Set(), paneSession, "terminal", true).size).toBe(0);
+    expect(cardSessionIds(new Set(), worker, "structured", true).size).toBe(0);
+    expect(cardSessionIds(new Set(), null, "structured", true).size).toBe(0);
+  });
+
+  it("does not remember cards a pending read only guessed at", () => {
+    expect(cardSessionIds(new Set(), paneSession, "structured", false).size).toBe(0);
   });
 });
