@@ -7,6 +7,7 @@ import { Check, Mic, Volume2, X } from "lucide-react";
 
 import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
+import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
 import { latestAgentReply, sentPromptIndex } from "../../lib/voiceScript";
 import { usePersistedFlag } from "../usePersistedFlag";
@@ -16,42 +17,6 @@ const AUTO_SEND_FLAG = "aoe:voice-auto-send:v1";
 // Speech engines finalize a phrase at every pause, so a short pause mid-sentence
 // must not send; this waits for the speaker to actually stop.
 const QUIET_MS = 1500;
-
-interface SpeechResultLike {
-  isFinal: boolean;
-  0: { transcript: string };
-}
-
-interface SpeechResultEventLike {
-  resultIndex: number;
-  results: ArrayLike<SpeechResultLike>;
-}
-
-interface SpeechErrorLike {
-  error: string;
-}
-
-interface SpeechRecognitionLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: SpeechResultEventLike) => void) | null;
-  onerror: ((event: SpeechErrorLike) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function recognitionCtor(): SpeechRecognitionCtor | null {
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
 
 function recognitionErrorCopy(error: string): string {
   switch (error) {
@@ -223,6 +188,8 @@ export function VoiceMode({
       recognition.interimResults = true;
       recognition.lang = speechLanguage();
       recognition.onresult = (event) => {
+        // A result can land after the command was sent; it belongs to no command.
+        if (stateRef.current.phase !== "listening") return;
         // A recognition session carries the whole utterance, so it is joined as a
         // whole; a pause mid-sentence must not truncate the command.
         let settledText = "";
@@ -251,8 +218,9 @@ export function VoiceMode({
       };
       recognition.onend = () => {
         // Each recognition session starts an empty transcript, so what it settled
-        // is kept; otherwise a restart mid-utterance drops the first half.
-        if (sessionTextRef.current) {
+        // is kept; otherwise a restart mid-utterance drops the first half. A session
+        // that ended because the command was sent keeps nothing for the next one.
+        if (sessionTextRef.current && stateRef.current.phase === "listening") {
           settledTextRef.current = `${settledTextRef.current} ${sessionTextRef.current}`.trim();
           sessionTextRef.current = "";
         }
@@ -317,6 +285,8 @@ export function VoiceMode({
   };
 
   const resumeAudio = () => {
+    // Back on screen only: a covered panel keeps its phrase and its reply for later.
+    if (!canPlayAudio()) return;
     if (stateRef.current.phase === "listening") {
       if (!wantListeningRef.current) runActionRef.current({ kind: "start-listening" });
       // Suspending canceled the quiet timer, so a phrase already heard would wait
@@ -351,7 +321,11 @@ export function VoiceMode({
 
   // A call keeps the screen on; the browser still drops the lock when the page
   // hides, so this is an unlock prompt, not a guarantee.
-  useEffect(() => holdScreenWakeLock(), []);
+  const holdLock = active && state.phase !== "ended";
+  useEffect(() => {
+    if (!holdLock) return;
+    return holdScreenWakeLock();
+  }, [holdLock]);
 
   useEffect(() => {
     if (disabledReason) {
@@ -416,6 +390,12 @@ export function VoiceMode({
     }
     if (turnActive) {
       sawTurnRef.current = true;
+      return;
+    }
+    // A turn that failed after its prompt landed has no reply to read; listening
+    // again as if it succeeded would hide the failure from a hands-free user.
+    if (sessionError && sessionError !== sentErrorRef.current) {
+      applyRef.current({ kind: "error", message: sessionError });
       return;
     }
     const reply = latestAgentReply(activity, promptIndex + 1);

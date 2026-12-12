@@ -8,6 +8,8 @@ const CODE_CUE = "Code omitted.";
 const TABLE_CUE = "Table omitted.";
 const LINK_CUE = "a link";
 const PATH_CUE = "a file path";
+const HOLD_START = "\uE000";
+const HOLD_END = "\uE001";
 
 /** Inline code naming a path or an identifier too long to read stays a cue. */
 function speakableInlineCode(code: string): string {
@@ -24,12 +26,29 @@ function stripContainer(line: string): string {
   return line.replace(/^[ \t]*(?:>[ \t]?)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?/, "");
 }
 
+/** A fence's content inside a blockquote carries one `>` per level. */
+function stripQuote(line: string): string {
+  return line.replace(/^[ \t]*(?:>[ \t]?)+/, "");
+}
+
+function quoteDepth(line: string): number {
+  return (line.match(/^[ \t]*(?:>[ \t]?)*/)?.[0].match(/>/g) ?? []).length;
+}
+
 /** Fenced code becomes one cue, whether it is at the top level or inside a container. */
 function omitFences(text: string): string {
   const kept: string[] = [];
-  let open: { char: string; length: number } | null = null;
+  // `quote` is how deep the opener sat, so the fence ends with its blockquote.
+  let open: { char: string; length: number; quote: number } | null = null;
   for (const line of text.split("\n")) {
-    const body = stripContainer(line).trimEnd();
+    // Prose outside the blockquote that opened the fence is not code.
+    if (open && quoteDepth(line) < open.quote && line.trim()) open = null;
+    let body: string;
+    if (!open) body = stripContainer(line);
+    else if (open.quote > 0) body = stripQuote(line);
+    // A top-level fence keeps a `>` marker: `> ``` ` is content, not a closer.
+    else body = line.replace(/^[ \t]{0,3}/, "");
+    body = body.trimEnd();
     const run = /^(`{3,}|~{3,})/.exec(body)?.[1];
     if (open) {
       // A closing fence is the same character, at least as long as its opener.
@@ -37,7 +56,7 @@ function omitFences(text: string): string {
       continue;
     }
     if (run) {
-      open = { char: run[0] ?? "`", length: run.length };
+      open = { char: run[0] ?? "`", length: run.length, quote: quoteDepth(line) };
       kept.push(CODE_CUE);
       continue;
     }
@@ -75,13 +94,19 @@ export function speakableText(markdown: string): string {
   text = text.replace(/<!--[\s\S]*?-->/g, " ");
   text = omitFences(text);
   text = omitTables(text);
+  // Inline code is set aside first: `Vec<String>` must not read as an HTML tag.
+  // The markers are private-use characters, so no Markdown pass can match them.
+  const heldCode: string[] = [];
+  text = text.replace(/`([^`]+)`/g, (_match, code: string) => {
+    heldCode.push(speakableInlineCode(code));
+    return `${HOLD_START}${heldCode.length - 1}${HOLD_END}`;
+  });
   text = text.replace(/<((?:https?|mailto):[^>\s]+)>/g, LINK_CUE);
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, " ");
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
   text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
   text = text.replace(/\[(\^[^\]]*)\]/g, "");
   text = text.replace(/https?:\/\/\S+/g, LINK_CUE);
-  text = text.replace(/`([^`]+)`/g, (_match, code: string) => speakableInlineCode(code));
 
   text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "");
   text = text.replace(/^[ \t]*>[ \t]?/gm, "");
@@ -94,6 +119,7 @@ export function speakableText(markdown: string): string {
   text = text.replace(/\*([^*\n]+)\*/g, "$1");
   text = text.replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, "$1$2");
   text = text.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
+  text = text.replace(/\uE000(\d+)\uE001/g, (_match, index: string) => heldCode[Number(index)] ?? "");
 
   // A removed block or a wrapped list item is a pause, not a new paragraph.
   text = text.replace(/[ \t]+/g, " ");

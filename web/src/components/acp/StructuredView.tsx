@@ -589,7 +589,9 @@ function ComposerDock({
           disabledReason={
             status !== "open" || state.workerStopped || state.workerRestarting
               ? "This session is offline. Reconnect before using voice."
-              : blockedReason
+              : view.serverReadOnly
+                ? "This dashboard is read-only, so it cannot send a command."
+                : blockedReason
           }
           onSend={(text) => ctx.sendPrompt(text)}
           onClose={() => setVoiceOpen(false)}

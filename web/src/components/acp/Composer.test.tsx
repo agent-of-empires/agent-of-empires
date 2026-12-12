@@ -117,14 +117,25 @@ async function flush() {
 }
 
 describe("toolbar and send", () => {
-  it("opens voice mode from the microphone only when the view offers it", () => {
+  it("opens voice mode from the microphone only where the browser can listen", () => {
     const onOpenVoice = vi.fn();
-    const { unmount } = render(<Harness onOpenVoice={onOpenVoice} />);
-    fireEvent.click(screen.getByRole("button", { name: "Voice mode" }));
-    expect(onOpenVoice).toHaveBeenCalledTimes(1);
-    unmount();
+    // jsdom has no Web Speech API, so the microphone needs one to appear.
+    const globals = window as unknown as { SpeechRecognition?: unknown };
+    globals.SpeechRecognition = function () {};
+    try {
+      const { unmount } = render(<Harness onOpenVoice={onOpenVoice} />);
+      fireEvent.click(screen.getByRole("button", { name: "Voice mode" }));
+      expect(onOpenVoice).toHaveBeenCalledTimes(1);
+      unmount();
 
-    render(<Harness />);
+      render(<Harness />);
+      expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
+      cleanup();
+    } finally {
+      delete globals.SpeechRecognition;
+    }
+
+    render(<Harness onOpenVoice={onOpenVoice} />);
     expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
   });
 

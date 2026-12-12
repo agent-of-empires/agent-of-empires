@@ -15,6 +15,7 @@ describe("speakableText", () => {
     ["fenced code", "Run this:\n```sh\ncargo build\n```\nThen check.", "Run this: Code omitted. Then check."],
     ["inline code path", "See `src/main.rs` for it.", "See a file path for it."],
     ["inline identifier", "Call `parseArgs` once.", "Call parseArgs once."],
+    ["inline code with angle brackets", "Change `Vec<String>` to `Option<u8>`.", "Change Vec<String> to Option<u8>."],
     ["links", "Read [the docs](https://x.dev/a) now.", "Read the docs now."],
     ["bare urls", "Open https://x.dev/a when done.", "Open a link when done."],
     ["table", "Counts:\n| a | b |\n|---|---|\n| 1 | 2 |\nDone.", "Counts: Table omitted. Done."],
@@ -26,6 +27,12 @@ describe("speakableText", () => {
     ["tilde fenced code", "Run this:\n~~~sh\ncargo build\n~~~\nDone.", "Run this: Code omitted. Done."],
     ["an unclosed fence", "Run this:\n```sh\ncargo build", "Run this: Code omitted."],
     ["a fence inside a blockquote", "> ```sh\n> cargo build\n> ```\nAfter.", "Code omitted. After."],
+    [
+      "an unclosed fence inside a blockquote",
+      "> ```sh\n> cargo build\n\nImportant answer.",
+      "Code omitted. Important answer.",
+    ],
+    ["literal markers inside a top-level fence", "```text\n> ```\ncargo build\n```\nAfter.", "Code omitted. After."],
     ["a fence inside a list item", "Steps:\n- ```sh\n  cargo build\n  ```\nDone.", "Steps: Code omitted. Done."],
     [
       "a closing fence longer than its opener",

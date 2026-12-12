@@ -164,6 +164,85 @@ describe("VoiceMode", () => {
     expect(onSend).toHaveBeenCalledWith("run the tests");
   });
 
+  it("ignores a result that lands after the command was sent", () => {
+    const onSend = vi.fn();
+    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    speakResult("open the file", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith("open the file");
+
+    // The engine finalizes the rest of the utterance after the send.
+    speakResult("and run it", true);
+    act(() => recognition?.onend?.());
+
+    const after: ActivityRow[] = [row("u1", "user_prompt", "open the file"), row("a1", "message", "Opened.")];
+    rerender(<VoiceMode activity={after} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    act(() => spoken[0]?.onend?.());
+
+    speakResult("close it", true);
+    expect(screen.getByTestId("voice-candidate").textContent).toBe("close it");
+  });
+
+  it("ends the loop on a turn that failed after its prompt landed", () => {
+    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    speakResult("run the tests", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
+    rerender(<VoiceMode activity={landing} turnActive onSend={vi.fn()} onClose={() => {}} />);
+    rerender(
+      <VoiceMode
+        activity={landing}
+        turnActive={false}
+        sessionError="The agent stopped with an error."
+        onSend={vi.fn()}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("The agent stopped with an error.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
+  it("does not settle a covering session's phrase on a hidden then shown page", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = vi.fn();
+    vi.useFakeTimers();
+    const props = { activity: [] as ActivityRow[], turnActive: false, onSend, onClose: () => {} };
+    const { rerender } = render(<VoiceMode {...props} active={true} />);
+
+    speakResult("deploy", true);
+    rerender(<VoiceMode {...props} active={false} />);
+    setVisibility("hidden");
+    setVisibility("visible");
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    expect(onSend).not.toHaveBeenCalled();
+
+    rerender(<VoiceMode {...props} active={true} />);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onSend).toHaveBeenCalledWith("deploy");
+  });
+
+  it("holds the screen wake lock only while the loop runs", async () => {
+    const release = vi.fn(() => Promise.resolve());
+    const request = vi.fn(() => Promise.resolve({ released: false, release, addEventListener: () => {} }));
+    Object.defineProperty(navigator, "wakeLock", { configurable: true, value: { request } });
+
+    render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    await act(async () => {});
+    expect(request).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "End" }));
+    await act(async () => {});
+    expect(release).toHaveBeenCalledTimes(1);
+
+    delete (navigator as unknown as { wakeLock?: unknown }).wakeLock;
+  });
+
   it("speaks only the filtered prose of the finished turn", () => {
     const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
     const after: ActivityRow[] = [

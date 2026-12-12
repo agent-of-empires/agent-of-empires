@@ -17,6 +17,7 @@ import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   clearPendingSwitchAgent,
   getPendingSwitchAgent,
@@ -364,7 +365,7 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
-                {props.onOpenVoice && (
+                {props.onOpenVoice && speechRecognitionSupported() && (
                   <ToolbarButton
                     icon={<Mic className="h-3.5 w-3.5" />}
                     label="Voice mode"
