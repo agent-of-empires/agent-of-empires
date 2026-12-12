@@ -1238,16 +1238,19 @@ function AppContent({
   // Preserve the gesture-authorized proxy, but never carry its edits across
   // sessions or mobile surfaces. The drawn surface is part of the target: keys buffered for
   // a terminal must not drain into the agent once this device shows the same Session's cards.
+  // Only the agent panel draws that surface, so a panel that hides it leaves the target alone:
+  // the paired shell's receiver is registered once and is not re-registered by this clear.
   // Reselecting the same target keeps its receiver.
   const keyboardProxySessionIdRef = useRef(activeSessionId);
   const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
   const keyboardProxySurfaceRef = useRef<Surface>(surface);
   const transitionKeyboardProxy = useCallback(
     (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface) => {
+      const drawsAgentSurface = nextView === "agent";
       if (
         keyboardProxySessionIdRef.current === nextSessionId &&
         keyboardProxyViewRef.current === nextView &&
-        keyboardProxySurfaceRef.current === nextSurface
+        (!drawsAgentSurface || keyboardProxySurfaceRef.current === nextSurface)
       )
         return;
       keyboardProxySessionIdRef.current = nextSessionId;
