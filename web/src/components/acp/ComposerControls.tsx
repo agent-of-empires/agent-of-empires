@@ -354,10 +354,15 @@ export function SendButton({
   disabled = false,
   waitingFor = null,
   connecting = false,
+  title: titleOverride = null,
+  describedBy,
   onSend,
 }: {
   connected?: boolean;
   disabled?: boolean;
+  /** Replaces the state's own tooltip, so it says what the composer's reason line says. */
+  title?: string | null;
+  describedBy?: string;
   /** For a Session that has never started: the Agent it waits for. */
   waitingFor?: string | null;
   /** The Worker is running; only the connection is down. */
@@ -369,17 +374,20 @@ export function SendButton({
     : connecting
       ? "Send while disconnected"
       : "Queue message until session resumes";
-  const title = disabled
-    ? "Type a message to send"
-    : connected
-      ? "Send, Enter"
-      : waitingFor || connecting
-        ? disconnectedLabel
-        : "Session not active, will send on resume";
+  const title =
+    titleOverride ??
+    (disabled
+      ? "Type a message to send"
+      : connected
+        ? "Send, Enter"
+        : waitingFor || connecting
+          ? disconnectedLabel
+          : "Session not active, will send on resume");
   return (
     <button
       type="button"
       aria-label={connected ? "Send message" : disconnectedLabel}
+      aria-describedby={describedBy}
       title={title}
       onClick={onSend}
       disabled={disabled}
@@ -420,10 +428,15 @@ export function QueueSendButton({
   waitingFor = null,
   connecting = false,
   disabled = false,
+  title: titleOverride = null,
+  describedBy,
   onSend,
 }: {
   connected: boolean;
   steering: boolean;
+  /** As on `SendButton`. */
+  title?: string | null;
+  describedBy?: string;
   waitingFor?: string | null;
   connecting?: boolean;
   disabled?: boolean;
@@ -436,19 +449,22 @@ export function QueueSendButton({
       : connecting
         ? "Queue follow-up while disconnected, Enter"
         : null;
-  const title = disabled
-    ? "Type a message to queue"
-    : !connected
-      ? (pendingLabel ?? "Queue follow-up, will send on resume, Enter")
-      : steering
-        ? "Send into the current turn, Enter"
-        : "Queue follow-up (sent when current turn ends), Enter";
+  const title =
+    titleOverride ??
+    (disabled
+      ? "Type a message to queue"
+      : !connected
+        ? (pendingLabel ?? "Queue follow-up, will send on resume, Enter")
+        : steering
+          ? "Send into the current turn, Enter"
+          : "Queue follow-up (sent when current turn ends), Enter");
   return (
     <button
       type="button"
       aria-label={
         connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message")
       }
+      aria-describedby={describedBy}
       title={title}
       onClick={onSend}
       disabled={disabled}

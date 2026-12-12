@@ -5196,6 +5196,25 @@
       "notes": "An AgentStartupError with cause container_missing shows this banner instead of the generic one: no Retry or Use Terminal view, Recreate container (primary, full width at 375px) and New Session in the Project, named as its sidebar header (the folder name). The composer is disabled with \"Recreate the container to send messages.\" as its placeholder, since a send would start the Session and rebuild the container without the warning; a queued row's Start and send is disabled with the same reason, and the compaction reminder's Compact now isn't offered; an untyped startup error leaves all three as on main. Recreate confirms through the Session menu's dialog and, once the Daemon accepts it, hands over to the startup line as a Retry does. New Session opens the wizard with the Project, Agent, Group and Structured view (kept over a Terminal view profile default, not over off), title empty, sandbox and yolo from the defaults. The cause is set and cleared wherever the startup error is, a later untyped error replaces it, and it persists with the cached state."
     },
     {
+      "id": "acp.composer-reason-line",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-composer-reason.spec.ts",
+        "src/components/acp/composerReason.test.ts",
+        "src/components/acp/Composer.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/composerReason.ts",
+        "web/src/components/acp/queuedReason.ts",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ],
+      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, a stopped Session (Send starts it, then sends), and a rate-limit park; it describes the field and Send, and is Send's tooltip once there is text. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder and Send's tooltip, with no line; then the state cards' order (#6872). Offline has no line: a send that fails offline is not kept. The Stopped banner says a message starts the Session again."
+    },
+    {
       "id": "acp.container-gone-read-only",
       "kind": "mocked-playwright",
       "risk": "medium",

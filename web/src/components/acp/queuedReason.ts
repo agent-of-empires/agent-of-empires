@@ -61,6 +61,15 @@ function resetTime(resetsAt: string): string | null {
   return Number.isNaN(at.getTime()) ? null : at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/** What a rate-limit park does to a message, as a clause. Only an armed auto-resume sends by itself;
+ *  running out of retries stops re-sending the interrupted prompt, not later messages. */
+export function rateLimitHold(input: Pick<QueuedReasonInput, "rateLimit" | "rateLimitAutoResume">): string {
+  if (input.rateLimitAutoResume === false) return "held until you resume: auto-resume is off";
+  if (input.rateLimitAutoResume === undefined) return "held by the rate limit";
+  const at = input.rateLimit?.resets_at ? resetTime(input.rateLimit.resets_at) : null;
+  return at ? `sends after the rate limit resets at ${at}` : "sends after the rate limit lifts";
+}
+
 /** Why the queue is waiting, in the order the states outrank each other. */
 export function queuedReason(input: QueuedReasonInput): QueuedReason {
   const reason = heldBy(input);
@@ -84,19 +93,7 @@ function heldBy(input: QueuedReasonInput): QueuedReason {
     return same("Not sent", "sends when this dashboard reconnects", "dropOnly");
   }
   if (input.waitingFor) return same("Queued", `sends when ${input.waitingFor} is ready`, "send");
-  if (input.rateLimitParked) {
-    // Only an armed auto-resume sends by itself; otherwise the queue waits for the user. Running
-    // out of retries stops re-sending the interrupted prompt, not queued messages: the Daemon
-    // still releases the park for them, so it doesn't change this.
-    if (input.rateLimitAutoResume === false) return same("Queued", "held until you resume: auto-resume is off", "send");
-    if (input.rateLimitAutoResume === undefined) return same("Queued", "held by the rate limit", "send");
-    const at = input.rateLimit?.resets_at ? resetTime(input.rateLimit.resets_at) : null;
-    return same(
-      "Queued",
-      at ? `sends after the rate limit resets at ${at}` : "sends after the rate limit lifts",
-      "send",
-    );
-  }
+  if (input.rateLimitParked) return same("Queued", rateLimitHold(input), "send");
   if (input.workerStarting) return waiting(`sends when ${agent} starts`);
   if (input.workerDown) return same("Queued", `sends when ${agent} starts`, "startAndSend");
   if (input.cancelling) return waiting(`sends once ${agent} stops`);

@@ -79,6 +79,8 @@ In the dashboard, links in transcript messages open in a new tab. Local `path:li
 
 On desktop, Enter sends and Shift+Enter inserts a newline, in both surfaces. On touch-primary devices plain Enter inserts a newline and the Send button is the only way to dispatch, avoiding accidental partial sends; a tablet with a hardware keyboard keeps the desktop convention. On-screen dictation commits into the composer correctly.
 
+When Send won't simply send, a line under the composer says what it will do: wait while a new session or a restarted agent starts, start a stopped session and then send, or hold the message at a usage limit. When nothing can be sent, as when a sandbox's container is gone or the daemon is read-only, the empty field says why instead.
+
 Tapping anywhere in the transcript focuses the composer and raises the soft keyboard, while tapping a control inside a message still does its own thing. While the composer is folded away (see [the dashboard guide](../guides/web/dashboard.md#on-mobile)) it cannot be typed into or focused, and tapping the transcript does nothing.
 
 ### Attachments
