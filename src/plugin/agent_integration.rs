@@ -1166,7 +1166,7 @@ pub fn transcript_provided(instance: &Instance) -> bool {
                 .manifest
                 .capabilities
                 .iter()
-                .any(|c| c.as_str() == "session.transcript.provide")
+                .any(|c| c.as_str() == super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
                 && plugin
                     .manifest
                     .agent_integrations
@@ -2431,6 +2431,69 @@ provider_versions = ["^18"]
         let mut worker = instance.clone();
         worker.view = crate::session::View::Structured;
         assert!(!transcript_provided(&worker));
+    }
+
+    /// Each gate of `transcript_provided` on its own: a declaration that is missing any
+    /// one of them leaves a pane with no transcript source.
+    #[test]
+    #[serial_test::serial]
+    fn a_pane_feed_needs_the_grant_its_tool_entry_and_the_plugin_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("pane-feed-gates");
+        install_test_transcript_provider("acme.feed-gates", "feed-bot");
+        let without_grant = r#"
+id = "acme.ungranted-feed"
+name = "Ungranted transcript test"
+version = "1.0.0"
+api_version = 41
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "ungranted-bot"
+command = "ungranted-bot"
+provider_versions = ["^18"]
+"#;
+        install_test_manifest_with(
+            "acme.ungranted-feed",
+            without_grant,
+            &["session.integration"],
+        );
+        super::super::reload_registry();
+
+        let pane = |tool: &str| {
+            let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+            instance.tool = tool.into();
+            instance.status = crate::session::Status::Stopped;
+            instance
+        };
+        assert!(transcript_provided(&pane("feed-bot")), "the declared tool");
+        assert!(
+            !transcript_provided(&pane("undeclared-bot")),
+            "no declaration names this tool"
+        );
+        assert!(
+            !transcript_provided(&pane("ungranted-bot")),
+            "the integration alone does not grant the feed"
+        );
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            !transcript_provided(&pane("feed-bot")),
+            "a custom command under the name is a different program"
+        );
     }
 
     fn install_test_integration(plugin_id: &str, tool: &str) {
