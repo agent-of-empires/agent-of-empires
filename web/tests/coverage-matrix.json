@@ -4216,6 +4216,7 @@
       "specs": [
         "tests/live/acp-transcript.spec.ts",
         "tests/acp-user-attachments.spec.ts",
+        "tests/acp-composer-attachment-only-enter.spec.ts",
         "src/components/acp/Composer.test.tsx",
         "src/components/acp/ThreadMessages.test.tsx"
       ],

@@ -200,7 +200,8 @@ export function Composer(props: Props) {
       recall.recall(recallAction);
       return;
     }
-    if (decideEnterAction(keys, { isMobile, turnActive }) === "default") return;
+    const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
+    if (decideEnterAction(keys, { isMobile, turnActive, attachmentOnly }) === "default") return;
     e.preventDefault();
     e.stopPropagation();
     submitComposer();

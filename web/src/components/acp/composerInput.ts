@@ -14,14 +14,17 @@ interface KeyInfo {
 }
 
 /** `send` routes Enter through our queue path, which the primitive blocks while
- *  a turn runs; `default` leaves the primitive's keymap alone. Touch-primary
- *  Enter is always a newline (`unstable_insertNewlineOnTouchEnter`). */
+ *  a turn runs or the text is empty; `default` leaves the primitive's keymap
+ *  alone. Touch-primary Enter is always a newline (`unstable_insertNewlineOnTouchEnter`). */
 export type EnterAction = "send" | "default";
 
-export function decideEnterAction(event: KeyInfo, ctx: { isMobile: boolean; turnActive: boolean }): EnterAction {
+export function decideEnterAction(
+  event: KeyInfo,
+  ctx: { isMobile: boolean; turnActive: boolean; attachmentOnly: boolean },
+): EnterAction {
   if (event.key !== "Enter" || event.isComposing) return "default";
   if (event.shiftKey || event.ctrlKey || event.metaKey) return "default";
-  return !ctx.isMobile && ctx.turnActive ? "send" : "default";
+  return !ctx.isMobile && (ctx.turnActive || ctx.attachmentOnly) ? "send" : "default";
 }
 
 export type ArrowRecallAction = "older" | "newer" | "default";
