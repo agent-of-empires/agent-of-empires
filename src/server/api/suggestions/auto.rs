@@ -133,12 +133,14 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 ///
 /// A create still in flight in this process holds its slot from the row alone:
 /// the Session is absent from the inventory, or reads `Idle`, until its first
-/// turn begins. So does an `Idle` or `Unknown` Session whose initial turn is
-/// still queued, which is the window a sweep could otherwise count zero in and
-/// admit a second start. A turn that failed delivery is not queued work, and
-/// once the turn has begun the Session's own status decides, so a finished Idle
-/// or Stopped Session frees its slot. A row whose create is not in flight here
-/// is a crash's, and the Session's own state decides instead.
+/// turn begins. So does a Session whose initial turn is still queued, whatever
+/// its status: the window a sweep could otherwise count zero in is the one
+/// where the turn has been handed off but not yet delivered, and a failed
+/// launch retries that turn once a worker is live again. A turn that failed
+/// delivery is not queued work, and once the turn has begun the Session's own
+/// status decides, so a Session with no undelivered turn frees its slot however
+/// it is parked. A row whose create is not in flight here is a crash's, and the
+/// Session's own state decides instead.
 fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Instance]) -> bool {
     if start.pending && suggestions::is_starting(&start.session_id) {
         return true;
@@ -153,10 +155,6 @@ fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Ins
         || (!instance.is_trashed()
             && !instance.is_archived()
             && !instance.is_snoozed()
-            && matches!(
-                instance.status,
-                crate::session::Status::Idle | crate::session::Status::Unknown
-            )
             && instance
                 .pending_initial_turn
                 .as_ref()
@@ -721,6 +719,16 @@ mod tests {
             held(&settled, std::slice::from_ref(&failed)),
             HashMap::new(),
             "an undeliverable turn frees the slot"
+        );
+
+        // A failed launch retries its queued turn once a worker is live, so it
+        // keeps the slot its retry will need.
+        failed.status = crate::session::Status::Error;
+        failed.pending_initial_turn.as_mut().unwrap().error = None;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            one,
+            "an Error Session with a deliverable turn keeps its slot"
         );
 
         // A Session the user parked keeps no slot, even with a task queued.
