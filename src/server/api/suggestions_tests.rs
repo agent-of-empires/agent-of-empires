@@ -1984,16 +1984,8 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
         if !queued {
             live.first_turn_handoff_at = None;
         }
-        live.pending_initial_turn = queued.then(|| crate::session::PendingInitialTurn {
-            text: "Fix it".into(),
-            attachments: Vec::new(),
-            synthesized: false,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
-        });
+        live.pending_initial_turn =
+            queued.then(|| crate::session::PendingInitialTurn::for_test("Fix it"));
     }
 
     // Before the create persists the Session, only the attribution can hold it.

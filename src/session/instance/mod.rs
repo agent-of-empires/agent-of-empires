@@ -304,6 +304,22 @@ impl PendingInitialTurn {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// A queued turn with nothing attached and no error. Tests build the record
+    /// through this, so a new field costs one line here and nothing elsewhere.
+    #[cfg(test)]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: Self::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        }
+    }
+
     /// Stable across reloads: `id`, or for a row written before it existed, a key
     /// built from the turn's content.
     pub fn key(&self) -> String {

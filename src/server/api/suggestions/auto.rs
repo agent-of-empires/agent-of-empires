@@ -693,16 +693,7 @@ mod tests {
         // Persisted, but Idle until its task reaches the worker.
         let mut idle = running_instance("s", None);
         idle.status = crate::session::Status::Idle;
-        idle.pending_initial_turn = Some(crate::session::PendingInitialTurn {
-            text: "fix it".into(),
-            attachments: Vec::new(),
-            synthesized: false,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
-        });
+        idle.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
         let settled = suggestions::AutoSession {
             pending: false,
             ..pending("s")
@@ -763,16 +754,9 @@ mod tests {
         let mut failed = idle.clone();
         failed.first_turn_handoff_at = None;
         failed.status = crate::session::Status::Idle;
-        failed.pending_initial_turn = Some(crate::session::PendingInitialTurn {
-            text: "fix it".into(),
-            attachments: Vec::new(),
-            synthesized: false,
-            error: Some("the agent never reached its prompt".into()),
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
-        });
+        failed.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
+        failed.pending_initial_turn.as_mut().unwrap().error =
+            Some("the agent never reached its prompt".into());
         assert_eq!(
             held(&settled, std::slice::from_ref(&failed)),
             HashMap::new(),
@@ -800,16 +784,7 @@ mod tests {
 
         // A Session the user parked keeps no slot, even with a task queued.
         let mut parked = idle;
-        parked.pending_initial_turn = Some(crate::session::PendingInitialTurn {
-            text: "fix it".into(),
-            attachments: Vec::new(),
-            synthesized: false,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin: crate::daemon::PromptOrigin::Unknown,
-            origin_session: None,
-        });
+        parked.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
         parked.trash();
         assert_eq!(
             held(&settled, std::slice::from_ref(&parked)),
