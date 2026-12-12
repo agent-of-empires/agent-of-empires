@@ -129,7 +129,7 @@ jobs:
       # Git stores refs as paths, so these branches cannot live under
       # `featured-pins`: that ref already exists for the older combined PR, and
       # while it does, no `featured-pins/<id>` ref can be created at all.
-      - name: Check the pin branch for a newer pin set
+      - name: Compare the pin branch with this pin set
         id: superseded
         env:
           BRANCH: featured-pin/${{ matrix.id }}
@@ -138,6 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
+          echo "carried=false" >> "$GITHUB_OUTPUT"
           # The branch's base commit holds the pins it was cut with, so the pins
           # it gained are the ones it started without; a pin revoked on `main`
           # since then is also missing from the local snapshot, but it is not a
@@ -164,13 +165,18 @@ jobs:
           # older release list can reach the push last. Its pin set is a subset
           # of the newer one, so publishing it would drop pins and rewrite the
           # review surface from stale input.
+          # `carried` answers the other question, whether this plugin's pins on
+          # the branch already match the ones about to be pushed. It looks at
+          # this plugin alone: the branch was cut from an older `main`, so another
+          # plugin's pins merged since then also differ from the local copy, and
+          # a push for them would restart this PR's CI and dismiss its approval.
           python3 - "$RUNNER_TEMP/branch.toml" "$RUNNER_TEMP/base.toml" "$PIN/$ID.toml" "$ID" <<'PY'
           import os, sys
 
           try:
               import tomllib
           except ImportError:
-              print("::warning::tomllib is unavailable, so the branch was not checked for a newer pin set")
+              print("::warning::tomllib is unavailable, so the pin branch was not compared with this pin set")
               raise SystemExit(0)
 
           branch_path, base_path, local_path, plugin = sys.argv[1:5]
@@ -182,7 +188,11 @@ jobs:
               except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
                   return set()
 
-          newer = sorted((versions(branch_path) - versions(base_path)) - versions(local_path))
+          branch, local = versions(branch_path), versions(local_path)
+          if branch == local:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("carried=true\n")
+          newer = sorted((branch - versions(base_path)) - local)
           if not newer:
               raise SystemExit(0)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -198,6 +208,7 @@ jobs:
           BRANCH: featured-pin/${{ matrix.id }}
           ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
+          CARRIED: ${{ steps.superseded.outputs.carried }}
         run: |
           set -euo pipefail
           cp "$PIN/$ID.toml" plugins/featured.toml
@@ -213,11 +224,10 @@ jobs:
             --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
 
-          # A run that adds nothing new must not restart the open PR's CI, but it
-          # still has to publish: a push can land and its PR creation fail, and
-          # the retry carries the same pin set.
-          if git fetch -q --depth=1 origin "$BRANCH" 2>/dev/null &&
-            git diff --quiet FETCH_HEAD -- plugins/featured.toml; then
+          # A run that adds no new pin for this plugin must not restart the open
+          # PR's CI, but it still has to publish: a push can land and its PR
+          # creation fail, and the retry carries the same pin set.
+          if [ "$CARRIED" = true ]; then
             echo "::notice::The pin branch already carries this pin set."
           else
             git config user.name "github-actions[bot]"
