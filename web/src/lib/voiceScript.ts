@@ -19,14 +19,36 @@ function speakableInlineCode(code: string): string {
   return trimmed;
 }
 
+/** Cells of a table delimiter row such as `--- | :---:` or with outer pipes. */
+function isTableDelimiter(line: string): boolean {
+  const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
+  return cells.length > 1 && cells.every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell));
+}
+
+/** A header row plus a delimiter row is a table, pipes on the outside or not. */
+function omitTables(text: string): string {
+  const lines = text.split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const header = lines[i] ?? "";
+    if (!header.includes("|") || !isTableDelimiter(lines[i + 1] ?? "")) {
+      kept.push(header);
+      continue;
+    }
+    kept.push(TABLE_CUE);
+    i += 1;
+    while (i + 1 < lines.length && (lines[i + 1] ?? "").includes("|")) i += 1;
+  }
+  return kept.join("\n");
+}
+
 export function speakableText(markdown: string): string {
   let text = markdown.replace(/\r\n?/g, "\n");
 
   text = text.replace(/<!--[\s\S]*?-->/g, " ");
-  text = text.replace(/```[^\n]*\n[\s\S]*?```/g, ` ${CODE_CUE} `);
-  text = text.replace(/```[\s\S]*?```/g, ` ${CODE_CUE} `);
-  // A table is a header row plus a delimiter row, then body rows.
-  text = text.replace(/(^|\n)[ \t]*\|[^\n]*(?:\n[ \t]*\|[^\n]*)+/g, `$1${TABLE_CUE}`);
+  // A fence may use backticks or tildes and may never close before the end.
+  text = text.replace(/(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, `$1${CODE_CUE}`);
+  text = omitTables(text);
   text = text.replace(/<((?:https?|mailto):[^>\s]+)>/g, LINK_CUE);
   text = text.replace(/<\/?[a-zA-Z][^>]*>/g, " ");
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, " ");
@@ -102,12 +124,28 @@ export function latestAgentReply(activity: ActivityRow[], sinceIndex = 0): strin
     }
   }
   let reply = "";
+  let pendingBreak = false;
   for (const row of tail.slice(start)) {
-    if (row.kind !== "message" || !row.text) continue;
-    if (reply && row.messageStart) reply += "\n\n";
+    if (row.kind !== "message") continue;
+    // An opener with no text still separates the chunk that follows it.
+    if (row.messageStart) pendingBreak = true;
+    if (!row.text) continue;
+    if (reply && pendingBreak) reply += "\n\n";
+    pendingBreak = false;
     reply += row.text;
   }
   return reply.trim() ? reply : null;
+}
+
+/** Index of the user prompt carrying `text` at or after `fromIndex`, once it lands. */
+export function sentPromptIndex(activity: ActivityRow[], fromIndex: number, text: string): number | null {
+  const needle = text.trim();
+  if (!needle) return null;
+  for (let i = Math.max(0, fromIndex); i < activity.length; i += 1) {
+    const row = activity[i];
+    if (row?.kind === "user_prompt" && row.text.includes(needle)) return i;
+  }
+  return null;
 }
 
 /** The reply as utterances, or an empty list when nothing is left to say. */

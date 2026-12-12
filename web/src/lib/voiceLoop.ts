@@ -82,6 +82,12 @@ export function voiceTransition(
       // Only reachable while auto-sending: recognition holds the phase open.
       if (state.phase !== "listening" || !state.candidate) return { state, actions: [] };
       const text = state.candidate;
+      if (!options.autoSend) {
+        return {
+          state: { phase: "confirming", heard: text, candidate: text, error: null },
+          actions: [{ kind: "stop-listening" }],
+        };
+      }
       return {
         state: { phase: "waiting", heard: "", candidate: null, error: null },
         actions: [{ kind: "stop-listening" }, { kind: "send", text }],

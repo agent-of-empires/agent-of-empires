@@ -26,6 +26,13 @@ type FakeRecognition = {
 let recognition: FakeRecognition | null = null;
 const spoken: Array<{ text: string; onend?: () => void }> = [];
 
+function setVisibility(state: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
 function speakResult(text: string, final: boolean) {
   act(() => {
     recognition?.onresult?.({
@@ -79,6 +86,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  setVisibility("visible");
   window.localStorage.clear();
   delete (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition;
   delete (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
@@ -126,27 +134,94 @@ describe("VoiceMode", () => {
     const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
     const after: ActivityRow[] = [
       ...before,
-      row("u1", "user_prompt", "go"),
+      row("u1", "user_prompt", "run the tests"),
       row("a1", "message", "```\ncargo test\n```\nAll tests pass."),
     ];
+    const starts = () => recognition?.start.mock.calls.length ?? 0;
     const { rerender } = render(<VoiceMode activity={before} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
     speakResult("run the tests", true);
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const startsAtSend = starts();
 
     rerender(<VoiceMode activity={after} turnActive onSend={vi.fn()} onClose={() => {}} />);
-    rerender(<VoiceMode activity={after} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    expect(spoken).toEqual([]);
 
+    rerender(<VoiceMode activity={after} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
     expect(spoken.map((s) => s.text)).toEqual(["Code omitted. All tests pass."]);
     expect(screen.getByText("Reading the answer.")).toBeTruthy();
 
     act(() => spoken[0]?.onend?.());
     expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
+    // The loop reopens the microphone rather than only relabelling the phase.
+    expect(starts()).toBeGreaterThan(startsAtSend);
+  });
+
+  it("stays silent while the page is hidden and speaks when it returns", () => {
+    const before: ActivityRow[] = [];
+    const after: ActivityRow[] = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "All tests pass.")];
+    const { rerender } = render(<VoiceMode activity={before} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    speakResult("run the tests", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    setVisibility("hidden");
+    rerender(<VoiceMode activity={after} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    expect(spoken).toEqual([]);
+
+    setVisibility("visible");
+    expect(spoken.map((s) => s.text)).toEqual(["All tests pass."]);
+  });
+
+  it("goes quiet when its session view is covered", () => {
+    const after: ActivityRow[] = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "All tests pass.")];
+    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    speakResult("run the tests", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    rerender(<VoiceMode activity={after} turnActive={false} active={false} onSend={vi.fn()} onClose={() => {}} />);
+    expect(spoken).toEqual([]);
+    expect(recognition?.abort).toHaveBeenCalled();
+  });
+
+  it("waits through an earlier turn when the command is queued", () => {
+    const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
+    const { rerender } = render(<VoiceMode activity={before} turnActive onSend={vi.fn()} onClose={() => {}} />);
+    speakResult("new task", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    // The earlier turn ends, but the queued command has not started.
+    rerender(<VoiceMode activity={before} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    expect(spoken).toEqual([]);
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
+
+    // The queue drains: our prompt lands, runs, and its answer is read.
+    const queued: ActivityRow[] = [...before, row("u1", "user_prompt", "new task"), row("a1", "message", "Started.")];
+    rerender(<VoiceMode activity={queued} turnActive onSend={vi.fn()} onClose={() => {}} />);
+    rerender(<VoiceMode activity={queued} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    expect(spoken.map((s) => s.text)).toEqual(["Started."]);
   });
 
   it("stops listening and explains a blocked microphone", () => {
     render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
     act(() => recognition?.onerror?.({ error: "not-allowed" }));
     expect(screen.getByText(/Microphone access is blocked/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
+  it("reports a refused send instead of waiting forever", () => {
+    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    speakResult("run the tests", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    rerender(
+      <VoiceMode
+        activity={[]}
+        turnActive={false}
+        sessionError="Could not send prompt (500)."
+        onSend={vi.fn()}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByText("Could not send prompt (500).")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 

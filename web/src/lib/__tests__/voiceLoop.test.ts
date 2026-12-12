@@ -55,6 +55,17 @@ describe("voiceTransition", () => {
     expect(actions).toEqual([{ kind: "stop-listening" }, { kind: "send", text: "run the tests" }]);
   });
 
+  it("falls back to confirmation when auto-send was turned off", () => {
+    const pending = voiceTransition(
+      listening,
+      { kind: "heard", text: "run the tests", final: true },
+      { autoSend: true },
+    ).state;
+    const { state, actions } = voiceTransition(pending, { kind: "settle" }, { autoSend: false });
+    expect(state).toMatchObject({ phase: "confirming", candidate: "run the tests" });
+    expect(actions).toEqual([{ kind: "stop-listening" }]);
+  });
+
   it("settles with nothing to send without leaving the loop", () => {
     expect(voiceTransition(listening, { kind: "settle" }, { autoSend: true })).toEqual({
       state: listening,

@@ -584,6 +584,8 @@ function ComposerDock({
         <VoiceMode
           activity={state.activity}
           turnActive={state.turnActive}
+          active={view.active !== false}
+          sessionError={state.lastError}
           disabledReason={
             status !== "open" || state.workerStopped || state.workerRestarting
               ? "This session is offline. Reconnect before using voice."

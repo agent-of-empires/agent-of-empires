@@ -8,7 +8,7 @@ import { Check, Mic, Volume2, X } from "lucide-react";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
-import { latestAgentReply } from "../../lib/voiceScript";
+import { latestAgentReply, sentPromptIndex } from "../../lib/voiceScript";
 import { usePersistedFlag } from "../usePersistedFlag";
 
 const AUTO_SEND_FLAG = "aoe:voice-auto-send:v1";
@@ -77,6 +77,10 @@ interface Props {
   turnActive: boolean;
   /** Why voice cannot start (offline, blocked, read-only), or null when it can. */
   disabledReason?: string | null;
+  /** False while this session's view is covered or retained but not shown. */
+  active?: boolean;
+  /** The session's last action error; a refused send never rejects `onSend`. */
+  sessionError?: string | null;
   /** Sends the confirmed command through the same path as the composer. */
   onSend: (text: string) => void | Promise<void>;
   onClose: () => void;
@@ -90,20 +94,43 @@ const PHASE_COPY = {
   speaking: "Reading the answer.",
 } as const;
 
-export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClose }: Props) {
+export function VoiceMode({
+  activity,
+  turnActive,
+  disabledReason,
+  active = true,
+  sessionError = null,
+  onSend,
+  onClose,
+}: Props) {
   const [state, setState] = useState(initialVoiceState);
   const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
   const autoSendRef = useRef(autoSend);
+  const activeRef = useRef(active);
   const stateRef = useRef(state);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const wantListeningRef = useRef(false);
   const speakingRef = useRef(false);
   const quietTimerRef = useRef<number | null>(null);
   const sentIndexRef = useRef(0);
+  const sentTextRef = useRef<string | null>(null);
+  const promptIndexRef = useRef<number | null>(null);
   const sawTurnRef = useRef(false);
+  const sentErrorRef = useRef<string | null>(null);
+  const sessionErrorRef = useRef(sessionError);
+  const settledTextRef = useRef("");
+  const sessionTextRef = useRef("");
+  const chunksRef = useRef<string[]>([]);
+  const chunkIndexRef = useRef(0);
+  const deferredSpeechRef = useRef<string[] | null>(null);
   const activityRef = useRef(activity);
   const applyRef = useRef<(event: VoiceEvent) => void>(() => {});
   const runActionRef = useRef<(action: VoiceAction) => void>(() => {});
+  const suspendRef = useRef<() => void>(() => {});
+  const resumeRef = useRef<() => void>(() => {});
+
+  /** Speech and the microphone run only while the panel is actually on screen. */
+  const canPlayAudio = () => activeRef.current && document.visibilityState !== "hidden";
 
   const disarmQuietTimer = () => {
     if (quietTimerRef.current !== null) {
@@ -130,6 +157,7 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
 
   const stopSpeaking = () => {
     speakingRef.current = false;
+    deferredSpeechRef.current = null;
     window.speechSynthesis?.cancel();
   };
 
@@ -139,11 +167,20 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
       applyRef.current({ kind: "speech-finished" });
       return;
     }
+    chunksRef.current = chunks;
+    chunkIndexRef.current = 0;
+    // A hidden page or a covered session must not talk; the reply waits for the panel.
+    if (!canPlayAudio()) {
+      deferredSpeechRef.current = chunks;
+      return;
+    }
+    deferredSpeechRef.current = null;
     speakingRef.current = true;
     const synth = window.speechSynthesis;
     const language = speechLanguage();
     const speakAt = (index: number) => {
       if (!speakingRef.current) return;
+      chunkIndexRef.current = index;
       const chunk = chunks[index];
       if (chunk === undefined) {
         speakingRef.current = false;
@@ -162,6 +199,8 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
   };
 
   const listen = () => {
+    // Off screen the microphone stays shut; resumeAudio opens it on the way back.
+    if (!canPlayAudio()) return;
     wantListeningRef.current = true;
     const Ctor = recognitionCtor();
     if (!Ctor) {
@@ -180,16 +219,23 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
       recognition.onresult = (event) => {
         // A recognition session carries the whole utterance, so it is joined as a
         // whole; a pause mid-sentence must not truncate the command.
-        let text = "";
-        let settled = false;
+        let settledText = "";
+        let provisionalText = "";
         for (let i = 0; i < event.results.length; i += 1) {
           const result = event.results[i];
           if (!result) continue;
-          text += result[0].transcript;
-          if (result.isFinal) settled = true;
+          if (result.isFinal) settledText += result[0].transcript;
+          else provisionalText += result[0].transcript;
         }
-        if (!text) return;
-        applyRef.current({ kind: "heard", text, final: settled });
+        sessionTextRef.current = settledText;
+        const command = `${settledTextRef.current} ${settledText}`.trim();
+        const shown = `${command} ${provisionalText}`.trim();
+        if (!shown) return;
+        // Only words the engine finalized may become the command; the rest is a
+        // hypothesis the next event is free to rewrite.
+        const result = event.results[event.results.length - 1];
+        const settled = Boolean(result?.isFinal) && command.length > 0;
+        applyRef.current({ kind: "heard", text: settled ? command : shown, final: settled });
         armQuietTimer();
       };
       recognition.onerror = (event) => {
@@ -198,6 +244,12 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
         applyRef.current({ kind: "error", message: recognitionErrorCopy(event.error) });
       };
       recognition.onend = () => {
+        // Each recognition session starts an empty transcript, so what it settled
+        // is kept; otherwise a restart mid-utterance drops the first half.
+        if (sessionTextRef.current) {
+          settledTextRef.current = `${settledTextRef.current} ${sessionTextRef.current}`.trim();
+          sessionTextRef.current = "";
+        }
         if (wantListeningRef.current && stateRef.current.phase === "listening") {
           try {
             recognition?.start();
@@ -226,7 +278,12 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
         return;
       case "send":
         sentIndexRef.current = activityRef.current.length;
+        sentTextRef.current = action.text;
+        promptIndexRef.current = null;
         sawTurnRef.current = false;
+        sentErrorRef.current = sessionErrorRef.current;
+        settledTextRef.current = "";
+        sessionTextRef.current = "";
         void Promise.resolve(onSend(action.text)).catch(() =>
           applyRef.current({ kind: "error", message: "Could not send the command. Check the session and try again." }),
         );
@@ -240,11 +297,40 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
     }
   };
 
+  /** Stop the microphone and the voice without losing the turn in progress. */
+  const suspendAudio = () => {
+    wantListeningRef.current = false;
+    disarmQuietTimer();
+    recognitionRef.current?.abort();
+    if (speakingRef.current) {
+      // Keep what has not been read so the reply resumes when the panel returns.
+      deferredSpeechRef.current = chunksRef.current.slice(chunkIndexRef.current);
+      speakingRef.current = false;
+      window.speechSynthesis?.cancel();
+    }
+  };
+
+  const resumeAudio = () => {
+    if (stateRef.current.phase === "listening") {
+      if (!wantListeningRef.current) runActionRef.current({ kind: "start-listening" });
+      return;
+    }
+    const chunks = deferredSpeechRef.current;
+    if (stateRef.current.phase === "speaking" && chunks && chunks.length > 0) {
+      deferredSpeechRef.current = null;
+      speak(chunks);
+    }
+  };
+
   // Speech handlers outlive a render, so they read the latest callbacks from here.
   useEffect(() => {
     applyRef.current = apply;
     runActionRef.current = runAction;
+    suspendRef.current = suspendAudio;
+    resumeRef.current = resumeAudio;
     autoSendRef.current = autoSend;
+    activeRef.current = active;
+    sessionErrorRef.current = sessionError;
   });
 
   useEffect(() => {
@@ -270,20 +356,60 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
     // The loop runs for the life of the panel; only a reason change re-arms it.
   }, [disabledReason]);
 
+  // A covered or retained session keeps its view mounted, so it has to be silenced
+  // explicitly rather than relying on the browser.
+  useEffect(() => {
+    if (!active) suspendRef.current();
+    else resumeRef.current();
+  }, [active, disabledReason]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") suspendRef.current();
+      else resumeRef.current();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // Turning auto-send off while a phrase is pending hands it back for review
+  // instead of letting the armed timer send it unseen.
+  useEffect(() => {
+    if (autoSend || quietTimerRef.current === null) return;
+    disarmQuietTimer();
+    applyRef.current({ kind: "settle" });
+  }, [autoSend]);
+
   // The turn is over once a reply exists and the agent is idle again. The
   // transcript is a store owned by the daemon, not a local prop event, so the
   // only place it can be observed is an effect.
   /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- turn completion arrives from the daemon's transcript */
   useEffect(() => {
     if (state.phase !== "waiting") return;
+    const sentText = sentTextRef.current;
+    let promptIndex = promptIndexRef.current;
+    if (promptIndex === null) {
+      const landed = sentText ? sentPromptIndex(activity, sentIndexRef.current, sentText) : null;
+      // A command queued behind a running turn has not started yet, so that
+      // turn ending is not this loop's turn to read.
+      if (landed === null) {
+        // A refused send resolves normally and reports here instead.
+        if (sessionError && sessionError !== sentErrorRef.current) {
+          applyRef.current({ kind: "error", message: sessionError });
+        }
+        return;
+      }
+      promptIndexRef.current = landed;
+      promptIndex = landed;
+    }
     if (turnActive) {
       sawTurnRef.current = true;
       return;
     }
-    const reply = latestAgentReply(activity, sentIndexRef.current);
+    const reply = latestAgentReply(activity, promptIndex + 1);
     if (!sawTurnRef.current && reply === null) return;
     applyRef.current({ kind: "turn-ended", reply });
-  }, [state.phase, turnActive, activity]);
+  }, [state.phase, turnActive, activity, sessionError]);
   /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
 
   const end = () => {

@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ActivityRow } from "../../lib/acpTypes";
-import { latestAgentReply, speakableText, spokenReply, splitForSpeech } from "../voiceScript";
+import { latestAgentReply, sentPromptIndex, speakableText, spokenReply, splitForSpeech } from "../voiceScript";
 
 const at = "2026-12-11T10:00:00Z";
 
@@ -23,6 +23,14 @@ describe("speakableText", () => {
     ["html", "Use <b>this</b> one.", "Use this one."],
     ["quotes", "> quoted line", "quoted line"],
     ["empty after filtering", "```\nonly code\n```", "Code omitted."],
+    ["tilde fenced code", "Run this:\n~~~sh\ncargo build\n~~~\nDone.", "Run this: Code omitted. Done."],
+    ["an unclosed fence", "Run this:\n```sh\ncargo build", "Run this: Code omitted."],
+    [
+      "a table without outer pipes",
+      "Counts:\nName | Count\n--- | ---\nWidgets | 12\nDone.",
+      "Counts: Table omitted. Done.",
+    ],
+    ["prose with a pipe", "Use a | b syntax.", "Use a | b syntax."],
   ])("%s", (_label, input, expected) => {
     expect(speakableText(input)).toBe(expected);
   });
@@ -101,5 +109,32 @@ describe("latestAgentReply", () => {
   it("ignores rows before the window", () => {
     const activity = [row("a1", "message", "Old."), row("u2", "user_prompt", "go"), row("a2", "message", "New.")];
     expect(latestAgentReply(activity, 1)).toBe("New.");
+  });
+
+  it("keeps the boundary of an empty message opener", () => {
+    const activity = [
+      row("u1", "user_prompt", "go"),
+      row("a1", "message", "First.", { messageStart: true }),
+      row("a2", "message", "", { messageStart: true }),
+      row("a3", "message", "Second."),
+    ];
+    expect(latestAgentReply(activity, 0)).toBe("First.\n\nSecond.");
+  });
+});
+
+describe("sentPromptIndex", () => {
+  it("finds the command once it lands in the transcript", () => {
+    const activity = [row("u1", "user_prompt", "run the tests")];
+    expect(sentPromptIndex(activity, 0, "run the tests")).toBe(0);
+  });
+
+  it("ignores an identical prompt from an earlier turn", () => {
+    const activity = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "Old.")];
+    expect(sentPromptIndex(activity, 2, "run the tests")).toBeNull();
+  });
+
+  it("matches a command drained as part of a combined prompt", () => {
+    const activity = [row("u1", "user_prompt", "first ask\n\nrun the tests")];
+    expect(sentPromptIndex(activity, 0, "run the tests")).toBe(0);
   });
 });
