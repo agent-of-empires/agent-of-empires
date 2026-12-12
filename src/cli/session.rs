@@ -1422,10 +1422,11 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let mut working = inst.clone();
     working.source_profile = profile.to_string();
 
-    let outcome = working.restart_with_resume_policy(
+    let outcome = working.restart_with_retry_notice(
         crate::terminal::get_size(),
         false,
         crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
+        || eprintln!("Restart finalization is pending. Retrying…"),
     )?;
     if let StartOutcome::Indeterminate { cause } = outcome {
         bail!("{}", cause.message());

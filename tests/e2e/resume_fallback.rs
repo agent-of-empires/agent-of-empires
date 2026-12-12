@@ -163,7 +163,7 @@ fn local_restart_settles_transient_probe_failure_before_exit() {
             "#!/bin/sh\ncase \" $* \" in\n\
              *' new-session '*) : > {launch};;\n\
              *' display-message '*'#{{window_linked}}'*)\n\
-             if [ -e {launch} ] && [ \"$(wc -l < {failures})\" -lt 2 ]; then\n\
+             if [ -e {launch} ] && [ \"$(wc -l < {failures})\" -lt 4 ]; then\n\
                echo failure >> {failures}; exit 1\n\
              fi;;\nesac\nexec {tmux} \"$@\"\n",
             launch = sh_quote(&launch),
@@ -180,7 +180,17 @@ fn local_restart_settles_transient_probe_failure_before_exit() {
         !restarted.status.success(),
         "uncertain launch must still be refused"
     );
-    assert_eq!(fs::read_to_string(&failures).unwrap(), "failure\nfailure\n");
+    assert!(restarted.stdout.is_empty(), "{restarted:?}");
+    let stderr = String::from_utf8_lossy(&restarted.stderr);
+    assert_eq!(
+        stderr.matches("Restart finalization is pending").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&failures).unwrap(),
+        "failure\nfailure\nfailure\nfailure\n"
+    );
     let sessions = h.read_sessions();
     let row = session_by_title(&sessions, TITLE);
     assert!(row["lifecycle_reservation"].is_null(), "{row}");
@@ -228,6 +238,7 @@ fn migrated_unknown_restart_resumes_the_stored_conversation() {
     });
     let restarted = h.run_cli(&["session", "restart", TITLE]);
     assert!(restarted.status.success(), "{restarted:?}");
+    assert!(!String::from_utf8_lossy(&restarted.stderr).contains("Restart finalization is pending"));
     let lines = wait_for_logged_args(&log, STALE_SID);
     assert!(
         lines

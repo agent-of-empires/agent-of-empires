@@ -217,6 +217,16 @@ impl Instance {
         skip_on_launch: bool,
         resume_policy: ResumeAttemptPolicy,
     ) -> Result<StartOutcome> {
+        self.restart_with_retry_notice(size, skip_on_launch, resume_policy, || {})
+    }
+
+    pub(crate) fn restart_with_retry_notice(
+        &mut self,
+        size: Option<(u16, u16)>,
+        skip_on_launch: bool,
+        resume_policy: ResumeAttemptPolicy,
+        on_retry: impl FnOnce(),
+    ) -> Result<StartOutcome> {
         self.orchestrate_resume_launch(
             size,
             skip_on_launch,
@@ -226,6 +236,7 @@ impl Instance {
                 discard_sandbox_container: false,
                 conversation_carry: None,
             },
+            on_retry,
         )
     }
 
@@ -250,6 +261,7 @@ impl Instance {
                 discard_sandbox_container,
                 conversation_carry,
             },
+            || {},
         )
     }
 
@@ -467,6 +479,7 @@ impl Instance {
                 discard_sandbox_container: false,
                 conversation_carry: None,
             },
+            || {},
         )
     }
 
@@ -475,6 +488,7 @@ impl Instance {
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
         options: ResumeLaunchOptions,
+        on_retry: impl FnOnce(),
     ) -> Result<StartOutcome> {
         let profile = self.effective_profile();
         let storage = crate::session::storage::Storage::new(&profile, self.resolve_file_watch())
@@ -490,6 +504,7 @@ impl Instance {
         };
         // One-shot callers must not exit while a detached thread owns settlement.
         let release = crate::session::LifecycleRelease::IndeterminateLaunch(pending.clone());
+        let mut on_retry = Some(on_retry);
         crate::session::storage::retry_deferred_lifecycle_release(
             true,
             || {
@@ -501,7 +516,12 @@ impl Instance {
                     None,
                 )
             },
-            std::thread::sleep,
+            |delay| {
+                if let Some(notice) = on_retry.take() {
+                    notice();
+                }
+                std::thread::sleep(delay);
+            },
         )
         .with_context(|| pending.clone())?;
         Ok(StartOutcome::Indeterminate {
