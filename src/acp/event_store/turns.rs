@@ -1127,6 +1127,54 @@ mod tests {
             !store.has_in_flight_turn("stale"),
             "a silent background agent is gone"
         );
+
+        let stale_launch_at =
+            crate::time::Timestamp::now().as_millis() - (BACKGROUND_AGENT_STALE_AFTER_MS + 60_000);
+        record_from(
+            &store,
+            "stale-launch",
+            1,
+            [user_prompt("go"), stopped("prompt_complete")],
+        );
+        store
+            .record_at(
+                "stale-launch",
+                3,
+                &bg_launched("bg-stale", "/tmp/bg-stale.jsonl"),
+                stale_launch_at,
+            )
+            .unwrap();
+        assert!(
+            !store.has_in_flight_turn("stale-launch"),
+            "an old launch without recent progress is stale"
+        );
+
+        record_from(
+            &store,
+            "recent-progress",
+            1,
+            [user_prompt("go"), stopped("prompt_complete")],
+        );
+        store
+            .record_at(
+                "recent-progress",
+                3,
+                &bg_launched("bg-recent", "/tmp/bg-recent.jsonl"),
+                stale_launch_at,
+            )
+            .unwrap();
+        store
+            .record_at(
+                "recent-progress",
+                4,
+                &progress(),
+                crate::time::Timestamp::now().as_millis(),
+            )
+            .unwrap();
+        assert!(
+            store.has_in_flight_turn("recent-progress"),
+            "recent progress keeps an old launch in flight"
+        );
     }
 
     #[test]
