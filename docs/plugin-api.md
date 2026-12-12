@@ -516,8 +516,9 @@ Writing a per-project value sends `plugin.settings.changed` with the usual `{ re
 | `unread` | bool | The session carries the unread marker; always `false` while `session.unread_indicator` is off. |
 | `workspace_repos` | array | One `{ source_path, branch, worktree_path }` per repo checkout of a multi-repo workspace; empty otherwise. `branch` is the branch recorded at workspace creation and can be stale; read `worktree_path` for the live checkout. |
 | `worktree` | object | `{ branch, main_repo_path, managed_by_aoe }`; present only for worktree sessions. |
+| `suggestion` | object | `{ provider_id, id, source_url? }` for a session started from a published suggestion, absent otherwise. `source_url` is the item's own source, stamped by the host when it claimed the link, so a provider can bind the thing the session is about (a pull request, an issue) instead of inferring it from the checkout's branch. |
 
-`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries) and `worktree` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
+`trashed`, `unread`, `workspace_repos` (and its `worktree_path` entries), `worktree` and `suggestion` were added after the first release; they are additive RPC fields and do not change the manifest `api_version`. Treat a missing key as absent on an older host.
 
 ## Session-driving RPCs
 

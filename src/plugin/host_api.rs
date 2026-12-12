@@ -798,6 +798,17 @@ pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
             "managed_by_aoe": w.managed_by_aoe,
         });
     }
+    // The suggestion this Session was started from. `source_url` is what the item
+    // pointed at, stamped by the host when it claimed the link, so a provider can
+    // recognise its own item and bind the thing the Session is about (a pull
+    // request, an issue) without guessing from the checkout's branch.
+    if let Some(s) = &i.suggestion {
+        let mut origin = json!({ "provider_id": s.provider_id, "id": s.id });
+        if let Some(url) = s.source_url.as_deref().filter(|u| !u.is_empty()) {
+            origin["source_url"] = json!(url);
+        }
+        row["suggestion"] = origin;
+    }
     row
 }
 
@@ -1663,6 +1674,36 @@ mod tests {
         assert_eq!(events[0]["seq"], json!(2));
         assert_eq!(events[0]["payload"]["n"], json!(2));
         assert_eq!(got["high_seq"], json!(3));
+    }
+
+    #[test]
+    fn session_summary_names_the_suggestion_a_session_was_started_from() {
+        let mut linked = crate::session::Instance::new("terminal", "/tmp/x");
+        assert!(
+            session_summary(&linked).get("suggestion").is_none(),
+            "an ordinary Session names no suggestion"
+        );
+        linked.suggestion = Some(crate::session::SuggestionOrigin {
+            provider_id: "agent-of-empires.github".into(),
+            id: "abc".into(),
+            profile: None,
+            source_url: Some("https://github.com/acme/widgets/pull/42".into()),
+        });
+        let row = session_summary(&linked);
+        assert_eq!(
+            row["suggestion"],
+            json!({
+                "provider_id": "agent-of-empires.github",
+                "id": "abc",
+                "source_url": "https://github.com/acme/widgets/pull/42",
+            })
+        );
+        // An origin with no source (a Session linked before the field existed)
+        // omits it rather than publishing an empty string.
+        linked.suggestion.as_mut().unwrap().source_url = None;
+        assert!(session_summary(&linked)["suggestion"]
+            .get("source_url")
+            .is_none());
     }
 
     #[test]

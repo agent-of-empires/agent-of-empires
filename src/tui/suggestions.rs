@@ -647,6 +647,7 @@ fn start_for(snapshot: Option<&Snapshot>, key: &ItemKey, prepared: Prepared) -> 
             provider_id: key.0.clone(),
             id: key.1.clone(),
             profile: None,
+            source_url: None,
         }),
     }
 }

@@ -263,6 +263,22 @@ pub(crate) fn attach_presets(
     }
 }
 
+/// The item's own source, read without its mapping.
+///
+/// Separate from `find_item_with_mapping` for callers that want the source and
+/// nothing else: an undecodable stored mapping is a tolerated store state, and
+/// it must not cost a Session the source it was started for.
+pub(crate) fn item_source(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    id: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(find_item(conn, profile, provider, id)?
+        .map(|item| item.source_url)
+        .filter(|url| !url.is_empty()))
+}
+
 /// The live item plus the mapping its `mapping_key` names, if any.
 pub(crate) fn find_item_with_mapping(
     conn: &Connection,
@@ -853,5 +869,28 @@ mod tests {
         let mappings = load_mappings(&conn, "p").unwrap();
         assert_eq!(mappings.len(), 1);
         assert_eq!(mappings[&("x".into(), "good".into())], ["/a"]);
+    }
+
+    #[test]
+    fn a_source_survives_an_undecodable_mapping() {
+        let conn = store();
+        let mut published = item("a", "assigned");
+        published.mapping_key = Some("acme/widgets".into());
+        publish(&conn, "p", &[published]);
+        conn.execute(
+            "INSERT OR REPLACE INTO suggestion_mappings (profile, provider_id, mapping_key, projects_json)
+             VALUES ('p', 'acme.github', 'acme/widgets', 'not json')",
+            [],
+        )
+        .unwrap();
+        let provider = provider();
+        assert!(
+            find_item_with_mapping(&conn, "p", &provider, "a").is_err(),
+            "the undecodable mapping is what makes the paired lookup fail"
+        );
+        assert_eq!(
+            item_source(&conn, "p", &provider, "a").unwrap().as_deref(),
+            Some("https://example.com/1")
+        );
     }
 }

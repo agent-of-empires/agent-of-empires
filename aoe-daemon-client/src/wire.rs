@@ -225,13 +225,18 @@ pub struct CliCreationOptions {
     pub worktree_path_id: Option<String>,
 }
 
-/// Published suggestion that started a session. The server sets the profile.
+/// Published suggestion that started a session. The server sets the profile,
+/// and stamps `source_url` from the published item rather than taking it from
+/// the request, so a Session remembers what it was started for even after the
+/// item is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionOrigin {
     pub provider_id: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

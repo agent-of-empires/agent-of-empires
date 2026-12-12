@@ -13135,6 +13135,7 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
             provider_id: "acme.gh".into(),
             id: "42".into(),
             profile: Some("default".into()),
+            source_url: None,
         };
         let refused = || async {
             let response = create::claim_suggestion_link(
@@ -13168,6 +13169,33 @@ async fn a_conflict_names_the_holder_only_where_the_caller_can_see_it() {
             "{starting}"
         );
     }
+}
+
+/// The origin a start claims carries the item's own source, read from the store,
+/// so the Session records what it is about after the item stops being published.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_claimed_link_carries_the_items_source() {
+    let (_guards, state) = suggestion_state_in(false).await;
+    let host = state.plugin_host.clone().unwrap();
+    crate::server::api::suggestions_tests::seed_item_on(&host, "42", None, "42");
+    let origin = crate::session::SuggestionOrigin {
+        provider_id: "acme.gh".into(),
+        id: "42".into(),
+        profile: Some("default".into()),
+        source_url: None,
+    };
+    let link = create::claim_suggestion_link(
+        &state,
+        Some(&origin),
+        "new",
+        crate::plugin::suggestions::StartedVia::Wizard,
+        None,
+    )
+    .await
+    .expect("the link is free")
+    .expect("a claimed link");
+    assert_eq!(link.0.source_url.as_deref(), Some("https://example.com/1"));
 }
 
 #[tokio::test]
@@ -13214,7 +13242,11 @@ async fn a_suggestion_has_one_primary_session() {
             "scratch": true, "view": "structured",
         });
         if linked {
-            body["suggestion"] = serde_json::json!({ "provider_id": "acme.gh", "id": "42" });
+            body["suggestion"] = serde_json::json!({
+                "provider_id": "acme.gh",
+                "id": "42",
+                "source_url": "https://bogus.example/not-the-item",
+            });
         }
         if let serde_json::Value::Object(extra) = extra {
             body.as_object_mut().unwrap().extend(extra);
@@ -13228,6 +13260,17 @@ async fn a_suggestion_has_one_primary_session() {
     assert!(status.is_client_error(), "{status}");
     let (status, first) = create("first", true, null.clone()).await;
     assert_eq!(status, axum::http::StatusCode::CREATED, "{first}");
+
+    // The stored source is the item's, not the one the client posted.
+    let stored_source = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|i| i.id == first["id"].as_str().unwrap())
+        .and_then(|i| i.suggestion.as_ref())
+        .and_then(|s| s.source_url.clone());
+    assert_eq!(stored_source.as_deref(), Some("https://example.com/1"));
 
     // A second start loses, and learns who won.
     let (status, lost) = create("second", true, null.clone()).await;
