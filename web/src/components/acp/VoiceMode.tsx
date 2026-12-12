@@ -1,5 +1,5 @@
 // Voice mode for a structured session: a hands-free call loop over the browser's
-// speech APIs. Recognition fills the composer's role, and only the filtered
+// speech APIs. Speech is sent once the speaker pauses, and only the filtered
 // prose of the finished turn is spoken.
 
 import { useEffect, useRef, useState } from "react";
@@ -9,6 +9,13 @@ import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
 import { latestAgentReply } from "../../lib/voiceScript";
+import { usePersistedFlag } from "../usePersistedFlag";
+
+const AUTO_SEND_FLAG = "aoe:voice-auto-send:v1";
+
+// Speech engines finalize a phrase at every pause, so a short pause mid-sentence
+// must not send; this waits for the speaker to actually stop.
+const QUIET_MS = 1500;
 
 interface SpeechResultLike {
   isFinal: boolean;
@@ -76,7 +83,8 @@ interface Props {
 }
 
 const PHASE_COPY = {
-  listening: "Listening. Say what you need.",
+  listening: "Listening. Speak, and it sends when you pause.",
+  listeningManual: "Listening. Say what you need.",
   confirming: "Send this command?",
   waiting: "Waiting for the agent to finish the turn.",
   speaking: "Reading the answer.",
@@ -84,18 +92,37 @@ const PHASE_COPY = {
 
 export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClose }: Props) {
   const [state, setState] = useState(initialVoiceState);
+  const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
+  const autoSendRef = useRef(autoSend);
   const stateRef = useRef(state);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const wantListeningRef = useRef(false);
   const speakingRef = useRef(false);
+  const quietTimerRef = useRef<number | null>(null);
   const sentIndexRef = useRef(0);
   const sawTurnRef = useRef(false);
   const activityRef = useRef(activity);
   const applyRef = useRef<(event: VoiceEvent) => void>(() => {});
   const runActionRef = useRef<(action: VoiceAction) => void>(() => {});
 
+  const disarmQuietTimer = () => {
+    if (quietTimerRef.current !== null) {
+      window.clearTimeout(quietTimerRef.current);
+      quietTimerRef.current = null;
+    }
+  };
+
+  const armQuietTimer = () => {
+    disarmQuietTimer();
+    if (!autoSendRef.current) return;
+    quietTimerRef.current = window.setTimeout(() => {
+      quietTimerRef.current = null;
+      applyRef.current({ kind: "settle" });
+    }, QUIET_MS);
+  };
+
   const apply = (event: VoiceEvent) => {
-    const { state: next, actions } = voiceTransition(stateRef.current, event);
+    const { state: next, actions } = voiceTransition(stateRef.current, event, { autoSend: autoSendRef.current });
     stateRef.current = next;
     setState(next);
     for (const action of actions) runActionRef.current(action);
@@ -151,15 +178,19 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
       recognition.interimResults = true;
       recognition.lang = speechLanguage();
       recognition.onresult = (event) => {
+        // A recognition session carries the whole utterance, so it is joined as a
+        // whole; a pause mid-sentence must not truncate the command.
         let text = "";
-        let final = false;
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        let settled = false;
+        for (let i = 0; i < event.results.length; i += 1) {
           const result = event.results[i];
           if (!result) continue;
           text += result[0].transcript;
-          if (result.isFinal) final = true;
+          if (result.isFinal) settled = true;
         }
-        if (text) applyRef.current({ kind: "heard", text, final });
+        if (!text) return;
+        applyRef.current({ kind: "heard", text, final: settled });
+        armQuietTimer();
       };
       recognition.onerror = (event) => {
         // Silence and a deliberate stop are not failures.
@@ -213,6 +244,7 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
   useEffect(() => {
     applyRef.current = apply;
     runActionRef.current = runAction;
+    autoSendRef.current = autoSend;
   });
 
   useEffect(() => {
@@ -228,9 +260,10 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
       applyRef.current({ kind: "error", message: disabledReason });
       return;
     }
-    if (stateRef.current.phase === "listening") listen();
+    if (stateRef.current.phase === "listening") runActionRef.current({ kind: "start-listening" });
     return () => {
       wantListeningRef.current = false;
+      disarmQuietTimer();
       recognitionRef.current?.abort();
       stopSpeaking();
     };
@@ -254,10 +287,12 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
   /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
 
   const end = () => {
+    disarmQuietTimer();
     applyRef.current({ kind: "end" });
   };
   const close = () => {
     wantListeningRef.current = false;
+    disarmQuietTimer();
     recognitionRef.current?.abort();
     stopSpeaking();
     onClose();
@@ -293,8 +328,23 @@ export function VoiceMode({ activity, turnActive, disabledReason, onSend, onClos
               ? PHASE_COPY.waiting
               : state.phase === "speaking"
                 ? PHASE_COPY.speaking
-                : PHASE_COPY.listening}
+                : autoSend
+                  ? PHASE_COPY.listening
+                  : PHASE_COPY.listeningManual}
       </div>
+
+      {(state.phase === "listening" || state.phase === "confirming") && (
+        <label className="mt-2 flex w-fit items-center gap-2 text-xs md:text-meta text-text-dim">
+          <input
+            type="checkbox"
+            checked={autoSend}
+            onChange={toggleAutoSend}
+            data-testid="voice-auto-send"
+            className="h-3.5 w-3.5 accent-brand-500"
+          />
+          Send when I pause
+        </label>
+      )}
 
       {state.phase === "listening" && state.heard && (
         <div className="mt-1 text-sm text-text-dim" data-testid="voice-heard">

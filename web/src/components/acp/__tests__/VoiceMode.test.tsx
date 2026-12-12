@@ -35,7 +35,12 @@ function speakResult(text: string, final: boolean) {
   });
 }
 
+const AUTO_SEND_KEY = "aoe:voice-auto-send:v1";
+
 beforeEach(() => {
+  window.localStorage.clear();
+  // Manual confirmation is the opt-in path; the default sends on a pause.
+  window.localStorage.setItem(AUTO_SEND_KEY, "false");
   recognition = null;
   spoken.length = 0;
   // `new` on a function that returns an object yields that object.
@@ -73,13 +78,33 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
+  window.localStorage.clear();
   delete (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition;
   delete (window as unknown as { SpeechSynthesisUtterance?: unknown }).SpeechSynthesisUtterance;
   delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
 });
 
 describe("VoiceMode", () => {
-  it("asks for confirmation before sending a recognized command", () => {
+  it("sends on its own once the speaker pauses", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = vi.fn();
+    vi.useFakeTimers();
+    render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
+
+    expect(screen.getByText("Listening. Speak, and it sends when you pause.")).toBeTruthy();
+    speakResult("run the tests", true);
+    expect(onSend).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+
+    expect(onSend).toHaveBeenCalledWith("run the tests");
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
+  });
+
+  it("waits for a tap when auto-send is off", () => {
     const onSend = vi.fn();
     render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
 

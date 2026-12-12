@@ -1,6 +1,6 @@
-// The hands-free call loop: listen, confirm, send, wait, speak, listen again.
-// Kept pure so the awkward parts (overlapping speech, empty replies, a failed
-// send) are decided in one place and tested without a microphone.
+// The hands-free call loop: listen, send, wait, speak, listen again. Kept pure so
+// the awkward parts (overlapping speech, empty replies, a failed send) are
+// decided in one place and tested without a microphone.
 
 import { spokenReply } from "./voiceScript";
 
@@ -16,8 +16,17 @@ export interface VoiceState {
   error: string | null;
 }
 
+export interface VoiceOptions {
+  /** Send the command as soon as the speaker pauses instead of asking for a tap. */
+  autoSend: boolean;
+}
+
+const DEFAULT_OPTIONS: VoiceOptions = { autoSend: false };
+
 export type VoiceEvent =
   | { kind: "heard"; text: string; final: boolean }
+  /** The speaker went quiet, so whatever was recognized is the whole command. */
+  | { kind: "settle" }
   | { kind: "confirm" }
   | { kind: "discard" }
   | { kind: "turn-ended"; reply: string | null }
@@ -36,7 +45,11 @@ export function initialVoiceState(): VoiceState {
   return { phase: "listening", heard: "", candidate: null, error: null };
 }
 
-export function voiceTransition(state: VoiceState, event: VoiceEvent): { state: VoiceState; actions: VoiceAction[] } {
+export function voiceTransition(
+  state: VoiceState,
+  event: VoiceEvent,
+  options: VoiceOptions = DEFAULT_OPTIONS,
+): { state: VoiceState; actions: VoiceAction[] } {
   if (event.kind === "end") {
     return {
       state: { ...state, phase: "ended", heard: "", candidate: null },
@@ -56,10 +69,22 @@ export function voiceTransition(state: VoiceState, event: VoiceEvent): { state: 
       const text = event.text.trim();
       if (!event.final) return { state: { ...state, heard: text }, actions: [] };
       if (!text) return { state: { ...state, heard: "" }, actions: [] };
-      // Speech engines often leave a trailing fragment of the same phrase final.
+      if (options.autoSend) {
+        // A final result can arrive mid-sentence, so the caller settles on silence.
+        return { state: { ...state, heard: text, candidate: text, error: null }, actions: [] };
+      }
       return {
         state: { phase: "confirming", heard: text, candidate: text, error: null },
         actions: [{ kind: "stop-listening" }],
+      };
+    }
+    case "settle": {
+      // Only reachable while auto-sending: recognition holds the phase open.
+      if (state.phase !== "listening" || !state.candidate) return { state, actions: [] };
+      const text = state.candidate;
+      return {
+        state: { phase: "waiting", heard: "", candidate: null, error: null },
+        actions: [{ kind: "stop-listening" }, { kind: "send", text }],
       };
     }
     case "confirm": {
