@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { useSnapshotStore } from "./useSnapshotStore";
 import { listen } from "./domEvents";
 import { isIOS } from "../lib/platform";
-import { raisesKeyboard } from "../lib/editingFocus";
+import { mayHaveSoftKeyboard } from "../lib/editingFocus";
 import { appWindowHeight } from "../lib/iosWindowHeight";
 
 interface MobileKeyboardSnapshot {
@@ -15,11 +15,6 @@ const RESUME_SETTLE_MS = 500;
 /** By time, not frames: a 120 Hz screen runs a keyboard animation in twice the frames. */
 const POLL_STABLE_MS = 150;
 const POLL_MAX_MS = 1500;
-
-/** A soft keyboard is only up for a focused editable; an iframe's focus is inside it, so it may be one. */
-function mayHaveSoftKeyboard(el: Element | null): boolean {
-  return el instanceof HTMLIFrameElement || raisesKeyboard(el);
-}
 
 /**
  * `releaseOnResume` names an input with no visible tap target of its own: iOS can drop the keyboard on an app switch

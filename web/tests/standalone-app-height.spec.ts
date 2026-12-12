@@ -118,6 +118,11 @@ test("installed app, window left short after the keyboard: the app keeps the scr
   page,
 }) => {
   // iOS can leave an installed app's window short by the status bar once the keyboard closes, until a relaunch.
+  // Its `screen` stays the phone's, where Chromium's follows the viewport.
+  await page.addInitScript(() => {
+    Object.defineProperty(Screen.prototype, "width", { get: () => 390 });
+    Object.defineProperty(Screen.prototype, "height", { get: () => 844 });
+  });
   await markStandalone(page);
   await openTerminal(page);
   await focusTerminalInput(page);
@@ -127,6 +132,17 @@ test("installed app, window left short after the keyboard: the app keeps the scr
   const l = await layout(page);
   expect(l.shellBottom, "app reaches the screen's bottom").toBeCloseTo(844, 0);
   expect(l.rowBottom, "key row reaches the screen's bottom").toBeCloseTo(844, 0);
+
+  // The next keyboard lifts the row from the screen's bottom, not the short window's.
+  await focusTerminalInput(page);
+  const keyboard = 336;
+  await page.evaluate((keyboard) => {
+    const vv = window.visualViewport!;
+    Object.defineProperty(vv, "height", { get: () => 844 - keyboard, configurable: true });
+    Object.defineProperty(vv, "offsetTop", { get: () => 0, configurable: true });
+    vv.dispatchEvent(new Event("resize"));
+  }, keyboard);
+  await expect.poll(async () => (await layout(page)).rowBottom).toBeCloseTo(844 - keyboard, 0);
 });
 
 test("installed app, keyboard up: the key row sits on the keyboard", async ({ page }) => {
