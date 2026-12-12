@@ -756,7 +756,7 @@ A pane session's agent writes to its terminal, so the Daemon sees no ACP events 
 
 Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
 
-The grant alone permits the append; it does not by itself make the Daemon's surface document report `structured.transcript: plugin`. That report also needs the granted plugin to declare an `[[agent_integrations]]` entry whose `tool` matches the session, and the session's configuration to leave that tool to the plugin rather than launch a custom command under it. A plugin that appends without the matching entry still records turns, but Clients are not told cards exist. The report does not follow the pane's live status: a stopped or archived pane keeps the turns it recorded, so the document keeps naming its source.
+The grant alone permits the append; it does not by itself make the Daemon's surface document report `structured.transcript: plugin`. That report also needs the granted plugin to declare an `[[agent_integrations]]` entry whose `tool` matches the session, and the session's configuration to leave that tool to the plugin rather than launch its own command under it, whether through `custom_agents` or `agent_command_override`. A plugin that appends without the matching entry still records turns, but Clients are not told cards exist. The report does not follow the pane's live status: a stopped or archived pane keeps the turns it recorded, so the document keeps naming its source.
 
 **Request.** `{ session_id, turn_id, entries }`.
 
