@@ -561,3 +561,29 @@ describe("SessionBanners startup line", () => {
     expect(screen.queryByTestId("startup-wait-restart-cost") !== null).toBe(canRestart);
   });
 });
+
+describe("SessionBanners stopped Worker", () => {
+  it.each([
+    ["offers a send and Reconnect where the server allows a restart", true],
+    ["offers neither on read-only and CityHall dashboards, where both are refused", false],
+  ])("%s", (_label, canRestart) => {
+    render(
+      <SessionBanners
+        sessionId="s1"
+        state={{ ...emptyAcpState(), workerStopped: true }}
+        startingAgent={null}
+        canRestart={canRestart}
+        acpWorkerState="running"
+        trashedAt={null}
+        archivedAt={null}
+        snoozedUntil={null}
+        dismissError={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Structured view worker stopped")).toBeTruthy();
+    expect([
+      screen.queryByText(/Sending a message starts it again, or press Reconnect\./) !== null,
+      screen.queryByRole("button", { name: "Reconnect" }) !== null,
+    ]).toEqual([canRestart, canRestart]);
+  });
+});

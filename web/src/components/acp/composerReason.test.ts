@@ -6,34 +6,29 @@ const ready: ComposerReasonInput = {
   agent: "Claude Code",
   blocked: null,
   readOnly: false,
+  serverDown: false,
   waitingFor: null,
   workerStarting: false,
   workerDown: false,
-  rateLimitParked: false,
-  rateLimit: null,
-  rateLimitAutoResume: true,
 };
 const GONE = "Recreate the container to send messages.";
+const READ_ONLY = "This Daemon is read-only, so messages can't be sent.";
+const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
 
 describe("composerReason", () => {
-  it("says what Send does in each state, a blocking reason first and then the state cards' order", () => {
+  it("says what Send does in each state, a blocking reason first, then the state cards' order, and nothing delayed while the Daemon is unreachable", () => {
     const rows: Array<[string, Partial<ComposerReasonInput>, ReturnType<typeof composerReason>]> = [
       ["ready", {}, null],
       ["container gone", { blocked: GONE }, { text: GONE, blocking: true }],
       [
         "container gone outranks the rest",
-        { blocked: GONE, workerDown: true, rateLimitParked: true, waitingFor: "Claude Code" },
+        { blocked: GONE, readOnly: true, workerDown: true, waitingFor: "Claude Code" },
         { text: GONE, blocking: true },
       ],
       [
         "read-only outranks every delayed send",
-        { readOnly: true, workerDown: true, rateLimitParked: true },
-        { text: "This Daemon is read-only, so messages can't be sent.", blocking: true },
-      ],
-      [
-        "a gone container's own remedy outranks read-only",
-        { blocked: GONE, readOnly: true },
-        { text: GONE, blocking: true },
+        { readOnly: true, workerDown: true, workerStarting: true },
+        { text: READ_ONLY, blocking: true },
       ],
       ["new Session starting", { waitingFor: "Codex" }, { text: "Sends when Codex is ready.", blocking: false }],
       ["restarting", { workerStarting: true }, { text: "Sends when Claude Code starts.", blocking: false }],
@@ -42,30 +37,21 @@ describe("composerReason", () => {
         { workerStarting: true, workerDown: true },
         { text: "Sends when Claude Code starts.", blocking: false },
       ],
+      ["stopped", { workerDown: true }, { text: STOPPED, blocking: false }],
       [
-        "stopped",
-        { workerDown: true },
-        { text: "Claude Code is stopped: Send starts it, then sends.", blocking: false },
+        "Daemon unreachable: no delayed send is promised",
+        { serverDown: true, workerDown: true, waitingFor: "Codex" },
+        null,
       ],
       [
-        "stopped outranks the usage limit",
-        { workerDown: true, rateLimitParked: true },
-        { text: "Claude Code is stopped: Send starts it, then sends.", blocking: false },
+        "Daemon unreachable: read-only still shows",
+        { serverDown: true, readOnly: true },
+        { text: READ_ONLY, blocking: true },
       ],
       [
-        "usage limit, auto-resume off",
-        { rateLimitParked: true, rateLimitAutoResume: false },
-        { text: "Held until you resume: auto-resume is off.", blocking: false },
-      ],
-      [
-        "usage limit, auto-resume unknown",
-        { rateLimitParked: true, rateLimitAutoResume: undefined },
-        { text: "Held by the rate limit.", blocking: false },
-      ],
-      [
-        "usage limit, no reset time",
-        { rateLimitParked: true },
-        { text: "Sends after the rate limit lifts.", blocking: false },
+        "Daemon unreachable: a gone container still shows",
+        { serverDown: true, blocked: GONE },
+        { text: GONE, blocking: true },
       ],
     ];
     expect(rows.map(([name, input]) => [name, composerReason({ ...ready, ...input })])).toEqual(

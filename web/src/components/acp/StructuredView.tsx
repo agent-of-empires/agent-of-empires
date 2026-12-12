@@ -35,6 +35,7 @@ import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { composerReason } from "./composerReason";
+import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
@@ -492,8 +493,12 @@ function ComposerDock({
   );
   // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
   const workerDown =
-    (state.workerStopped || acpWorkerState === "absent") && !state.workerRestarting && !state.workerIdleStopped;
+    (state.workerStopped || acpWorkerState === "absent") &&
+    !state.workerRestarting &&
+    !state.workerIdleStopped &&
+    !state.rateLimitParked;
   const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  const serverDown = useServerDown();
   const reason = composerReason({
     agent,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
@@ -502,12 +507,10 @@ function ComposerDock({
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
+    serverDown,
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
-    rateLimitParked: state.rateLimitParked,
-    rateLimit: state.rateLimit,
-    rateLimitAutoResume: view.rateLimitAutoResume,
   });
   const blockedReason = reason?.blocking ? reason.text : null;
   return (

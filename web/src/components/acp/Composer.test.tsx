@@ -127,28 +127,40 @@ describe("toolbar and send", () => {
     expect(send.disabled).toBe(true);
   });
 
+  it("announces a reason that appears or changes from a status region that stays mounted", () => {
+    const { rerender } = render(<Harness />);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    rerender(<Harness sendReason="Sends when Claude Code starts." />);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Sends when Claude Code starts.");
+    rerender(<Harness sendReason={null} />);
+    expect([screen.getByRole("status") === status, status.textContent]).toEqual([true, ""]);
+  });
+
   it("sends nothing while blocked, even text a restored draft put there, and says why", () => {
     const enqueuePrompt = vi.fn();
     const { textarea } = mount({ blockedReason: "Recreate the container to send messages.", enqueuePrompt });
     fireEvent.change(textarea(), { target: { value: "restored draft" } });
     expect([textarea().disabled, textarea().placeholder]).toEqual([true, "Recreate the container to send messages."]);
-    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "Recreate the container to send messages." }) as HTMLButtonElement;
     expect([send.disabled, send.title]).toEqual([true, "Recreate the container to send messages."]);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
-  it("says under the field what Send will do, as Send's tooltip once there is text, and still sends", () => {
+  it("says under the field what Send will do, as Send's name and its tooltip once there is text, and still sends", () => {
     const enqueuePrompt = vi.fn();
     const reason = "Claude Code is stopped: Send starts it, then sends.";
     const { textarea } = mount({ sendReason: reason, enqueuePrompt });
     const line = screen.getByTestId("composer-reason");
-    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: reason }) as HTMLButtonElement;
+    // The name already says it, so Send isn't also described by the line.
     expect([
       line.textContent,
       textarea().getAttribute("aria-describedby"),
-      send.getAttribute("aria-describedby"),
-    ]).toEqual([reason, line.id, line.id]);
+      send.hasAttribute("aria-describedby"),
+    ]).toEqual([reason, line.id, false]);
     expect(send.title).toBe("Type a message to send");
     fireEvent.change(textarea(), { target: { value: "hello" } });
     expect([send.disabled, send.title]).toEqual([false, reason]);

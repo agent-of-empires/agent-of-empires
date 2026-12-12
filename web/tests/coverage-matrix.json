@@ -5202,17 +5202,17 @@
       "specs": [
         "tests/acp-composer-reason.spec.ts",
         "src/components/acp/composerReason.test.ts",
-        "src/components/acp/Composer.test.tsx"
+        "src/components/acp/Composer.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx"
       ],
       "components": [
         "web/src/components/acp/composerReason.ts",
-        "web/src/components/acp/queuedReason.ts",
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/SessionBanners.tsx"
       ],
-      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, a stopped Session (Send starts it, then sends), and a rate-limit park; it describes the field and Send, and is Send's tooltip once there is text. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder and Send's tooltip, with no line; then the state cards' order (#6872). Offline has no line: a send that fails offline is not kept. The Stopped banner says a message starts the Session again."
+      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. While the Daemon is unreachable only a blocking reason shows, since a send that fails then is not kept. Without a restart (read-only, CityHall) the Stopped banner offers neither a send nor Reconnect."
     },
     {
       "id": "acp.container-gone-read-only",

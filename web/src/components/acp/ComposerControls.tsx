@@ -355,14 +355,15 @@ export function SendButton({
   waitingFor = null,
   connecting = false,
   title: titleOverride = null,
-  describedBy,
+  label = null,
   onSend,
 }: {
   connected?: boolean;
   disabled?: boolean;
   /** Replaces the state's own tooltip, so it says what the composer's reason line says. */
   title?: string | null;
-  describedBy?: string;
+  /** Replaces the state's own accessible name, likewise. */
+  label?: string | null;
   /** For a Session that has never started: the Agent it waits for. */
   waitingFor?: string | null;
   /** The Worker is running; only the connection is down. */
@@ -386,8 +387,7 @@ export function SendButton({
   return (
     <button
       type="button"
-      aria-label={connected ? "Send message" : disconnectedLabel}
-      aria-describedby={describedBy}
+      aria-label={label ?? (connected ? "Send message" : disconnectedLabel)}
       title={title}
       onClick={onSend}
       disabled={disabled}
@@ -429,14 +429,14 @@ export function QueueSendButton({
   connecting = false,
   disabled = false,
   title: titleOverride = null,
-  describedBy,
+  label = null,
   onSend,
 }: {
   connected: boolean;
   steering: boolean;
   /** As on `SendButton`. */
   title?: string | null;
-  describedBy?: string;
+  label?: string | null;
   waitingFor?: string | null;
   connecting?: boolean;
   disabled?: boolean;
@@ -462,9 +462,9 @@ export function QueueSendButton({
     <button
       type="button"
       aria-label={
-        connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message")
+        label ??
+        (connected && steering ? "Send message into the current turn" : (pendingLabel ?? "Queue follow-up message"))
       }
-      aria-describedby={describedBy}
       title={title}
       onClick={onSend}
       disabled={disabled}

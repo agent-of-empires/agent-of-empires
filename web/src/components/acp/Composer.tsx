@@ -130,6 +130,8 @@ export function Composer(props: Props) {
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
   const reasonId = props.sendReason ? `composer-reason-${sessionId}` : undefined;
   const sendTitle = props.blockedReason ?? (canSend ? props.sendReason : null);
+  // Send's name says what it will do; the field keeps the line as its description.
+  const sendLabel = props.blockedReason ?? props.sendReason ?? null;
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
@@ -410,7 +412,7 @@ export function Composer(props: Props) {
                       steering={!!promptCapabilities?.steering}
                       disabled={!canSend}
                       title={sendTitle}
-                      describedBy={reasonId}
+                      label={sendLabel}
                       onSend={submitComposer}
                     />
                   </>
@@ -421,7 +423,7 @@ export function Composer(props: Props) {
                     connecting={props.connecting}
                     disabled={!canSend}
                     title={sendTitle}
-                    describedBy={reasonId}
+                    label={sendLabel}
                     onSend={submitComposer}
                   />
                 )}
@@ -429,11 +431,14 @@ export function Composer(props: Props) {
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
-        {props.sendReason && (
-          <p id={reasonId} data-testid="composer-reason" className="mt-1.5 px-1 text-xs md:text-meta text-text-muted">
-            {props.sendReason}
-          </p>
-        )}
+        {/* Mounted while empty, so a reason that appears or changes is announced. */}
+        <div role="status" data-testid="composer-reason-status">
+          {props.sendReason && (
+            <p id={reasonId} data-testid="composer-reason" className="mt-1.5 px-1 text-xs md:text-meta text-text-muted">
+              {props.sendReason}
+            </p>
+          )}
+        </div>
       </div>
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}

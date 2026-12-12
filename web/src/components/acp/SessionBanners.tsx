@@ -97,7 +97,9 @@ export function SessionBanners({
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {variant === "generic" && <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} />}
+      {variant === "generic" && (
+        <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} canRestart={canRestart} />
+      )}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
@@ -410,15 +412,31 @@ function StoppedPanel({
   );
 }
 
-function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string; restartFailure: string | null }) {
+/** Without `canRestart` (a read-only Daemon, CityHall) neither a send nor Reconnect could start it, so neither is offered. */
+function WorkerStoppedBanner({
+  sessionId,
+  restartFailure,
+  canRestart,
+}: {
+  sessionId: string;
+  restartFailure: string | null;
+  canRestart: boolean;
+}) {
   const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
   return (
     <StoppedPanel
       title="Structured view worker stopped"
       action={
-        <button type="button" onClick={handleReconnect} disabled={retryState === "retrying"} className={WARNING_BUTTON}>
-          {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
-        </button>
+        canRestart && (
+          <button
+            type="button"
+            onClick={handleReconnect}
+            disabled={retryState === "retrying"}
+            className={WARNING_BUTTON}
+          >
+            {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
+          </button>
+        )
       }
       footer={
         <>
@@ -442,7 +460,7 @@ function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string;
       }
     >
       The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown. Sending a message starts it again, or press Reconnect.
+      equivalent external teardown.{canRestart && " Sending a message starts it again, or press Reconnect."}
     </StoppedPanel>
   );
 }

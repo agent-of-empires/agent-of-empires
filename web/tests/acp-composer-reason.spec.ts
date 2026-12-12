@@ -23,7 +23,7 @@ test("a stopped Session says Send starts it, and Send does", async ({ page }) =>
   await expect(line).toHaveText(STOPPED);
 
   await composer(page).locator("textarea").fill("pick up where we left off");
-  const send = composer(page).getByRole("button", { name: /Queue message|Send/ });
+  const send = composer(page).getByRole("button", { name: STOPPED });
   await expect(send).toHaveAttribute("title", STOPPED);
   // The line sits under the field, on screen, without widening the page.
   const [field, under] = [(await composer(page).locator("textarea").boundingBox())!, (await line.boundingBox())!];
@@ -52,8 +52,9 @@ test("a read-only Daemon blocks Send and says why, where a send would otherwise 
   const why = "This Daemon is read-only, so messages can't be sent.";
   await expect(field).toBeDisabled();
   await expect(field).toHaveAttribute("placeholder", why);
-  await expect(composer(page).getByRole("button", { name: /Queue message|Send/ })).toHaveAttribute("title", why);
-  await expect(composer(page).getByRole("button", { name: /Queue message|Send/ })).toBeDisabled();
+  const send = composer(page).getByRole("button", { name: why });
+  await expect(send).toHaveAttribute("title", why);
+  await expect(send).toBeDisabled();
   await expect(page.getByTestId("composer-reason")).toHaveCount(0);
 });
 
@@ -71,6 +72,23 @@ test("a container that is gone blocks Send and shows no delayed-send line, thoug
   const field = composer(page).locator("textarea");
   await expect(field).toBeDisabled();
   const blocked = (await field.getAttribute("placeholder"))!;
-  await expect(composer(page).getByRole("button", { name: /Queue message|Send/ })).toHaveAttribute("title", blocked);
+  await expect(composer(page).getByRole("button", { name: blocked })).toHaveAttribute("title", blocked);
   await expect(page.getByTestId("composer-reason")).toHaveCount(0);
+});
+
+test("a rate-limit park shows no line, though its Worker is gone: Send tries again now", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "parked",
+    workerState: "absent",
+    acpSessionId: "acp-1",
+    sessionFields: { acp_agent: "claude" },
+    initialEvents: [{ Stopped: { reason: "rate_limited" } }],
+  });
+  await openStructuredSession(page, mock);
+  // Named as a plain send: a parked Session isn't read as stopped.
+  await expect(composer(page).getByRole("button", { name: "Send message" })).toBeVisible();
+  await expect(page.getByTestId("composer-reason")).toHaveCount(0);
+  await composer(page).locator("textarea").fill("try again");
+  await composer(page).getByRole("button", { name: "Send message" }).tap();
+  await expect.poll(() => mock.promptBodies.map((b) => b.text)).toEqual(["try again"]);
 });
