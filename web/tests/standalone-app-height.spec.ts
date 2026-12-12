@@ -128,11 +128,31 @@ test("installed app, window left short after the keyboard: the key row stays in 
   await focusTerminalInput(page);
   const short = 844 - STATUS_BAR;
   await page.setViewportSize({ width: 390, height: short });
+  // The app collapses `<html>` for two frames to make WebKit measure the window again; the layout must not move.
+  await page.evaluate(() => {
+    const samples: { collapsed: boolean; shell: number; row: number }[] = [];
+    (window as unknown as { collapseSamples: typeof samples }).collapseSamples = samples;
+    const bottom = (sel: string) => document.querySelector(sel)?.getBoundingClientRect().bottom ?? NaN;
+    new MutationObserver(() =>
+      samples.push({
+        collapsed: document.documentElement.style.height === "0px",
+        shell: bottom('div[class~="h-(--app-height)"]'),
+        row: bottom("[data-terminal-toolbar]"),
+      }),
+    ).observe(document.documentElement, { attributeFilter: ["style"] });
+  });
   await page.locator('textarea[aria-label="Live terminal input"]').blur();
-  await nextFrame(page);
-  const l = await layout(page);
-  expect(l.shellBottom, "app ends at the short window's bottom").toBeCloseTo(short, 0);
-  expect(l.rowBottom, "key row ends at the short window's bottom").toBeCloseTo(short, 0);
+  const samples = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { collapseSamples: { collapsed: boolean; shell: number; row: number }[] })
+          .collapseSamples,
+    );
+  await expect.poll(async () => (await samples()).map((s) => s.collapsed)).toEqual([true, false]);
+  for (const s of await samples()) {
+    expect(s.shell, "app ends at the short window's bottom").toBeCloseTo(short, 0);
+    expect(s.row, "key row ends at the short window's bottom").toBeCloseTo(short, 0);
+  }
 
   // The next keyboard lifts the row onto the keyboard within the short window.
   await focusTerminalInput(page);

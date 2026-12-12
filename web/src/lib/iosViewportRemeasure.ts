@@ -11,6 +11,8 @@ import { isStandalone } from "./platform";
 
 /** Outlasts the keyboard's slide, so the window has settled before it is read. */
 export const SETTLE_MS = 500;
+/** Occlusion that means a soft keyboard, as useMobileKeyboard reads it. */
+const KEYBOARD_MIN_PX = 100;
 
 function safeAreaTop(): number {
   const probe = document.createElement("div");
@@ -31,12 +33,18 @@ export function installIosViewportRemeasure(
   let checkTimer: ReturnType<typeof setTimeout> | undefined;
   let resultTimer: ReturnType<typeof setTimeout> | undefined;
   let launchLogged = false;
+  let resumedBy: string | null = null;
 
   const log = (message: string, level: "info" | "warn" = "warn") =>
     reportError(message, { level, target: "viewport.remeasure" });
   const describe = () => `${window.innerWidth}x${window.innerHeight} screen ${screen.width}x${screen.height}`;
   const tallest = () => tallestByWidth.get(window.innerWidth) ?? 0;
   const keyboardPossible = () => mayHaveSoftKeyboard(document.activeElement);
+  // iOS can drop the keyboard on an app switch and keep the input focused, so focus alone is not a keyboard.
+  const keyboardUp = () => {
+    const vv = window.visualViewport;
+    return keyboardPossible() && (!vv || window.innerHeight - vv.height > KEYBOARD_MIN_PX);
+  };
 
   // A reading with a keyboard possible may be mid-slide; `screen` keeps its portrait dimensions on iOS.
   const record = () => {
@@ -47,12 +55,8 @@ export function installIosViewportRemeasure(
     tallestByWidth.set(width, Math.min(screenHeight, Math.max(height, tallest())));
   };
 
-  const afterSettle = (fn: () => void) => {
-    clearTimeout(checkTimer);
-    checkTimer = setTimeout(fn, SETTLE_MS);
-  };
-
   const cancel = () => {
+    resumedBy = null;
     cancelAnimationFrame(frame);
     clearTimeout(checkTimer);
     clearTimeout(resultTimer);
@@ -69,9 +73,8 @@ export function installIosViewportRemeasure(
         html.style.removeProperty("height");
         clearTimeout(resultTimer);
         resultTimer = setTimeout(() => {
-          // A keyboard or a rotation since would be mistaken for the outcome.
-          const comparable = !keyboardPossible() && window.innerWidth === width;
-          if (comparable && (short || window.innerHeight !== before))
+          // A keyboard or a rotation since would be mistaken for the outcome; a focus change cancels this timer.
+          if (!keyboardUp() && window.innerWidth === width && (short || window.innerHeight !== before))
             log(
               `remeasure on ${reason}: height ${before} -> ${window.innerHeight}, tallest ${tallest()}, ${describe()}`,
             );
@@ -81,29 +84,43 @@ export function installIosViewportRemeasure(
     });
   };
 
-  const onFocusOut = () =>
-    afterSettle(() => {
-      if (keyboardPossible()) return;
-      if (window.innerHeight < tallest()) remeasure("focusout");
-      else record();
-    });
+  // One check serves every event, so a focusout cannot drop a return's remeasure.
+  const check = () => {
+    const reason = resumedBy;
+    resumedBy = null;
+    if (reason && !launchLogged) {
+      launchLogged = true;
+      const nav = performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
+      log(`launch ${describe()} safe top ${safeAreaTop()} nav ${nav?.type ?? "unknown"}`, "info");
+    }
+    if (keyboardUp()) return;
+    if (reason) remeasure(reason);
+    else if (window.innerHeight < tallest()) remeasure("focusout");
+    else record();
+  };
+  const scheduleCheck = () => {
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(check, SETTLE_MS);
+  };
 
+  const onFocusIn = (e: Event) => {
+    if (mayHaveSoftKeyboard(e.target as Element | null)) clearTimeout(resultTimer);
+  };
+  const onFocusOut = () => {
+    clearTimeout(resultTimer);
+    scheduleCheck();
+  };
   const onResume = (e: Event) => {
     // Frames stop while hidden, which would hold `<html>` collapsed until the app is back.
     if (document.visibilityState !== "visible") return cancel();
-    afterSettle(() => {
-      if (!launchLogged) {
-        launchLogged = true;
-        const nav = performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
-        log(`launch ${describe()} safe top ${safeAreaTop()} nav ${nav?.type ?? "unknown"}`, "info");
-      }
-      if (!keyboardPossible()) remeasure(e.type);
-    });
+    resumedBy = e.type;
+    scheduleCheck();
   };
 
   record();
   const stop = [
     listen(record, [window, "resize"]),
+    listen(onFocusIn, [document, "focusin"]),
     listen(onFocusOut, [document, "focusout"]),
     listen(onResume, [document, "visibilitychange"], [window, "pageshow"]),
   ];
