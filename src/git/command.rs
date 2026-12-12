@@ -10,9 +10,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-/// The user's own system/global `core.sshCommand` and `credential.helper`,
-/// as lowercase `(key, value)` pairs. `None` when git cannot answer within the
-/// deadline (a stalled `include.path`, or the caller's `deadline`) or fails to spawn.
+/// The user's own system/global `core.sshCommand` and credential helpers,
+/// URL-scoped ones included, as `(key, value)` pairs in config order. A URL with
+/// a `=` is left out: `-c` would split there and git would refuse to run. `None`
+/// when git cannot answer within the deadline (a stalled `include.path`, or the
+/// caller's `deadline`) or fails to spawn.
 fn discover_user_config(
     envs: &[(&str, &Path)],
     deadline: Option<Instant>,
@@ -26,7 +28,7 @@ fn discover_user_config(
             "--includes",
             "--null",
             "--get-regexp",
-            r"^(core\.sshcommand|credential\.helper)$",
+            r"^(core\.sshcommand|credential\.([^=]*\.)?helper)$",
         ])
         .envs(envs.iter().copied())
         .stdin(Stdio::null());
@@ -52,28 +54,15 @@ fn discover_user_config(
 /// `-c` overrides that pin what a repo-local config could use to run code on
 /// the host: repo values never apply, the user's own do.
 fn build_hardening_args(user: &[(String, String)]) -> Vec<String> {
-    let values = |key: &str| -> Vec<String> {
-        user.iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .collect()
-    };
     let mut kv = vec![
         "core.fsmonitor=false".to_owned(),
         "protocol.ext.allow=never".to_owned(),
+        "core.sshCommand=ssh".to_owned(),
+        // An empty `credential.helper` resets the list the repo config built up,
+        // which git shares with `credential.<url>.helper`.
+        "credential.helper=".to_owned(),
     ];
-    let ssh = values("core.sshcommand");
-    if ssh.is_empty() {
-        kv.push("core.sshCommand=ssh".to_owned());
-    }
-    kv.extend(ssh.into_iter().map(|v| format!("core.sshCommand={v}")));
-    // An empty `credential.helper` resets the list the repo config built up.
-    kv.push("credential.helper=".to_owned());
-    kv.extend(
-        values("credential.helper")
-            .into_iter()
-            .map(|v| format!("credential.helper={v}")),
-    );
+    kv.extend(user.iter().map(|(key, value)| format!("{key}={value}")));
     kv.into_iter()
         .flat_map(|kv| ["-c".to_owned(), kv])
         .collect()
@@ -571,6 +560,120 @@ mod tests {
                 "!f() {\n echo x\n}; f".into()
             )])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_url_scoped_credential_helpers_survive_hardening() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let log = tmp.path().join("helpers.log");
+        let global = tmp.path().join("gitconfig");
+        let none = Path::new("/dev/null");
+        let helpers = tmp.path().join("helpers");
+        std::fs::create_dir(&helpers).unwrap();
+
+        let helper_value = |name: &str| {
+            let path = helpers.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = get ] && echo {name} >> '{}'\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("!'{}'", path.display())
+        };
+        let repo_helper = helper_value("repo");
+        let scoped = helper_value("scoped");
+        let plain = helper_value("plain");
+
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| assert!(run_git(&repo, args).unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&[
+            "config",
+            "credential.https://github.com.helper",
+            &repo_helper,
+        ]);
+
+        let run = |args: &[String], global: &Path| {
+            let _ = std::fs::remove_file(&log);
+            let mut child = Command::new("git")
+                .args(args)
+                .args(["credential", "fill"])
+                .current_dir(&repo)
+                .env("GIT_CONFIG_SYSTEM", none)
+                .env("GIT_CONFIG_GLOBAL", global)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS", "")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let request = b"protocol=https\nhost=github.com\n\n";
+            let _ = child.stdin.take().unwrap().write_all(request);
+            let out = child.wait_with_output().unwrap();
+            let ran: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            (ran, String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        let (ran, stderr) = run(&[], none);
+        assert_eq!(
+            ran,
+            ["repo"],
+            "control: plain git runs the repo-local helper: {stderr}"
+        );
+
+        for (name, config, expected) in [
+            (
+                "scoped helper after a leading reset",
+                "[credential \"https://github.com\"]\n\thelper =\n\thelper = @scoped@\n",
+                vec!["scoped"],
+            ),
+            (
+                "unscoped then scoped",
+                "[credential]\n\thelper = @plain@\n[credential \"https://github.com\"]\n\thelper = @scoped@\n",
+                vec!["plain", "scoped"],
+            ),
+            (
+                "scoped, unscoped reset, then unscoped",
+                "[credential \"https://github.com\"]\n\thelper = @scoped@\n[credential]\n\thelper =\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped helper for another host",
+                "[credential \"https://example.com\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+            (
+                "scoped key whose URL contains an equals sign",
+                "[credential \"https://h/?a=b\"]\n\thelper = @scoped@\n[credential]\n\thelper = @plain@\n",
+                vec!["plain"],
+            ),
+        ] {
+            std::fs::write(
+                &global,
+                config
+                    .replace("@scoped@", &scoped)
+                    .replace("@plain@", &plain),
+            )
+            .unwrap();
+            let envs = [("GIT_CONFIG_SYSTEM", none), ("GIT_CONFIG_GLOBAL", &*global)];
+            let args = hardening_args_in(&Mutex::new(None), &envs, None).unwrap();
+            let (ran, stderr) = run(&args, &global);
+            assert_eq!(ran, expected, "{name}: {stderr}");
+        }
     }
 
     #[test]
