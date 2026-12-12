@@ -1,5 +1,4 @@
 import { useMemo, useRef, useState } from "react";
-import { useLatestRef } from "../../hooks/useLatestRef";
 import type { AcpContext } from "./AcpRuntime";
 import { BUTTON_PRIMARY } from "../../lib/surfaces";
 import { needsYouItems } from "./needsYou";
@@ -26,9 +25,12 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const [open, setOpen] = useState(false);
   // The request shown, by nonce, and where it was, to fall back to that place once it goes.
   const [selected, setSelected] = useState<{ nonce: string; index: number } | null>(null);
-  // Counts the user's own moves (opening, folding, stepping), so a Keep planning that settles late still acts after the
-  // queue moves on by itself, but not after the user did.
-  const [visit, setVisit] = useState(0);
+  // Counts the user's own moves (opening, folding, stepping, any click or key in the sheet), so a Keep planning that settles
+  // late still acts after the queue moves on by itself, but not after the user did.
+  const moves = useRef(0);
+  const moved = () => {
+    moves.current += 1;
+  };
   const answerRef = useRef<HTMLButtonElement>(null);
 
   // With nothing left the sheet resets, so the next request lands folded.
@@ -40,7 +42,6 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const current = found < 0 ? Math.min(selected?.index ?? 0, items.length - 1) : found;
   if (selected && items[current] && (items[current].nonce !== selected.nonce || current !== selected.index))
     setSelected({ nonce: items[current].nonce, index: current });
-  const latestVisit = useLatestRef(visit);
   const first = items[0];
   if (!first) return null;
 
@@ -50,7 +51,7 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   };
   const fold = () => {
     setOpen(false);
-    setVisit((v) => v + 1);
+    moved();
     answerRef.current?.focus();
   };
   const showInChat = (nonce: string) => {
@@ -80,28 +81,28 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
           onClick={() => {
             select(0);
             setOpen(true);
-            setVisit((v) => v + 1);
+            moved();
           }}
           className={BUTTON_PRIMARY}
         >
           Answer
         </button>
       </div>
-      <div data-needs-you-sheet>
+      <div data-needs-you-sheet onClickCapture={moved} onKeyDownCapture={moved}>
         <NeedsYouSheet
           items={items}
           index={current}
           open={open}
-          visit={visit}
+          moves={() => moves.current}
           snapshotSeen={ctx.snapshotSeen}
           onIndex={(index) => {
             select(index);
-            setVisit((v) => v + 1);
+            moved();
           }}
           onFold={fold}
           onShowInChat={showInChat}
           onKeepPlanning={(at) => {
-            if (latestVisit.current !== at) return;
+            if (moves.current !== at) return;
             setOpen(false);
             onKeepPlanning();
           }}

@@ -15,14 +15,14 @@ interface Props {
   items: NeedsYouItem[];
   index: number;
   open: boolean;
-  /** Changes with each of the user's moves: opening, folding, stepping. */
-  visit: number;
+  /** Counts the user's moves, so a late Keep planning can tell whether one came since its click. */
+  moves: () => number;
   snapshotSeen: boolean;
   onIndex: (index: number) => void;
   onFold: () => void;
   onShowInChat: (nonce: string) => void;
-  /** After Keep planning, sent during `visit`, declined its plan. */
-  onKeepPlanning: (visit: number) => void;
+  /** After Keep planning declined its plan; `at` is `moves()` at its click. */
+  onKeepPlanning: (at: number) => void;
   /** Takes focus when the sheet goes away while holding it. */
   onGone: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
@@ -75,7 +75,8 @@ export function NeedsYouSheet(props: Props) {
   };
 
   return (
-    <div hidden={!open} className="fixed inset-0 z-40 flex flex-col justify-end">
+    // Inert while folded, so a plan viewer left open inside holds neither Tab nor Escape.
+    <div hidden={!open} inert={!open} className="fixed inset-0 z-40 flex flex-col justify-end">
       <div className={`absolute inset-0 ${BACKDROP}`} onClick={onFold} aria-hidden />
       <div
         ref={dialogRef}
@@ -142,7 +143,8 @@ export function NeedsYouSheet(props: Props) {
             <KeepPlanning
               nonce={current.nonce}
               decline={() => props.resolveApproval(current.nonce, "Deny")}
-              onDeclined={() => props.onKeepPlanning(props.visit)}
+              moves={props.moves}
+              onDeclined={props.onKeepPlanning}
             />
           )}
         </div>
@@ -152,17 +154,23 @@ export function NeedsYouSheet(props: Props) {
 }
 
 /** Declines the plan through the same in-flight state as its card's buttons, so only one decision is ever sent. */
-function KeepPlanning(props: { nonce: string; decline: () => Promise<void>; onDeclined: () => void }) {
+function KeepPlanning(props: {
+  nonce: string;
+  decline: () => Promise<void>;
+  moves: () => number;
+  onDeclined: (at: number) => void;
+}) {
   const [phase, setPhase] = useRequestState<RequestPhase>(props.nonce, "phase", () => "pending");
   const offline = useServerDown();
   const keepPlanning = async () => {
+    const at = props.moves();
     setPhase("submitting");
     try {
       await props.decline();
     } catch {
       return setPhase("rolled-back");
     }
-    props.onDeclined();
+    props.onDeclined(at);
   };
   return (
     <button

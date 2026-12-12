@@ -12,6 +12,8 @@ import type {
 import type { AcpContext } from "./AcpRuntime";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { NeedsYouBar } from "./NeedsYouBar";
+import { needsYouItems } from "./needsYou";
+import { NeedsYouSheet } from "./NeedsYouSheet";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const connection = vi.hoisted(() => ({ down: false }));
@@ -276,9 +278,10 @@ describe("NeedsYouBar", () => {
   });
 
   it("hands a late Keep planning to the composer however the queue moves, unless the user moved the sheet", async () => {
-    const cases: [string, number, () => void, number][] = [
-      ["the plan goes first, nothing left", 1, () => {}, 1],
-      ["the plan goes first, another left", 2, () => {}, 1],
+    // `move` gets the plan's removal, to run where the case needs it.
+    const cases: [string, number, (planGoes: () => void) => void, number][] = [
+      ["the plan goes first, nothing left", 1, (planGoes) => planGoes(), 1],
+      ["the plan goes first, another left", 2, (planGoes) => planGoes(), 1],
       ["the user steps", 2, () => fireEvent.click(screen.getByRole("button", { name: "Next request" })), 0],
       ["the user folds", 2, () => fireEvent.keyDown(sheet(), { key: "Escape" }), 0],
       [
@@ -290,9 +293,27 @@ describe("NeedsYouBar", () => {
         },
         0,
       ],
+      [
+        "the plan goes first, then the user opens the next plan's viewer",
+        2,
+        (planGoes) => {
+          planGoes();
+          fireEvent.click(within(sheet()).getByRole("button", { name: "View plan" }));
+        },
+        0,
+      ],
+      [
+        "the plan goes first, then the user types in the sheet",
+        2,
+        (planGoes) => {
+          planGoes();
+          fireEvent.keyDown(sheet(), { key: "a" });
+        },
+        0,
+      ],
     ];
     const seen: [string, number, number][] = [];
-    for (const [name, plans, move, calls] of cases) {
+    for (const [name, plans, move] of cases) {
       // Fresh nonces: a request's shared state outlives the previous case's unmount by a microtask.
       const queue = [plan(`${name} 1`, "2026-12-11T10:00:00Z"), plan(`${name} 2`, "2026-12-11T10:00:01Z")].slice(
         0,
@@ -305,8 +326,7 @@ describe("NeedsYouBar", () => {
       show(queue);
       answer();
       fireEvent.click(within(sheet()).getByRole("button", { name: "Keep planning" }));
-      move();
-      if (calls) show(queue.slice(1));
+      move(() => show(queue.slice(1)));
       // The sheet's continuation was chained on `declined` first, so it has run once this await resumes.
       await act(async () => {
         finish();
@@ -316,6 +336,31 @@ describe("NeedsYouBar", () => {
       cleanup();
     }
     expect(seen).toEqual(cases.map(([name, , , calls]) => [name, 1, calls]));
+  });
+
+  it("lets a folded sheet's plan viewer hold neither Tab nor Escape", () => {
+    const onClose = vi.fn();
+    const sheetWith = (open: boolean) => (
+      <NeedsYouSheet
+        items={needsYouItems([plan("p1", "2026-12-11T10:00:00Z")], [])}
+        index={0}
+        open={open}
+        moves={() => 0}
+        snapshotSeen
+        onIndex={() => {}}
+        onFold={onClose}
+        onShowInChat={() => {}}
+        onKeepPlanning={() => {}}
+        onGone={() => {}}
+        resolveApproval={never}
+        resolveElicitation={never}
+      />
+    );
+    const view = render(sheetWith(true));
+    fireEvent.click(within(sheet()).getByRole("button", { name: "View plan" }));
+    view.rerender(sheetWith(false));
+    expect(fireEvent.keyDown(document.body, { key: "Tab" }), "Tab not swallowed").toBe(true);
+    expect(fireEvent.keyDown(document.body, { key: "Escape" }), "Escape not taken").toBe(true);
   });
 
   it("disables Keep planning while the Daemon is disconnected, as the card's own buttons are", () => {
