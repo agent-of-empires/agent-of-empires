@@ -60,6 +60,16 @@ describe("highlightsFreeTextOption", () => {
       match: false,
     },
     { case: "no highlighted row", rows: ["  1. Yes", "  2. Type something"], match: false },
+    {
+      case: "a later, indented list's highlight",
+      rows: ["❯ 1. earlier", "", "  ❯ 2. Type something"],
+      match: true,
+    },
+    {
+      case: "a highlight at an earlier option's text column after a row that ends that option",
+      rows: ["❯ 1. Old", "Question?", "     ❯ 1. Type something"],
+      match: true,
+    },
   ])("$case", ({ rows, match }) => {
     expect(highlightsFreeTextOption(rows, CLAUDE)).toBe(match);
   });
@@ -166,6 +176,20 @@ describe("highlightsFreeTextOption", () => {
     expect(
       highlightsFreeTextOption(["╭─────────╮", "│ ❯ 1. 1️⃣ │", "╰─────────╯"], { selected: "❯", labels: ["1️⃣"] }),
     ).toBe(true);
+  });
+
+  // A row at an option's text column, counted in terminal cells, continues that option whatever it starts with.
+  it.each([
+    { case: "a letter marker", selected: "t", rows: ["t 2. Enter", "     text"], label: "Enter text" },
+    { case: "a wide marker", selected: "界", rows: ["界 1. Enter", "      界 value"], label: "Enter 界 value" },
+    {
+      case: "a row starting with a number",
+      selected: "2.",
+      rows: ["2. 1. Enter", "      2. text"],
+      label: "Enter 2. text",
+    },
+  ])("a text-column continuation: $case", ({ selected, rows, label }) => {
+    expect(highlightsFreeTextOption(rows, { selected, labels: [label] })).toBe(true);
   });
 
   it("matches nothing without options", () => {
