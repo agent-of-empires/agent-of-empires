@@ -2,6 +2,24 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "agent.per-device-surface",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/sessionSurface.test.ts",
+        "src/lib/surfacePreference.test.ts",
+        "src/hooks/__tests__/useDeviceSurface.test.tsx",
+        "src/components/__tests__/MobileMainPane.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx"
+      ],
+      "components": [
+        "web/src/components/MobileMainPane.tsx",
+        "web/src/components/StructuredSessionStack.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "Which surface a Client draws is this device's choice, not the Session's runtime: the dashboard reads the Session's surface document and keeps the choice in this browser's storage as a default for every Session, defaulting to the runtime's own surface. The resolver tests pin each fallback: a pending or failed read draws the runtime's own surface rather than a preference nothing has confirmed, except where this device already drew that Session, whose drawn surface stands while a re-read is in flight. A pane is remembered for the stack's keep-alive only once a document has answered. The hook test fails the first read and watches the panel hold the terminal, then asks again and draws cards; it re-reads when the Session's agent changes and when a plugin is installed, but not when a poll changes only the Session's status, and a failed re-read keeps the document already drawn instead of swapping the cards for a terminal. The keyboard rule is a pure function too: selecting a Session raises a phone's keyboard for a terminal or a worker's cards with their composer, not for a pane's plugin-fed cards, which carry no composer and would otherwise leave keys waiting for a terminal this device is not drawing. The command palette's two labels name the device default rather than the open Session. A pane runtime's structured surface draws only where its plugin feeds a transcript; the feed-only spec asserts that panel's own empty copy, the absence of the worker's not-running panel and of the composer, and that the transcript is where the palette hands focus back. The stack's candidate rule is a pure function, tested for workers, for panes this device drew as cards, and for panes it did not. What these specs do not establish is a rendered round trip through the production request path: they exercise the resolver, the hook, the keyboard rule and each component with props, not a phone selecting a card-mode Session in the running dashboard."
+    },
+    {
       "id": "files.edit-eligibility-recovery",
       "kind": "vitest",
       "risk": "high",

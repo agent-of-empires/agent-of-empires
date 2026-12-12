@@ -187,7 +187,7 @@ What a Client draws for a Session, its Structured view or its Terminal view. Tod
 _Avoid_: Client (that is the program), frontend
 
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
+A Session rendered from cards rather than terminal output: plan, tool-call cards, diffs, approvals. A Worker runtime serves one from its own ACP log; a pane runtime serves one where its agent integration feeds the transcript (ADR 0009). A Session does not need a Worker to be drawn this way.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
