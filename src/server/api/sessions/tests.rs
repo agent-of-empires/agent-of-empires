@@ -3314,6 +3314,23 @@ async fn only_a_removed_row_authorizes_dropping_a_panes_provided_turns() -> anyh
         .await,
         "a failed purge that did remove the row orphans its provided turns"
     );
+
+    // The directory sync that failed also marks the profile degraded, after the row was
+    // replaced; an unreadable health state must not turn that into a kept transcript.
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec!["default".into()],
+    };
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a degraded profile still answers whether the row is gone"
+    );
     Ok(())
 }
 

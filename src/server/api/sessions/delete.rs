@@ -429,13 +429,13 @@ pub(super) async fn pane_session_row_removed(
 }
 
 fn session_row_present(state: &Arc<AppState>, id: &str, profile: &str) -> anyhow::Result<bool> {
-    use crate::session::SessionStore;
-    let store =
-        crate::server::session_store::NativeSessionStore::open(state.clone(), profile, None)?;
+    // Read the rows without the canonical health gate: a failed directory sync marks the
+    // profile `Degraded` only after it replaced the row, and that is the state this question
+    // exists to resolve.
+    let storage = crate::session::Storage::open(profile, state.file_watch.clone())?;
     let _identity = crate::session::acquire_session_identity_lock()?;
-    let _lifecycle = store.storage().acquire_instance_lifecycle_lock(id)?;
-    store.check_available()?;
-    Ok(store.load()?.iter().any(|row| row.id == id))
+    let _lifecycle = storage.acquire_instance_lifecycle_lock(id)?;
+    Ok(storage.load()?.iter().any(|row| row.id == id))
 }
 
 fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {
