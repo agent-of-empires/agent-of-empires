@@ -109,7 +109,6 @@ interface Props {
    */
   paneApprovals?: PendingApprovalSummary[];
   /** The card's own answer landed, before the row stops publishing it. */
-  onPaneApprovalResolved?: (nonce: string) => void;
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -404,12 +403,11 @@ function AcpChrome({
                 ) : null}
               </ThreadPrimitive.If>
 
-              {view.feedOnly ? (
+              {view.paneApprovals && view.paneApprovals.length > 0 ? (
                 <PaneApprovals
                   sessionId={view.sessionId}
-                  approvals={view.paneApprovals ?? []}
+                  approvals={view.paneApprovals}
                   readOnly={readOnly || !!view.serverReadOnly}
-                  onResolved={view.onPaneApprovalResolved}
                 />
               ) : null}
 

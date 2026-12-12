@@ -32,12 +32,11 @@ function jsonResponse(status: number, body = "", headers: Record<string, string>
 describe("PaneApprovals", () => {
   it("posts the decision to the approval endpoint and drops the answered card", async () => {
     fetchMock.mockResolvedValue(jsonResponse(204));
-    const onResolved = vi.fn();
-    render(<PaneApprovals sessionId="sess 1" approvals={[makeApproval()]} onResolved={onResolved} />);
+    render(<PaneApprovals sessionId="sess 1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("pane-abc"));
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/sessions/sess%201/acp/approvals/pane-abc");
@@ -79,13 +78,11 @@ describe("PaneApprovals", () => {
         "AoE-Error-Code": "pending_target_gone",
       }),
     );
-    const onResolved = vi.fn();
-    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} onResolved={onResolved} />);
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    await waitFor(() => expect(onResolved).toHaveBeenCalledWith("pane-abc"));
-    expect(screen.queryByTestId("pane-approval")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
     expect(screen.queryByTestId("pane-approval-error")).toBeNull();
   });
 

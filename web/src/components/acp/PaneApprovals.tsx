@@ -19,11 +19,9 @@ interface Props {
   approvals: PendingApprovalSummary[];
   /** A read-only server refuses the write, so the card says so instead of failing. */
   readOnly?: boolean;
-  /** Called once the answer landed, so the card goes before the next row poll. */
-  onResolved?: (nonce: string) => void;
 }
 
-export function PaneApprovals({ sessionId, approvals, readOnly, onResolved }: Props) {
+export function PaneApprovals({ sessionId, approvals, readOnly }: Props) {
   const [inflight, setInflight] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ nonce: string; message: string } | null>(null);
   // The row keeps publishing until the plugin clears its prompt, so an answer hides
@@ -64,13 +62,11 @@ export function PaneApprovals({ sessionId, approvals, readOnly, onResolved }: Pr
     try {
       await resolvePaneApproval(sessionId, nonce, decision);
       setAnswered((seen) => [...seen, nonce]);
-      onResolved?.(nonce);
     } catch (error) {
       // A prompt the Daemon no longer holds cannot be answered here, so the card goes
       // with it; anything else stays answerable.
       if (error instanceof PaneApprovalError && error.gone) {
         setAnswered((seen) => [...seen, nonce]);
-        onResolved?.(nonce);
       } else {
         setFailed({ nonce, message: error instanceof Error ? error.message : String(error) });
       }
