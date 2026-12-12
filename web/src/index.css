@@ -291,8 +291,8 @@ body {
 }
 
 /* An installed iOS app's viewport units can miss its window: `100dvh` has come up short and `100lvh` long. The app
-   fills its window through the fixed root instead, keyboard or not: useMobileKeyboard lifts the bottom rows by
-   `innerHeight` less the visible viewport, which only lands on the keyboard when the app is `innerHeight` tall. */
+   fills its window through the fixed root instead, keyboard or not, at `--ios-window-height` from lib/iosWindowHeight.ts;
+   useMobileKeyboard lifts the bottom rows by that height less the visible viewport. */
 html[data-ios-standalone] {
   --app-height: 100%;
 }
@@ -303,7 +303,7 @@ html[data-ios-standalone] {
   #root {
     position: fixed;
     inset: 0;
-    height: var(--app-height);
+    height: var(--ios-window-height, var(--app-height));
     width: 100%;
     overflow: hidden;
     background-color: var(--color-surface-900);

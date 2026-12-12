@@ -31,7 +31,7 @@ The full view lists every suggestion, one line per row, grouped by repo:
 - Two header rows: the title with a status line (the count and each provider's "Updated 2 min ago", "Waiting for first results", "Nothing new", "Refreshing…" or "Couldn't refresh: <error>"), **Refresh** and the gear for Settings › Suggestions; then **Search**, **All repos ▾** and **All kinds ▾**. Items from a failing provider stay listed from the last fetch.
 - **Search** matches the title, source reference, reason and repo, ignoring case. **All repos ▾** lists the repos with counts. Keys of the form `org/repo` are grouped: the org row selects everything under that org, a repo row only that repository. **All kinds ▾** narrows to kinds such as Review requests. Selected rows combine, and **Clear filters** resets them.
 - Source chips (**All**, one per source) appear only with two or more sources, and **Dismissed** once something is dismissed.
-- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no Project yet says so in its header.
+- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no linked Project says so in its header.
 - On a phone each row takes two lines, and **Start**, **▾** and ✕ keep a 44px tap area. **▾** opens as a bottom sheet.
 
 ### Starting one
@@ -45,7 +45,7 @@ If the repo defines [hooks](repo-config.md) you have not approved, Start pauses 
 - **Start with changes**: opens the New session dialog prefilled from the preset, for this one only. A strip above the form names the source and says "issue text not included", which is the default: AoE does not add the item's preview to the prompt unless you turn on the Issue text switch. The editable **First message** under the Project and Agent rows holds the preset's or the provider's draft, which the provider writes and can quote the source, so read it before you launch. The dialog also shows "From the <kind> preset" with an **Edit preset** link.
 - **Copy prompt**, **Open in <provider> ↗**, and **Edit the <kind> preset** (Settings › Suggestions).
 
-If the repo has no Project yet, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
+If the repo has no linked Project, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
 
 ### Start several at once
 
@@ -108,7 +108,7 @@ The prompt is a template. `{name}` expands to the item's variable of that name; 
 
 ### Projects
 
-**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "no Project yet". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
+**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "No Project linked". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
 
 #### Mapping wizard
 

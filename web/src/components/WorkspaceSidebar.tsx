@@ -92,7 +92,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
-  onNew: (prefill?: { group?: string }) => void;
+  onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
   /** Reloads the list once New group has moved its Sessions. */
   onGroupCreated?: () => void;
   /** Opens the command palette from the sidebar's Search row. */

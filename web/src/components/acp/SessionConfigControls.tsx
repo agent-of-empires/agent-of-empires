@@ -107,7 +107,7 @@ export function SessionConfigControls({
   if (!model && !effort && toggles.length === 0 && !onSetProvider) return null;
 
   return (
-    <div data-testid="session-config-controls" className="flex flex-wrap items-center gap-1.5">
+    <div data-testid="session-config-controls" className="contents">
       {model && (
         <ModelDropdown
           option={model}

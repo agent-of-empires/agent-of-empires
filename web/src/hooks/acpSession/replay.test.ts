@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { emptyAcpState, type ActivityRow, type TranscriptRow } from "../../lib/acpTypes";
 import { reducer } from "./reducer";
-import { fetchReplay } from "./replay";
+import { fetchReplay, reloadTailAfterBoundedReset } from "./replay";
 
 type Page = { rows: TranscriptRow[]; next_cursor: number | null; has_more: boolean; highest_seq?: number };
 
@@ -324,5 +324,35 @@ describe("cursor outside retained history", () => {
     expect(requests.filter((u) => u.includes("since=850")).length).toBeGreaterThan(0);
     expect(requests.some((u) => u.includes("since=900"))).toBe(true);
     expect(cursor.current).toBe(900);
+  });
+});
+
+describe("reloadTailAfterBoundedReset", () => {
+  const run = async (signal = new AbortController().signal) => {
+    const kinds: string[] = [];
+    const committed = vi.fn();
+    const cursor = { current: 900 };
+    const ok = await reloadTailAfterBoundedReset("sid", cursor, (a) => kinds.push(a.kind), vi.fn(), signal, committed);
+    return { ok, kinds, committed, cursor };
+  };
+
+  it("drops the held rows right before the tail lands, without a control reset", async () => {
+    mockReplay({ [TAIL]: { rows: [row("t1", "user_prompt")], next_cursor: 80, has_more: true } });
+    const { ok, kinds, committed, cursor } = await run();
+    expect(ok).toBe(true);
+    expect(kinds).toEqual(["drop_rows", "frames", "lagged_resolved"]);
+    expect(committed).toHaveBeenCalledOnce();
+    expect(cursor.current).toBe(900);
+  });
+
+  it("keeps the rows held when the tail cannot be read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("boom", { status: 500 })),
+    );
+    const { ok, kinds, committed } = await run();
+    expect(ok).toBe(false);
+    expect(kinds).toEqual([]);
+    expect(committed).not.toHaveBeenCalled();
   });
 });
