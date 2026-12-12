@@ -24,6 +24,9 @@ pub(crate) enum PaneAnswer {
     Answered,
     /// Nothing is pending under that nonce any more.
     Gone(&'static str),
+    /// The plugin's report could not be read or trusted, so the answer was not
+    /// written. This is not evidence that the prompt was settled elsewhere.
+    Unverifiable(&'static str),
     /// The prompt is still pending, so the Client can correct and resubmit.
     Refused(String),
 }
@@ -33,6 +36,12 @@ pub(crate) enum PaneAnswer {
 /// Only an `Approval` is published: a `Question` carries several selections and
 /// free text, which has its own wire shape, so a Client answers it in the pane.
 pub(crate) fn pending(instance: &Instance) -> Vec<PendingApproval> {
+    // `respond` refuses an answer once the configuration launches its own command
+    // under the plugin's tool name, so publishing the prompt then would advertise
+    // an approval nothing can answer.
+    if !agent_integration::replies_configured(instance) {
+        return Vec::new();
+    }
     let Some((snapshot, prompt)) = pending_prompt(instance) else {
         return Vec::new();
     };
@@ -82,7 +91,14 @@ pub(crate) fn resolve(
     if option_id.is_some() {
         return PaneAnswer::Refused("a pane prompt offers no option list".to_string());
     }
-    let Some((snapshot, prompt)) = pending_prompt(instance) else {
+    // A settled prompt leaves a readable report whose `prompt` is gone, so an
+    // unreadable report says nothing about settlement: it stays answerable.
+    let Some(snapshot) = agent_integration::snapshot(instance) else {
+        return PaneAnswer::Unverifiable(
+            "the plugin's report is unavailable, so this answer was not written",
+        );
+    };
+    let Some(prompt) = snapshot.prompt.clone() else {
         return PaneAnswer::Gone("that session has no pending plugin prompt");
     };
     if !matches!(prompt, AgentIntegrationPrompt::Approval { .. }) {
@@ -152,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_nonce_without_a_report_is_gone() {
+    fn a_pane_nonce_without_a_verifiable_report_is_not_read_as_settled() {
         assert!(matches!(
             resolve(
                 &instance("claude"),
@@ -160,7 +176,7 @@ mod tests {
                 ApprovalDecisionWire::Allow,
                 None,
             ),
-            PaneAnswer::Gone(_)
+            PaneAnswer::Unverifiable(_)
         ));
     }
 }

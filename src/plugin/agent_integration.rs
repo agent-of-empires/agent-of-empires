@@ -2004,25 +2004,28 @@ pub const PANE_NONCE_PREFIX: &str = "pane-";
 
 /// The nonce a pane prompt is published and answered under.
 ///
-/// It is derived from the identity `respond` re-checks, so one answer names one
-/// exact prompt however many Clients saw it, and a stale nonce is refused rather
-/// than answering a newer prompt blind. Both the Daemon and a Client that read
-/// the snapshot compute the same value, so no nonce is stored between publishing
-/// and answering, and a prompt id needs no URL escaping.
+/// It is derived from every field `same_prompt` compares, so one answer names one
+/// exact prompt however many Clients saw it, and an answer from a replaced launch,
+/// a changed provider or a changed approval is refused rather than written blind.
+/// Both the Daemon and a Client that read the snapshot compute the same value, so
+/// no nonce is stored between publishing and answering, and a prompt id needs no
+/// URL escaping.
 pub fn prompt_nonce(
     snapshot: &AgentIntegrationSnapshot,
     prompt: &AgentIntegrationPrompt,
 ) -> String {
-    let identity = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+    let identity = serde_json::json!([
         snapshot.instance_id,
+        snapshot.launch_id,
+        snapshot.provider_version,
         snapshot.provider_session_id,
         snapshot.writer_pid,
         snapshot.revision,
-        prompt.id(),
-        snapshot.reply_keys.join(",")
-    );
-    let digest = aoe_plugin_api::PluginManifest::hash_bytes(identity.as_bytes());
+        prompt,
+        snapshot.reply_keys,
+    ]);
+    let identity = serde_json::to_vec(&identity).unwrap_or_default();
+    let digest = aoe_plugin_api::PluginManifest::hash_bytes(&identity);
     let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
     format!("{PANE_NONCE_PREFIX}{}", &digest[..32])
 }
@@ -4087,6 +4090,26 @@ command = "acme-omp-shim"
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
 
+        // Count the wakes, so the broker's answer below is credited only with its own.
+        let wait_for_wakes = |wanted: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut pane = String::new();
+            while std::time::Instant::now() < deadline {
+                pane = tmux.capture_pane(20).unwrap();
+                if pane.matches("^[[24~").count() >= wanted {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            pane
+        };
+        let pane = wait_for_wakes(1);
+        assert_eq!(
+            pane.matches("^[[24~").count(),
+            1,
+            "the direct answer delivers its declared F12, got {pane:?}"
+        );
+
         // The Daemon publishes this prompt under a nonce and answers it itself, so a
         // Client that never read the file settles the same prompt.
         let published = crate::server::api::pane_pending_approvals(&instance);
@@ -4110,18 +4133,11 @@ command = "acme-omp-shim"
             serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
         assert_eq!(reply["response"]["choice"], "deny");
 
-        let mut pane = String::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            pane = tmux.capture_pane(20).unwrap();
-            if pane.contains("^[[24~") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            pane.contains("^[[24~"),
-            "provider-declared F12 must be delivered to the pane, got {pane:?}"
+        let pane = wait_for_wakes(2);
+        assert_eq!(
+            pane.matches("^[[24~").count(),
+            2,
+            "the broker's answer delivers its own declared F12, got {pane:?}"
         );
         drop(registry);
     }
@@ -4166,6 +4182,47 @@ command = "acme-omp-shim"
             nonce,
             prompt_nonce(&other_keys, &prompt("a/b c\u{1b}")),
             "the wake keys are part of what an answer names"
+        );
+        // The rest of what `same_prompt` compares, so an answer cannot outlive a
+        // provider upgrade, a replacement launch or a changed approval.
+        let cases = [
+            ({
+                let mut other = snapshot.clone();
+                other.provider_version = "1.0.1".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.launch_id = Some("launch-2".into());
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.provider_session_id = "p-2".into();
+                other
+            }),
+            ({
+                let mut other = snapshot.clone();
+                other.writer_pid += 1;
+                other
+            }),
+        ];
+        for other in cases {
+            assert_ne!(
+                nonce,
+                prompt_nonce(&other, &prompt("a/b c\u{1b}")),
+                "{other:?}"
+            );
+        }
+        let retitled = aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+            id: "a/b c\u{1b}".into(),
+            title: "Run something else?".into(),
+            allow_always: false,
+        };
+        assert_ne!(
+            nonce,
+            prompt_nonce(&snapshot, &retitled),
+            "the approval the user saw is part of what an answer names"
         );
     }
 

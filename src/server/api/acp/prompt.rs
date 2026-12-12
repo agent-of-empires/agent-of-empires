@@ -1033,6 +1033,9 @@ pub async fn resolve_approval(
                     )
                         .into_response()
                 }
+                Ok(super::PaneAnswer::Unverifiable(message)) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
+                }
                 Ok(super::PaneAnswer::Refused(message)) => {
                     return (StatusCode::CONFLICT, message).into_response()
                 }
