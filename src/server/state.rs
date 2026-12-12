@@ -16,7 +16,7 @@ use super::serve_snapshot::{
 use super::token::TokenManager;
 use crate::server::{login, session_service};
 
-pub(super) const ACP_CHANNEL_CAPACITY: usize = 256;
+pub(crate) const ACP_CHANNEL_CAPACITY: usize = 256;
 
 /// Per-profile cleanup defaults with a refresh timestamp. Re-resolved from
 /// disk after `CLEANUP_DEFAULTS_TTL`.

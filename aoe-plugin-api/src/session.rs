@@ -103,6 +103,51 @@ pub struct LastTurnResponse {
     pub mid_turn: bool,
 }
 
+/// Request of `sessions.transcript.append`: one provider-normalized turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptAppendRequest {
+    pub session_id: String,
+    /// The provider's identity for the turn. It is recorded with the turn itself, so appending
+    /// the same id twice adds nothing even for a turn of tools alone, and still adds nothing
+    /// after retention drops the turn's own rows.
+    pub turn_id: String,
+    /// What the agent produced, in the order it happened.
+    pub entries: Vec<TranscriptEntry>,
+}
+
+/// One thing a provider observed during a turn. A turn is appended once it finished, so every
+/// entry describes something that is already over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptEntry {
+    /// Assistant prose. One entry becomes one assistant message of the turn.
+    Agent { text: String },
+    /// A tool the agent called and finished.
+    Tool {
+        id: String,
+        name: String,
+        /// The call's arguments, as the agent sent them.
+        #[serde(default)]
+        args_preview: String,
+        /// The call's result text, at most 64 KiB; a longer one rejects the whole turn.
+        #[serde(default)]
+        content: String,
+        /// The call failed.
+        #[serde(default)]
+        failed: bool,
+    },
+}
+
+/// Response of `sessions.transcript.append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptAppendResponse {
+    /// False when the turn was already in the log, in which case nothing was written.
+    pub appended: bool,
+    /// The seq the turn ends on, or 0 when nothing was written.
+    pub last_seq: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

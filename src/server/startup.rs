@@ -838,6 +838,7 @@ pub(crate) async fn start_server(
                         policy: Arc::new(policy),
                         profile: profile.to_string(),
                         cityhall_mode,
+                        acp_events_tx: acp_events_tx.clone(),
                     })),
                     Err(e) => {
                         tracing::warn!(

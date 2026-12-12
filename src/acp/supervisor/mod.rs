@@ -771,6 +771,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
+    /// Raise a session's counter to at least `seq`, for a write that reached the store without
+    /// going through this supervisor. Takes the allocator's own lock and never lowers it, so a
+    /// provider append cannot rewind a seq a worker already allocated or allocate the same one
+    /// twice.
+    pub(crate) fn observe_stored_seq(&self, session_id: &str, seq: u64) {
+        let counter = session_seq(&self.next_seqs, session_id);
+        let mut last = lock_recover(&counter.next);
+        if *last < seq {
+            *last = seq;
+            counter
+                .last
+                .store(seq, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// The last seq allocated for the session, 0 before any. Never waits on a publish in
     /// progress, so it is safe under other locks.
     pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {

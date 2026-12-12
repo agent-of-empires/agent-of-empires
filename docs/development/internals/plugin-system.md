@@ -103,7 +103,8 @@ Workers may create structured-view sessions and send turns, but the host keeps t
 - repository hooks still require repository trust, which a plugin cannot grant;
 - turns may target only sessions the calling plugin created;
 - `session.message` is the one exception: `sessions.message.send` reaches any session, so the capability grant is its only gate. It wakes stopped sessions but never archived or trashed ones, runs the same prompt path as the web composer for structured sessions, and refuses terminal targets in CityHall mode;
-- `session.transcript.read` is a separate read-only grant: `sessions.last_turn.get` returns agent text from any structured session, capped at 32 KiB, so it is never implied by `session.read` or `session.message`;
+- `session.transcript.read` is a separate read-only grant: `sessions.last_turn.get` returns agent text from any session with a readable turn, capped at 32 KiB, so it is never implied by `session.read` or `session.message`;
+- `session.transcript.provide` is the write half and the mirror of that read: `sessions.transcript.append` records a pane session's turn in the event log, refuses a worker's runtime, and never implies or is implied by the read grant;
 - idempotency keys are scoped to the plugin and session lifetime;
 - per-plugin create, active-session, turn, and message limits survive daemon restarts in a private audit ledger;
 - disabling the plugin stops its worker and its automation.

@@ -3162,6 +3162,178 @@ async fn purge_receipt_publishes_removal_and_committed_peer_rows() -> anyhow::Re
     Ok(())
 }
 
+/// A pane Session has no worker of its own, but a plugin may have recorded its turns, so a
+/// permanent purge must drop those rows too.
+#[tokio::test]
+#[serial_test::serial]
+async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Result<()> {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript", "/tmp/pane-transcript-purge");
+    row.source_profile = "pane-transcript".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+        },
+    ];
+    assert!(
+        matches!(
+            state
+                .acp_event_store
+                .append_provider_turn(&id, "turn-1", &turn)?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    assert!(state.acp_event_store.highest_seq(&id) > 0);
+
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.acp_event_store.highest_seq(&id),
+        0,
+        "a permanent purge must drop a pane session's provided turns"
+    );
+    assert!(state.acp_event_store.replay_from(&id, 0).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() -> anyhow::Result<()>
+{
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let mut row = Instance::new("pane transcript kept", "/tmp/pane-transcript-kept");
+    row.source_profile = "pane-transcript-kept".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    let storage = Storage::new("pane-transcript-kept", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    state.runtime.publish(&state).await?;
+    let turn = [
+        crate::acp::state::Event::AgentMessageChunk {
+            text: "reading the file".into(),
+            message_id: Some("turn-1#0".into()),
+        },
+        crate::acp::state::Event::Stopped {
+            reason: "prompt_complete".into(),
+        },
+    ];
+    assert!(
+        matches!(
+            state
+                .acp_event_store
+                .append_provider_turn(&id, "turn-1", &turn)?,
+            crate::acp::event_store::TurnAppend::Appended { .. }
+        ),
+        "the pane turn must be recorded before the purge"
+    );
+    // The row survives, so its turns must too: the purge never removed the Session.
+    let failed_writes = storage.fail_writes_for_test();
+    let response = delete_session(State(state.clone()), Path(id.clone()), None)
+        .await
+        .into_response();
+    assert!(!response.status().is_success());
+    drop(failed_writes);
+    assert!(
+        !state.acp_event_store.replay_from(&id, 0).is_empty(),
+        "a purge that kept the session row must keep its provided turns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn only_a_removed_row_authorizes_dropping_a_panes_provided_turns() -> anyhow::Result<()> {
+    use crate::session::deletion::DeletionDisposition;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let mut row = Instance::new("pane row decision", "/tmp/pane-row-decision");
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Removed
+        )
+        .await,
+        "a purge that removed the row drops its turns"
+    );
+    assert!(
+        !super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a failed purge whose row survived keeps its provided turns"
+    );
+
+    let mut other = Instance::new("pane row remainer", "/tmp/pane-row-remainer");
+    other.source_profile = "default".into();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![other]);
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a failed purge that did remove the row orphans its provided turns"
+    );
+
+    // The directory sync that failed also marks the profile degraded, after the row was
+    // replaced; an unreadable health state must not turn that into a kept transcript.
+    *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+        code: crate::daemon::ReloadFailureCode::ProfileData,
+        profiles: vec!["default".into()],
+    };
+    assert!(
+        super::delete::pane_session_row_removed(
+            &state,
+            &id,
+            "default",
+            DeletionDisposition::Failed
+        )
+        .await,
+        "a degraded profile still answers whether the row is gone"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn purge_of_a_busy_session_names_the_holder_and_retries_after_release() -> anyhow::Result<()>

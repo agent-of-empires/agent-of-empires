@@ -242,7 +242,21 @@ async fn purge_session_artifacts_inner(
             }
         }
     } else {
-        tokio::task::spawn_blocking(move || transaction.complete()).await?
+        let mut result = tokio::task::spawn_blocking(move || transaction.complete()).await?;
+        // A pane Session records no worker events, but its plugin may have provided turns;
+        // they belong to the Session that was removed, so ask the store rather than the
+        // disposition, which reports `Failed` for a directory sync that failed after the
+        // row was already replaced.
+        if pane_session_row_removed(state, id, &profile, result.disposition).await {
+            // A dropped row must not report a clean purge while its turns remain stored.
+            if let Err(error) = state.acp_event_store.delete_session_checked(id) {
+                result.success = false;
+                result.errors.push(format!(
+                    "Session removed, but its stored transcript was not dropped: {error}"
+                ));
+            }
+        }
+        result
     };
     let mut messages = result.messages;
     match result.disposition {
@@ -365,13 +379,63 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             store.check_available()?;
             if structured {
                 state.acp_supervisor.forget_session(id)?;
-                state.acp_event_store.delete_session(id);
             }
+            // A pane Session holds no supervisor state, but a plugin may have recorded its
+            // turns, so its rows go too. A failure keeps the journal owner, which retries.
+            state.acp_event_store.delete_session_checked(id)?;
             prune_unused_session_locks(&state, id);
             Ok(())
         })
     })
     .await?)
+}
+
+/// Whether a pane Session's row is gone, which is what makes its provided turns orphaned.
+/// Keeping an orphan is recoverable; dropping a surviving Session's turns is not, so a row
+/// that cannot be read keeps them.
+pub(super) async fn pane_session_row_removed(
+    state: &Arc<AppState>,
+    id: &str,
+    profile: &str,
+    disposition: crate::session::deletion::DeletionDisposition,
+) -> bool {
+    use crate::session::deletion::DeletionDisposition;
+    match disposition {
+        DeletionDisposition::Removed => true,
+        DeletionDisposition::Failed => {
+            let (worker_state, worker_id, worker_profile) =
+                (state.clone(), id.to_owned(), profile.to_owned());
+            let checked = tokio::task::spawn_blocking(move || {
+                session_row_present(&worker_state, &worker_id, &worker_profile)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|present| present.map_err(|error| error.to_string()));
+            match checked {
+                Ok(present) => !present,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "http.api.sessions",
+                        %error,
+                        session = %id,
+                        "could not confirm whether a failed pane purge removed its row"
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn session_row_present(state: &Arc<AppState>, id: &str, profile: &str) -> anyhow::Result<bool> {
+    // Read the rows without the canonical health gate: a failed directory sync marks the
+    // profile `Degraded` only after it replaced the row, and that is the state this question
+    // exists to resolve.
+    let storage = crate::session::Storage::open(profile, state.file_watch.clone())?;
+    let _identity = crate::session::acquire_session_identity_lock()?;
+    let _lifecycle = storage.acquire_instance_lifecycle_lock(id)?;
+    Ok(storage.load()?.iter().any(|row| row.id == id))
 }
 
 fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {
@@ -392,10 +456,13 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
     );
     if instance.is_structured() {
         state.acp_supervisor.forget_session(&instance.id)?;
-        state.acp_event_store.delete_session(&instance.id);
     }
-    prune_unused_session_locks(&state, &instance.id);
+    let id = instance.id.clone();
+    prune_unused_session_locks(&state, &id);
     crate::session::deletion::cleanup_abandoned_session(instance);
+    // Report a transcript that stayed stored, but only after the rest of the cleanup ran:
+    // nothing retries this path once its caller has dropped the row.
+    state.acp_event_store.delete_session_checked(&id)?;
     Ok(())
 }
 
