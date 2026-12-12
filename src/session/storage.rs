@@ -1287,6 +1287,56 @@ pub(crate) struct NativeStoreUnavailable;
 #[error("session metadata was committed but canonical adoption failed")]
 pub(crate) struct SessionCommitApplied;
 
+#[derive(Debug, Clone)]
+pub(crate) enum LifecycleRelease {
+    Reservation(super::LifecycleOperation),
+    IndeterminateLaunch(super::LaunchFinalizationPending),
+}
+
+impl LifecycleRelease {
+    pub(crate) fn probe_birth(&self) -> Result<bool> {
+        match self {
+            Self::Reservation(_) => Ok(false),
+            Self::IndeterminateLaunch(pending) => pending.probe_birth(),
+        }
+    }
+
+    pub(crate) fn apply(&self, row: &mut Instance, generation: u64, birth_proven: bool) {
+        match self {
+            Self::Reservation(operation) => {
+                row.release_lifecycle_reservation_if_owned(*operation, generation);
+            }
+            Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+        }
+    }
+}
+
+const LOCAL_DEFERRED_RELEASE_ATTEMPTS: usize = 7;
+
+pub(super) fn retry_deferred_lifecycle_release(
+    retry: bool,
+    mut attempt: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    let attempts = if retry {
+        LOCAL_DEFERRED_RELEASE_ATTEMPTS
+    } else {
+        1
+    };
+    let mut delay = std::time::Duration::from_secs(1);
+    for index in 0..attempts {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(error) if index + 1 == attempts => return Err(error),
+            Err(_) => {
+                wait(delay);
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
+            }
+        }
+    }
+    unreachable!("the deferred release always attempts at least once")
+}
+
 pub(crate) trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
@@ -1310,18 +1360,30 @@ pub(crate) trait SessionStore: Send + Sync {
     fn release_lifecycle_reservation(
         &self,
         id: &str,
-        operation: super::LifecycleOperation,
+        release: LifecycleRelease,
         generation: u64,
         lifecycle: Option<StorageFlock>,
     ) -> Result<()> {
         self.check_available()?;
+        if matches!(release, LifecycleRelease::IndeterminateLaunch(_))
+            && !self.load()?.iter().any(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(
+                        super::LifecycleOperation::Launch,
+                        generation,
+                    )
+            })
+        {
+            return Ok(());
+        }
+        let birth_proven = release.probe_birth()?;
         let _lifecycle = match lifecycle {
             Some(lifecycle) => lifecycle,
             None => self.storage().acquire_instance_lifecycle_lock(id)?,
         };
         self.commit(&mut |rows, _| {
             if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                row.release_lifecycle_reservation_if_owned(operation, generation);
+                release.apply(row, generation, birth_proven);
             }
             Ok(())
         })
@@ -1329,7 +1391,7 @@ pub(crate) trait SessionStore: Send + Sync {
     fn defer_lifecycle_release(
         self,
         id: String,
-        operation: super::LifecycleOperation,
+        release: LifecycleRelease,
         generation: u64,
         lifecycle: Option<StorageFlock>,
     ) where
@@ -1339,7 +1401,20 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                if let Err(error) = self.release_lifecycle_reservation(&id, operation, generation, lifecycle) {
+                let retry = matches!(release, LifecycleRelease::IndeterminateLaunch(_));
+                let mut lifecycle = lifecycle;
+                if let Err(error) = retry_deferred_lifecycle_release(
+                    retry,
+                    || {
+                        self.release_lifecycle_reservation(
+                            &id,
+                            release.clone(),
+                            generation,
+                            lifecycle.take(),
+                        )
+                    },
+                    std::thread::sleep,
+                ) {
                     tracing::warn!(target: "session.lifecycle", session = %id, %error, "deferred reservation release failed");
                 }
             })
@@ -4346,6 +4421,25 @@ mod tests {
     use crate::session::GroupTree;
     use serial_test::serial;
     use tempfile::tempdir;
+
+    #[test]
+    fn deferred_release_backoff_is_bounded_and_plain_release_does_not_retry() {
+        for (retry, expected) in [(true, &[1, 2, 4, 8, 16, 32][..]), (false, &[][..])] {
+            let mut waits = Vec::new();
+            let mut attempts = 0;
+            let result = retry_deferred_lifecycle_release(
+                retry,
+                || {
+                    attempts += 1;
+                    anyhow::bail!("probe failed")
+                },
+                |delay| waits.push(delay.as_secs()),
+            );
+            assert_eq!(result.unwrap_err().to_string(), "probe failed");
+            assert_eq!(attempts, expected.len() + 1);
+            assert_eq!(waits, expected);
+        }
+    }
 
     /// Freezes the reader clock one timestamp tick ahead.
     fn settle(cache: &mut SessionsFileCache) {

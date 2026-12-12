@@ -160,6 +160,15 @@ impl Instance {
             else {
                 return Ok(SidWrite::Failed);
             };
+            if self.lifecycle_reservation_is_owned(
+                LifecycleOperation::Launch,
+                self.lifecycle_generation,
+            ) && !instances[index].lifecycle_reservation_is_owned(
+                LifecycleOperation::Launch,
+                self.lifecycle_generation,
+            ) {
+                return Ok(SidWrite::Skipped);
+            }
             if !expected.matches(&instances[index]) {
                 return Ok(SidWrite::Skipped);
             }
@@ -597,6 +606,44 @@ mod tests {
 
     #[test]
     #[serial]
+    fn launch_publication_preserves_a_newer_same_sid_generation() {
+        let profile = "superseded-launch-publication";
+        let mut instance = make_inst(profile, "superseded");
+        instance.agent_session_id = Some(VALID_SID.into());
+        let (_temp, _home, storage) = seeded(profile, &[&instance]);
+        let generation = instance
+            .acquire_lifecycle_reservation(
+                &storage,
+                LifecycleOperation::Launch,
+                Some(Status::Starting),
+            )
+            .unwrap();
+        let expected = instance.conversation_state();
+        storage
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == instance.id).unwrap();
+                row.lifecycle_generation += 1;
+                row.lifecycle_reservation = None;
+                row.status = Status::Running;
+                row.resume_probe_failed_sid = Some(VALID_SID.into());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            instance.persist_session_id_with_storage(&storage, &expected),
+            SidPersistOutcome::Published
+        );
+        assert_eq!(instance.resume_probe_failed_sid.as_deref(), Some(VALID_SID));
+        let stored = storage.load().unwrap().remove(0);
+        assert_eq!(stored.lifecycle_generation, generation + 1);
+        assert!(stored.lifecycle_reservation.is_none());
+        assert_eq!(stored.status, Status::Running);
+        assert_eq!(stored.agent_session_id.as_deref(), Some(VALID_SID));
+        assert_eq!(stored.resume_probe_failed_sid.as_deref(), Some(VALID_SID));
+        assert_eq!(stored.conversation_state(), expected);
+    }
+    #[test]
+    #[serial]
     fn fork_publication_advances_finalization_without_overwriting_peer_changes() {
         use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
         for conflict in ["none", "before", "after"] {
@@ -666,11 +713,13 @@ mod tests {
                     })
                     .unwrap();
             }
-            let _ = inst.persist_session_id_with_storage(&storage, &expected);
+            let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+            assert_eq!(outcome, SidPersistOutcome::Published);
             let disk = storage.load().unwrap();
             if conflict == "after" {
                 assert_eq!(disk[0].resume_intent, ResumeIntent::Cleared);
                 assert!(disk[0].active_execution.is_none());
+                assert!(disk[0].conversation_state().matches(&inst));
             } else {
                 assert_eq!(
                     disk[0]
@@ -707,7 +756,8 @@ mod tests {
         assert!(expected.awaits_fork_child());
 
         // Launch finalization with no child observed keeps the fork target.
-        let _ = inst.persist_session_id_with_storage(&storage, &expected);
+        let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+        assert_eq!(outcome, SidPersistOutcome::Published);
         let row = storage.load().unwrap().remove(0);
         assert_eq!(
             row.resume_intent,

@@ -305,7 +305,7 @@ pub(crate) fn native_socket_locator() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-fn tmux_query_command_for_socket(socket: &str) -> Command {
+pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
     cmd.env_remove("TMUX");
@@ -500,7 +500,7 @@ impl TmuxCommandDeadline {
     }
 
     #[cfg(test)]
-    fn expiring_after_commands(commands: i64) -> Self {
+    pub(crate) fn expiring_after_commands(commands: i64) -> Self {
         Self {
             deadline: Instant::now() + TMUX_COMMAND_TIMEOUT,
             budget: Some(CommandBudget(std::sync::atomic::AtomicI64::new(commands))),
@@ -1362,6 +1362,57 @@ pub(crate) fn agent_pane_metadata_in<'a>(
     pane_metadata_for_shape(panes, &derived, &NameShape::agent(&id_suffix(id)))
 }
 
+/// Launch admission never treats multiple marked candidates as an absent
+/// title-derived name. Keep this stricter view separate from display resolution.
+fn with_unique_agent_session_name<T>(
+    id: &str,
+    read: impl FnOnce(Option<&str>) -> T,
+) -> anyhow::Result<T> {
+    use crate::session::LaunchIndeterminateCause;
+    match refresh_session_cache() {
+        SessionCacheRefresh::NoServer => return Ok(read(None)),
+        SessionCacheRefresh::Unknown => {
+            return Err(LaunchIndeterminateCause::ObservationFailed.into());
+        }
+        SessionCacheRefresh::Populated => {}
+    }
+    let cache = SESSION_CACHE
+        .read()
+        .map_err(|_| LaunchIndeterminateCause::ObservationFailed)?;
+    let sessions = cache
+        .data
+        .as_ref()
+        .ok_or(LaunchIndeterminateCause::ObservationFailed)?;
+    let suffix = id_suffix(id);
+    let shape = NameShape::agent(&suffix);
+    let mut candidates = sessions.iter().filter(|(name, session)| {
+        shape.matches_marked(name, session.kind.map(SessionKind::as_marker))
+    });
+    let selected = candidates.next();
+    anyhow::ensure!(
+        candidates.next().is_none(),
+        LaunchIndeterminateCause::OwnershipUnproven
+    );
+    Ok(read(selected.map(|(name, _)| name.as_str())))
+}
+
+/// Select a fresh, unique Agent candidate, including corpses; unknown or
+/// ambiguous inventory is an error, not absence or a readiness observation.
+pub(crate) fn unique_agent_session_name(id: &str) -> anyhow::Result<Option<String>> {
+    with_unique_agent_session_name(id, |name| name.map(str::to_owned))
+}
+
+/// Check the same launch-only uniqueness contract without copying a name.
+pub(crate) fn unique_agent_session_presence(id: &str) -> anyhow::Result<SessionExistence> {
+    with_unique_agent_session_name(id, |name| {
+        if name.is_some() {
+            SessionExistence::Present
+        } else {
+            SessionExistence::Absent
+        }
+    })
+}
+
 /// `resolve_session_name` for the agent pane, against names alone: with no
 /// kind marker every name falls back to its shape, which cannot separate an
 /// agent titled `term Foo` from a paired terminal. Callers reading the shared
@@ -1540,6 +1591,12 @@ fn stop_aoe_sessions<'a>(
 /// Other query failures return `Err`; recovery and status pollers must retain
 /// possibly-live resources until a later successful inventory.
 pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
+    batch_pane_metadata_before(&TmuxCommandDeadline::new())
+}
+
+pub(crate) fn batch_pane_metadata_before(
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<HashMap<String, PaneMetadata>> {
     let start = Instant::now();
     let format = concat!(
         "#{session_name}|#{session_id}|#{pane_id}|#{@aoe_kind}|#{pane_index}|#{window_index}|#{pane_dead}|#{window_width}|#{window_height}",
@@ -1548,7 +1605,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
     );
     let mut command = tmux_query_command();
     command.args(["list-panes", "-a", "-F", format]);
-    let output = run_tmux_command_with_timeout(&mut command);
+    let output = deadline.run(&mut command);
 
     let result: anyhow::Result<HashMap<String, PaneMetadata>> = match output {
         Ok(out) if out.status.success() => {
@@ -1593,14 +1650,16 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
             Ok(panes)
         }
         Ok(out) => {
-            let confirmed_empty = std::str::from_utf8(&out.stderr)
-                .is_ok_and(|stderr| stderr.trim() == "no current target")
-                && run_tmux_command_with_timeout(tmux_query_command().args([
+            let confirmed_empty = if out.stderr.trim_ascii() == b"no current target" {
+                let inventory = deadline.run(tmux_query_command().args([
                     "list-sessions",
                     "-F",
                     "#{session_name}",
-                ]))
-                .is_ok_and(|inventory| inventory.status.success() && inventory.stdout.is_empty());
+                ]))?;
+                inventory.status.success() && inventory.stdout.is_empty()
+            } else {
+                false
+            };
             if tmux_no_server_running(&out.stderr) || confirmed_empty {
                 tracing::trace!(target: "tmux.pane", "tmux inventory confirms no panes");
                 Ok(HashMap::new())
@@ -1619,7 +1678,7 @@ pub fn batch_pane_metadata() -> anyhow::Result<HashMap<String, PaneMetadata>> {
         }
         Err(e) => {
             tracing::warn!(target: "tmux.pane", error = %e, "list-panes spawn failed");
-            Err(anyhow::anyhow!("tmux list-panes spawn failed: {}", e))
+            Err(anyhow::Error::new(e).context("tmux list-panes spawn failed"))
         }
     };
 

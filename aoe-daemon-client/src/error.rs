@@ -35,6 +35,7 @@ pub enum ApiErrorCode {
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    LaunchIndeterminate,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxMigrationDeferred,
@@ -144,6 +145,7 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -227,6 +229,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::LaunchIndeterminate
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -360,6 +363,7 @@ impl ApiErrorCode {
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
@@ -738,6 +742,18 @@ mod tests {
                 Some(ApiErrorCode::DiffBaseSuperseded),
             ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
+            (
+                StatusCode::CONFLICT,
+                "launch_indeterminate",
+                false,
+                Some(ApiErrorCode::LaunchIndeterminate),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "launch_indeterminate",
+                false,
+                None,
+            ),
             (
                 StatusCode::CONFLICT,
                 "managed_resume_refused",
@@ -1119,6 +1135,7 @@ mod tests {
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            LaunchIndeterminate,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,

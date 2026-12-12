@@ -521,6 +521,273 @@
       "mcp_toggles": {
         "docs": "boolean"
       },
+      "native_birth_checkpoint": {
+        "capture_started_at": {
+          "nanos_since_epoch": "number",
+          "secs_since_epoch": "number"
+        },
+        "generation": "number",
+        "launch_executable": "string",
+        "launched": {
+          "active": {
+            "binding": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "capture": {
+              "Omp": {
+                "container_runtime": "string",
+                "launch_id": "string",
+                "launch_marker": "string",
+                "launched_at_ms": "number",
+                "layout": {
+                  "kind": "string",
+                  "managed_sessions": "string",
+                  "sessions": "string",
+                  "terminal_sessions": "string"
+                },
+                "routing_fingerprint": "string"
+              }
+            },
+            "container": {
+              "id": "string",
+              "mounts": [
+                {
+                  "container_path": "string",
+                  "host_path": "string",
+                  "read_only": "boolean"
+                }
+              ],
+              "name": "string",
+              "runtime": {
+                "cwd": "string",
+                "endpoint": "string",
+                "global_arguments": [
+                  "string"
+                ],
+                "kind": "string",
+                "local_mounts": "boolean",
+                "program": "string",
+                "routing": [
+                  [
+                    "string"
+                  ]
+                ]
+              },
+              "shadow_mounts": [
+                "string"
+              ]
+            },
+            "container_cwd": "string",
+            "launch_id": "string"
+          },
+          "binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "intent": {
+            "kind": "string",
+            "value": "string"
+          },
+          "pi_session_path": "string",
+          "resume_binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "session_id": "string",
+          "tool": "string"
+        },
+        "omp_capture_metadata": {
+          "container_runtime": "string",
+          "launch_id": "string",
+          "launch_marker": "string",
+          "launched_at_ms": "number",
+          "layout": {
+            "kind": "string",
+            "managed_sessions": "string",
+            "sessions": "string",
+            "terminal_sessions": "string"
+          },
+          "routing_fingerprint": "string"
+        },
+        "prior": {
+          "active": {
+            "binding": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "capture": {
+              "Omp": {
+                "container_runtime": "string",
+                "launch_id": "string",
+                "launch_marker": "string",
+                "launched_at_ms": "number",
+                "layout": {
+                  "kind": "string",
+                  "managed_sessions": "string",
+                  "sessions": "string",
+                  "terminal_sessions": "string"
+                },
+                "routing_fingerprint": "string"
+              }
+            },
+            "container": {
+              "id": "string",
+              "mounts": [
+                {
+                  "container_path": "string",
+                  "host_path": "string",
+                  "read_only": "boolean"
+                }
+              ],
+              "name": "string",
+              "runtime": {
+                "cwd": "string",
+                "endpoint": "string",
+                "global_arguments": [
+                  "string"
+                ],
+                "kind": "string",
+                "local_mounts": "boolean",
+                "program": "string",
+                "routing": [
+                  [
+                    "string"
+                  ]
+                ]
+              },
+              "shadow_mounts": [
+                "string"
+              ]
+            },
+            "container_cwd": "string",
+            "launch_id": "string"
+          },
+          "binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "intent": {
+            "kind": "string",
+            "value": "string"
+          },
+          "pi_session_path": "string",
+          "resume_binding": {
+            "execution": {
+              "agent": "string",
+              "configuration": [
+                {
+                  "filesystem": "string",
+                  "path": "string"
+                }
+              ],
+              "cwd": "string",
+              "cwd_filesystem": "string",
+              "exported_default_store": "boolean",
+              "filesystem": "string",
+              "stores": [
+                "string"
+              ]
+            },
+            "provenance": "string",
+            "session_id": "string",
+            "transcript_path": "string"
+          },
+          "session_id": "string",
+          "tool": "string"
+        },
+        "receipt": {
+          "identity": {
+            "pane_id": "string",
+            "pane_pid": "number",
+            "session_id": "string"
+          },
+          "server": {
+            "birth": {
+              "boot_id": "string",
+              "start_id": "string"
+            },
+            "pid": "number",
+            "socket": "string"
+          }
+        },
+        "session_name": "string"
+      },
       "notify_on_error": "boolean",
       "notify_on_idle": "boolean",
       "notify_on_waiting": "boolean",
@@ -810,6 +1077,30 @@
         "generation": "number",
         "id": "string",
         "launch": {
+          "birth_inventory": {
+            "panes": [
+              {
+                "birth": {
+                  "boot_id": "string",
+                  "start_id": "string"
+                },
+                "identity": {
+                  "pane_id": "string",
+                  "pane_pid": "number",
+                  "session_id": "string"
+                }
+              }
+            ],
+            "server": {
+              "birth": {
+                "boot_id": "string",
+                "start_id": "string"
+              },
+              "pid": "number",
+              "socket": "string"
+            },
+            "socket": "string"
+          },
           "capture_started_at": {
             "nanos_since_epoch": "number",
             "secs_since_epoch": "number"
@@ -1058,6 +1349,21 @@
             },
             "session_id": "string",
             "tool": "string"
+          },
+          "receipt": {
+            "identity": {
+              "pane_id": "string",
+              "pane_pid": "number",
+              "session_id": "string"
+            },
+            "server": {
+              "birth": {
+                "boot_id": "string",
+                "start_id": "string"
+              },
+              "pid": "number",
+              "socket": "string"
+            }
           }
         },
         "launch_required": "boolean",
@@ -1376,6 +1682,7 @@
       "tool": "string",
       "trash_lifecycle_id": "string",
       "trashed_at": "string",
+      "unproven_native_birth_generation": "number",
       "unread": "boolean",
       "view": "string",
       "workspace_info": {

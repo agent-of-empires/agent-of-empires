@@ -1324,17 +1324,23 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("start_failed");
-            // The login refusal names the tool and what to do; a terminal session has no
-            // queue, so the message is not kept.
+            let launch_indeterminate =
+                kind == crate::daemon::ApiErrorCode::LaunchIndeterminate.as_str();
             let message = match detail.get("message").and_then(Value::as_str) {
                 Some(login) if kind == crate::session::SandboxLoginRequired::CODE => {
                     format!("{login}; terminal sessions have no queue, retry after the login")
                 }
+                Some(message) if launch_indeterminate => message.to_owned(),
                 _ => "Terminal preparation failed".to_string(),
             };
             let mut error = DispatchError::with_kind(code, kind, message);
             if let Some(sid) = detail.get("resume_session_id").and_then(Value::as_str) {
                 error.data.as_mut().expect("typed error data")["resume_session_id"] = sid.into();
+            }
+            if launch_indeterminate {
+                if let Some(cause) = detail.get("cause").and_then(Value::as_str) {
+                    error.data.as_mut().expect("typed error data")["cause"] = cause.into();
+                }
             }
             error
         }
@@ -2291,6 +2297,20 @@ mod tests {
                 crate::session::test_support::login_required("claude")
             )
         );
+        let guidance =
+            "Inspect the existing pane and restore tmux access before retrying; no input was sent.";
+        let indeterminate = map_terminal_error(SendKeysError::Preparation {
+            response: Box::new(axum::http::StatusCode::CONFLICT.into_response()),
+            detail: serde_json::json!({
+                "error": "launch_indeterminate",
+                "cause": "observation_failed",
+                "message": guidance,
+            }),
+        });
+        assert_eq!(indeterminate.code, codes::FAILED_PRECONDITION);
+        assert_eq!(kind(&indeterminate), "launch_indeterminate");
+        assert_eq!(indeterminate.data.unwrap()["cause"], "observation_failed");
+        assert_eq!(indeterminate.message, guidance);
         let secret = map_terminal_error(SendKeysError::Tmux(anyhow::anyhow!(
             "credential=private-value"
         )));

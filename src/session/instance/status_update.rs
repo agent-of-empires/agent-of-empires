@@ -944,7 +944,7 @@ impl Instance {
     /// or hook file (a predecessor launch can leave either behind) and not by the idle default.
     /// `None` when no manifest rule can read idle from the screen, or configured rules replace
     /// the manifest (their no-match default reads idle on any screen).
-    pub(crate) fn screen_reads_idle(&self, session: &tmux::Session) -> Option<bool> {
+    pub(super) fn screen_reads_idle(&self, session: &tmux::Session, pane_id: &str) -> Option<bool> {
         let profile = &self.source_profile;
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
@@ -953,7 +953,8 @@ impl Instance {
         if !plan.screen_can_read_idle() {
             return None;
         }
-        let Ok(content) = session.try_capture_pane(plan.capture_policy().scope.lines()) else {
+        let Some(content) = session.capture_pane_at(pane_id, plan.capture_policy().scope.lines())
+        else {
             return Some(false);
         };
         let clean = tmux::utils::strip_ansi(&content);
@@ -1952,7 +1953,7 @@ provider_versions = ["^18"]
             return;
         }
         let _pane = spawn_pane(&name, "sleep 300");
-        let metadata = agent_pane_metadata("claude", Some(100));
+        let metadata = live_pane_metadata(&name, "claude", Some(100));
         write_hook_status(&inst.id, "idle");
 
         let poll_forks = |inst: &mut Instance| {
@@ -1963,6 +1964,11 @@ provider_versions = ["^18"]
         };
 
         assert!(poll_forks(&mut inst) > 0, "the first poll captures");
+        assert_eq!(
+            inst.detection.activity,
+            Some(100),
+            "the first capture succeeds"
+        );
         assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
         assert_eq!(poll_forks(&mut inst), 0, "and again");
 

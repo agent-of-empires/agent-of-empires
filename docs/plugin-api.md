@@ -581,6 +581,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 | `ignored` | The session is managed by another session and ignored; a plugin send is never delivered or allowed to clear the marker. A person must unignore it or reclaim ownership first. |
 | `rate_limited` | More than 600 messages per rolling hour for this plugin. A bucket of its own, separate from turns. |
 | `resume_failed` | A terminal session's agent could not resume. `data.resume_session_id` holds the preserved session id. |
+| `launch_indeterminate` | AoE could not confirm terminal readiness or pane ownership. The runtime and conversation are preserved; no input was sent. `data.cause` names the observation or ownership failure. Inspect the existing pane and follow the error message before sending again. |
 | `session_not_running` | A terminal pane vanished between the revive and the send. |
 | `session_transient` | A terminal session is mid-start or mid-stop; retry when it settles. |
 | `input_line_busy` | A terminal session's input box held text a person had not sent for the whole 3 s wait; nothing was typed. Retry once they send or clear it. |

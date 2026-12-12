@@ -2158,9 +2158,45 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         "profile_collision",
         "missing_profile",
         "empty_profile",
+        "non_exclusive_pane",
+        "late_split",
+        "late_split_with_edit",
+        "atomic_split_with_edit",
+        "late_exit_with_edit",
+        "deferred_split_with_edit",
+        #[cfg(unix)]
+        "sandbox_late_split",
+        #[cfg(unix)]
+        "sandbox_atomic_split",
     ] {
+        let sandbox_split = matches!(refusal, "sandbox_late_split" | "sandbox_atomic_split");
+        let atomic_split = matches!(refusal, "atomic_split_with_edit" | "sandbox_atomic_split");
+        let late_exit = refusal == "late_exit_with_edit";
+        let deferred_split = refusal == "deferred_split_with_edit";
+        let concurrent_edit = late_exit
+            || deferred_split
+            || matches!(refusal, "late_split_with_edit" | "atomic_split_with_edit");
+        let late_split = late_exit
+            || deferred_split
+            || sandbox_split
+            || atomic_split
+            || matches!(refusal, "late_split" | "late_split_with_edit");
         let _home = crate::session::test_support::isolate_app_dir();
-        let mut row = Instance::new("restart refusal", "/tmp/restart-refusal");
+        if late_split {
+            crate::session::config::update_app_state(|state| {
+                state.has_acknowledged_agent_hooks = true;
+            })?;
+        }
+        let project = tempfile::tempdir()?;
+        let split_case = refusal == "non_exclusive_pane" || late_split;
+        let mut row = Instance::new(
+            "restart refusal",
+            if split_case {
+                project.path().to_str().unwrap()
+            } else {
+                "/tmp/restart-refusal"
+            },
+        );
         row.source_profile = "receipt".into();
         row.tool = "claude".into();
         row.command = "original-wrapper".into();
@@ -2168,6 +2204,11 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         row.agent_session_id = Some("original-session".into());
         row.snooze(30);
         row.status = Status::Running;
+        #[cfg(unix)]
+        let runtime = sandbox_split.then(|| {
+            crate::session::test_support::sandbox_needing_login(project.path(), &mut row);
+            crate::session::test_support::existing_container_runtime(project.path(), "claude", true)
+        });
         if refusal == "reserved" {
             row.try_acquire_lifecycle_reservation(
                 crate::session::LifecycleOperation::Launch,
@@ -2177,6 +2218,49 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         }
         let before = row.clone();
         let id = row.id.clone();
+        let split_pane = |name: &str| -> anyhow::Result<()> {
+            let output = crate::tmux::tmux_command()
+                .args(["split-window", "-d", "-t", name, "exec sleep 60"])
+                .output()?;
+            anyhow::ensure!(output.status.success(), "split failed: {:?}", output);
+            Ok(())
+        };
+        let _pane_guard = if split_case {
+            if !crate::tmux::is_tmux_available() {
+                crate::test_require::skip_or_fail("tmux not available");
+                continue;
+            }
+            let tmux = row.tmux_session()?;
+            tmux.create(
+                project.path().to_str().unwrap(),
+                Some("exec sleep 60"),
+                "receipt",
+            )?;
+            if refusal == "non_exclusive_pane" {
+                split_pane(tmux.name())?;
+            }
+            if late_exit {
+                let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                let output = crate::tmux::tmux_command()
+                    .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "{output:?}");
+                crate::tmux::test_helpers::wait_for_pane_command(&pane, "sleep");
+            }
+            Some(crate::tmux::test_helpers::TmuxTestSession::from_name(
+                tmux.name(),
+            ))
+        } else {
+            None
+        };
+        let target = if split_case {
+            let tmux = row.tmux_session()?;
+            let pane = crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}");
+            assert!(!pane.is_empty());
+            Some(pane)
+        } else {
+            None
+        };
         let state = crate::server::test_support::build_test_app_state_configured(
             vec![row.clone()],
             |state| {
@@ -2203,7 +2287,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 profiles: Vec::new(),
             };
         }
-        let response = restart_session(
+        let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
             Ok(Some(Json(crate::daemon::RestartSessionBody {
@@ -2217,21 +2301,147 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
                 command_override: Some("replacement-wrapper".into()),
                 extra_args: Some("--replacement".into()),
                 unsnooze: true,
+                skip_on_launch: true,
                 ..Default::default()
             }))),
-        )
-        .await
-        .into_response();
+        );
+        let response = if atomic_split {
+            use crate::tmux::test_helpers::pane_field;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let tmux = before.tmux_session()?;
+            let entered = Arc::new(AtomicBool::new(false));
+            let observed = entered.clone();
+            let profile = before.source_profile.clone();
+            let _guard = crate::tmux::utils::owned_probe_test_support::SharedBeforeRemoval::install(
+                pane_field(tmux.name(), "#{socket_path}"),
+                pane_field(tmux.name(), "#{pane_id}"),
+                move |target| {
+                    let storage = Storage::new_unwatched(&profile).unwrap();
+                    let admitted = storage.load().unwrap().remove(0);
+                    assert_eq!(admitted.tool, "codex");
+                    assert!(admitted.lifecycle_reservation.is_some());
+                    assert_eq!(admitted.is_sandboxed(), sandbox_split);
+                    if concurrent_edit {
+                        storage
+                            .update(|rows, _| {
+                                rows[0].extra_args = "--concurrent".into();
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    split_pane(&target.identity.pane_id).unwrap();
+                    observed.store(true, Ordering::Release);
+                },
+            );
+            let response = Box::pin(request).await;
+            assert!(
+                entered.load(Ordering::Acquire),
+                "the atomic teardown command must be reached"
+            );
+            response.into_response()
+        } else if late_split {
+            let (entered, release) = lifecycle::launch_hook_gate::arm(
+                &id,
+                if sandbox_split {
+                    lifecycle::launch_hook_gate::Stage::BeforeSandboxRetirement
+                } else {
+                    lifecycle::launch_hook_gate::Stage::BeforeHooks
+                },
+            );
+            let (response, split) = tokio::join!(Box::pin(request), async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered).await??;
+                let admitted = storage.load()?.remove(0);
+                assert!(admitted.lifecycle_reservation.is_some());
+                assert_eq!(admitted.tool, "codex");
+                assert_eq!(admitted.is_sandboxed(), sandbox_split);
+                if concurrent_edit {
+                    storage.update(|rows, _| {
+                        rows[0].extra_args = "--concurrent".into();
+                        Ok(())
+                    })?;
+                }
+                let tmux = before.tmux_session()?;
+                if late_exit {
+                    let pane = crate::tmux::test_helpers::only_pane_id(tmux.name());
+                    let output = crate::tmux::tmux_command()
+                        .args(["send-keys", "-t", &pane, "C-c"])
+                        .output()?;
+                    anyhow::ensure!(output.status.success(), "{output:?}");
+                    crate::tmux::test_helpers::wait_for_pane_dead(&pane);
+                } else {
+                    split_pane(tmux.name())?;
+                }
+                let failed_write = deferred_split.then(|| storage.fail_writes_for_test());
+                release.send(()).expect("restart waits for the pane change");
+                anyhow::Ok(failed_write)
+            });
+            if let Some(failed_write) = split? {
+                let response = response.into_response();
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let still_admitted = storage.load()?.remove(0);
+                assert_eq!(still_admitted.tool, "codex");
+                assert!(still_admitted.lifecycle_reservation.is_some());
+                drop(failed_write);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    state.runtime.work.drain(),
+                )
+                .await?;
+                response
+            } else {
+                response.into_response()
+            }
+        } else {
+            Box::pin(request).await.into_response()
+        };
         assert!(!response.status().is_success(), "{refusal}");
-        assert!(!response
-            .headers()
-            .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        if !late_split {
+            assert!(!response
+                .headers()
+                .contains_key(crate::daemon::RUNTIME_REVISION_HEADER));
+        }
         if matches!(refusal, "missing_profile" | "empty_profile") {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(matches!(
                 *state.canonical_health.read().await,
                 crate::daemon::RuntimeHealth::Healthy
             ));
+        }
+        let mut refusal_body = None;
+        if let Some(pane) = target {
+            if !deferred_split {
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+                refusal_body = Some(String::from_utf8(bytes.to_vec())?);
+            }
+            let tmux = before.tmux_session()?;
+            if late_exit {
+                assert_eq!(
+                    crate::tmux::test_helpers::only_pane_id(tmux.name()),
+                    pane.split_once(':').unwrap().0
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_dead}"),
+                    "1"
+                );
+            } else {
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{pane_id}:#{pane_pid}"),
+                    pane
+                );
+                assert_eq!(
+                    crate::tmux::test_helpers::pane_field(tmux.name(), "#{window_panes}"),
+                    "2"
+                );
+            }
+        }
+        #[cfg(unix)]
+        if let Some((_runtime, calls)) = runtime.as_ref() {
+            assert!(!std::fs::read_to_string(calls)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.starts_with("rm ")));
         }
         let stored = storage.load()?;
         let live = state.instances.read().await;
@@ -2241,14 +2451,38 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         ] {
             assert_eq!(row.tool, before.tool, "{refusal}");
             assert_eq!(row.command, before.command, "{refusal}");
-            assert_eq!(row.extra_args, before.extra_args, "{refusal}");
-            assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
-            assert_eq!(row.agent_session_id, before.agent_session_id, "{refusal}");
             assert_eq!(
-                row.lifecycle_generation, before.lifecycle_generation,
+                row.extra_args,
+                if concurrent_edit {
+                    "--concurrent"
+                } else {
+                    &before.extra_args
+                },
                 "{refusal}"
             );
+            assert_eq!(row.snoozed_until, before.snoozed_until, "{refusal}");
+            assert_eq!(
+                row.conversation_state(),
+                before.conversation_state(),
+                "{refusal}"
+            );
+            assert_eq!(
+                row.lifecycle_generation,
+                before.lifecycle_generation + u64::from(late_split),
+                "{refusal}"
+            );
+            if late_split {
+                assert!(row.lifecycle_reservation.is_none(), "{refusal}");
+            }
             assert_eq!(row.status, Status::Running, "{refusal}");
+        }
+        if let Some(body) = refusal_body {
+            let cause = if late_exit {
+                "ownership_unproven"
+            } else {
+                "non_exclusive_pane"
+            };
+            assert!(body.contains(cause), "{refusal}: {body}");
         }
     }
     Ok(())

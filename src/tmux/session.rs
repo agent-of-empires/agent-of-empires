@@ -534,6 +534,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
         self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
+            .map(|_| ())
     }
 
     /// Create a pane whose container runtime reads target environment values
@@ -549,7 +550,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::session::LegacyToolObservation>> {
         self.create_with_size_env_inner(
             working_dir,
             command,
@@ -572,9 +573,9 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
-            return Ok(());
+            return Ok(None);
         }
 
         // tmux silently falls back to $HOME for a missing `-c` directory.
@@ -641,11 +642,35 @@ impl Session {
             Some(&wrapped_command),
             size,
         );
+        args.splice(
+            1..1,
+            [
+                "-P".to_owned(),
+                "-F".to_owned(),
+                "#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{socket_path}".to_owned(),
+            ],
+        );
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
+        if let Some(source) = extra_env.iter().find_map(|mutation| match mutation {
+            PaneEnvMutation::Set { key, value } if key == crate::hooks::SESSION_SOURCE_ENV => {
+                uuid::Uuid::parse_str(value).ok().map(|_| value)
+            }
+            _ => None,
+        }) {
+            args.extend([
+                ";".into(),
+                "set-option".into(),
+                "-pF".into(),
+                "-t".into(),
+                target,
+                "@aoe-hook-launch".into(),
+                format!("#{{pane_pid}}:{source}"),
+            ]);
+        }
 
-        let output = crate::tmux::tmux_command().args(&args).output()?;
+        let output = crate::tmux::tmux_command().arg("-u").args(&args).output()?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
@@ -669,7 +694,15 @@ impl Session {
         env_file.disarm();
         super::refresh_session_cache();
 
-        Ok(())
+        Ok(
+            match super::utils::created_pane_observation(&output.stdout) {
+                Ok(pane) => Some(pane),
+                Err(error) => {
+                    tracing::warn!(target: "tmux.command", session = %self.name, error = %format_args!("{error:#}"), "created pane identity is unproven");
+                    None
+                }
+            },
+        )
     }
 
     pub fn is_pane_dead(&self) -> bool {
@@ -2308,6 +2341,19 @@ impl Session {
             }
             if ch == '#' {
                 quoted.push('#');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    }
+
+    pub(super) fn tmux_command_format_string(value: &str) -> String {
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('"');
+        for ch in value.chars() {
+            if matches!(ch, '\\' | '"' | '$') {
+                quoted.push('\\');
             }
             quoted.push(ch);
         }
@@ -5913,7 +5959,7 @@ mod tests {
             "80",
             "-y",
             "24",
-            "sleep 30",
+            "exec sleep 30",
         ]
         .iter()
         .map(|arg| arg.to_string())
