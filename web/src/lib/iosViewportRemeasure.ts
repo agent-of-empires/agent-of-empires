@@ -1,8 +1,8 @@
 // iOS can leave an installed iPhone app's window short by the status bar once the keyboard has been up, drawing
-// nothing below it until the app is relaunched. A change in the document's height makes WebKit measure its window
-// again, so `<html>` collapses for two frames when the window reads shorter than the tallest seen at its width, and on
-// every return to the app; the fixed root keeps its layout throughout. The daemon log records each launch's window and
-// every short one, to show on a device whether the window comes back.
+// nothing below it until the app is relaunched. On the unconfirmed premise that a change in the document's height
+// makes WebKit measure its window again, `<html>` collapses for two frames when the window reads shorter than the
+// tallest seen at its width, and on every return to the app; the fixed root keeps its layout throughout. The daemon
+// log records each launch's window and every short one, to show on a device whether the window comes back.
 
 import { listen } from "../hooks/domEvents";
 import { mayHaveSoftKeyboard } from "./editingFocus";
@@ -32,7 +32,8 @@ export function installIosViewportRemeasure(
   let resultTimer: ReturnType<typeof setTimeout> | undefined;
   let launchLogged = false;
 
-  const log = (message: string) => reportError(message, { level: "warn", target: "viewport.remeasure" });
+  const log = (message: string, level: "info" | "warn" = "warn") =>
+    reportError(message, { level, target: "viewport.remeasure" });
   const describe = () => `${window.innerWidth}x${window.innerHeight} screen ${screen.width}x${screen.height}`;
   const tallest = () => tallestByWidth.get(window.innerWidth) ?? 0;
   const keyboardPossible = () => mayHaveSoftKeyboard(document.activeElement);
@@ -51,8 +52,15 @@ export function installIosViewportRemeasure(
     checkTimer = setTimeout(fn, SETTLE_MS);
   };
 
+  const cancel = () => {
+    cancelAnimationFrame(frame);
+    clearTimeout(checkTimer);
+    clearTimeout(resultTimer);
+    html.style.removeProperty("height");
+  };
+
   const remeasure = (reason: string) => {
-    const before = window.innerHeight;
+    const { innerWidth: width, innerHeight: before } = window;
     const short = before < tallest();
     cancelAnimationFrame(frame);
     html.style.height = "0px";
@@ -61,7 +69,9 @@ export function installIosViewportRemeasure(
         html.style.removeProperty("height");
         clearTimeout(resultTimer);
         resultTimer = setTimeout(() => {
-          if (short || window.innerHeight !== before)
+          // A keyboard or a rotation since would be mistaken for the outcome.
+          const comparable = !keyboardPossible() && window.innerWidth === width;
+          if (comparable && (short || window.innerHeight !== before))
             log(
               `remeasure on ${reason}: height ${before} -> ${window.innerHeight}, tallest ${tallest()}, ${describe()}`,
             );
@@ -79,12 +89,13 @@ export function installIosViewportRemeasure(
     });
 
   const onResume = (e: Event) => {
-    if (document.visibilityState !== "visible") return;
+    // Frames stop while hidden, which would hold `<html>` collapsed until the app is back.
+    if (document.visibilityState !== "visible") return cancel();
     afterSettle(() => {
       if (!launchLogged) {
         launchLogged = true;
         const nav = performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
-        log(`launch ${describe()} safe top ${safeAreaTop()} nav ${nav?.type ?? "unknown"}`);
+        log(`launch ${describe()} safe top ${safeAreaTop()} nav ${nav?.type ?? "unknown"}`, "info");
       }
       if (!keyboardPossible()) remeasure(e.type);
     });
@@ -98,9 +109,6 @@ export function installIosViewportRemeasure(
   ];
   return () => {
     for (const off of stop) off();
-    cancelAnimationFrame(frame);
-    clearTimeout(checkTimer);
-    clearTimeout(resultTimer);
-    html.style.removeProperty("height");
+    cancel();
   };
 }

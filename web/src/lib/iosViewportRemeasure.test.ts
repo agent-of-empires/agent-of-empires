@@ -102,6 +102,38 @@ it("remeasures on every return to the app, logging the launch once and a window 
   expect(htmlHeight()).toBe("");
 });
 
+it("logs no outcome a keyboard could explain, and lets go of the document when the app is hidden", () => {
+  uninstall = installIosViewportRemeasure(true);
+  window.dispatchEvent(new Event("pageshow"));
+  vi.advanceTimersByTime(SETTLE_MS);
+  runFrame();
+  runFrame();
+  vi.advanceTimersByTime(SETTLE_MS);
+  reportError.mockClear();
+
+  // A keyboard opens before the outcome is read.
+  setWindow(402, 812);
+  window.dispatchEvent(new Event("pageshow"));
+  vi.advanceTimersByTime(SETTLE_MS);
+  runFrame();
+  runFrame();
+  const input = document.createElement("textarea");
+  document.body.appendChild(input);
+  input.focus();
+  vi.advanceTimersByTime(SETTLE_MS);
+  expect(messages()).toEqual([]);
+  input.blur();
+
+  // Hidden mid-collapse, with no frames to restore it.
+  window.dispatchEvent(new Event("pageshow"));
+  vi.advanceTimersByTime(SETTLE_MS);
+  expect(htmlHeight()).toBe("0px");
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect(htmlHeight()).toBe("");
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+});
+
 it("does nothing outside an installed iPhone app", () => {
   uninstall = installIosViewportRemeasure(false);
   window.dispatchEvent(new Event("pageshow"));
