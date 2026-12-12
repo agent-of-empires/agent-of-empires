@@ -1404,7 +1404,9 @@ document, and the read touches no instance directory.
 until the attachment record exists, which is a later change.
 
 On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
-`worker`, because that runtime's event log and ACP dispatch carry them.
+`worker`, because that runtime's event log and ACP dispatch carry them. On a
+`pane` runtime all three are `none` today: core parses no provider transcript
+into its event log and a pane prompt is queued rather than dispatched.
 `approvals` is `control` there and `none` on a `pane` runtime: a pane
 integration's prompt is read and answered by the TUI in process, so the Daemon
 serves no approval path a Client could reach. `keys` is false, because a
