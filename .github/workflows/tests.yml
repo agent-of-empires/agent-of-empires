@@ -262,6 +262,12 @@ jobs:
           PATH="$RUNNER_TEMP/no-node:$PATH" cargo nextest run --no-run
       - name: Cargo test (default features, everything except e2e)
         if: matrix.leg == 'core-rest' && github.event_name != 'push'
+        # The deepest test chain (a terminal-handoff restart poll) sits within a
+        # few percent of nextest's default test-thread stack on Linux, so an
+        # unrelated change that adds one frame tips it into a stack overflow.
+        # Ask for headroom instead of leaving every test at the boundary.
+        env:
+          RUST_MIN_STACK: 8388608
         # Echo the temp root so a silently-dropped TMPDIR is visible in the log
         # rather than passing as a green run with the guard gone.
         run: |
