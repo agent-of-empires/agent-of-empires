@@ -49,6 +49,7 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    QueueClearNotSaved,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
@@ -154,6 +155,7 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
             Self::AgentHooksNotApproved => "agent_hooks_not_approved",
@@ -294,7 +296,9 @@ impl ApiErrorCode {
             | Self::PluginTreeHashMismatch
             | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::StartFailed | Self::SandboxMigrationFailed => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::StartFailed | Self::SandboxMigrationFailed | Self::QueueClearNotSaved => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
@@ -358,6 +362,7 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
@@ -1128,6 +1133,7 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            QueueClearNotSaved,
             WorkingDirMissing,
             BranchNotFound,
             AgentHooksNotApproved,

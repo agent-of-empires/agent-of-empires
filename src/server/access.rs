@@ -2285,7 +2285,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/pin", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/projects", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/purge/abandon", Elevation::NotElevated, "{}"),
-        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
+        ("DELETE", "/api/sessions/{id}/queue", Elevation::NotElevated, r#"{"ids":[]}"#),
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),

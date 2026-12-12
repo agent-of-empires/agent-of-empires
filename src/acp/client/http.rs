@@ -141,6 +141,8 @@ pub enum HttpError {
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
+    ScopedQueueClearUnsupported,
     #[error(
         "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
         turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
@@ -866,14 +868,27 @@ impl HttpClient {
         Ok(())
     }
 
-    /// `DELETE /api/sessions/{id}/queue`: drop every queued prompt.
-    pub async fn queue_clear(&self, session_id: &str) -> Result<(), HttpError> {
+    /// `DELETE /api/sessions/{id}/queue`: remove the supplied row ids.
+    pub async fn queue_clear(&self, session_id: &str, ids: &[&str]) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.delete(&url)).await?;
+        // Older daemons ignore the body of a bulk DELETE, including on builds
+        // with the same package version.
+        let (header, scope) = crate::acp::SCOPED_QUEUE_CLEAR_HEADER;
+        let probe = check_status(self.execute(self.http.head(&url)).await?, session_id)?;
+        if probe
+            .headers()
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+            != Some(scope)
+        {
+            return Err(HttpError::ScopedQueueClearUnsupported);
+        }
+        let body = serde_json::json!({ "ids": ids });
+        let res = self.execute(self.http.delete(&url).json(&body)).await?;
         check_status(res, session_id)?;
         Ok(())
     }

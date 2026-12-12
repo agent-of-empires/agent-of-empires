@@ -936,6 +936,8 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** In-memory replay pause for a pending row whose attachments are kept in this tab. */
+  clearPending?: boolean;
 }
 
 export interface ActivityRow {

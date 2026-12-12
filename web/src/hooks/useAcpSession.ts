@@ -28,7 +28,14 @@ import {
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
-import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
+import {
+  cacheGet,
+  cacheSet,
+  flushPersist,
+  isQueuedReplayBlocked,
+  persistQueueClearPause,
+  sweepExpiredStorage,
+} from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
 import { useLatestRef } from "./useLatestRef";
@@ -46,7 +53,7 @@ export {
 
 type PromptSendResult =
   | { kind: "dispatched" }
-  | { kind: "queued"; queuedId: string }
+  | { kind: "queued"; queuedId: string; submissionId: string }
   /** 503 `worker_not_ready`: the daemon resumed, the worker did not arrive, and nothing was
    *  published. The caller owns the text and must re-queue it. */
   | { kind: "worker_not_ready" }
@@ -160,14 +167,19 @@ async function postReportingErrors(
 // earlier one posted. A removal or edit meanwhile finds no row on the server yet, so it is applied
 // to the POST, or after it when the POST was already in flight.
 interface QueuePosts {
-  tail: Promise<void>;
+  tail?: Promise<void>;
+  posting?: { id: string; fresh: boolean; response: ReturnType<typeof enqueueServerPrompt>; confirm: () => void };
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, string>;
+  unconfirmed: Map<string, boolean>;
 }
 const queuePosts = new Map<string, QueuePosts>();
+const queueClears = new Map<string, { ids: ReadonlySet<string>; deferred: Set<string> }>();
+const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 // The mounted hooks showing each Session; with none, an acknowledgment goes to its stored state.
-const queueAckTargets = new Map<string, Set<Dispatch<Action>>>();
+type QueueAckTarget = (action: Action, relist: boolean) => void;
+const queueAckTargets = new Map<string, Set<QueueAckTarget>>();
 
 export function pendingRowIds(state: AcpState): ReadonlySet<string> {
   return new Set(state.queuedPrompts.filter((q) => q.pending).map((q) => q.id));
@@ -179,49 +191,67 @@ export function pendingRowsChanged(before: ReadonlySet<string>, state: AcpState)
   return now.size !== before.size || [...now].some((id) => !before.has(id));
 }
 
-function acknowledgeQueued(sessionId: string, action: Action): void {
+function acknowledgeQueued(sessionId: string, action: Action, relist = false): void {
   const targets = queueAckTargets.get(sessionId);
-  if (targets?.size) {
-    for (const target of targets) target(action);
-    return;
+  // Update the cache before a remount can replay a selected row.
+  if (!targets?.size || action.kind === "clear_queue" || action.kind === "defer_queue_posts") {
+    const stored = cacheGet(sessionId);
+    if (stored) {
+      cacheSet(sessionId, reducer(stored, action));
+      flushPersist(sessionId);
+    }
   }
-  const stored = cacheGet(sessionId);
-  if (!stored) return;
-  cacheSet(sessionId, reducer(stored, action));
-  flushPersist(sessionId);
+  for (const target of targets ?? []) target(action, relist);
 }
 
 function postQueuedInOrder(sessionId: string, task: (entry: QueuePosts) => Promise<void>): Promise<void> {
-  const entry = queuePosts.get(sessionId) ?? {
-    tail: Promise.resolve(),
+  const entry: QueuePosts = queuePosts.get(sessionId) ?? {
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map<string, string>(),
+    unconfirmed: new Map<string, boolean>(),
   };
-  const run = entry.tail.then(() => task(entry));
+  const run = (entry.tail ?? Promise.resolve()).then(() => task(entry));
   entry.tail = run;
   queuePosts.set(sessionId, entry);
   const settle = () => {
-    if (queuePosts.get(sessionId)?.tail === run) queuePosts.delete(sessionId);
+    if (entry.tail !== run) return;
+    entry.tail = undefined;
+    if (entry.unconfirmed.size === 0) queuePosts.delete(sessionId);
   };
   run.then(settle, settle);
   return run;
 }
 
-/** Posts one row and confirms it; false only when its POST failed. */
 async function postQueuedRow(
   sessionId: string,
   entry: QueuePosts,
   row: Parameters<typeof enqueueServerPrompt>[1],
-): Promise<boolean> {
-  if (entry.posted.has(row.id) || entry.removed.has(row.id)) return true;
+  fresh = false,
+): Promise<"settled" | "deferred" | "failed"> {
+  if (entry.posted.has(row.id) || entry.removed.has(row.id)) return "settled";
+  const clearing = queueClears.get(sessionId);
+  if (clearing?.ids.has(row.id)) {
+    clearing.deferred.add(row.id);
+    return "deferred";
+  }
+  if (cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === row.id && q.clearPending)) return "deferred";
+  if (isQueuedReplayBlocked(sessionId, row.id)) return "deferred";
   let sent = entry.edited.get(row.id) ?? row.text;
-  const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent });
-  if (!saved) return false;
+  const observed = Promise.withResolvers<"accepted">();
+  const response = Promise.race([enqueueServerPrompt(sessionId, { ...row, text: sent }), observed.promise]);
+  entry.posting = { id: row.id, fresh, response, confirm: () => observed.resolve("accepted") };
+  const outcome = await response;
+  entry.posting = undefined;
+  if (outcome !== "accepted") {
+    if (outcome === "unconfirmed" && !entry.removed.has(row.id)) entry.unconfirmed.set(row.id, fresh);
+    return "failed";
+  }
+  entry.unconfirmed.delete(row.id);
   // A DELETE or PATCH sent while this POST was in flight may have reached the server first.
   if (entry.removed.has(row.id)) {
     await removeServerQueuedPrompt(sessionId, row.id);
-    return true;
+    return "settled";
   }
   let latest = entry.edited.get(row.id);
   while (latest !== undefined && latest !== sent) {
@@ -231,8 +261,33 @@ async function postQueuedRow(
   }
   entry.posted.add(row.id);
   // Confirmed, so a list that no longer has it (delivered) drops it instead of keeping it to re-send.
+  bumpQueueMutations();
   acknowledgeQueued(sessionId, { kind: "confirm_queued_prompt", id: row.id });
-  return true;
+  return "settled";
+}
+
+async function selectedEnqueuesSettled(sessionId: string, ids: ReadonlySet<string>): Promise<boolean> {
+  const entry = queuePosts.get(sessionId);
+  if (!entry) return true;
+  const posting = entry.posting;
+  if (posting && ids.has(posting.id)) {
+    if (posting.fresh) {
+      // Seeing a newly minted id confirms this POST, even while its reply is stalled.
+      // A replay may already have an older row with the same id.
+      const observed = listServerQueue(sessionId).then((rows) => {
+        if (rows?.some((row) => row.id === posting.id)) posting.confirm();
+        return posting.response;
+      });
+      await Promise.race([posting.response, observed]);
+    } else {
+      await posting.response;
+    }
+  }
+  const unconfirmed = [...entry.unconfirmed].filter(([id]) => ids.has(id));
+  if (!unconfirmed.length) return true;
+  if (unconfirmed.some(([, fresh]) => !fresh)) return false;
+  const rows = await listServerQueue(sessionId);
+  return unconfirmed.every(([id]) => rows?.some((row) => row.id === id));
 }
 
 function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
@@ -244,24 +299,28 @@ function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
 }
 
 function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
+  const clearing = queueClears.get(sessionId);
   const entry = queuePosts.get(sessionId);
-  if (entry) for (const id of ids) entry.removed.add(id);
+  for (const id of ids) {
+    clearing?.deferred.delete(id);
+    entry?.removed.add(id);
+    entry?.unconfirmed.delete(id);
+  }
+  if (entry && !entry.tail && !entry.unconfirmed.size) queuePosts.delete(sessionId);
 }
 
 function markQueuedEdited(sessionId: string, id: string, text: string): void {
   queuePosts.get(sessionId)?.edited.set(id, text);
 }
 
-// Counts local queue edits, removals, and clears, bumped at issue and again when the server call settles.
-// One monotonic counter, not per session: another session's bump only costs a spare re-list.
+// A list crossing a queue acknowledgment can be stale. Another session's bump only costs a re-list.
 let queueMutations = 0;
 
 function bumpQueueMutations(): void {
   queueMutations += 1;
 }
 
-// In-flight edit, removal, and clear requests per session; a list waits only for its own session's,
-// so it never snapshots uncommitted state and another session's write never delays it.
+// Lists wait for their session's edits and removals to settle.
 const queueWrites = new Map<string, Set<Promise<unknown>>>();
 
 function trackQueueWrite(sessionId: string, write: Promise<unknown>): void {
@@ -290,6 +349,7 @@ export function useAcpSession(
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  const [queueRefresh, refreshQueue] = useReducer((version: number) => version + 1, 0);
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
   const sessionIdRef = useLatestRef(sessionId);
@@ -404,7 +464,6 @@ export function useAcpSession(
           }
           const kept = keptPrompt(res.status, body);
           if (kept) {
-            dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
             // The queue cannot advance until the login: say what to run.
             if (kept.message) {
               dispatch({
@@ -414,7 +473,7 @@ export function useAcpSession(
                 promptId,
               });
             }
-            return { kind: "queued", queuedId: kept.queuedId };
+            return { kind: "queued", queuedId: kept.queuedId, submissionId: promptId };
           }
           const rejected = res.status >= 400 && res.status < 500;
           // The worker is not up yet (idle-stopped or parked): the caller re-queues it, so no banner.
@@ -438,9 +497,7 @@ export function useAcpSession(
           // No body means it was dispatched.
         }
         if (body.disposition === "queued") {
-          // Parked by the daemon: the prompt becomes a queue row, not a transcript row.
-          dispatch({ kind: "rollback_optimistic_prompt", id: promptId });
-          return { kind: "queued", queuedId: body.queued_id ?? promptId };
+          return { kind: "queued", queuedId: body.queued_id ?? promptId, submissionId: promptId };
         }
         return { kind: "dispatched" };
       } catch (e) {
@@ -458,24 +515,25 @@ export function useAcpSession(
   const enqueueServer = useCallback(
     (text: string, attachments?: PromptAttachmentInput[]) => {
       if (!sessionId) return;
-      const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const id = `q-${newRandomId()}`;
       dispatch({ kind: "enqueue_prompt", id, text, attachments });
       reportAcpInteraction("prompt_queued");
       void postQueuedInOrder(sessionId, async (entry) => {
-        if (await postQueuedRow(sessionId, entry, { id, text, attachments })) return;
-        dispatch({
-          kind: "error",
-          message: "Couldn't queue your message on the server; it may not send. Remove it and try again.",
-        });
+        if ((await postQueuedRow(sessionId, entry, { id, text, attachments }, true)) !== "failed") return;
+        dispatch({ kind: "error", message: QUEUE_POST_FAILED });
       });
     },
     [sessionId],
   );
 
-  const showServerQueued = useCallback((id: string, text: string, attachments?: PromptAttachmentInput[]) => {
-    dispatch({ kind: "enqueue_prompt", id, text, attachments });
-    dispatch({ kind: "confirm_queued_prompt", id });
-  }, []);
+  const showServerQueued = useCallback(
+    (id: string, text: string, attachments?: PromptAttachmentInput[], submissionId?: string) => {
+      bumpQueueMutations();
+      dispatch({ kind: "enqueue_prompt", id, text, attachments, submissionId });
+      dispatch({ kind: "confirm_queued_prompt", id });
+    },
+    [],
+  );
 
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
@@ -495,7 +553,7 @@ export function useAcpSession(
       }
       const result = await dispatchPromptNow(text, attachments);
       if (result.kind === "queued") {
-        showServerQueued(result.queuedId, text, attachments);
+        showServerQueued(result.queuedId, text, attachments, result.submissionId);
         reportAcpInteraction("prompt_queued");
         return;
       }
@@ -535,10 +593,14 @@ export function useAcpSession(
   const queueMigrationRef = useRef<Map<string, Promise<void>>>(new Map());
   useEffect(() => {
     if (!sessionId) return;
-    const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
-    queueAckTargets.set(sessionId, targets.add(dispatch));
+    const targets = queueAckTargets.get(sessionId) ?? new Set<QueueAckTarget>();
+    const target: QueueAckTarget = (action, relist) => {
+      dispatch(action);
+      if (relist) refreshQueue();
+    };
+    queueAckTargets.set(sessionId, targets.add(target));
     return () => {
-      targets.delete(dispatch);
+      targets.delete(target);
       if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
     };
   }, [sessionId]);
@@ -579,7 +641,7 @@ export function useAcpSession(
           rows = await listServerQueue(sessionId);
           if (cancelled) return;
           const pending = queueWrites.get(sessionId);
-          if (pending?.size) await Promise.allSettled([...pending]);
+          if (pending?.size) await Promise.allSettled(pending);
           if (cancelled) return;
           // A list that overlapped a local edit or removal would overwrite it; list again.
         } while (rows !== null && queueMutations !== mutations);
@@ -600,7 +662,7 @@ export function useAcpSession(
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount]);
+  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueRefresh]);
 
   // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
   const removeQueuedPrompt = useCallback(
@@ -625,16 +687,56 @@ export function useAcpSession(
     [sessionId],
   );
 
-  const clearQueue = useCallback(() => {
-    dispatch({ kind: "clear_queue" });
-    if (!sessionId) return;
-    markQueuedRemoved(
-      sessionId,
-      queuedPromptsRef.current.map((q) => q.id),
-    );
-    bumpQueueMutations();
-    trackQueueWrite(sessionId, clearServerQueue(sessionId));
-  }, [sessionId, queuedPromptsRef]);
+  const clearQueue = useCallback(
+    (visibleIds: readonly string[]) => {
+      if (!sessionId || visibleIds.length === 0 || queueClears.has(sessionId)) return;
+      const ids = new Set(visibleIds);
+      const deferred = new Set<string>();
+      queueClears.set(sessionId, { ids, deferred });
+      bumpQueueMutations();
+      const clear = async () => {
+        const settled = await selectedEnqueuesSettled(sessionId, ids);
+        const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
+        const storedIds = pending.filter((q) => !q.attachments?.length).map((q) => q.id);
+        const releasePause = settled && storedIds.length ? persistQueueClearPause(sessionId, storedIds) : undefined;
+        const canClear = settled && releasePause !== null;
+        const localPause = new Set(pending.filter((q) => q.attachments?.length && !q.clearPending).map((q) => q.id));
+        if (canClear && localPause.size)
+          acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: localPause, defer: true });
+        const outcome = canClear ? await clearServerQueue(sessionId, [...ids]) : "refused";
+        queueClears.delete(sessionId);
+        if (outcome === "accepted") {
+          markQueuedRemoved(sessionId, ids);
+          acknowledgeQueued(sessionId, { kind: "clear_queue", ids }, true);
+          return;
+        }
+        if (outcome === "refused" || outcome === "unsupported") {
+          releasePause?.();
+          if (canClear && localPause.size)
+            acknowledgeQueued(sessionId, { kind: "defer_queue_posts", ids: localPause, defer: false });
+          if (deferred.size) {
+            const resumed = postQueuedInOrder(sessionId, async (entry) => {
+              const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
+              for (const { id, text, attachments } of rows.filter((q) => q.pending && deferred.has(q.id))) {
+                if ((await postQueuedRow(sessionId, entry, { id, text, attachments })) === "failed") {
+                  acknowledgeQueued(sessionId, { kind: "error", message: QUEUE_POST_FAILED }, true);
+                }
+              }
+            });
+            trackQueueWrite(sessionId, resumed);
+          }
+        }
+        let message = "Could not clear queued prompts.";
+        if (!settled) message += " Wait for the selected prompt to reach the Daemon and try again.";
+        else if (!canClear) message += " Browser storage could not save the change.";
+        else if (outcome === "unconfirmed") message += " The Daemon's response was unconfirmed.";
+        else if (outcome === "unsupported") message += " Upgrade or restart the Daemon, then refresh the dashboard.";
+        acknowledgeQueued(sessionId, { kind: "error", message }, true);
+      };
+      trackQueueWrite(sessionId, clear());
+    },
+    [sessionId],
+  );
 
   // Never bind this to Escape: an accidental press would abort work the user meant to keep.
   const cancelPrompt = useCallback(async () => {
@@ -670,7 +772,7 @@ export function useAcpSession(
       const result = await dispatchPromptNow(prompt.text, prompt.attachments, prompt.id);
       // The daemon keeps the row until it accepts the send, so a refusal or a re-park leaves it queued.
       if (result.kind === "queued") {
-        showServerQueued(result.queuedId, prompt.text, prompt.attachments);
+        showServerQueued(result.queuedId, prompt.text, prompt.attachments, result.submissionId);
       } else if (
         result.kind === "retryable_failure" ||
         result.kind === "worker_not_ready" ||

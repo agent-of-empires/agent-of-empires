@@ -6046,9 +6046,17 @@
       "id": "acp.story.queue-clear-reconcile",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Bulk clearQueue() bumps queueMutations and tracks the bulk DELETE so overlapping or stale listServerQueue() responses wait and re-list instead of restoring cleared rows (#6279)."
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/hooks/acpSession/stateCache.test.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
+      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
+    },
+    {
+      "id": "acp.story.queue-clear-visible-rows",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/queue.spec.ts"],
+      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/hooks/useAcpSession.ts", "web/src/lib/api.ts"],
+      "notes": "The phone queue offers Clear all when expanded and Clear shown when collapsed. Clear shown sends only the visible row ID. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes."
     },
     {
       "id": "acp.story.queue-recall-arrow",

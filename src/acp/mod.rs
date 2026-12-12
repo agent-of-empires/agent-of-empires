@@ -49,3 +49,5 @@ pub use agent_registry::{
 };
 pub use approvals::{Approval, ApprovalDecision, Nonce};
 pub use state::{AcpState, Event};
+
+pub(crate) const SCOPED_QUEUE_CLEAR_HEADER: (&str, &str) = ("aoe-queue-clear-scope", "ids");

@@ -8793,7 +8793,10 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
             crate::server::session_service::EditQueuedOutcome::NotFound
         ));
         assert!(!service.remove_queued_prompt(&id, "q1".to_string()).await);
-        service.clear_queued_prompts(&id).await;
+        service
+            .clear_queued_prompts(&id, vec!["q1".into()])
+            .await
+            .unwrap();
     }
 
     assert_eq!(

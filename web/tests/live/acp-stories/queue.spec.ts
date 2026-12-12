@@ -1,6 +1,6 @@
 // Follow-up queue: the first turn is held open so the composer offers Queue instead of Send.
 
-import type { Page } from "@playwright/test";
+import type { Page, Request } from "@playwright/test";
 import { test, expect, type ServeHandle, type ServeOptions } from "../../helpers/liveTest";
 import {
   HOLD,
@@ -21,11 +21,17 @@ async function startHeldTurn(
   spawnServe: (opts?: ServeOptions) => Promise<ServeHandle>,
   title: string,
   secondTurnText?: string,
+  embeddedContext = false,
 ) {
   const turns = [endTurn(chunk("First turn."), HOLD)];
   if (secondTurnText) turns.push(endTurn(chunk(secondTurnText)));
-  const { serve, sessionId } = await startAcpSession(spawnServe, { title, fakeAcpScript: script(...turns) });
-  const composer = await openStructuredView(page, serve, sessionId, "kick off");
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title,
+    fakeAcpScript: { ...script(...turns), promptCapabilities: { embeddedContext } },
+  });
+  const composer = await openStructuredView(page, serve, sessionId);
+  await composer.fill("kick off");
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect(page.getByText("First turn.")).toBeVisible({ timeout: 10_000 });
   // The Queue button renders only while the turn is active.
   const queueBtn = page.getByRole("button", { name: /Queue follow-up message/i });
@@ -51,6 +57,100 @@ test("delete a queued follow-up before it fires", async ({ page, spawnServe }) =
 
   await page.getByTitle("Drop this queued message").click();
   await expect(queuedRow).toHaveCount(0, { timeout: 5_000 });
+});
+
+test.describe("collapsed phone queue", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } });
+
+  test("a delayed Clear and its retry remove only the rows shown at the click", async ({
+    page,
+    request,
+    spawnServe,
+  }) => {
+    // The phone queue shows one row while collapsed.
+    const { serve, sessionId, queue } = await startHeldTurn(
+      page,
+      spawnServe,
+      "story-queue-clear",
+      "After Clear.",
+      true,
+    );
+    const queueUrl = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/queue`;
+    const readQueue = async () => {
+      const response = await request.get(queueUrl);
+      expect(response.status()).toBe(200);
+      return (await response.json()) as { id: string; text: string; attachments: { id: string; name: string }[] }[];
+    };
+    const row = (text: string) => page.getByRole("button", { name: text, exact: true });
+
+    await queue("visible before Clear");
+    await queue("hidden before Clear");
+    await expect(row("visible before Clear")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Show 1 more", exact: true })).toBeVisible();
+    await expect(row("hidden before Clear")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Clear shown", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Show 1 more", exact: true }).click();
+    await expect(row("hidden before Clear")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear all", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Show less", exact: true }).click();
+    await expect(row("hidden before Clear")).toHaveCount(0);
+    await expect
+      .poll(async () => (await readQueue()).map((q) => q.text))
+      .toEqual(["visible before Clear", "hidden before Clear"]);
+    const [visible, hidden] = await readQueue();
+
+    const intercepted = Promise.withResolvers<Request>();
+    await page.route(queueUrl, async (route) => {
+      const original = route.request();
+      if (original.method() === "DELETE") {
+        intercepted.resolve(original);
+        return;
+      }
+      await route.continue();
+    });
+    await page.getByRole("button", { name: "Clear shown", exact: true }).click();
+    const original = await intercepted.promise;
+
+    await openStructuredView(page, serve, sessionId);
+    const bytes = Buffer.from("The later follow-up's attachment.");
+    await expect(page.getByRole("button", { name: "Attach files" })).toBeEnabled();
+    await page
+      .locator('input[type="file"]')
+      .setInputFiles({ name: "later.txt", mimeType: "text/plain", buffer: bytes });
+    await expect(page.getByText("later.txt", { exact: true })).toBeVisible();
+    await queue("queued after reopening");
+    await expect
+      .poll(async () => (await readQueue()).map((q) => q.text))
+      .toEqual([visible!.text, hidden!.text, "queued after reopening"]);
+    const later = (await readQueue())[2]!;
+    expect(later.attachments).toMatchObject([{ name: "later.txt" }]);
+
+    // Forward from the fixture because the original document was discarded at navigation.
+    const afterEachDelete = [];
+    for (const attempt of ["original", "retry"]) {
+      expect((await request.fetch(original)).status(), attempt).toBe(204);
+      afterEachDelete.push(await readQueue());
+    }
+    expect(afterEachDelete).toEqual([
+      [hidden, later],
+      [hidden, later],
+    ]);
+    expect(original.postDataJSON()).toEqual({ ids: [visible!.id] });
+
+    await openStructuredView(page, serve, sessionId);
+    await expect(row("hidden before Clear")).toBeVisible();
+    await page.getByRole("button", { name: "Show 1 more", exact: true }).click();
+    await expect(row("queued after reopening")).toBeVisible();
+    await expect(row("visible before Clear")).toHaveCount(0);
+
+    releaseTurn(serve);
+    await waitForReplayContains(serve.baseUrl, sessionId, ["queued after reopening", "After Clear."], { mode: "all" });
+    const attachment = await request.get(
+      `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/acp/attachments/${later.attachments[0]!.id}`,
+    );
+    expect(attachment.status()).toBe(200);
+    expect(await attachment.body()).toEqual(bytes);
+  });
 });
 
 test("edit a queued follow-up before it fires", async ({ page, spawnServe }) => {
