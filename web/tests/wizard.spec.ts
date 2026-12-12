@@ -116,6 +116,7 @@ test.describe("essentials", () => {
       .click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await showMoreOptions(page);
     await expect(wizard(page).getByLabel(GROUP_LABEL, { exact: true })).toHaveValue("");
   });
 
