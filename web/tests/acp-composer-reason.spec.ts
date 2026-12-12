@@ -92,3 +92,11 @@ test("a rate-limit park shows no line, though its Worker is gone: Send tries aga
   await composer(page).getByRole("button", { name: "Send message" }).tap();
   await expect.poll(() => mock.promptBodies.map((b) => b.text)).toEqual(["try again"]);
 });
+
+test("a running Worker never assigned an Agent session names Send by the wait", async ({ page }) => {
+  const mock = await mockAcpSession(page, { title: "new", unassigned: true, sessionFields: { acp_agent: "claude" } });
+  await openStructuredSession(page, mock);
+  const waiting = "Sends when Claude Code is ready.";
+  await expect(page.getByTestId("composer-reason")).toHaveText(waiting);
+  await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
+});
