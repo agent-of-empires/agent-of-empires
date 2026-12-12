@@ -278,7 +278,7 @@ impl PluginRpcContext {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DispatchError {
     pub code: i64,
     pub message: String,

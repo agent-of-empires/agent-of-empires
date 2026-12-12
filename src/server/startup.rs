@@ -827,26 +827,37 @@ pub(crate) async fn start_server(
     } else {
         match crate::session::get_app_dir() {
             Ok(app_dir) => {
-                // Session RPCs need the automation-policy ledger; if it cannot
-                // open, workers still run but session RPCs answer
-                // service_unavailable (fail closed on limits, not open).
-                let session_rpc = match crate::plugin::automation_policy::AutomationPolicy::open(
-                    &app_dir.join("plugin_events.db"),
-                ) {
-                    Ok(policy) => Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
-                        session_service: Arc::clone(&session_service),
-                        policy: Arc::new(policy),
-                        profile: profile.to_string(),
-                        cityhall_mode,
-                    })),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "plugin.host",
-                            "plugin session RPCs disabled: automation policy store failed: {e:#}"
-                        );
-                        None
-                    }
-                };
+                // Session RPCs need the automation-policy ledger and the message key
+                // store; if either cannot open, workers still run but session RPCs
+                // answer service_unavailable (fail closed on limits, not open).
+                let plugin_db = app_dir.join("plugin_events.db");
+                let session_rpc =
+                    match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
+                        .context("automation policy store")
+                        .and_then(|policy| {
+                            Ok((
+                                policy,
+                                crate::plugin::message_keys::MessageKeys::open(&plugin_db)
+                                    .context("message key store")?,
+                            ))
+                        }) {
+                        Ok((policy, message_keys)) => {
+                            Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
+                                session_service: Arc::clone(&session_service),
+                                policy: Arc::new(policy),
+                                message_keys,
+                                profile: profile.to_string(),
+                                cityhall_mode,
+                            }))
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "plugin.host",
+                                "plugin session RPCs disabled: {e:#}"
+                            );
+                            None
+                        }
+                    };
                 match crate::plugin::host::PluginHost::new(
                     &app_dir,
                     profile,
