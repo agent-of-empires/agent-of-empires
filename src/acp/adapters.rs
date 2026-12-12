@@ -485,8 +485,8 @@ pub fn pinned_launch_block(
 }
 
 /// The `(variable, path)` that points `binary` at the user's agent CLI, or
-/// `None` for an adapter that drives no external CLI. Looks on the Daemon's
-/// PATH and node-manager dirs, then the PATH set in `environment`.
+/// `None` for an adapter that drives no external CLI. Looks on the PATH set in
+/// `environment`, then the Daemon's PATH and node-manager dirs.
 pub fn agent_cli_env(
     binary: &str,
     environment: &[(String, String)],
@@ -498,12 +498,14 @@ pub fn agent_cli_env(
     if let Some((_, path)) = environment.iter().rev().find(|(key, _)| key == cli.env) {
         return Ok(Some((cli.env, PathBuf::from(path))));
     }
-    let configured = || {
-        let (_, path) = environment.iter().rev().find(|(key, _)| key == "PATH")?;
-        which::which_in(cli.binary, Some(path), "/").ok()
-    };
-    crate::acp::acp_client::find_agent_binary(cli.binary)
-        .or_else(configured)
+    // The Session's PATH comes first, as it would for the adapter's own lookup.
+    let configured = environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .and_then(|(_, path)| which::which_in(cli.binary, Some(path), "/").ok());
+    configured
+        .or_else(|| crate::acp::acp_client::find_agent_binary(cli.binary))
         .map(|path| Some((cli.env, path)))
         .ok_or(AdapterError::AgentCliMissing {
             display_name: cli.display_name,
@@ -979,6 +981,32 @@ mod tests {
                 adapter.binary
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sessions_cli_wins_over_the_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_bin = tmp.path().join("session");
+        std::fs::create_dir(&session_bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&session_bin, "claude");
+        let path = session_bin.to_string_lossy().into_owned();
+        let found = |environment: &[(&str, &str)]| {
+            let environment: Vec<(String, String)> = environment
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            agent_cli_env("claude-agent-acp", &environment)
+                .unwrap()
+                .map(|(_, path)| path)
+        };
+        assert_eq!(found(&[("PATH", &path)]), Some(session_bin.join("claude")));
+        assert_eq!(
+            found(&[("PATH", &path), ("CLAUDE_CODE_EXECUTABLE", "/opt/claude")]),
+            Some(PathBuf::from("/opt/claude")),
+            "an explicit path wins over any lookup"
+        );
+        assert_eq!(agent_cli_env("aoe-agent", &[]).unwrap(), None);
     }
 
     /// Without `libc`, `npm ci` installs the glibc and musl agent builds side by side.
