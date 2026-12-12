@@ -1155,6 +1155,28 @@ pub fn replies_configured(instance: &Instance) -> bool {
     configured_for(instance, true)
 }
 
+/// Whether an approved integration declares that it feeds this Session's pane transcript, which
+/// is what makes the structured surface of a pane runtime drawable. Deliberately not gated on
+/// live status: a stopped or archived pane keeps the turns it recorded, and `acp_replay` reads
+/// them, so discovery has to outlast the process. A `custom_agents` or `agent_command_override`
+/// entry for the tool launches another program, which feeds nothing.
+pub fn transcript_provided(instance: &Instance) -> bool {
+    !instance.is_structured()
+        && super::registry().active().any(|plugin| {
+            plugin
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c.as_str() == super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+                && plugin
+                    .manifest
+                    .agent_integrations
+                    .iter()
+                    .any(|entry| entry.tool == instance.tool)
+        })
+        && custom_ownership_for(instance, &instance.tool, true) == CustomOwnership::Plugin
+}
+
 /// Where the session's effective configuration leaves a tool name.
 ///
 /// A blank command is not a selection: the plugin still supplies the launch.
@@ -1170,14 +1192,23 @@ enum CustomOwnership {
 }
 
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
+    custom_ownership_for(instance, tool, false)
+}
+
+/// `override_counts` also reads `agent_command_override`, which replaces the plugin's program
+/// for a tool without making it a custom agent. Transcript discovery needs that view; reply and
+/// status ownership keep their existing one.
+fn custom_ownership_for(instance: &Instance, tool: &str, override_counts: bool) -> CustomOwnership {
+    let replaced = |command: &String| !command.trim().is_empty();
     match effective_config(instance) {
         Ok(config) => {
-            if config
-                .session
-                .custom_agents
-                .get(tool)
-                .is_some_and(|command| !command.trim().is_empty())
-            {
+            let overridden = override_counts
+                && config
+                    .session
+                    .agent_command_override
+                    .get(tool)
+                    .is_some_and(replaced);
+            if overridden || config.session.custom_agents.get(tool).is_some_and(replaced) {
                 CustomOwnership::Custom
             } else {
                 CustomOwnership::Plugin
@@ -2345,6 +2376,161 @@ oneshot_flag = "-p"
         }
     }
 
+    /// A pane feed declaration: the grant, plus the integration entry that ties it to a tool.
+    fn install_test_transcript_provider(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Transcript test"
+version = "1.0.0"
+api_version = 41
+capabilities = ["session.integration", "session.transcript.provide"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+"#
+        );
+        install_test_manifest_with(
+            plugin_id,
+            &manifest,
+            &["session.integration", "session.transcript.provide"],
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_transcript_stays_discoverable_after_the_pane_stops_or_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        install_test_transcript_provider("acme.transcript", "feed-bot");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+        instance.tool = "feed-bot".into();
+        instance.status = crate::session::Status::Running;
+        assert!(
+            transcript_provided(&instance),
+            "a running pane is discovered"
+        );
+
+        // The turns are on disk, and `acp_replay` reads them at any status, so the surface
+        // document must not drop the source when the process does.
+        for status in [
+            crate::session::Status::Stopped,
+            crate::session::Status::Idle,
+        ] {
+            instance.status = status;
+            assert!(transcript_provided(&instance), "{status:?}");
+        }
+        instance.archived_at = Some(crate::time::Timestamp::now());
+        assert!(
+            transcript_provided(&instance),
+            "an archived pane keeps its recorded turns"
+        );
+
+        // A worker records its own transcript, so no declaration advertises one for it.
+        let mut worker = instance.clone();
+        worker.view = crate::session::View::Structured;
+        assert!(!transcript_provided(&worker));
+    }
+
+    /// Each gate of `transcript_provided` on its own: a declaration that is missing any
+    /// one of them leaves a pane with no transcript source.
+    #[test]
+    #[serial_test::serial]
+    fn a_pane_feed_needs_the_grant_its_tool_entry_and_the_plugin_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("pane-feed-gates");
+        install_test_transcript_provider("acme.feed-gates", "feed-bot");
+        let without_grant = r#"
+id = "acme.ungranted-feed"
+name = "Ungranted transcript test"
+version = "1.0.0"
+api_version = 41
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "ungranted-bot"
+command = "ungranted-bot"
+provider_versions = ["^18"]
+"#;
+        install_test_manifest_with(
+            "acme.ungranted-feed",
+            without_grant,
+            &["session.integration"],
+        );
+        super::super::reload_registry();
+
+        let pane = |tool: &str| {
+            let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+            instance.tool = tool.into();
+            instance.status = crate::session::Status::Stopped;
+            instance
+        };
+        assert!(transcript_provided(&pane("feed-bot")), "the declared tool");
+        assert!(
+            !transcript_provided(&pane("undeclared-bot")),
+            "no declaration names this tool"
+        );
+        assert!(
+            !transcript_provided(&pane("ungranted-bot")),
+            "the integration alone does not grant the feed"
+        );
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            !transcript_provided(&pane("feed-bot")),
+            "a custom command under the name is a different program"
+        );
+
+        // An override replaces the plugin's program without being a custom agent.
+        crate::session::update_config(|config| {
+            config.session.custom_agents.remove("feed-bot");
+            config
+                .session
+                .agent_command_override
+                .insert("feed-bot".into(), "   ".into());
+        })
+        .unwrap();
+        assert!(
+            transcript_provided(&pane("feed-bot")),
+            "a blank override leaves the plugin's program in place"
+        );
+        crate::session::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            !transcript_provided(&pane("feed-bot")),
+            "an override runs another program, so nothing feeds the pane"
+        );
+    }
+
     fn install_test_integration(plugin_id: &str, tool: &str) {
         let manifest = format!(
             r#"
@@ -2392,6 +2578,10 @@ send_keys_enter_delay_ms = {delay_ms}
     }
 
     fn install_test_manifest(plugin_id: &str, manifest: &str) {
+        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
+    }
+
+    fn install_test_manifest_with(plugin_id: &str, manifest: &str, capabilities: &[&str]) {
         use crate::session::{CapabilityGrant, PluginConfig};
 
         let dir = super::super::plugins_dir().unwrap().join(plugin_id);
@@ -2411,7 +2601,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["session.integration".into()],
+                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),

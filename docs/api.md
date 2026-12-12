@@ -1404,12 +1404,14 @@ read touches no instance directory.
 takes over from it, and `attachment` is `many` because every viewer reads the
 one stream the pane forwards.
 
-`structured.transcript`, `prompt` and `plan` name `worker` where the Daemon's
-event log and ACP dispatch carry them, and `none` where nothing does. `approvals`
-is `control` on a `worker` runtime and `none` otherwise: a pane integration's
-prompt is read and answered by the TUI in process, so the Daemon serves no
-approval path a Client could reach. `keys` is false, because a structured
-surface carries no raw keys.
+`structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
+runtime whose agent integration declares `session.transcript.provide`, and
+`none` where nothing feeds one. `prompt` and `plan` name `worker` where the
+Daemon's event log and ACP dispatch carry them, and `none` where nothing does.
+`approvals` is `control` on a `worker` runtime and `none` otherwise: a pane
+integration's prompt is read and answered by the TUI in process, so the Daemon
+serves no approval path a Client could reach. `keys` is false, because a
+structured surface carries no raw keys.
 
 **Responses**
 
