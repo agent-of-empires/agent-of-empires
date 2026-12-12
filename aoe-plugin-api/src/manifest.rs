@@ -1824,6 +1824,7 @@ fn validate_agent_pane_rules(
             Ok(PaneRuleMatcher::Regex(regex)) => check(
                 regex.len() <= AGENT_PANE_RULE_TEXT_MAX
                     && !regex.trim().is_empty()
+                    && regex.chars().all(declaration_character_ok)
                     && regex::Regex::new(regex).is_ok(),
                 format!("{at}.regex must be a regex of at most {AGENT_PANE_RULE_TEXT_MAX} bytes"),
             ),
@@ -2863,6 +2864,16 @@ mod tests {
             (
                 "native_or_pane",
                 "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"(unclosed\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u202eb\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u001bb\"\n",
                 "regex must be a regex",
             ),
         ] {

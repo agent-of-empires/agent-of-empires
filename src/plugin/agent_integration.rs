@@ -3790,6 +3790,26 @@ oneshot_flag = "-p"
             Some((crate::session::Status::Error, false)),
             "a dead pane reads Error instead of falling back to its last screen"
         );
+        // The sandbox branch has the same gate, so a sandboxed Session with no
+        // report does not reach its pane either.
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a sandboxed Session with a dead pane reads Error, not the sandbox pane fallback"
+        );
     }
 
     #[test]

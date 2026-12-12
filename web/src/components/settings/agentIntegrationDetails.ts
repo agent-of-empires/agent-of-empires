@@ -97,7 +97,10 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   if (agent.detection) details.push(`detection: ${agent.detection.mode}`);
   // A rule can pin a status, so approval lists every rule and not a count.
   for (const rule of agent.detection?.pane ?? []) {
-    const matcher = rule.contains !== undefined ? `contains ${JSON.stringify(rule.contains)}` : `regex ${rule.regex}`;
+    const matcher =
+      rule.contains !== undefined
+        ? `contains ${JSON.stringify(displayAgentText(rule.contains))}`
+        : `regex ${displayAgentText(rule.regex)}`;
     details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
   }
   // A host-only declaration has no sandbox to report from.
