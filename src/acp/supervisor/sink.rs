@@ -60,6 +60,26 @@ pub trait BroadcastSink: Send + Sync + 'static {
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
+    /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
+    /// later publications from that counter life. `checked` reports a failed delete.
+    fn delete_session_events(
+        &self,
+        _session_id: &str,
+        _retired_life: Option<u64>,
+        _checked: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// [`Self::queue_persisted`] from counter `life`, which a purge can retire.
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        _life: u64,
+    ) -> Persisted {
+        self.queue_persisted(session_id, seq, event)
+    }
     /// Nonces of approvals requested on disk but never resolved.
     fn unresolved_approval_nonces(&self, _session_id: &str) -> Vec<Nonce> {
         Vec::new()
@@ -142,6 +162,8 @@ pub struct ChannelSink {
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     flushes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
 struct Persister {
@@ -149,6 +171,10 @@ struct Persister {
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+    /// The highest counter life each purged session retired. Also the fence: a publication from a
+    /// counter life holds it from its check through its store, and a topic delete from the delete
+    /// through retiring the life, so the two never interleave, on the writer or inline.
+    retired_lives: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 struct Publication {
@@ -158,11 +184,19 @@ struct Publication {
     attachments: Vec<AttachmentBlob>,
     worker_generation: Option<u64>,
     persisted: Option<std::sync::mpsc::SyncSender<bool>>,
+    /// The counter life the seq came from, when a purge must be able to refuse it.
+    life: Option<u64>,
 }
 
 enum Job {
     Publish(Box<Publication>),
     Flush(std::sync::mpsc::SyncSender<()>),
+    DeleteTopic {
+        session_id: String,
+        retired_life: Option<u64>,
+        checked: bool,
+        done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
+    },
     #[cfg(test)]
     Test(Box<dyn FnOnce() + Send>),
 }
@@ -177,6 +211,7 @@ impl ChannelSink {
             tx,
             event_store,
             control_cache,
+            retired_lives: Default::default(),
         });
         let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
@@ -207,6 +242,8 @@ impl ChannelSink {
             writer,
             #[cfg(test)]
             flushes: Default::default(),
+            #[cfg(test)]
+            topic_deletes: Default::default(),
         }
     }
 
@@ -269,6 +306,22 @@ impl super::Supervisor<ChannelSink> {
         self.sink.submit(Job::Test(Box::new(run)));
     }
 
+    /// Fill the write queue behind a held writer, so the next submit waits for a slot.
+    #[cfg(test)]
+    pub(crate) fn test_fill_write_queue(&self) {
+        for _ in 0..WRITE_QUEUE_CAPACITY {
+            self.test_run_on_writer(|| {});
+        }
+    }
+
+    /// Topic deletes queued so far, so a test can tell a purge is waiting on the writer.
+    #[cfg(test)]
+    pub(crate) fn test_topic_deletes(&self) -> usize {
+        self.sink
+            .topic_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Flushes requested so far, so a test can tell a reader is waiting on the writer.
     #[cfg(test)]
     pub(crate) fn test_flushes(&self) -> usize {
@@ -286,6 +339,20 @@ impl Drop for ChannelSink {
     }
 }
 
+fn lock_retired(
+    retired: &std::sync::Mutex<std::collections::HashMap<String, u64>>,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+    #[cfg(test)]
+    if matches!(retired.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        FENCE_CONTENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    retired.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Times a caller found the fence held, so a test can tell an inline delete is waiting on it.
+#[cfg(test)]
+static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl BroadcastSink for ChannelSink {
     fn publish(&self, session_id: &str, seq: u64, event: &Event) {
         let _ = self.publish_persisted(session_id, seq, event);
@@ -301,6 +368,7 @@ impl BroadcastSink for ChannelSink {
             attachments: Vec::new(),
             worker_generation: Some(generation),
             persisted: None,
+            life: None,
         })));
     }
 
@@ -319,6 +387,7 @@ impl BroadcastSink for ChannelSink {
             attachments: Vec::new(),
             worker_generation: Some(generation),
             persisted: Some(done),
+            life: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -326,6 +395,45 @@ impl BroadcastSink for ChannelSink {
     fn clear_session_events(&self, session_id: &str) {
         self.flushed_store().delete_session(session_id);
         self.persister.control_cache.forget(session_id);
+    }
+
+    fn delete_session_events(
+        &self,
+        session_id: &str,
+        retired_life: Option<u64>,
+        checked: bool,
+    ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.topic_deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::DeleteTopic {
+            session_id: session_id.to_string(),
+            retired_life,
+            checked,
+            done,
+        });
+        blocking_io(|| wait.recv()).unwrap_or_else(|_| Err(anyhow::anyhow!("event writer stopped")))
+    }
+
+    fn queue_persisted_in_life(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        life: u64,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_string(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: None,
+            persisted: Some(done),
+            life: Some(life),
+        })));
+        Persisted(Receipt::Pending(wait))
     }
 
     fn publish_persisted(&self, session_id: &str, seq: u64, event: &Event) -> bool {
@@ -351,6 +459,7 @@ impl BroadcastSink for ChannelSink {
             attachments: attachments.to_vec(),
             worker_generation: None,
             persisted: Some(done),
+            life: None,
         })));
         Persisted(Receipt::Pending(wait))
     }
@@ -471,11 +580,29 @@ impl Persister {
                     attachments,
                     worker_generation,
                     persisted,
+                    life,
                 } = *publication;
+                let fence = life.map(|life| (life, lock_retired(&self.retired_lives)));
+                if fence.as_ref().is_some_and(|(life, retired)| {
+                    retired
+                        .get(&session_id)
+                        .is_some_and(|&retired| *life <= retired)
+                }) {
+                    tracing::debug!(target: "acp.event_store", session = %session_id, seq, "refused a publication from a purged session's counter");
+                    if let Some(persisted) = persisted {
+                        let _ = persisted.send(false);
+                    }
+                    return;
+                }
+                #[cfg(test)]
+                crate::server::acp_events::retry_test_gate::BlockingGate::wait(&format!(
+                    "{session_id}#accepted"
+                ));
                 let stored = attachments
                     .iter()
                     .all(|blob| self.event_store.record_attachment(&session_id, seq, blob))
                     && self.publish_tagged(&session_id, seq, &event, worker_generation);
+                drop(fence);
                 if let Some(persisted) = persisted {
                     let _ = persisted.send(stored);
                 }
@@ -501,6 +628,28 @@ impl Persister {
             }
             Job::Flush(done) => {
                 let _ = done.send(());
+            }
+            Job::DeleteTopic {
+                session_id,
+                retired_life,
+                checked,
+                done,
+            } => {
+                let mut retired = lock_retired(&self.retired_lives);
+                let deleted = if checked {
+                    self.event_store.delete_session_checked(&session_id)
+                } else {
+                    self.event_store.delete_session(&session_id);
+                    Ok(())
+                };
+                self.control_cache.forget(&session_id);
+                // Retired even when the delete failed: the counter is already forgotten.
+                if let Some(life) = retired_life {
+                    let entry = retired.entry(session_id).or_default();
+                    *entry = (*entry).max(life);
+                }
+                drop(retired);
+                let _ = done.send(deleted);
             }
             #[cfg(test)]
             Job::Test(run) => run(),
@@ -635,6 +784,50 @@ mod tests {
         assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
         sink.flush();
         assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
+
+    /// With no writer thread, a purge that runs while a publication from the purged life is between
+    /// its check and its store waits for the store, then deletes it.
+    #[test]
+    #[serial_test::serial]
+    fn an_inline_purge_waits_for_an_accepted_publication() {
+        use crate::server::acp_events::retry_test_gate::BlockingGate;
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let mut sink = Arc::into_inner(sink).expect("the only handle");
+        drop(sink.jobs.take());
+        let sink = Arc::new(sink);
+        let id = "inline-purge";
+        let (gate, entered) = BlockingGate::arm(&format!("{id}#accepted"));
+        let publisher = {
+            let sink = Arc::clone(&sink);
+            std::thread::spawn(move || {
+                sink.queue_persisted_in_life(id, 1, &Event::ThinkingStarted, 7)
+                    .wait()
+            })
+        };
+        entered
+            .blocking_recv()
+            .expect("the publication parks after its check");
+        let contended = FENCE_CONTENDED.load(SeqCst);
+        let purge = {
+            let sink = Arc::clone(&sink);
+            std::thread::spawn(move || sink.delete_session_events(id, Some(7), false))
+        };
+        // Either the purge is waiting on the fence, or it finished ahead of the store.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !purge.is_finished() && FENCE_CONTENDED.load(SeqCst) == contended {
+            assert!(
+                Instant::now() < deadline,
+                "the purge neither waits nor finishes"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        gate.release();
+        publisher.join().expect("publisher");
+        purge.join().expect("purge").expect("deleted");
+        assert_eq!(store.highest_seq(id), 0, "the purged topic stays empty");
     }
 
     /// A failed writer job must not discard the publications queued behind it.
