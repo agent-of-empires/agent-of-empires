@@ -18,7 +18,7 @@ async function openMcpSettings(page: Page) {
         },
       }),
   );
-  await page.goto("/settings/mcp");
+  await page.goto("/settings/mcp-servers");
   await expect(page.getByRole("button", { name: "Add server" })).toBeEnabled();
 }
 

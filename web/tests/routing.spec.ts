@@ -42,6 +42,15 @@ test.describe("URL routing", () => {
     await expect(page).toHaveURL("/settings");
   });
 
+  test("an earlier settings tab URL, and Back from where it lands, skip the old URL", async ({ page }) => {
+    await page.goto("/");
+    await page.goto("/settings/diff?profile=default");
+    await expect(page).toHaveURL("/settings/layout?profile=default");
+    await expect(page.getByRole("heading", { name: "Layout", level: 2 })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL("/");
+  });
+
   test("an unknown or legacy '?session=' session URL keeps its '/session/<id>' path over the dashboard", async ({
     page,
   }) => {

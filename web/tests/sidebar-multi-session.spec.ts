@@ -170,7 +170,7 @@ test.describe("Sidebar multi-session (#956)", () => {
     const row = page.getByRole("link", { name: /Italians/i });
     await expect(row.getByTestId("sidebar-session-row-tag")).toHaveText("[a]");
 
-    await page.goto("/settings/session");
+    await page.goto("/settings/defaults");
     const rowTagSelect = page
       .locator("label", { hasText: /^Row Tag$/ })
       .locator("..")

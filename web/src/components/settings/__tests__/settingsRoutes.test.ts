@@ -1,0 +1,78 @@
+import { describe, expect, it } from "vitest";
+import { pageForTabId, resolveSettingsRoute } from "../settingsRoutes";
+import { descriptor } from "./fixtures";
+
+const field = (key: string, web_tab?: string) => {
+  const [section, name] = key.split(".");
+  return descriptor({ section, field: name, label: name, web_tab });
+};
+// The Daemon names the page a field moved to by an earlier tab id.
+const SCHEMA = [
+  ...["acp.acp_defaults", "acp.rate_limit_auto_resume", "session.delete_to_trash", "session.smart_rename"].map((k) =>
+    field(k),
+  ),
+  ...["web.notify_on_idle", "sound.enabled", "systemd.enabled", "serve.port", "sandbox.enabled_by_default"].map((k) =>
+    field(k),
+  ),
+  field("web.auto_open_diff_pane", "panels"),
+  field("web.mobile_key_bar", "terminal"),
+];
+
+describe("resolveSettingsRoute", () => {
+  it.each([
+    // Every earlier tab id moves to the page that took it over.
+    ["panels", null, false, "layout"],
+    ["diff", null, false, "layout"],
+    ["sound", null, false, "notifications"],
+    ["mcp", null, false, "mcp-servers"],
+    ["session", null, false, "defaults"],
+    ["structured-view", null, false, "defaults"],
+    ["worktree", null, false, "worktrees"],
+    ["systemd", null, false, "idle-and-sleep"],
+    ["terminal", null, false, "web-terminal"],
+    ["telemetry", null, false, "usage-data"],
+    ["logging", null, false, "logs"],
+    // CityHall's Sessions tab was its trash fields, and CityHall has no Defaults.
+    ["session", null, true, "trash"],
+    ["mcp", null, true, "mcp-servers"],
+    // A current page, the phone's list and an unknown id stay put.
+    ["theme", null, false, null],
+    ["logs", null, false, null],
+    [null, null, false, null],
+    ["nope", null, false, null],
+    // `?field=` opens the page that now holds the key, whatever the tab says.
+    [null, "acp.acp_defaults", false, "defaults"],
+    ["structured-view", "acp.rate_limit_auto_resume", false, "defaults"],
+    ["theme", "session.delete_to_trash", false, "trash"],
+    ["session", "session.smart_rename", false, "defaults"],
+    [null, "web.auto_open_diff_pane", false, "layout"],
+    [null, "web.mobile_key_bar", false, "web-terminal"],
+    [null, "web.notify_on_idle", false, "notifications"],
+    [null, "sound.enabled", false, "notifications"],
+    [null, "systemd.enabled", false, "idle-and-sleep"],
+    [null, "serve.port", false, "updates"],
+    ["sandbox", "sandbox.enabled_by_default", false, null],
+    // An unknown key, or one on a page CityHall hides, leaves the tab to decide.
+    ["sandbox", "made_up.x", false, null],
+    [null, "nodot", false, null],
+    ["mcp", "acp.acp_defaults", true, "mcp-servers"],
+    ["theme", "session.delete_to_trash", true, "trash"],
+  ] as const)("%s with ?field=%s (CityHall %s) goes to %s", (tab, key, cityhall, expected) => {
+    expect(resolveSettingsRoute(tab, key, cityhall, SCHEMA)).toBe(expected);
+  });
+
+  it("resolves only the tab until the schema says which page holds the field", () => {
+    expect(resolveSettingsRoute(null, "web.auto_open_diff_pane", false, null)).toBeNull();
+    expect(resolveSettingsRoute("diff", "web.auto_open_diff_pane", false, null)).toBe("layout");
+    expect(resolveSettingsRoute("theme", "web.auto_open_diff_pane", false, null)).toBeNull();
+  });
+});
+
+describe("pageForTabId", () => {
+  it("maps a remembered earlier tab id, as a browser's last-tab key may hold one", () => {
+    expect(pageForTabId("diff", false)).toBe("layout");
+    expect(pageForTabId("session", true)).toBe("trash");
+    expect(pageForTabId("trash", false)).toBe("trash");
+    expect(pageForTabId("nope", false)).toBeUndefined();
+  });
+});

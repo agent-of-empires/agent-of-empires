@@ -31,7 +31,7 @@ test.describe("MCP servers", () => {
           }),
         ),
     });
-    await page.goto(`${serve.baseUrl}/settings/mcp`);
+    await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
     const panel = page.getByTestId("mcp-panel");
     await expect(panel).toBeVisible();
     await expect(panel.getByText("fs", { exact: true })).toBeVisible();
@@ -51,7 +51,7 @@ test("MCP panel adds, edits, and deletes an AoE-owned server and never shows sec
     seedFn: ({ home }) =>
       writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { native: { command: "n" } } })),
   });
-  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
   const panel = page.getByTestId("mcp-panel");
   await expect(panel.getByText("native", { exact: true })).toBeVisible();
   // Agent-native rows are read-only.
@@ -229,7 +229,7 @@ test("per-profile setting override leaves global state untouched", async ({ serv
   page.on("request", (req) => {
     if (req.method() === "PATCH" && req.url().includes("/api/")) patches.push(req.url());
   });
-  await page.goto(`${serve.baseUrl}/settings/session`);
+  await page.goto(`${serve.baseUrl}/settings/defaults`);
   const profileSelect = page.getByTestId("settings-profile-picker").locator("select");
   await expect(profileSelect).toBeVisible();
   await profileSelect.selectOption("work");

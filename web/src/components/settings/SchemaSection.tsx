@@ -270,7 +270,7 @@ export function SchemaSection({
     };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-settings-section={section}>
       {primary.length > 0 && (
         // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
         <div className={CARD}>

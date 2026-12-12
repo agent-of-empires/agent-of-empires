@@ -101,7 +101,7 @@ test.describe("desktop", () => {
     await expect(link(page)).toBeInViewport({ ratio: 1 });
   });
 
-  test("the link closes the wizard and opens Settings › Worktree without reloading the page", async ({ page }) => {
+  test("the link closes the wizard and opens Settings › Worktrees without reloading the page", async ({ page }) => {
     // One Worktree setting, so the tab's own row proves where it landed.
     const setting = {
       section: "worktree",
@@ -120,7 +120,7 @@ test.describe("desktop", () => {
     await icon(page).click();
     await link(page).click();
     await expect(page.getByTestId("session-wizard")).toHaveCount(0);
-    await expect(page).toHaveURL(/\/settings\/worktree$/);
+    await expect(page).toHaveURL(/\/settings\/worktrees$/);
     await expect(page.getByText("Path template", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => (window as unknown as { sameDocument?: boolean }).sameDocument)).toBe(true);
   });

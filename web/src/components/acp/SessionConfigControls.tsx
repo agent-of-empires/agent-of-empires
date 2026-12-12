@@ -16,7 +16,7 @@ export interface ModelDefaultTarget {
   sessionId: string;
   /** The Agent the Session runs as now, so a switch reloads the default. */
   agent: string;
-  /** Opens Settings › Structured view at the Agent defaults row. */
+  /** Opens Settings › Defaults at the Agent defaults row. */
   open: () => void;
 }
 

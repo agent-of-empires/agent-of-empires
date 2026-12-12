@@ -75,6 +75,8 @@ const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -178,7 +180,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("hides structured-view advanced knobs until the fold is expanded (#2)", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     // High-level controls are always visible.
@@ -204,7 +206,9 @@ describe("Settings Advanced fold", () => {
 
     // Switch to worktree: its Advanced fold starts collapsed (no leaked
     // open-state from the sandbox tab sharing the same root element).
-    rerender(<SettingsView onClose={() => {}} tab="worktree" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />);
+    rerender(
+      <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />,
+    );
     await screen.findByText("Enabled by Default");
     expect(screen.queryByText("Bare Repo Template")).toBeNull();
 
@@ -215,7 +219,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("saves structured-view controls inside and outside the fold through the normal path", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);
@@ -265,7 +269,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("expands the worktree fold and saves every advanced field", async () => {
-    const { container } = renderView("worktree");
+    const { container } = renderView("worktrees");
     await screen.findByText("Enabled by Default");
 
     expect(screen.queryByText("Workspace Path Template")).toBeNull();
@@ -364,7 +368,7 @@ describe("Settings Advanced fold", () => {
   });
 
   it("renders the systemd tab from the schema and saves its fields", async () => {
-    const { container } = renderView("systemd");
+    const { container } = renderView("idle-and-sleep");
     await screen.findByText("Use systemd scopes");
 
     expect(screen.getByText("Systemd slice")).toBeTruthy();
@@ -388,7 +392,7 @@ describe("Settings Advanced fold", () => {
 
   // Regression: the mount-time fetchProfiles resolution flips selectedProfile from its "" seed to the default.
   it("collapses the fold when switching profiles (#4)", async () => {
-    const { container } = renderView("structured-view");
+    const { container } = renderView("defaults");
     await screen.findByText("Show tool-call durations");
 
     expandAdvanced(container);

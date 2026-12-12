@@ -27,6 +27,8 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   getSandboxLoginStatus: api.getSandboxLoginStatus,

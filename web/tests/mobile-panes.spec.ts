@@ -375,7 +375,7 @@ test.describe("Mobile settings", () => {
   test("opens on a grouped list, pushes a section, and Back returns to the list", async ({ page }) => {
     await page.goto("/settings");
     const list = page.getByTestId("settings-section-list");
-    await expect(list.getByText("Dashboard", { exact: true })).toBeVisible();
+    await expect(list.getByText("Appearance", { exact: true })).toBeVisible();
     const backBtn = page.getByRole("button", { name: /Back/ });
     const backBox = (await backBtn.boundingBox())!;
     const titleBox = (await page.getByText("Settings", { exact: true }).first().boundingBox())!;
