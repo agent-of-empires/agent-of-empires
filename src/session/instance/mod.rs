@@ -294,6 +294,9 @@ pub struct PendingInitialTurn {
         skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
     )]
     pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
 }
 
 impl PendingInitialTurn {

@@ -292,10 +292,15 @@ impl McpServer {
         let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
         // Only a view the caller named keeps its prompt with the session it creates.
         let stored_with_create = params.view == Some(View::Structured);
-        let initial_turn = prompt
-            .clone()
-            .filter(|_| stored_with_create)
-            .map(|text| (text, crate::daemon::PromptOrigin::Mcp));
+        let initial_turn = prompt.clone().filter(|_| stored_with_create).map(|text| {
+            crate::server::session_spawn::InitialTurn {
+                origin_session: caller_session_id(&context),
+                ..crate::server::session_spawn::InitialTurn::new(
+                    text,
+                    crate::daemon::PromptOrigin::Mcp,
+                )
+            }
+        });
         // The delivery below runs once the pane or worker is up, which an omitted view may need.
         let wait_ready = prompt.is_some() && params.view != Some(View::Structured);
         // Names this create in failure logs and responses, as an HTTP request's id does.

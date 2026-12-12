@@ -156,6 +156,7 @@ pub(crate) fn instance() -> Value {
             "error_code": "c",
             "id": "turn",
             "origin": "tui",
+            "origin_session": "s",
         },
         "queued_prompts": [{
             "id": "q",

@@ -1358,6 +1358,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     let turn = row.pending_initial_turn.unwrap();
     assert_eq!(turn.text, "review the diff");
     assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
+    assert_eq!(turn.origin_session, None);
 
     // A caller that names no parent becomes it where the new session is in its profile; a group only places it.
     // (caller, extra arguments, parent, group)
@@ -1375,6 +1376,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     for (n, (caller, extra, parent, group)) in cases.into_iter().enumerate() {
         let mut arguments = json!({
             "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "prompt": "go",
         });
         arguments
             .as_object_mut()
@@ -1390,6 +1392,12 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         let row = rows.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
+        let turn = row.pending_initial_turn.as_ref().unwrap();
+        assert_eq!(
+            turn.origin_session.as_deref(),
+            Some(caller),
+            "{caller} {extra}"
+        );
     }
 }
 

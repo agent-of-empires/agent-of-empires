@@ -540,6 +540,7 @@
         "error_code": "string",
         "id": "string",
         "origin": "string",
+        "origin_session": "string",
         "synthesized": "boolean",
         "text": "string"
       },
