@@ -1434,7 +1434,7 @@ fn finish_handoff_in(
     use crate::session::{LifecycleOperation, LifecycleReservationError, TerminalHandoffStage};
     let profile = native.storage().profile();
     let profile_identity = native.storage().bound_profile_identity()?;
-    (native as &dyn SessionStore).update(|rows, _| {
+    let result = (native as &dyn SessionStore).update(|rows, _| {
         let row = rows
             .iter_mut()
             .find(|row| row.id == session_id)
@@ -1451,7 +1451,15 @@ fn finish_handoff_in(
         row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, key.generation);
         row.terminal_handoff = None;
         Ok(())
-    })
+    });
+    if result.is_ok()
+        || result
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::session::SessionCommitApplied>())
+    {
+        handoff_backoff::clear(key.id);
+    }
+    result
 }
 
 /// An empty body keeps the pre-check behaviour: no `conversation` choice, no `expected` plan.
@@ -1762,6 +1770,7 @@ fn drive_terminal_handoff(
             }
             let (native, mut row) = load_handoff_row(&state, &profile, &id).await?;
             if row.terminal_handoff.is_none() {
+                handoff_backoff::clear(intent_id);
                 anyhow::ensure!(
                     row.view == View::Terminal,
                     crate::session::LifecycleReservationError::Superseded
@@ -1777,6 +1786,11 @@ fn drive_terminal_handoff(
             );
             match intent.stage {
                 _ if !claimed => {
+                    // An archived or trashed row refuses the launch for good, and a claim bumps
+                    // the lifecycle generation, so end the attempt before it claims anything.
+                    if intent.stage == HandoffStage::TerminalLaunchOwed {
+                        row.ensure_startable()?;
+                    }
                     let unclaimed = TerminalHandoff::new(native, id.clone(), driver.clone());
                     owner = Some(
                         tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key))
@@ -2031,6 +2045,146 @@ fn drive_terminal_handoff(
     })
 }
 
+#[derive(Debug)]
+enum SupersededHandoff {
+    Dropped,
+    Gone,
+    Pending,
+}
+
+/// Whether a failed drive means the stored handoff may never finish: its generation was
+/// superseded, or an archived or trashed row refuses its launch.
+fn handoff_may_have_ended(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::session::LifecycleReservationError>(),
+        Some(crate::session::LifecycleReservationError::Superseded)
+    ) || error.is::<crate::session::StartBlocked>()
+}
+
+/// End a handoff that can no longer finish: one whose generation the row has moved past, or
+/// whose launch an archived or trashed row refuses. It drops only the matching intent, releases
+/// the launch reservation the handoff itself holds, and leaves a newer lifecycle owner's status
+/// alone.
+fn discard_superseded_handoff_in(
+    mut native: NativeHandoffStore,
+    session_id: &str,
+    intent_id: uuid::Uuid,
+) -> anyhow::Result<SupersededHandoff> {
+    use crate::session::{LifecycleOperation, LifecycleReservationError};
+
+    let _title = crate::session::acquire_session_title_lock(session_id)?;
+    let _lifecycle = native
+        .storage()
+        .acquire_instance_lifecycle_lock(session_id)?;
+    let Some(current) = native.load()?.into_iter().find(|row| row.id == session_id) else {
+        return Ok(SupersededHandoff::Gone);
+    };
+    let Some(intent) = current
+        .terminal_handoff
+        .as_ref()
+        .filter(|intent| intent.id == intent_id)
+    else {
+        return Ok(SupersededHandoff::Gone);
+    };
+    let reason = if intent.generation != current.lifecycle_generation {
+        "a newer change to the Session replaced the switch".to_owned()
+    } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed)
+        .then(|| current.ensure_startable().err())
+        .flatten()
+    {
+        blocked.to_string()
+    } else {
+        return Ok(SupersededHandoff::Pending);
+    };
+    // The handoff's own launch reservation never keeps the status from the failure.
+    let owns_status = current
+        .lifecycle_reservation_is_owned(LifecycleOperation::Launch, intent.generation)
+        || !current
+            .lifecycle_reservation
+            .as_ref()
+            .is_some_and(|reservation| reservation.generation == current.lifecycle_generation);
+    if owns_status {
+        native.set_status_id(session_id.to_owned());
+    }
+    (&native as &dyn SessionStore).update(|rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == session_id)
+            .ok_or(crate::session::SessionGone)?;
+        anyhow::ensure!(
+            row.lifecycle_generation == current.lifecycle_generation
+                && row.lifecycle_reservation == current.lifecycle_reservation
+                && row.terminal_handoff.as_ref().is_some_and(|pending| {
+                    pending.id == intent_id && pending.generation == intent.generation
+                }),
+            LifecycleReservationError::Superseded
+        );
+        row.terminal_handoff = None;
+        row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, intent.generation);
+        if owns_status {
+            row.status = Status::Error;
+        }
+        Ok(())
+    })?;
+    if owns_status {
+        // Runtime only, like the selector-ended switch's: the commit just published the status.
+        if let Err(error) = native.adopt_last_error(&current, Instance::handoff_dropped(&reason)) {
+            tracing::warn!(target: "acp.switch", session = %session_id, %error, "dropped handoff's reason not published");
+        }
+    }
+    Ok(SupersededHandoff::Dropped)
+}
+
+/// Retry bookkeeping for handoffs that keep failing for a reason other than supersession.
+mod handoff_backoff {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    /// Consecutive failures retried at the maintenance cadence before backing off.
+    pub(super) const FREE_RETRIES: u32 = 5;
+    const BASE: Duration = Duration::from_secs(1);
+    const CAP: Duration = Duration::from_secs(300);
+
+    static FAILURES: Mutex<Option<HashMap<Uuid, (u32, Instant)>>> = Mutex::new(None);
+
+    pub(super) fn due(id: Uuid, now: Instant) -> bool {
+        let map = FAILURES.lock().unwrap();
+        map.as_ref()
+            .and_then(|m| m.get(&id))
+            .is_none_or(|(_, next)| now >= *next)
+    }
+
+    pub(super) fn record_failure(id: Uuid, now: Instant) {
+        let mut map = FAILURES.lock().unwrap();
+        let entry = map
+            .get_or_insert_with(HashMap::new)
+            .entry(id)
+            .or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let delay = match entry.0.checked_sub(FREE_RETRIES) {
+            None => Duration::ZERO,
+            Some(over) => BASE.saturating_mul(1u32 << over.min(9)).min(CAP),
+        };
+        entry.1 = now + delay;
+    }
+
+    pub(super) fn clear(id: Uuid) {
+        if let Some(map) = FAILURES.lock().unwrap().as_mut() {
+            map.remove(&id);
+        }
+    }
+
+    /// Forget every intent that is no longer pending, such as one whose session was deleted
+    /// while it backed off.
+    pub(super) fn retain(pending: &[Uuid]) {
+        if let Some(map) = FAILURES.lock().unwrap().as_mut() {
+            map.retain(|id, _| pending.contains(id));
+        }
+    }
+}
+
 pub(crate) async fn recover_pending_terminal_handoffs(
     state: &Arc<AppState>,
     mode: HandoffRecovery,
@@ -2053,7 +2207,16 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                 .map(|intent| (row.id.clone(), row.source_profile.clone(), intent.id))
         })
         .collect();
+    handoff_backoff::retain(
+        &pending
+            .iter()
+            .map(|(.., intent_id)| *intent_id)
+            .collect::<Vec<_>>(),
+    );
     for (id, profile, intent_id) in pending {
+        if !startup && !handoff_backoff::due(intent_id, std::time::Instant::now()) {
+            continue;
+        }
         let driver = match crate::session::try_acquire_terminal_handoff_driver(&id) {
             Ok(Some(driver)) => Arc::new(driver),
             Ok(None) => continue,
@@ -2065,6 +2228,8 @@ pub(crate) async fn recover_pending_terminal_handoffs(
         let recovery_state = state.clone();
         let work = state.runtime.work.clone();
         let log_id = id.clone();
+        let log_profile = profile.clone();
+        let log_driver = driver.clone();
         let result = work
             .run("server.terminal_handoff_recovery", async move {
                 drive_terminal_handoff(
@@ -2088,8 +2253,48 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                 tracing::warn!(target: "acp.switch", session = %log_id, %error,
                     "persisted terminal handoff ended without a launch")
             }
-            Ok(Err(error)) => tracing::warn!(target: "acp.switch", session = %log_id, %error,
-                "persisted terminal handoff remains pending"),
+            Ok(Err(error)) if handoff_may_have_ended(&error) => {
+                let discard_state = state.clone();
+                let discard_id = log_id.clone();
+                let discard_driver = log_driver.clone();
+                let discard = tokio::task::spawn_blocking(move || {
+                    let _driver = discard_driver;
+                    let _exclusion = tokio::runtime::Handle::current()
+                        .block_on(HandoffExclusion::acquire(&discard_state, &discard_id))?;
+                    let native = NativeHandoffStore::open(discard_state, &log_profile, None)?;
+                    discard_superseded_handoff_in(native, &discard_id, intent_id)
+                })
+                .await;
+                match discard {
+                    Ok(Ok(SupersededHandoff::Gone)) => handoff_backoff::clear(intent_id),
+                    Ok(Ok(SupersededHandoff::Dropped)) => {
+                        handoff_backoff::clear(intent_id);
+                        tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                            "terminal handoff dropped");
+                    }
+                    Ok(Err(error)) if error.is::<crate::session::SessionCommitApplied>() => {
+                        handoff_backoff::clear(intent_id);
+                        tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                            "terminal handoff dropped before canonical adoption failed");
+                    }
+                    other => {
+                        handoff_backoff::record_failure(intent_id, std::time::Instant::now());
+                        tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                            discard = ?other.map(|r| r.map_err(|e| e.to_string())),
+                            "terminal handoff remains pending");
+                    }
+                }
+            }
+            Ok(Err(error)) if error.is::<crate::session::SessionGone>() => {
+                handoff_backoff::clear(intent_id);
+            }
+            Ok(Err(error)) => {
+                if !error.is::<crate::session::SessionCommitApplied>() {
+                    handoff_backoff::record_failure(intent_id, std::time::Instant::now());
+                }
+                tracing::warn!(target: "acp.switch", session = %log_id, %error,
+                    "persisted terminal handoff remains pending")
+            }
             Err(_) => break,
         }
     }
@@ -5917,6 +6122,277 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_superseded_handoff_ends_and_preserves_newer_lifecycle_ownership(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let stale = |title| {
+            let mut row = structured_claude_row(title, path, Some("sid-stale"));
+            row.lifecycle_generation = 3;
+            row.terminal_handoff = Some(Box::new(
+                crate::session::test_support::launch_owed_handoff(&row),
+            ));
+            row.lifecycle_generation = 5;
+            row.status = Status::Starting;
+            row
+        };
+        let open = stale("open");
+        let mut archived = stale("archived");
+        archived.archive();
+        let mut purging = stale("purging");
+        purging.status = Status::Idle;
+        let old_intent = purging.terminal_handoff.take();
+        purging.try_acquire_lifecycle_reservation(
+            crate::session::LifecycleOperation::Purge,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            crate::time::Timestamp::now(),
+        )?;
+        purging.terminal_handoff = old_intent;
+        let rows = vec![open, archived, purging];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let mut cached = rows.clone();
+        cached[2].status = Status::Deleting;
+        let state = crate::server::test_support::build_test_app_state(cached);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for mode in [HandoffRecovery::Maintenance, HandoffRecovery::Startup] {
+            recover_pending_terminal_handoffs(&state, mode).await;
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            for (before, disk_status, runtime_status) in [
+                (&rows[0], Status::Error, Status::Error),
+                (&rows[1], Status::Error, Status::Error),
+                (&rows[2], Status::Idle, Status::Deleting),
+            ] {
+                let disk = stored.iter().find(|row| row.id == before.id).unwrap();
+                let runtime = find_instance(&state, &before.id).await.unwrap();
+                assert_eq!(disk.status, disk_status, "{}", before.title);
+                assert_eq!(runtime.status, runtime_status, "{}", before.title);
+                // Only a row the handoff owned the status of says why it ended.
+                let reason =
+                    Instance::handoff_dropped("a newer change to the Session replaced the switch");
+                assert_eq!(
+                    runtime.last_error.as_deref(),
+                    (runtime_status == Status::Error).then_some(reason.as_str()),
+                    "{}",
+                    before.title
+                );
+                for after in [disk, &runtime] {
+                    assert!(after.terminal_handoff.is_none(), "{}", before.title);
+                    assert_eq!(after.view, View::Structured);
+                    assert_eq!(after.archived_at, before.archived_at);
+                    assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
+                    assert_eq!(after.lifecycle_reservation, before.lifecycle_reservation);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A Terminal row at `terminal_launch_owed` whose handoff still owns its generation.
+    fn launch_owed_terminal_row(title: &str, path: &str) -> Instance {
+        let mut row = structured_claude_row(title, path, None);
+        row.view = View::Terminal;
+        row.status = Status::Stopped;
+        row.lifecycle_generation = 5;
+        row
+    }
+
+    /// Seed `rows` with a handoff each, bound to the profile as recovery reads it.
+    fn seed_launch_owed(rows: &mut [Instance]) -> anyhow::Result<()> {
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.to_vec());
+        let identity =
+            crate::session::Storage::open_unwatched("default")?.bound_profile_identity()?;
+        for row in rows.iter_mut() {
+            let mut intent = crate::session::test_support::launch_owed_handoff(row);
+            intent.profile_identity = identity;
+            row.terminal_handoff = Some(Box::new(intent));
+        }
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.to_vec());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_archived_or_trashed_row_ends_its_handoff_without_claiming_the_launch(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        let mut archived = launch_owed_terminal_row("archived", path);
+        archived.archive();
+        let mut trashed = launch_owed_terminal_row("trashed", path);
+        trashed.trash();
+        let mut rows = vec![archived, trashed];
+        seed_launch_owed(&mut rows)?;
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for mode in [HandoffRecovery::Maintenance, HandoffRecovery::Startup] {
+            recover_pending_terminal_handoffs(&state, mode).await;
+            let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+            for (before, blocked) in [
+                (&rows[0], crate::session::StartBlocked::Archived),
+                (&rows[1], crate::session::StartBlocked::Trashed),
+            ] {
+                let disk = stored.iter().find(|row| row.id == before.id).unwrap();
+                let runtime = find_instance(&state, &before.id).await.unwrap();
+                let reason = Instance::handoff_dropped(&blocked.to_string());
+                for after in [disk, &runtime] {
+                    assert!(after.terminal_handoff.is_none(), "{}", before.title);
+                    assert_eq!(after.status, Status::Error, "{}", before.title);
+                    assert_eq!(after.view, View::Terminal, "{}", before.title);
+                    assert_eq!(after.archived_at, before.archived_at, "{}", before.title);
+                    assert_eq!(after.trashed_at, before.trashed_at, "{}", before.title);
+                    assert!(after.lifecycle_reservation.is_none(), "{}", before.title);
+                    // No attempt claimed the launch, so no attempt bumped the generation.
+                    assert_eq!(
+                        after.lifecycle_generation, before.lifecycle_generation,
+                        "{}",
+                        before.title
+                    );
+                }
+                assert_eq!(
+                    runtime.last_error.as_deref(),
+                    Some(reason.as_str()),
+                    "{}",
+                    before.title
+                );
+                assert!(handoff_backoff::due(
+                    before.terminal_handoff.as_ref().unwrap().id,
+                    std::time::Instant::now()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_handoff_that_can_still_finish_is_not_discarded() -> anyhow::Result<()> {
+        use crate::session::{LifecycleOperation, LifecycleReservation};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir()?;
+        let path = project.path().to_str().unwrap();
+        // The launch is still wanted: nothing is archived and the generation matches.
+        let live = launch_owed_terminal_row("live", path);
+        // Archived, but its retirement is still owed, which a drive carries out first.
+        let mut retiring = structured_claude_row("retiring", path, Some("sid-retiring"));
+        retiring.lifecycle_generation = 5;
+        retiring.archive();
+        // Archived after a claim: the handoff holds its own launch reservation, which ends with it.
+        let mut claimed = launch_owed_terminal_row("claimed", path);
+        claimed.archive();
+        claimed.lifecycle_reservation = Some(LifecycleReservation {
+            op: LifecycleOperation::Launch,
+            generation: 5,
+            at: crate::time::Timestamp::now(),
+        });
+        let mut rows = vec![live, retiring, claimed];
+        seed_launch_owed(&mut rows)?;
+        let mut stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let retiring_row = stored.iter_mut().find(|row| row.id == rows[1].id).unwrap();
+        retiring_row.terminal_handoff.as_mut().unwrap().stage = HandoffStage::RetirementPending;
+        rows[1] = retiring_row.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let discard = |row: &Instance, intent_id: uuid::Uuid| {
+            let (state, id) = (state.clone(), row.id.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let native = NativeHandoffStore::open(state, "default", None)?;
+                    discard_superseded_handoff_in(native, &id, intent_id)
+                })
+                .await?
+            }
+        };
+        let intent = |row: &Instance| row.terminal_handoff.as_ref().unwrap().id;
+
+        // Pending: it still owns its generation and nothing refuses its launch.
+        for row in [&rows[0], &rows[1]] {
+            let result = discard(row, intent(row)).await?;
+            assert!(
+                matches!(result, SupersededHandoff::Pending),
+                "{}",
+                row.title
+            );
+            let disk = crate::session::Storage::open_unwatched("default")?.load()?;
+            let disk = disk.iter().find(|r| r.id == row.id).unwrap();
+            let held = |r: &Instance| {
+                r.terminal_handoff
+                    .as_ref()
+                    .map(|h| (h.id, h.stage, h.generation))
+            };
+            assert_eq!(held(disk), held(row), "{}", row.title);
+            assert_eq!(disk.status, row.status, "{}", row.title);
+        }
+        // Another intent's handoff is left to its owner.
+        let result = discard(&rows[2], uuid::Uuid::new_v4()).await?;
+        assert!(matches!(result, SupersededHandoff::Gone));
+        let disk = crate::session::Storage::open_unwatched("default")?.load()?;
+        let disk = disk.iter().find(|r| r.id == rows[2].id).unwrap();
+        assert!(disk.terminal_handoff.is_some());
+        assert!(disk.lifecycle_reservation.is_some());
+
+        // Ended: its own reservation is released and the reason published.
+        let result = discard(&rows[2], intent(&rows[2])).await?;
+        assert!(matches!(result, SupersededHandoff::Dropped));
+        let disk = crate::session::Storage::open_unwatched("default")?.load()?;
+        let disk = disk.iter().find(|r| r.id == rows[2].id).unwrap();
+        assert!(disk.terminal_handoff.is_none());
+        assert!(disk.lifecycle_reservation.is_none());
+        assert_eq!(disk.lifecycle_generation, 5);
+        assert_eq!(disk.status, Status::Error);
+        let runtime = find_instance(&state, &rows[2].id).await.unwrap();
+        assert_eq!(runtime.status, Status::Error);
+        let reason = Instance::handoff_dropped(&crate::session::StartBlocked::Archived.to_string());
+        assert_eq!(runtime.last_error.as_deref(), Some(reason.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn handoff_backoff_forgets_intents_that_are_no_longer_pending() {
+        let (kept, deleted) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let now = std::time::Instant::now();
+        for id in [kept, deleted] {
+            for _ in 0..=handoff_backoff::FREE_RETRIES {
+                handoff_backoff::record_failure(id, now);
+            }
+            assert!(!handoff_backoff::due(id, now));
+        }
+        handoff_backoff::retain(&[kept]);
+        assert!(!handoff_backoff::due(kept, now));
+        assert!(handoff_backoff::due(deleted, now));
+        handoff_backoff::clear(kept);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn handoff_backoff_defers_only_the_failing_intent_until_it_clears() {
+        let id = uuid::Uuid::new_v4();
+        let next_id = uuid::Uuid::new_v4();
+        let now = std::time::Instant::now();
+        for _ in 0..handoff_backoff::FREE_RETRIES {
+            assert!(handoff_backoff::due(id, now));
+            handoff_backoff::record_failure(id, now);
+        }
+        assert!(!handoff_backoff::due(id, now));
+        assert!(handoff_backoff::due(
+            id,
+            now + std::time::Duration::from_secs(1)
+        ));
+        assert!(handoff_backoff::due(next_id, now));
+        handoff_backoff::clear(id);
+        handoff_backoff::record_failure(id, now);
+        assert!(handoff_backoff::due(id, now));
+        handoff_backoff::clear(id);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_command_that_selects_its_conversation_decides_the_switch() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -7052,8 +7528,12 @@ mod tests {
                 })
                 .await??,
             );
-            let pending = stored(row)?.terminal_handoff.map(|h| h.id);
-            assert!(pending.is_some(), "{}", row.title);
+            let pending = stored(row)?.terminal_handoff.unwrap().id;
+            let now = std::time::Instant::now();
+            for _ in 0..handoff_backoff::FREE_RETRIES {
+                handoff_backoff::record_failure(pending, now);
+            }
+            assert!(!handoff_backoff::due(pending, now));
             let response = acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
@@ -7078,7 +7558,7 @@ mod tests {
             );
             assert_eq!(
                 stored(row)?.terminal_handoff.map(|h| h.id),
-                pending,
+                Some(pending),
                 "{}",
                 row.title
             );
@@ -7092,6 +7572,7 @@ mod tests {
             let (status, json) = response_json(response).await?;
             assert_eq!(status, StatusCode::OK, "{}: {json}", row.title);
             assert_launched(row, sid, resumed)?;
+            assert!(handoff_backoff::due(pending, now), "{}", row.title);
         }
         Ok(())
     }
