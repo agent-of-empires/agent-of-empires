@@ -483,6 +483,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
@@ -1258,6 +1259,44 @@ mod tests {
             failures.is_empty(),
             "CityHall route classification is not exhaustive:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_blocks_terminal_stop_before_body_extraction() {
+        use tower::ServiceExt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.cityhall_mode = true,
+        );
+        let response = test_support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/missing/stop-terminal")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "cityhall_mode"
         );
     }
 
@@ -2298,6 +2337,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
@@ -2397,6 +2437,15 @@ mod tests {
             None,
             |state| state.login_manager = login_manager.clone(),
         );
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
         let app = test_support::build_router_for_test(state);
 
         let mut failures = Vec::new();
@@ -2427,6 +2476,7 @@ mod tests {
                 .uri(&uri)
                 .header("host", "localhost")
                 .header("origin", "http://localhost:8080")
+                .header(crate::daemon::RUNTIME_EPOCH_HEADER, &epoch)
                 .header("content-type", "application/json")
                 .header("cookie", format!("aoe_session={session}"))
                 .header("x-aoe-device-binding", &binding_header)

@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -1527,6 +1528,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the selected Terminal session changed")]
+    TerminalStopStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1561,6 +1564,12 @@ pub(crate) fn lifecycle_rejection(
                 StatusCode::CONFLICT,
                 "not_structured",
                 "Switch the session to structured view before stopping an ACP worker",
+            ))
+        }
+        Some(LifecycleTargetError::TerminalStopStale) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::StaleTarget,
+                "The selected Terminal session changed",
             ))
         }
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {
@@ -2044,15 +2053,19 @@ async fn stop_with_commit(
     profile: String,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
-) -> Result<(), axum::response::Response> {
-    if state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.id == id && row.is_structured())
+    expected: Option<StopTerminalBody>,
+) -> Result<StopTerminalOutcome, axum::response::Response> {
+    if expected.is_none()
+        && state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id, turn).await;
+        return stop_structured_with_commit(state, profile, id, turn)
+            .await
+            .map(|()| StopTerminalOutcome::Stopped);
     }
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
@@ -2106,6 +2119,9 @@ async fn stop_with_commit(
             if cityhall && !row.is_structured() {
                 return Err(LifecycleTargetError::CityHall.into());
             }
+            if let Some(expected) = &expected {
+                check_terminal_stop_target(row, storage.profile(), expected)?;
+            }
             // A peer changed the view after the caller selected the terminal stop path.
             if row.is_structured() {
                 return Err(LifecycleTargetError::Busy.into());
@@ -2140,7 +2156,7 @@ async fn stop_with_commit(
     drop(transition);
     drop(reload);
     let Some(generation) = generation else {
-        return Ok(());
+        return Ok(StopTerminalOutcome::AlreadyStopped);
     };
     let instance = state
         .instances
@@ -2151,8 +2167,13 @@ async fn stop_with_commit(
         .cloned()
         .ok_or_else(crate::server::api::session_gone_after_persist)?;
 
+    let storage = Arc::new(storage);
+    let capture_storage = Arc::clone(&storage);
     let (effect, pi_update) = match tokio::task::spawn_blocking(move || {
-        let result = instance.stop_resources_locked();
+        // Pi may publish during sandbox shutdown.
+        let publication_store = (!instance.uses_pi_session_sidecar())
+            .then_some(capture_storage.as_ref() as &dyn crate::session::SessionStore);
+        let result = instance.stop_resources_locked(publication_store);
         let pi = if result.is_ok() {
             instance.read_pi_sidecar_update()
         } else {
@@ -2281,6 +2302,18 @@ async fn stop_with_commit(
             tracing::warn!(target: "http.api.sessions", session = %id, "stop cleanup failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })?;
+    Ok(StopTerminalOutcome::Stopped)
+}
+
+fn check_terminal_stop_target(
+    row: &Instance,
+    profile: &str,
+    expected: &StopTerminalBody,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !row.is_structured() && profile == expected.expected_profile,
+        LifecycleTargetError::TerminalStopStale
+    );
     Ok(())
 }
 
@@ -2302,6 +2335,35 @@ pub async fn stop_session(
         Ok(condition) => condition,
         Err(response) => return response,
     };
+    stop_session_request(state, id, condition.if_turn_seq, None).await
+}
+
+pub async fn stop_terminal_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(expected): Json<StopTerminalBody>,
+) -> axum::response::Response {
+    if let Some(response) = crate::server::api::read_only_block(&state)
+        .or_else(|| crate::server::api::cityhall_block(&state))
+    {
+        return response;
+    }
+    if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "A runtime epoch is required to stop the selected Terminal session",
+        );
+    }
+    stop_session_request(state, id, None, Some(expected)).await
+}
+
+async fn stop_session_request(
+    state: Arc<AppState>,
+    id: String,
+    if_turn_seq: Option<u64>,
+    expected: Option<StopTerminalBody>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2320,6 +2382,11 @@ pub async fn stop_session(
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if let Some(expected) = &expected {
+            if let Err(error) = check_terminal_stop_target(row, &row.source_profile, expected) {
+                return lifecycle_rejection(&state, &error).expect("known Terminal stop refusal");
+            }
+        }
         let view = if row.is_structured() {
             "structured"
         } else {
@@ -2327,26 +2394,32 @@ pub async fn stop_session(
         };
         (row.source_profile.clone(), view)
     };
-    let stop_claim = match crate::server::api::acp::claim_turn_for_stop(
-        &state,
-        &id,
-        condition.if_turn_seq,
-    )
-    .await
-    {
-        Ok(claim) => claim,
-        Err(response) => return response,
-    };
-    if let Err(response) = stop_with_commit(&state, profile.clone(), &id, stop_claim.probe()).await
-    {
-        return response;
-    }
+    let stop_claim =
+        match crate::server::api::acp::claim_turn_for_stop(&state, &id, if_turn_seq).await {
+            Ok(claim) => claim,
+            Err(response) => return response,
+        };
+    let guarded = expected.is_some();
+    let outcome =
+        match stop_with_commit(&state, profile.clone(), &id, stop_claim.probe(), expected).await {
+            Ok(outcome) => outcome,
+            Err(response) => return response,
+        };
     stop_claim.keep();
     tracing::info!(target: "session.stop", session = %id, %profile, view, "session stopped");
     drop(guard);
     drop(submission);
     drop(namespace);
-    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+    let response =
+        crate::server::runtime::session_mutation_response(&state, &id, guarded.then_some(outcome))
+            .await;
+    if guarded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::OutcomeUnconfirmed,
+            "Stop may have taken effect, but the final state is unconfirmed. Check canonical state before retrying.",
+        );
+    }
+    response
 }
 
 /// Resume a stopped session; structured workers restart through reconciliation.
