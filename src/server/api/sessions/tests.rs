@@ -20826,7 +20826,6 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["runtime"], "pane", "{body}");
     assert_eq!(body["terminal"]["keys"], true, "{body}");
-    // No integration in this fixture owns replies, so the pane offers none.
     assert_eq!(body["structured"]["approvals"], "none", "{body}");
     assert_eq!(body["structured"]["transcript"], "none", "{body}");
 
