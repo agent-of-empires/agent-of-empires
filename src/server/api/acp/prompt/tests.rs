@@ -98,6 +98,7 @@ async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
         .unwrap();
     publishing.abort();
     assert!(publishing.await.unwrap_err().is_cancelled());
+    assert!(service.queued_prompt_views(id).await.is_empty());
 
     state.shutdown.cancel();
     let mut shutdown = Box::pin(state.runtime.work.drain());

@@ -231,8 +231,22 @@ pub(crate) enum PromptAdmission {
 
 #[derive(Clone)]
 struct PendingPromptOutcome {
-    ids: Vec<String>,
+    ids: Arc<[String]>,
     receipt: Option<PromptReceipt>,
+}
+
+struct PromptHandoffGuard<'a> {
+    service: &'a SessionService,
+    session_id: &'a str,
+}
+
+impl Drop for PromptHandoffGuard<'_> {
+    fn drop(&mut self) {
+        self.service
+            .active_prompt_handoffs
+            .lock()
+            .remove(self.session_id);
+    }
 }
 
 fn prompt_receipt_key(id: &str) -> String {
@@ -371,6 +385,8 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// A live handoff and an interrupted one share the same durable receipt.
+    active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
     /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
@@ -620,6 +636,7 @@ impl SessionService {
             sandbox_login: Arc::default(),
             create_in_flight: std::sync::Mutex::new(HashMap::new()),
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
+            active_prompt_handoffs: parking_lot::Mutex::default(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -1488,15 +1505,23 @@ impl SessionService {
             Some(profile) => profile,
             None => self.acp_supervisor.profile_for_session(id, text).await,
         };
+        let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
+        let _handoff;
         if !prompt_ids.is_empty() {
             self.flush_prompt_outcome(id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+            self.active_prompt_handoffs
+                .lock()
+                .insert(id.to_owned(), Arc::clone(&receipt_ids));
+            _handoff = PromptHandoffGuard {
+                service: self,
+                session_id: id,
+            };
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
-        let receipt_ids = prompt_ids.clone();
         // Persist the transcript before forwarding it to the agent.
         let published = self
             .acp_supervisor
@@ -2806,12 +2831,19 @@ impl SessionService {
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return Vec::new();
         };
+        let active = self.active_prompt_handoffs.lock().get(id).cloned();
         let mut rows: Vec<_> = inst
             .queued_prompts
             .iter()
-            .map(|entry| crate::daemon::QueuedPromptView {
-                held: prompt_receipt(inst, &entry.id) == Some(PromptReceipt::DeliveryUnknown),
-                entry: entry.clone(),
+            .filter_map(|entry| {
+                let held = prompt_receipt(inst, &entry.id) == Some(PromptReceipt::DeliveryUnknown);
+                if held && active.as_ref().is_some_and(|ids| ids.contains(&entry.id)) {
+                    return None;
+                }
+                Some(crate::daemon::QueuedPromptView {
+                    held,
+                    entry: entry.clone(),
+                })
             })
             .collect();
         rows.sort_by_key(|row| row.entry.seq);
@@ -5450,7 +5482,14 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), gate.wait())
                 .await
                 .unwrap();
-            if !confirmed_reset {
+            let listed =
+                tokio::time::timeout(Duration::from_secs(5), service.queued_prompt_views(id))
+                    .await
+                    .expect("a queue read must not wait for the worker");
+            if confirmed_reset {
+                assert!(matches!(listed.as_slice(), [row] if row.entry.id == "after" && !row.held));
+            } else {
+                assert!(listed.is_empty());
                 service.acp_supervisor.test_remove_worker(id).await;
             }
             let failure = stored.fail_writes_for_test();
@@ -5536,6 +5575,9 @@ mod tests {
             service.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
         ));
+        let listed = service.queued_prompt_views(id).await;
+        assert!(matches!(listed.as_slice(), [reset, after]
+            if reset.entry.id == "reset" && reset.held && !after.held));
         let stored = crate::session::Storage::new_unwatched("default")
             .unwrap()
             .load()
