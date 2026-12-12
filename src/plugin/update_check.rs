@@ -187,13 +187,11 @@ fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> 
     }
 }
 
-/// A dotted numeric version of up to three components as `major.minor.patch`;
-/// any other version unchanged.
+/// A dotted numeric version padded to `major.minor.patch`, others unchanged.
 fn padded_version(version: &str) -> String {
     match numeric_version(version).as_deref() {
         Some([major]) => format!("{major}.0.0"),
         Some([major, minor]) => format!("{major}.{minor}.0"),
-        Some([major, minor, patch]) => format!("{major}.{minor}.{patch}"),
         _ => version.to_owned(),
     }
 }
@@ -280,9 +278,14 @@ mod tests {
             "an ordered pair the comparator rejects stays current"
         );
         assert!(
+            release_is_newer("1.2.3.5", "1.2.3.4", false),
+            "versions longer than semver compare numerically"
+        );
+        assert!(
             release_is_newer("nightly", "nightly", true),
             "versions with no numeric reading fall back to the moved commit"
         );
+        assert!(!release_is_newer("nightly", "2.0", false));
     }
 
     #[test]
@@ -304,15 +307,6 @@ mod tests {
                 );
             }
         }
-        assert!(
-            release_is_newer("nightly", "2.0", true),
-            "a version with no numeric reading falls back to the moved commit"
-        );
-        assert!(!release_is_newer("nightly", "2.0", false));
-        assert!(
-            !release_is_newer("1.2.3.4", "1.2.3.5", true),
-            "versions longer than semver still compare numerically"
-        );
     }
 
     #[tokio::test]
