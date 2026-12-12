@@ -10,6 +10,7 @@ use rattles::presets::prelude as spinners;
 
 use super::bindings::ActionId;
 use super::update_bar::UpdateBar;
+use super::ConfirmationToken;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
@@ -1058,6 +1059,8 @@ impl HomeView {
         theme: &Theme,
         update_bar: Option<UpdateBar<'_>>,
     ) {
+        self.painted_confirmation = None;
+        self.painted_rows = None;
         // Hidden bars and takeover views must not retain clickable regions.
         self.footer_buttons.clear();
         self.tips_badge_rect = None;
@@ -1146,6 +1149,12 @@ impl HomeView {
             if self.settings_close_confirm {
                 if let Some(dialog) = &mut self.confirm_dialog {
                     dialog.render(frame, area, theme);
+                    if !area.is_empty() {
+                        self.painted_confirmation = Some(ConfirmationToken {
+                            dialog: dialog.presentation_id(),
+                            input: self.confirmation_input_revision,
+                        });
+                    }
                 }
             }
             return;
@@ -1367,6 +1376,7 @@ impl HomeView {
                 $(
                     if let Some(dialog) = &mut self.$field {
                         dialog.render(frame, area, theme);
+                        self.painted_confirmation = None;
                     }
                 )*
             };
@@ -1374,13 +1384,35 @@ impl HomeView {
 
         render_dialogs!(new_dialog);
         if self.snooze_duration_dialog.is_none() {
-            render_dialogs!(confirm_dialog);
+            if let Some(dialog) = &mut self.confirm_dialog {
+                dialog.render(frame, area, theme);
+                if !area.is_empty() {
+                    self.painted_confirmation = Some(ConfirmationToken {
+                        dialog: dialog.presentation_id(),
+                        input: self.confirmation_input_revision,
+                    });
+                }
+            }
         }
         if let Some(pending) = &mut self.unified_delete_dialog {
             pending.dialog.render(frame, area, theme);
+            if !area.is_empty() {
+                self.painted_confirmation = Some(ConfirmationToken {
+                    dialog: pending.dialog.presentation_id(),
+                    input: self.confirmation_input_revision,
+                });
+            }
+        }
+        if let Some(dialog) = &mut self.group_delete_options_dialog {
+            dialog.render(frame, area, theme);
+            if !area.is_empty() {
+                self.painted_confirmation = Some(ConfirmationToken {
+                    dialog: dialog.presentation_id(),
+                    input: self.confirmation_input_revision,
+                });
+            }
         }
         render_dialogs!(
-            group_delete_options_dialog,
             rename_dialog,
             worktree_name_dialog,
             sandbox_login_dialog,
@@ -1414,7 +1446,16 @@ impl HomeView {
         }
         render_dialogs!(snooze_duration_dialog);
         if self.snooze_duration_dialog.is_some() {
-            render_dialogs!(info_dialog, confirm_dialog);
+            render_dialogs!(info_dialog);
+            if let Some(dialog) = &mut self.confirm_dialog {
+                dialog.render(frame, area, theme);
+                if !area.is_empty() {
+                    self.painted_confirmation = Some(ConfirmationToken {
+                        dialog: dialog.presentation_id(),
+                        input: self.confirmation_input_revision,
+                    });
+                }
+            }
         }
         render_dialogs!(
             profile_picker_dialog,
@@ -1703,6 +1744,9 @@ impl HomeView {
             ];
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
             frame.render_widget(para, inner);
+            if !inner.is_empty() {
+                self.painted_rows = Some(self.rows_paint());
+            }
             return;
         }
 
@@ -1950,6 +1994,9 @@ impl HomeView {
             if self.search_active && !self.has_overlay_above_search() {
                 set_prefixed_input_cursor_position(frame, search_area, "/", &self.search_query);
             }
+        }
+        if !inner.is_empty() {
+            self.painted_rows = Some(self.rows_paint());
         }
     }
 
@@ -3175,19 +3222,16 @@ impl HomeView {
     }
 
     pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
-        // Forward an agent's OSC 52 copy to the host clipboard (#2420): the VT reader
-        // extracts it from the raw pane stream, the capture worker relays it here, and
-        // `copy_to_clipboard` delivers it as drag-select copies do. Applied on the render
-        // thread so the re-emitted escape can't interleave with a frame flush. Drained
-        // unconditionally but gated at the forward, so a copy arriving while the setting
-        // is off is discarded rather than parked to clobber the clipboard later.
+        // Drain disabled forwarding too, so an old agent copy cannot overwrite a later request.
+        // The application clipboard executor serializes output with terminal frames.
         if let Some(text) = self
             .preview_capture_worker
             .as_ref()
             .and_then(|worker| worker.take_agent_clipboard())
         {
             if self.agent_clipboard_forward {
-                crate::tui::clipboard::copy_to_clipboard(&text);
+                let message = crate::tui::clipboard::copy_to_clipboard(&text);
+                self.flash_status(message);
             }
         }
         // LiveCaptureWorker is the only capture source and runs off paint, so the
