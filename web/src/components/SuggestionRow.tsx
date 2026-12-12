@@ -179,7 +179,7 @@ interface ActionsProps {
   starting?: boolean;
   /** The ▾ menu; absent on a dismissed row. */
   menu?: Omit<StartMenuProps, "disabled">;
-  /** The repo has no Project yet: "Start in…" replaces Start, and picking a Project links the repo. */
+  /** The repo has no linked Project: "Start in…" replaces Start, and picking a Project links the repo. */
   startIn?: { onPick: (path: string) => void; disabled?: boolean; title?: string };
 }
 

@@ -20,7 +20,7 @@ export function startSummary(
   const plan = item.start ?? preset;
   if (!plan) return undefined;
   return [
-    (item.start ? item.start.project?.name : item.resolved_project?.name) ?? "no Project yet",
+    (item.start ? item.start.project?.name : item.resolved_project?.name) ?? "No Project linked",
     agentName(plan.agent),
     plan.view === "structured" ? "Structured view" : "Terminal view",
     plan.worktree ? "worktree" : null,
