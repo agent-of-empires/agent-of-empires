@@ -57,13 +57,11 @@ fn build_hardening_args(user: &[(String, String)]) -> Vec<String> {
     let mut kv = vec![
         "core.fsmonitor=false".to_owned(),
         "protocol.ext.allow=never".to_owned(),
+        "core.sshCommand=ssh".to_owned(),
         // An empty `credential.helper` resets the list the repo config built up,
         // which git shares with `credential.<url>.helper`.
         "credential.helper=".to_owned(),
     ];
-    if !user.iter().any(|(key, _)| key == "core.sshcommand") {
-        kv.push("core.sshCommand=ssh".to_owned());
-    }
     kv.extend(user.iter().map(|(key, value)| format!("{key}={value}")));
     kv.into_iter()
         .flat_map(|kv| ["-c".to_owned(), kv])
@@ -595,16 +593,13 @@ mod tests {
         let plain = helper_value("plain");
 
         std::fs::create_dir(&repo).unwrap();
-        for args in [
-            vec!["init", "-q"],
-            vec![
-                "config",
-                "credential.https://github.com.helper",
-                &repo_helper,
-            ],
-        ] {
-            assert!(run_git(&repo, args).unwrap().status.success());
-        }
+        let git = |args: &[&str]| assert!(run_git(&repo, args).unwrap().status.success());
+        git(&["init", "-q"]);
+        git(&[
+            "config",
+            "credential.https://github.com.helper",
+            &repo_helper,
+        ]);
 
         let run = |args: &[String], global: &Path| {
             let _ = std::fs::remove_file(&log);
@@ -622,12 +617,8 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"protocol=https\nhost=github.com\n\n")
-                .unwrap();
+            let request = b"protocol=https\nhost=github.com\n\n";
+            let _ = child.stdin.take().unwrap().write_all(request);
             let out = child.wait_with_output().unwrap();
             let ran: Vec<String> = std::fs::read_to_string(&log)
                 .unwrap_or_default()
