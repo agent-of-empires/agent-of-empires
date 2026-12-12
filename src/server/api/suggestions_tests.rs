@@ -1992,6 +1992,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
     }
 

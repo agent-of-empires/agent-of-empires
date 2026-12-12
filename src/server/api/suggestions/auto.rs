@@ -701,6 +701,7 @@ mod tests {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         let settled = suggestions::AutoSession {
             pending: false,
@@ -770,6 +771,7 @@ mod tests {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         assert_eq!(
             held(&settled, std::slice::from_ref(&failed)),
@@ -806,6 +808,7 @@ mod tests {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         parked.trash();
         assert_eq!(
