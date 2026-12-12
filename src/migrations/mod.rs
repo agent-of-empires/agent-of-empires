@@ -550,10 +550,7 @@ fn run_migrations_inner(
         }
     }
     debug!("Current schema version: {}", current);
-    if current == CURRENT_VERSION {
-        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
-        v033_isolate_sandbox_content::reconcile_pending(announce)?;
-    } else {
+    if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
             .filter(|(version, ..)| *version > current)
@@ -580,6 +577,11 @@ fn run_migrations_inner(
             });
             info!(target: "migrations", version, name, duration_ms = start.elapsed().as_millis() as u64, "migration completed");
         }
+    }
+    if current == CURRENT_VERSION || (announce && current >= v033_isolate_sandbox_content::VERSION)
+    {
+        v027_isolate_sandbox_stores::reconcile_pending(announce)?;
+        v033_isolate_sandbox_content::reconcile_pending(announce)?;
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
