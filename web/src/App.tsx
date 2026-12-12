@@ -36,6 +36,7 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
+import { linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
@@ -2587,6 +2588,8 @@ function AppContent({
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          accessRequest={session.access_request}
+                          accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                           onOpenSettings={openSettings}

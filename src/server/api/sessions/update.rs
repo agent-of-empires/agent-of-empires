@@ -153,7 +153,19 @@ pub(crate) async fn commit_session_mcp_access(
 }
 
 /// [`commit_session_mcp_access`] for a caller that already holds [`lock_sessions_for_write`].
+/// A level written this way ends the session's pending request, which it may no longer need.
 pub(crate) async fn commit_session_mcp_access_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    level: aoe_daemon_client::McpAccess,
+) -> Result<(), axum::response::Response> {
+    write_session_mcp_access_locked(state, id, level).await?;
+    state.access_requests.clear(id);
+    Ok(())
+}
+
+/// Writes the level and leaves the pending request for the caller to settle.
+async fn write_session_mcp_access_locked(
     state: &Arc<AppState>,
     id: &str,
     level: aoe_daemon_client::McpAccess,
@@ -179,6 +191,41 @@ pub(crate) async fn commit_session_mcp_access_locked(
     )
     .await?;
     tracing::info!(target: "session.sync", session = %id, field = "mcp_access", value = level.as_str(), "session updated");
+    Ok(())
+}
+
+/// Makes `parent` manage the session, or with `None` releases it as reclaiming ownership does.
+/// The caller holds [`lock_sessions_for_write`] and has already decided it may.
+pub(crate) async fn commit_session_parent_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    parent: Option<String>,
+) -> Result<(), axum::response::Response> {
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return Err(crate::server::api::session_not_found());
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.to_string();
+    let value = parent.clone().unwrap_or_default();
+    commit_profile_update(
+        state,
+        profile,
+        "parent update",
+        move |instances| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                match parent {
+                    Some(parent) => inst.parent_session_id = Some(parent),
+                    None => inst.reclaim_ownership(),
+                }
+            }
+        },
+        None,
+    )
+    .await?;
+    tracing::info!(target: "session.sync", session = %id, field = "parent", %value, "session updated");
     Ok(())
 }
 
@@ -208,6 +255,277 @@ pub async fn update_session_mcp_access(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
                 "The level write did not finish.",
+            )
+        }
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+/// Links or unlinks two sessions of one profile on both sides. The caller holds
+/// [`lock_sessions_for_write`] for both.
+pub(crate) async fn commit_session_link_locked(
+    state: &Arc<AppState>,
+    a: &str,
+    b: &str,
+    linked: bool,
+) -> Result<(), axum::response::Response> {
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(first) = instances.iter().find(|i| i.id == a) else {
+            return Err(crate::server::api::session_not_found());
+        };
+        if linked && !instances.iter().any(|i| i.id == b) {
+            return Err(crate::server::api::session_not_found());
+        }
+        first.source_profile.clone()
+    };
+    let (a_id, b_id) = (a.to_string(), b.to_string());
+    commit_profile_update(
+        state,
+        profile,
+        "mcp link update",
+        move |instances| {
+            for (own, other) in [(&a_id, &b_id), (&b_id, &a_id)] {
+                if let Some(inst) = instances.iter_mut().find(|i| &i.id == own) {
+                    inst.mcp_links.retain(|l| l != other);
+                    if linked {
+                        inst.mcp_links.push(other.clone());
+                    }
+                }
+            }
+        },
+        None,
+    )
+    .await?;
+    tracing::info!(target: "session.sync", session = %a, peer = %b, linked, "session updated");
+    Ok(())
+}
+
+fn request_gone() -> axum::response::Response {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "That session has no pending request.",
+    )
+}
+
+/// Applies the user's answer to `id`'s pending request. Accepting needs the caller to be
+/// elevated, checked before this runs.
+pub(crate) async fn answer_access_request(
+    state: &Arc<AppState>,
+    id: &str,
+    body: ResolveAccessRequestBody,
+) -> Result<(), axum::response::Response> {
+    use crate::server::access_requests::AccessAnswer;
+    use aoe_daemon_client::{AccessRequestKind, McpAccess};
+
+    let Some(seen) = state.access_requests.get(id) else {
+        return Err(request_gone());
+    };
+    let peer = match &seen.request {
+        AccessRequestKind::Link { peer } => Some(peer.clone()),
+        AccessRequestKind::Adopt { child } => Some(child.clone()),
+        AccessRequestKind::Escalate { .. } | AccessRequestKind::Find { .. } => None,
+    };
+    let _parents = match seen.request {
+        AccessRequestKind::Adopt { .. } => {
+            Some(crate::server::mcp::relink::PARENT_CHANGES.lock().await)
+        }
+        _ => None,
+    };
+    let mut locked = vec![id];
+    locked.extend(peer.as_deref());
+    let _held = lock_sessions_for_write(state, &locked).await;
+    let Some(request) = state.access_requests.get(id) else {
+        return Err(request_gone());
+    };
+    if request != seen {
+        return Err(request_gone());
+    }
+    if request.id != body.request_id {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "request_changed",
+            "The session replaced its request. Review the new one before answering.",
+        ));
+    }
+    let session_live = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && !i.is_trashed() && !i.is_archived());
+    if !session_live {
+        state
+            .access_requests
+            .resolve_if(id, &request, AccessAnswer::Unavailable);
+        return Err(request_gone());
+    }
+    let mut granted = None;
+    let mut found = None;
+    if body.accept {
+        match &request.request {
+            AccessRequestKind::Escalate { level: asked } => {
+                let level = body.level.unwrap_or(*asked);
+                if level == McpAccess::Inherit || !asked.covers(level) {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "validation_failed",
+                        "The level must be tree, profile or full, and not above what was asked.",
+                    ));
+                }
+                write_session_mcp_access_locked(state, id, level).await?;
+                granted = Some(level);
+            }
+            AccessRequestKind::Link { peer } => {
+                let linkable = {
+                    let instances = state.instances.read().await;
+                    let find = |sid: &str| instances.iter().find(|i| i.id == sid);
+                    match (find(id), find(peer)) {
+                        (Some(me), Some(other)) => {
+                            !me.is_trashed()
+                                && !me.is_archived()
+                                && !other.is_trashed()
+                                && !other.is_archived()
+                                && me.source_profile == other.source_profile
+                                && !me.is_sandboxed()
+                                && !other.is_sandboxed()
+                        }
+                        _ => false,
+                    }
+                };
+                if !linkable {
+                    state
+                        .access_requests
+                        .resolve_if(id, &request, AccessAnswer::Unavailable);
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        "link_unavailable",
+                        "Both sessions must be live, unsandboxed and in one profile.",
+                    ));
+                }
+                commit_session_link_locked(state, id, peer, true).await?;
+            }
+            AccessRequestKind::Find { keywords } => {
+                let instances = state.instances.read().await;
+                found = Some(crate::server::mcp::requests::find_sessions(
+                    &instances, id, keywords,
+                ));
+            }
+            AccessRequestKind::Adopt { child } => {
+                let adoptable = {
+                    let instances = state.instances.read().await;
+                    crate::server::mcp::relink::check_adopt(&instances, id, child)
+                };
+                match adoptable {
+                    Ok(true) => {
+                        commit_session_parent_locked(state, child, Some(id.to_string())).await?
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        state
+                            .access_requests
+                            .resolve_if(id, &request, AccessAnswer::Unavailable);
+                        return Err(api_error(
+                            StatusCode::CONFLICT,
+                            "adopt_unavailable",
+                            "The session can no longer be adopted: it must be live, in the same profile and without another manager.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let answer = if body.accept {
+        AccessAnswer::Accepted {
+            level: granted,
+            found,
+        }
+    } else {
+        AccessAnswer::Denied
+    };
+    state.access_requests.resolve_if(id, &request, answer);
+    Ok(())
+}
+
+/// `POST /api/sessions/:id/access-request`. The user accepts or denies what the session asked
+/// for; accepting raises its authority, so it needs a recent passphrase.
+pub async fn resolve_access_request(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    session: Option<axum::Extension<crate::server::auth::AuthenticatedBrowserSession>>,
+    local: Option<axum::Extension<crate::server::principal::Principal>>,
+    body: Result<Json<ResolveAccessRequestBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    if let Some(response) = crate::server::api::cityhall_block(&state) {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    if body.accept
+        && !crate::server::auth::handler_elevated(
+            &state,
+            session.as_deref(),
+            crate::server::principal::authorize(
+                local.as_deref(),
+                crate::server::principal::Capability::SkipElevation,
+            ),
+        )
+        .await
+    {
+        return api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            "Re-enter the passphrase to continue",
+        );
+    }
+    let (task_state, task_id) = (state.clone(), id.clone());
+    match tokio::spawn(async move { answer_access_request(&task_state, &task_id, body).await })
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "The answer did not finish.",
+            )
+        }
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+/// `DELETE /api/sessions/:id/mcp-links/:peer`. Ends a link from either side; it only narrows
+/// reach, so it needs no passphrase.
+pub async fn remove_session_link(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    if let Some(response) = crate::server::api::cityhall_block(&state) {
+        return response;
+    }
+    let (task_state, task_id, task_peer) = (state.clone(), id.clone(), peer);
+    match tokio::spawn(async move {
+        let _held = lock_sessions_for_write(&task_state, &[&task_id, &task_peer]).await;
+        commit_session_link_locked(&task_state, &task_id, &task_peer, false).await
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "The link removal did not finish.",
             )
         }
     }

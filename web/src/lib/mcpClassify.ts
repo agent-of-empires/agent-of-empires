@@ -3,6 +3,7 @@
 import type { ToolCall } from "./acpTypes";
 import { parseJsonObject, pickStr } from "./acpArgs";
 import type { AgentProfile } from "./agentProfile";
+import { AOE_MCP_SERVER } from "./aoeTools";
 
 const DEFAULT_MCP_PREFIXES = ["mcp__"];
 
@@ -45,6 +46,9 @@ export function classifyMcp(tool: ToolCall, profile?: AgentProfile | null): McpH
       return { isMcp: true, server: hit.server, verb: hit.verb };
     }
   }
+  // Claude titles its MCP calls "server: tool", which carries no `mcp__` prefix.
+  const titled = new RegExp(`^${AOE_MCP_SERVER}: ([a-z_]+)$`).exec(name);
+  if (titled) return { isMcp: true, server: AOE_MCP_SERVER, verb: titled[1]! };
   return { isMcp: false };
 }
 

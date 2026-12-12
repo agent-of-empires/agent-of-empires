@@ -248,7 +248,8 @@ async fn call(app: &axum::Router, name: &str, arguments: Value) -> Value {
 fn all_tools() -> Vec<rmcp::model::Tool> {
     (super::McpServer::tool_router()
         + super::McpServer::control_router()
-        + super::McpServer::wait_router())
+        + super::McpServer::wait_router()
+        + super::McpServer::requests_router())
     .list_all()
 }
 
@@ -480,9 +481,13 @@ async fn tools_list_advertises_each_tool_with_an_output_schema() {
         [
             "approve",
             "create_session",
+            "find_session",
             "list_approvals",
             "list_sessions",
             "read_output",
+            "request_access",
+            "request_adopt",
+            "request_link",
             "send",
             "set_mcp_access",
             "suggest_session",
@@ -1223,6 +1228,9 @@ fn mutating_tool_args(tool: &str, id: &str) -> Value {
         }
         "send_to_parent" => json!({"message": "hi"}),
         "set_mcp_access" => json!({"session_id": id, "mcp_access": "tree"}),
+        "request_access" => json!({"mcp_access": "full", "reason": "r"}),
+        "find_session" => json!({"keywords": ["q"], "reason": "r"}),
+        "request_link" | "request_adopt" => json!({"session_id": id, "reason": "r"}),
         "suggest_session" => json!({"title": "t", "prompt": "p", "reason": "r"}),
         "approve" => json!({"session_id": id, "nonce": "n", "decision": "allow"}),
         other => panic!("{other} is neither in READ_ONLY_OK nor given arguments here"),
@@ -2844,6 +2852,7 @@ async fn send_to_parent_is_listed_and_delivers_only_for_a_live_parent() {
         if listed {
             let sent = &result["structuredContent"];
             assert_eq!(sent["disposition"], "sent", "{result}");
+            assert_eq!(sent["parent_session_id"], "mcp-parent", "{result}");
             let recorded = state
                 .acp_event_store
                 .replay_from("mcp-parent", 0)
@@ -4061,5 +4070,330 @@ async fn the_level_resolves_through_project_profile_and_global_settings() {
     assert!(
         !reaches_stranger().await,
         "the session overrides its project"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_session_asks_for_a_link_or_a_wider_level_and_only_the_user_can_grant_it() {
+    use aoe_daemon_client::{AccessRequestKind, McpAccess, ResolveAccessRequestBody};
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let (app, state, secret) = access_app(access_fleet(McpAccess::Tree)).await;
+    let call = |tool: &'static str, args: Value| {
+        let (app, secret) = (app.clone(), secret.clone());
+        async move { scoped_call_as(&app, &secret, "mcp-a", tool, args).await }
+    };
+    struct Asked(tokio::task::JoinHandle<Value>);
+    impl Asked {
+        async fn settled(self) -> Value {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), self.0)
+                .await
+                .expect("the waiting call returns once answered")
+                .unwrap();
+            assert_eq!(error_code(&result), None, "{result}");
+            result["structuredContent"].clone()
+        }
+    }
+    let ask = |tool: &'static str, args: Value| {
+        let (app, secret, state) = (app.clone(), secret.clone(), state.clone());
+        async move {
+            let before = state.access_requests.get("mcp-a").map_or(0, |r| r.id);
+            let handle =
+                tokio::spawn(
+                    async move { scoped_call_as(&app, &secret, "mcp-a", tool, args).await },
+                );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !handle.is_finished()
+                && state.access_requests.get("mcp-a").map_or(0, |r| r.id) == before
+            {
+                assert!(std::time::Instant::now() < deadline, "{tool} never asked");
+                tokio::task::yield_now().await;
+            }
+            Asked(handle)
+        }
+    };
+    let answer = |accept: bool, level: Option<McpAccess>| {
+        let state = state.clone();
+        async move {
+            let request_id = state.access_requests.get("mcp-a").map_or(0, |r| r.id);
+            crate::server::api::sessions::answer_access_request(
+                &state,
+                "mcp-a",
+                ResolveAccessRequestBody {
+                    request_id,
+                    accept,
+                    level,
+                },
+            )
+            .await
+        }
+    };
+    let links = |id: &'static str| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .mcp_links
+                .clone()
+        }
+    };
+    let stranger = json!({"session_id": "mcp-stranger", "message": "hi"});
+
+    let refused = call("send", stranger.clone()).await;
+    assert_eq!(error_code(&refused), Some("out_of_scope"), "{refused}");
+
+    for (peer, code) in [
+        ("mcp-elsewhere", "not_found"),
+        ("mcp-gone", "not_found"),
+        ("mcp-a", "invalid_request"),
+    ] {
+        let result = call("request_link", json!({"session_id": peer, "reason": "r"})).await;
+        assert_eq!(error_code(&result), Some(code), "{peer}: {result}");
+    }
+    let blank = call(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": " "}),
+    )
+    .await;
+    assert_eq!(error_code(&blank), Some("validation_failed"), "{blank}");
+    assert!(state.access_requests.get("mcp-a").is_none());
+
+    let asked = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    assert!(!asked.0.is_finished(), "the call waits for the user");
+    let still = call("send", stranger.clone()).await;
+    assert_eq!(
+        error_code(&still),
+        Some("out_of_scope"),
+        "asking grants nothing: {still}"
+    );
+
+    assert!(answer(false, None).await.is_ok());
+    assert_eq!(asked.settled().await["status"], "denied");
+    assert!(state.access_requests.get("mcp-a").is_none());
+    assert!(links("mcp-a").await.is_empty());
+    assert!(answer(true, None).await.is_err(), "nothing is pending");
+
+    let replaced = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    let shown = state.access_requests.get("mcp-a").unwrap();
+    let swapper = ask(
+        "request_access",
+        json!({"mcp_access": "full", "reason": "swapped after the user looked"}),
+    )
+    .await;
+    assert_eq!(replaced.settled().await["status"], "cancelled");
+    let stale = crate::server::api::sessions::answer_access_request(
+        &state,
+        "mcp-a",
+        ResolveAccessRequestBody {
+            request_id: shown.id,
+            accept: true,
+            level: None,
+        },
+    )
+    .await;
+    assert!(stale.is_err(), "an answer to a replaced request is refused");
+    assert!(links("mcp-a").await.is_empty());
+    assert_ne!(state.access_requests.get("mcp-a").unwrap().id, shown.id);
+    let linking = ask(
+        "request_link",
+        json!({"session_id": "mcp-stranger", "reason": "shared deploy"}),
+    )
+    .await;
+    assert_eq!(swapper.settled().await["status"], "cancelled");
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(linking.settled().await["status"], "accepted");
+    assert_eq!(links("mcp-a").await, ["mcp-stranger"]);
+    assert_eq!(links("mcp-stranger").await, ["mcp-a"]);
+    let reached = call("send", stranger.clone()).await;
+    assert_ne!(error_code(&reached), Some("out_of_scope"), "{reached}");
+    let outsider = call(
+        "send",
+        json!({"session_id": "mcp-elsewhere", "message": "hi"}),
+    )
+    .await;
+    assert_eq!(error_code(&outsider), Some("out_of_scope"), "{outsider}");
+    let back = scoped_call_as(
+        &app,
+        &secret,
+        "mcp-stranger",
+        "send",
+        json!({"session_id": "mcp-a", "message": "hi"}),
+    )
+    .await;
+    assert_ne!(error_code(&back), Some("out_of_scope"), "{back}");
+
+    let removed = crate::server::api::sessions::remove_session_link(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(("mcp-stranger".to_string(), "mcp-a".to_string())),
+    )
+    .await;
+    assert_eq!(
+        axum::response::IntoResponse::into_response(removed).status(),
+        axum::http::StatusCode::OK
+    );
+    assert!(links("mcp-a").await.is_empty());
+    assert!(links("mcp-stranger").await.is_empty());
+    let cut = call("send", stranger).await;
+    assert_eq!(error_code(&cut), Some("out_of_scope"), "{cut}");
+
+    let parent_of = |id: &'static str| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == id)
+                .unwrap()
+                .parent_session_id
+                .clone()
+        }
+    };
+    let adopt_ask = json!({"session_id": "mcp-stranger", "reason": "started by hand"});
+    let blank = call(
+        "request_adopt",
+        json!({"session_id": "mcp-stranger", "reason": " "}),
+    )
+    .await;
+    assert_eq!(error_code(&blank), Some("validation_failed"), "{blank}");
+    let missing = call(
+        "request_adopt",
+        json!({"session_id": "mcp-gone", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(error_code(&missing), Some("not_found"), "{missing}");
+    let asked = ask("request_adopt", adopt_ask.clone()).await;
+    assert_eq!(
+        parent_of("mcp-stranger").await,
+        None,
+        "asking adopts nothing"
+    );
+    assert!(matches!(
+        state.access_requests.get("mcp-a").unwrap().request,
+        AccessRequestKind::Adopt { ref child } if child == "mcp-stranger"
+    ));
+    assert!(answer(false, None).await.is_ok());
+    assert_eq!(asked.settled().await["status"], "denied");
+    assert_eq!(parent_of("mcp-stranger").await, None);
+    let adopting = ask("request_adopt", adopt_ask).await;
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(adopting.settled().await["status"], "accepted");
+    assert_eq!(parent_of("mcp-stranger").await.as_deref(), Some("mcp-a"));
+    let already = call(
+        "request_adopt",
+        json!({"session_id": "mcp-stranger", "reason": "again"}),
+    )
+    .await;
+    assert_eq!(
+        already["structuredContent"]["status"], "accepted",
+        "an adoption that already holds needs no prompt: {already}"
+    );
+
+    let no_keywords = call("find_session", json!({"keywords": [" "], "reason": "r"})).await;
+    assert_eq!(
+        error_code(&no_keywords),
+        Some("validation_failed"),
+        "{no_keywords}"
+    );
+    let search = json!({"keywords": ["owner", "STRANGER"], "reason": "look for it"});
+    let refused = ask("find_session", search.clone()).await;
+    assert!(answer(false, None).await.is_ok());
+    let refused = refused.settled().await;
+    assert_eq!(refused["status"], "denied");
+    assert!(
+        refused.get("sessions").is_none(),
+        "a refusal reveals nothing"
+    );
+    let searching = ask("find_session", search).await;
+    assert!(answer(true, None).await.is_ok());
+    let found = searching.settled().await;
+    let ids: Vec<&str> = found["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["mcp-stranger"], "{found}");
+
+    let covered = call(
+        "request_access",
+        json!({"mcp_access": "tree", "reason": "r"}),
+    )
+    .await;
+    assert_eq!(error_code(&covered), Some("already_covered"), "{covered}");
+    let inherit = call(
+        "request_access",
+        json!({"mcp_access": "inherit", "reason": "r"}),
+    )
+    .await;
+    assert_ne!(error_code(&inherit), None, "{inherit}");
+
+    let widening = ask(
+        "request_access",
+        json!({"mcp_access": "profile", "reason": "list the fleet"}),
+    )
+    .await;
+    assert_eq!(
+        state.access_requests.get("mcp-a").unwrap().request,
+        AccessRequestKind::Escalate {
+            level: McpAccess::Profile
+        }
+    );
+    assert!(
+        answer(true, Some(McpAccess::Full)).await.is_err(),
+        "no more than was asked"
+    );
+    assert!(answer(true, Some(McpAccess::Inherit)).await.is_err());
+    assert!(answer(true, Some(McpAccess::Tree)).await.is_ok());
+    let granted = widening.settled().await;
+    assert_eq!(
+        (granted["status"].as_str(), granted["mcp_access"].as_str()),
+        (Some("accepted"), Some("tree")),
+        "the answer carries the lowered level"
+    );
+    let own = |state: &std::sync::Arc<crate::server::AppState>| {
+        let state = state.clone();
+        async move {
+            state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|i| i.id == "mcp-a")
+                .unwrap()
+                .mcp_access
+        }
+    };
+    assert_eq!(own(&state).await, McpAccess::Tree);
+    let before = call("read_output", json!({"session_id": "mcp-boss"})).await;
+    assert_eq!(error_code(&before), Some("out_of_scope"), "{before}");
+
+    let again = ask(
+        "request_access",
+        json!({"mcp_access": "profile", "reason": "list the fleet"}),
+    )
+    .await;
+    assert!(answer(true, None).await.is_ok());
+    assert_eq!(again.settled().await["mcp_access"], "profile");
+    assert_eq!(own(&state).await, McpAccess::Profile);
+    let now_reached = call("read_output", json!({"session_id": "mcp-boss"})).await;
+    assert_ne!(
+        error_code(&now_reached),
+        Some("out_of_scope"),
+        "{now_reached}"
     );
 }

@@ -3326,6 +3326,35 @@ export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoic
     : null;
 }
 
+/** Answer a Session's pending aoe access request; `request_id` is the id of the request shown, so a
+ *  request the Session replaced meanwhile is refused (409) instead of answered. Accepting needs a recent passphrase: a 403
+ *  `elevation_required` pops the global prompt (handled by the fetch interceptor).
+ *  `level` lowers an accepted escalation. */
+export async function answerAccessRequest(
+  id: string,
+  answer: { request_id: number; accept: boolean; level?: Exclude<McpAccessChoice, "inherit"> },
+): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/access-request`, jsonInit("POST", answer));
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
+/** End a link between two Sessions, from either side. */
+export async function removeSessionLink(id: string, peer: string): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-links/${encodeURIComponent(peer)}`,
+      jsonInit("DELETE"),
+    );
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)

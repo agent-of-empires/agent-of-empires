@@ -28,7 +28,9 @@ import { diffPair } from "../../lib/diffPair";
 import { humanizeServer, humanizeVerb } from "../../lib/mcpClassify";
 import { cleanRecalledMemory, parseMemoryFrontmatter, type MemoryHit } from "../../lib/memoryClassify";
 import { badgeLabel, badgeTone, resolveSkillSource } from "../../lib/skillProvenance";
+import { AOE_MCP_SERVER, aoeSessionIds } from "../../lib/aoeTools";
 import { StringDiff } from "../diff/StringDiff";
+import { SessionLink } from "../SessionLink";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   isActiveAgent,
@@ -69,12 +71,14 @@ function ArgsCard({
   label,
   primary,
   meta,
+  subBody,
   outputMaxLines,
 }: ToolCardProps & {
   icon: React.ReactNode;
   label: string;
   primary: React.ReactNode;
   meta?: React.ReactNode;
+  subBody?: React.ReactNode;
   outputMaxLines: number;
 }) {
   const status = statusFor(result);
@@ -92,6 +96,7 @@ function ArgsCard({
       label={label}
       primary={primary}
       meta={meta}
+      subBody={subBody}
       expanded={open}
       onToggle={status === "err" || hasBody ? () => setOpen((v) => !v) : undefined}
       body={
@@ -116,6 +121,10 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
     }
     return null;
   }, [args]);
+  const sessionIds = useMemo(
+    () => (server === AOE_MCP_SERVER ? aoeSessionIds(args, result?.text) : []),
+    [server, args, result?.text],
+  );
   return (
     <ArgsCard
       tool={tool}
@@ -127,6 +136,19 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
           {humanizeVerb(verb)}
           {argPreview && <span className="ml-2 text-text-dim">· {argPreview}</span>}
         </>
+      }
+      subBody={
+        sessionIds.length > 0 && (
+          <div className="px-3 pb-1.5 text-meta text-text-secondary" data-testid="aoe-tool-session-links">
+            {"→ "}
+            {sessionIds.map((id, i) => (
+              <span key={id}>
+                {i > 0 && ", "}
+                <SessionLink sessionId={id} />
+              </span>
+            ))}
+          </div>
+        )
       }
       outputMaxLines={24}
     />
