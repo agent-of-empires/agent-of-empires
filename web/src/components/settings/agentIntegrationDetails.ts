@@ -76,6 +76,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     }
     const env = Object.entries(launch.container_env ?? {});
     if (env.length > 0) details.push(`sandbox environment: ${env.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+    const launchEnv = Object.entries(launch.env ?? {});
+    if (launchEnv.length > 0)
+      details.push(`launch environment: ${launchEnv.map(([key, value]) => `${key}=${value}`).join(", ")}`);
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
     if (launch.resume) {
       const resume =

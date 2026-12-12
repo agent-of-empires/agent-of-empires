@@ -469,8 +469,10 @@ pub struct AgentLaunchDeclaration {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
     /// Environment this provider's launch adds on the host and in a container.
-    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]. `container_env` is
-    /// applied after this one, so in a sandbox it wins a shared key.
+    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]: another name fails
+    /// validation at install, and one whose value no launch can resolve refuses
+    /// that launch. `container_env` is applied after this one, so in a sandbox
+    /// it wins a shared key.
     ///
     /// Validated but not applied by this host version: hosts that predate the
     /// field reject the manifest at this `api_version`, and one that accepts it
@@ -860,8 +862,9 @@ pub(crate) fn valid_env_key(key: &str) -> bool {
 ///
 /// Values a provider needs at launch that a literal declaration cannot state
 /// come from here instead of from a worker call, so a launch has no plugin
-/// round trip to time out and a missing value is a manifest error rather than a
-/// refused launch.
+/// round trip to time out. Install rejects any other name, and a name in this
+/// set whose value cannot be resolved refuses that launch rather than starting
+/// the agent unwrapped.
 pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
     ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
 
