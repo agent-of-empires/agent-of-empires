@@ -146,7 +146,7 @@ fn detect(args: &DetectArgs) -> Result<bool> {
             Ok(crate::tmux::detect::HookObservation { status, age })
         })
         .transpose()?;
-    let observation = crate::tmux::detect::Observation::new(&args.osc_title, hook, true);
+    let observation = crate::tmux::detect::Observation::new(&args.osc_title, hook);
     let report = crate::tmux::detect::detect_with_manifest_source(&source, &pane, &observation)?;
     let detection = report.detection;
     let status = detection

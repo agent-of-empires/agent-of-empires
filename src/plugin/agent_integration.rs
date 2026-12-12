@@ -2165,7 +2165,7 @@ contains = "working"
             ("working (5s)", crate::session::Status::Running),
             ("plain command output", crate::session::Status::Idle),
         ] {
-            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None));
             assert_eq!(detection.status, Some(expected), "{screen}");
         }
         assert_eq!(
@@ -2757,15 +2757,15 @@ oneshot_flag = "-p"
             !roots.is_empty(),
             "a fresh sandbox must still own its native content roots"
         );
-        // And the pane detector still sees a running turn, so Smart rename does
-        // not fire its one-shot before the turn finishes.
+        // Core holds no OMP pane adapter, so a declaration that only carries
+        // launch metadata reads no turn from the screen.
         assert_eq!(
             crate::tmux::detect_status_from_content_in(
                 "",
                 "⠋ Working… ⟦esc⟧\n╭── π ─╮\n╰─ ─╯",
                 "omp"
             ),
-            crate::session::Status::Running
+            crate::session::Status::Idle
         );
     }
 
@@ -3761,11 +3761,8 @@ oneshot_flag = "-p"
             crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
                 .expect("the declaration gives its agent a detector");
         assert_eq!(
-            plan.detect(
-                "working (3s)",
-                &crate::tmux::Observation::new("", None, true)
-            )
-            .status,
+            plan.detect("working (3s)", &crate::tmux::Observation::new("", None))
+                .status,
             Some(crate::session::Status::Running)
         );
     }
