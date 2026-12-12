@@ -44,6 +44,7 @@ import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { useTranscriptScroll } from "./useTranscriptScroll";
+import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
 
@@ -476,6 +477,7 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
+  const [voiceOpen, setVoiceOpen] = useState(false);
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
@@ -578,6 +580,22 @@ function ComposerDock({
         />
       )}
 
+      {voiceOpen && (
+        <VoiceMode
+          activity={state.activity}
+          turnActive={state.turnActive}
+          active={view.active !== false}
+          sessionError={state.lastError}
+          disabledReason={
+            status !== "open" || state.workerStopped || state.workerRestarting
+              ? "This session is offline. Reconnect before using voice."
+              : blockedReason
+          }
+          onSend={(text) => ctx.sendPrompt(text)}
+          onClose={() => setVoiceOpen(false)}
+        />
+      )}
+
       {collapsible && (
         <ChromeCollapseHandle
           collapsed={collapsed}
@@ -625,6 +643,7 @@ function ComposerDock({
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
           modelDefault={modelDefault}
+          onOpenVoice={() => setVoiceOpen(true)}
         />
       </CollapsibleRegion>
     </>

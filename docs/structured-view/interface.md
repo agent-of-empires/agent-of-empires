@@ -89,6 +89,20 @@ The paperclip is disabled with a tooltip when the agent accepts no attachments, 
 
 Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Audio and embedded resources are stored and sent but render as a labelled chip.
 
+### Voice mode
+
+The microphone in the web composer opens a hands-free loop for a structured session: **listen**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin.
+
+There is no confirm step by default: say what you need, and the command is sent once you stop speaking. Recognition finalizes a phrase at every pause, so the panel waits about a second and a half of silence before sending, which keeps a mid-sentence breath from splitting the command in two. Clear **Send when I pause** in the panel to review each command first with **Send** or **Say again** instead; the choice is remembered in the browser. While the turn runs the panel says it is waiting; when the agent goes idle it reads the reply aloud and returns to listening, so you can keep the conversation going without touching the screen. **End** stops the loop and **Close** dismisses the panel.
+
+A command goes through the ordinary prompt sender: with a steerable agent and a turn still running (the manual path, where the panel is open mid-turn) it joins that turn the same as typing ahead in the composer, otherwise the daemon queues it. Either way the panel keeps waiting through the turn that is already running until its own command's answer is ready, so the previous turn's last words are not read as its reply.
+
+Replies are filtered before they are spoken. Fenced code (backtick or tilde, closed or running to the end), tables, HTML, markdown emphasis and list markers are dropped or replaced with short cues such as "Code omitted", a markdown link is read by its label while a bare URL becomes "a link", and inline code becomes "a file path" when it names a file or a path, looks like a filename such as `Node.js`, or runs longer than 40 characters. What is left is chunked at paragraph and sentence boundaries, so a long answer is read in pieces instead of one utterance. Only the finished turn is read: tool cards, approvals, and questions that need on-screen input are never spoken, and a turn with nothing speakable returns to listening silently.
+
+While the panel is open it asks the browser for a screen wake lock, so the phone does not dim or sleep in the middle of a call; the panel asks again whenever the page is hidden and comes back. This is best effort: a browser without the Screen Wake Lock API (Firefox, iOS before 16.4) keeps the loop but lets the screen time out, and so does one that has the API and refuses the request, which is a normal refusal rather than an error.
+
+Voice mode runs only while its panel is actually on screen. Switching to another session, opening a file over the conversation, or moving the tab to the background stops recognition at once and silences the answer; a reply that finishes meanwhile is held and read when the panel is in front again, not spoken behind your back. Locking the phone relies on the browser suspending the page, which phone browsers do. The loop also stops when the panel is closed or the session goes offline (reconnecting, stopped, or restarting), and it speaks with the system voice, and both recognition and playback request the browser's language, falling back to the page language. Audio for recognition is handled by the browser's speech provider under that provider's policy.
+
 ### Queued prompts
 
 Queued prompts can drain between turns while background tasks or sub-agents continue running. A queued `/clear` waits for that background work to finish before resetting the conversation.

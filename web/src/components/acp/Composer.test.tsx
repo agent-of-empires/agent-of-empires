@@ -117,6 +117,17 @@ async function flush() {
 }
 
 describe("toolbar and send", () => {
+  it("opens voice mode from the microphone only when the view offers it", () => {
+    const onOpenVoice = vi.fn();
+    const { unmount } = render(<Harness onOpenVoice={onOpenVoice} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice mode" }));
+    expect(onOpenVoice).toHaveBeenCalledTimes(1);
+    unmount();
+
+    render(<Harness />);
+    expect(screen.queryByRole("button", { name: "Voice mode" })).toBeNull();
+  });
+
   it("enables Send only for non-whitespace text", () => {
     const { textarea } = mount();
     const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
