@@ -920,12 +920,13 @@ describe("McpServers inline default toggle", () => {
     let toggled = false;
     let serverReads = 0;
     let supersededStarted = false;
-    let supersededSettled = false;
     let replacementStarted = false;
     let releaseSuperseded: () => void = () => {};
     const supersededGate = new Promise<void>((resolve) => (releaseSuperseded = resolve));
     let releaseReplacement: () => void = () => {};
     const replacementGate = new Promise<void>((resolve) => (releaseReplacement = resolve));
+    let markSupersededResolved: () => void = () => {};
+    const supersededClientResolved = new Promise<void>((resolve) => (markSupersededResolved = resolve));
     const pendingDocs = (): McpServerView => ({
       ...stdio("docs", "global"),
       loginAction: "check_login",
@@ -933,73 +934,103 @@ describe("McpServers inline default toggle", () => {
       loginSupportReason: "pending",
     });
 
-    serve({ servers: {}, rows: [] });
-    server.use(
-      http.get("/api/mcp/servers", async () => {
-        serverReads += 1;
-        const read = serverReads;
-        if (read === 2) {
-          supersededStarted = true;
-          await supersededGate;
-          supersededSettled = true;
-        } else if (read === 3) {
-          replacementStarted = true;
-          await replacementGate;
+    const origFetch = globalThis.fetch;
+    let clientServerFetches = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const promise = origFetch(input, init);
+      if (url.includes("/api/mcp/servers")) {
+        clientServerFetches += 1;
+        if (clientServerFetches === 2) {
+          void promise.finally(() => markSupersededResolved());
         }
-        return HttpResponse.json({
-          agent: "claude",
-          effective: toggled ? [stdio("docs", "agent-native:claude")] : [pendingDocs()],
-          keptOnRemoval: [],
-          disabled: toggled ? [stdio("docs", "global")] : [],
-          conflicts: [],
-          driftPaused: false,
-        });
-      }),
-      http.get("/api/mcp/toggles", () =>
-        HttpResponse.json({
-          rows: [
-            toggled
-              ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
-              : toggle({ key: "docs" }),
-          ],
-          plugins: [],
-          layers_unreadable: false,
-        }),
-      ),
-      http.put("/api/mcp/toggles/:layer", () => {
-        toggled = true;
-        return new HttpResponse(null, { status: 204 });
-      }),
-    );
-    render(<McpServers />);
-
-    const docs = await serverRow("docs");
-    await waitFor(() => expect(choices(docs, "docs")).not.toBeNull());
-
-    const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
-    off.focus();
-    fireEvent.click(off);
-
-    await waitFor(
-      () => {
-        expect(supersededStarted).toBe(true);
-        expect(replacementStarted).toBe(true);
-      },
-      { timeout: 4000 },
-    );
-
-    releaseSuperseded();
-    await waitFor(() => expect(supersededSettled).toBe(true));
-
-    releaseReplacement();
-    await waitFor(() => {
-      const rows = screen.getAllByTestId("mcp-server-row");
-      expect(rows).toHaveLength(2);
-      const managed = rows.find((row) => choices(row, "docs") !== null);
-      expect(managed).toBeTruthy();
-      const pressed = within(choices(managed!, "docs")!).getByRole("button", { name: "Off" });
-      expect(pressed.getAttribute("aria-pressed")).toBe("true");
-      expect(document.activeElement).toBe(pressed);
+      }
+      return promise;
     });
+
+    try {
+      serve({ servers: {}, rows: [] });
+      server.use(
+        http.get("/api/mcp/servers", async () => {
+          serverReads += 1;
+          const read = serverReads;
+          if (read === 2) {
+            supersededStarted = true;
+            await supersededGate;
+            return HttpResponse.json({
+              agent: "claude",
+              effective: [stdio("docs", "agent-native:claude"), stdio("stale", "global")],
+              keptOnRemoval: [],
+              disabled: [stdio("docs", "global")],
+              conflicts: [],
+              driftPaused: false,
+            });
+          }
+          if (read === 3) {
+            replacementStarted = true;
+            await replacementGate;
+          }
+          return HttpResponse.json({
+            agent: "claude",
+            effective: toggled ? [stdio("docs", "agent-native:claude")] : [pendingDocs()],
+            keptOnRemoval: [],
+            disabled: toggled ? [stdio("docs", "global")] : [],
+            conflicts: [],
+            driftPaused: false,
+          });
+        }),
+        http.get("/api/mcp/toggles", () =>
+          HttpResponse.json({
+            rows: [
+              toggled
+                ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
+                : toggle({ key: "docs" }),
+            ],
+            plugins: [],
+            layers_unreadable: false,
+          }),
+        ),
+        http.put("/api/mcp/toggles/:layer", () => {
+          toggled = true;
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      render(<McpServers />);
+
+      const docs = await serverRow("docs");
+      await waitFor(() => expect(choices(docs, "docs")).not.toBeNull());
+
+      const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
+      off.focus();
+      fireEvent.click(off);
+
+      await waitFor(
+        () => {
+          expect(supersededStarted).toBe(true);
+          expect(replacementStarted).toBe(true);
+        },
+        { timeout: 4000 },
+      );
+
+      releaseSuperseded();
+      await supersededClientResolved;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(1);
+      expect(screen.queryByText("stale")).toBeNull();
+
+      releaseReplacement();
+      await waitFor(() => {
+        const rows = screen.getAllByTestId("mcp-server-row");
+        expect(rows).toHaveLength(2);
+        const managed = rows.find((row) => choices(row, "docs") !== null);
+        expect(managed).toBeTruthy();
+        const pressed = within(choices(managed!, "docs")!).getByRole("button", { name: "Off" });
+        expect(pressed.getAttribute("aria-pressed")).toBe("true");
+        expect(document.activeElement).toBe(pressed);
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
