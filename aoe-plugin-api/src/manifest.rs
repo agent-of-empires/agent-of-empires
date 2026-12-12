@@ -1639,6 +1639,22 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
             );
         }
+        for (key, value) in &launch.env {
+            let template_error = crate::agent_integration::validate_launch_template(value).err();
+            check(
+                declaration_env_name_ok(key)
+                    && declaration_value_ok(value)
+                    && template_error.is_none(),
+                format!(
+                    "agent_integrations[{i}].launch.env[{key:?}] must be an environment variable \
+                     name that is not the host's own, and a template over {}{}",
+                    crate::agent_integration::LAUNCH_ENV_VARIABLES.join(", "),
+                    template_error
+                        .map(|error| format!(": {error}"))
+                        .unwrap_or_default(),
+                ),
+            );
+        }
         // Ready and blocked markers are the same kind of value: on-screen text
         // compared case-insensitively against a capture. Both hold to one set
         // of rules.
@@ -2274,6 +2290,16 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].launch.blocked_markers requires api_version >= 36"
                     ),
+                );
+            }
+            if integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| !launch.env.is_empty())
+            {
+                check(
+                    self.api_version >= 40,
+                    format!("agent_integrations[{i}].launch.env requires api_version >= 40"),
                 );
             }
             check(

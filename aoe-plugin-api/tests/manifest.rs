@@ -314,6 +314,47 @@ fn agent_launch_commands_use_a_literal_prefix_grammar() {
 }
 
 #[test]
+fn agent_launch_env_accepts_only_declared_template_variables() {
+    let manifest = |env: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch.env]\n{env}"
+        )
+    };
+    for env in [
+        "STORE = \"{instance_dir}/store\"\n",
+        "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
+        "PLAIN = \"literal\"\n",
+    ] {
+        let parsed = parse(40, &manifest(env));
+        assert!(!parsed.agent_integrations[0]
+            .launch
+            .as_ref()
+            .unwrap()
+            .env
+            .is_empty());
+    }
+    for env in [
+        // A name outside the closed set, and a brace that never closes.
+        "STORE = \"{store}\"\n",
+        "STORE = \"{instance_dir\"\n",
+        "STORE = \"{}\"\n",
+        // Names the host owns.
+        "PATH = \"{home}/bin\"\n",
+        "PWD = \"{cwd}\"\n",
+        "AOE_STORE = \"{instance_dir}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        assert!(
+            errors.iter().any(|error| error.contains("launch.env")),
+            "{env:?}: {errors:?}"
+        );
+    }
+    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
+    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+}
+
+#[test]
 fn contribution_sections_parse() {
     let m = parse(
         4,

@@ -986,6 +986,9 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
