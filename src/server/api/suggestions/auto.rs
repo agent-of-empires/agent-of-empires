@@ -137,10 +137,10 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 /// its status: the window a sweep could otherwise count zero in is the one
 /// where the turn has been handed off but not yet delivered, and a failed
 /// launch retries that turn once a worker is live again. A turn that failed
-/// delivery is not queued work, and once the turn has begun the Session's own
-/// status decides, so a Session with no undelivered turn frees its slot however
-/// it is parked. A row whose create is not in flight here is a crash's, and the
-/// Session's own state decides instead.
+/// delivery is not queued work, and a Session the user stopped or parked has
+/// nobody to deliver it, so neither holds a slot: once the turn has begun the
+/// Session's own status decides. A row whose create is not in flight here is a
+/// crash's, and the Session's own state decides instead.
 fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Instance]) -> bool {
     if start.pending && suggestions::is_starting(&start.session_id) {
         return true;
@@ -155,6 +155,7 @@ fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Ins
         || (!instance.is_trashed()
             && !instance.is_archived()
             && !instance.is_snoozed()
+            && !instance.is_idle_dormant()
             && instance
                 .pending_initial_turn
                 .as_ref()
@@ -729,6 +730,15 @@ mod tests {
             held(&settled, std::slice::from_ref(&failed)),
             one,
             "an Error Session with a deliverable turn keeps its slot"
+        );
+
+        // A stop leaves the turn queued but dormant, and nothing delivers it.
+        failed.status = crate::session::Status::Stopped;
+        failed.mark_idle_dormant();
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&failed)),
+            HashMap::new(),
+            "a stopped Session frees the slot its turn would have held"
         );
 
         // A Session the user parked keeps no slot, even with a task queued.
