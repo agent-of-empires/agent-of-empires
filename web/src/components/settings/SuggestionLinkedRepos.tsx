@@ -70,7 +70,7 @@ function MappingRows({ providers, items, mappings, projects, disabled, onChange 
             </span>
             <span className="text-text-dim">→</span>
             {unmapped ? (
-              <span className="text-meta text-text-secondary">no Project yet</span>
+              <span className="text-meta text-text-secondary">No Project linked</span>
             ) : (
               row.projects.map((path) => (
                 <span
