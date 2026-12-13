@@ -103,7 +103,8 @@ describe("labels on a solid bg-brand-600 fill", () => {
   it("is applied to every production literal with text-text-on-brand as the only label colour", () => {
     expect(Object.keys(sources)).toContain("../surfaces.ts");
 
-    const offenders = Object.entries(sources).flatMap(([path, src]) =>
+    const filled = Object.entries(sources).filter(([, src]) => src.includes("bg-brand-600"));
+    const offenders = filled.flatMap(([path, src]) =>
       literals(path, src).flatMap((literal) => {
         const violations = brandFillViolations(literal);
         if (violations.length === 0) return [];
