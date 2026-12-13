@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantMessage, toolMessage } from "../src/history.ts";
+import { assistantMessage, completedToolRound, toolMessage } from "../src/history.ts";
 
 test("keeps the reply text and the tool calls it made", () => {
   const message = assistantMessage("Looking now.", [
@@ -33,4 +33,27 @@ test("answers each call with a result", () => {
 
 test("has no tool message when nothing ran", () => {
   assert.equal(toolMessage([]), null);
+});
+
+test("drops a call that a cut-off turn never answered", () => {
+  const round = completedToolRound(
+    [
+      { toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } },
+      { toolCallId: "c2", toolName: "Bash", input: { command: "ls" } },
+    ],
+    [{ toolCallId: "c1", toolName: "Read", output: { content: "x" }, failed: false }],
+  );
+  assert.deepEqual(round.calls.map((call) => call.toolCallId), ["c1"]);
+  assert.deepEqual(round.results.map((result) => result.toolCallId), ["c1"]);
+});
+
+test("a cancelled turn with no results keeps only the reply text", () => {
+  const round = completedToolRound(
+    [{ toolCallId: "c1", toolName: "Read", input: {} }],
+    [],
+  );
+  const message = assistantMessage("partial", round.calls);
+  assert.ok(message);
+  assert.deepEqual(message.content, [{ type: "text", text: "partial" }]);
+  assert.equal(toolMessage(round.results), null);
 });

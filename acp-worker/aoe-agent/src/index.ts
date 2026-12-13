@@ -27,6 +27,7 @@ import { shellInvocation } from "./shell.ts";
 import { applyEdit, EditError, type EditResult } from "./editTool.ts";
 import {
   assistantMessage,
+  completedToolRound,
   toolMessage,
   type RecordedToolCall,
   type RecordedToolResult,
@@ -158,21 +159,24 @@ async function handlePrompt(
       }
     }
 
+    if (abortSignal.aborted) {
+      return { stopReason: "cancelled" };
+    }
+
     // Keep the turn's tool calls and their results in the history, so a
     // follow-up prompt builds on what this session read, ran and edited
     // instead of re-exploring the repository. A provider rejects an
-    // assistant message with empty content, so a blank turn is skipped.
-    const assistant = assistantMessage(assistantBuffer, recordedCalls);
+    // assistant message with empty content, so a blank turn is skipped, and
+    // a call a cut-off turn never answered is dropped rather than left
+    // dangling.
+    const round = completedToolRound(recordedCalls, recordedResults);
+    const assistant = assistantMessage(assistantBuffer, round.calls);
     if (assistant) {
       session.messages.push(assistant as unknown as ModelMessage);
     }
-    const toolHistory = toolMessage(recordedResults);
+    const toolHistory = toolMessage(round.results);
     if (toolHistory) {
       session.messages.push(toolHistory as unknown as ModelMessage);
-    }
-
-    if (abortSignal.aborted) {
-      return { stopReason: "cancelled" };
     }
 
     // Persist only completed text exchanges, so the on-disk transcript stays

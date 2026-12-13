@@ -18,6 +18,28 @@ export interface RecordedToolCall {
   input: unknown;
 }
 
+/**
+ * The call/result pairs that actually completed. An aborted turn or a
+ * budget-stopped step can stream a call whose result never arrives, and a
+ * provider rejects the next prompt over an unanswered tool call.
+ */
+export interface CompletedToolRound {
+  calls: RecordedToolCall[];
+  results: RecordedToolResult[];
+}
+
+export function completedToolRound(
+  calls: RecordedToolCall[],
+  results: RecordedToolResult[],
+): CompletedToolRound {
+  const answered = new Set(results.map((result) => result.toolCallId));
+  const asked = new Set(calls.map((call) => call.toolCallId));
+  return {
+    calls: calls.filter((call) => answered.has(call.toolCallId)),
+    results: results.filter((result) => asked.has(result.toolCallId)),
+  };
+}
+
 /** One tool result, paired with the call it answers. */
 export interface RecordedToolResult {
   toolCallId: string;
