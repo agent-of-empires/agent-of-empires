@@ -159,7 +159,7 @@ describe("ProfilesSection", () => {
   it("deep-links into Settings scoped to the profile", async () => {
     const api = await mountAndSelectWork();
     fireEvent.click(api.getByRole("button", { name: /^Worktree/ }));
-    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/worktree?profile=work"));
+    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/worktrees?profile=work"));
   });
 
   it("hides mutation controls in read-only mode", async () => {

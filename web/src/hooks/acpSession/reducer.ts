@@ -72,6 +72,8 @@ export type Action =
     }
   | { kind: "lagged_resolved" }
   | { kind: "reset" }
+  // The rows held are stale; control state is kept.
+  | { kind: "drop_rows" }
   | { kind: "hydrate"; state: AcpState }
   | {
       kind: "enqueue_prompt";
@@ -81,7 +83,7 @@ export type Action =
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue" }
+  | { kind: "clear_queue"; pendingOnly?: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
   | { kind: "confirm_queued_prompt"; id: string }
   | { kind: "dismiss_primer" }
@@ -241,6 +243,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
       next.activity = mergePrependedActivity(action.rows, state.activity);
       return settleServerPrompts(next, action.rows);
     }
+    case "drop_rows":
+      return { ...state, activity: [], oldestSeq: 0 };
     case "transcript_snapshot":
       if (action.rows.length === 0) return state;
       return withServerRows(state, mergeSnapshotRows(state.activity, action.rows, action.keepExisting));
@@ -380,7 +384,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "edit_queued_prompt":
       return mapQueued(state, action.id, (q) => ({ ...q, text: action.text }));
     case "clear_queue":
-      return { ...state, queuedPrompts: [] };
+      return { ...state, queuedPrompts: action.pendingOnly ? state.queuedPrompts.filter((q) => !q.pending) : [] };
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":
