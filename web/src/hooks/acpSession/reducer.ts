@@ -72,6 +72,8 @@ export type Action =
     }
   | { kind: "lagged_resolved" }
   | { kind: "reset" }
+  // The rows held are stale; control state is kept.
+  | { kind: "drop_rows" }
   | { kind: "hydrate"; state: AcpState }
   | {
       kind: "enqueue_prompt";
@@ -241,6 +243,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
       next.activity = mergePrependedActivity(action.rows, state.activity);
       return settleServerPrompts(next, action.rows);
     }
+    case "drop_rows":
+      return { ...state, activity: [], oldestSeq: 0 };
     case "transcript_snapshot":
       if (action.rows.length === 0) return state;
       return withServerRows(state, mergeSnapshotRows(state.activity, action.rows, action.keepExisting));

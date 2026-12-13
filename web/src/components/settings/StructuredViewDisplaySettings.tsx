@@ -48,10 +48,13 @@ export function StructuredViewDisplaySettings() {
         />
 
         <div>
-          <label htmlFor="structured-history-window" className="block text-[13px] text-text-secondary mb-1">
+          <label
+            htmlFor="structured-history-window"
+            className="block text-[13px] md:text-body text-text-secondary mb-1"
+          >
             Initial visible history (rows)
           </label>
-          <p className="text-[11px] text-text-muted mb-2">
+          <p className="text-[11px] md:text-meta text-text-muted mb-2">
             Rows shown when a session opens; older rows load on request. Applies the next time a session opens.
           </p>
           <input
@@ -72,10 +75,11 @@ export function StructuredViewDisplaySettings() {
 
         <label className="flex items-center justify-between gap-3 cursor-pointer">
           <div>
-            <div className="text-[13px] text-text-secondary">
-              Keep conversations alive <span className="font-mono text-[11px] text-text-muted">(Beta)</span>
+            <div className="text-[13px] md:text-body text-text-secondary">
+              Keep conversations alive{" "}
+              <span className="font-mono text-[11px] md:text-meta text-text-muted">(Beta)</span>
             </div>
-            <p className="text-[11px] text-text-muted mt-1">
+            <p className="text-[11px] md:text-meta text-text-muted mt-1">
               Keep recently viewed structured views mounted so switching back is instant. Each one stays connected and
               uses more browser memory.
             </p>
@@ -91,7 +95,10 @@ export function StructuredViewDisplaySettings() {
 
         {settings.persistentStructuredViews && (
           <div>
-            <label htmlFor="persistent-structured-views-limit" className="block text-[13px] text-text-secondary mb-2">
+            <label
+              htmlFor="persistent-structured-views-limit"
+              className="block text-[13px] md:text-body text-text-secondary mb-2"
+            >
               Conversation keep-alive limit
             </label>
             <input

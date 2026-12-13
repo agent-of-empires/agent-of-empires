@@ -70,7 +70,7 @@ export function LoginPage({ onSuccess }: Props) {
 
           {/* Passphrase input */}
           <div className="mb-4">
-            <label htmlFor="passphrase" className="block text-xs text-text-muted mb-2 font-medium">
+            <label htmlFor="passphrase" className="block text-xs md:text-meta text-text-muted mb-2 font-medium">
               Passphrase
             </label>
             <div className="relative">
@@ -110,7 +110,7 @@ export function LoginPage({ onSuccess }: Props) {
           </div>
 
           {/* Error message */}
-          {error && <p className="text-status-error text-xs mb-4">{error}</p>}
+          {error && <p className="text-status-error text-xs md:text-meta mb-4">{error}</p>}
 
           {/* Submit button */}
           <button

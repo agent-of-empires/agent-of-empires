@@ -59,7 +59,7 @@ export function PluginSettingsSections({ schema, settings, onSaveField, focusReq
         const values = pluginValues(schema, settings, id);
         return (
           <div key={section} className="space-y-3">
-            <h5 className="text-xs font-mono text-text-secondary">{id}</h5>
+            <h5 className="text-xs md:text-meta font-mono text-text-secondary">{id}</h5>
             <SchemaSection
               section={section}
               schema={schema}

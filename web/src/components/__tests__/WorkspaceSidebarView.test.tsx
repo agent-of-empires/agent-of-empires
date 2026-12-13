@@ -9,13 +9,14 @@ import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import { buildNestedSidebarGroups, buildSessionGroups } from "../../lib/sidebarGroups";
 import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
 import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
-import type { PluginUiEntry } from "../../lib/api";
+import type { PluginPage, PluginUiEntry } from "../../lib/api";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
-const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[] }));
+const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[], pages: null as PluginPage[] | null }));
 vi.mock("../../lib/pluginUiContext", async (importActual) => ({
   ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
   usePluginUiEntries: () => plugin.entries,
+  usePluginPages: () => plugin.pages,
 }));
 const tally = vi.hoisted(() => ({ spy: null as null | ReturnType<typeof vi.fn> }));
 vi.mock("../../lib/pluginUi", async (importActual) => {
@@ -65,6 +66,17 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   plugin.entries = [];
+  plugin.pages = null;
+});
+
+it("lists plugin pages in the phone drawer only", () => {
+  plugin.pages = [{ plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] }];
+  renderSidebar([ws("a")]);
+  expect(screen.queryByRole("navigation", { name: "Plugin pages" })).toBeNull();
+  cleanup();
+  renderSidebar([ws("a")], { drawer: true });
+  const nav = screen.getByRole("navigation", { name: "Plugin pages" });
+  expect(within(nav).getByRole("button", { name: "Board" })).toBeTruthy();
 });
 
 describe("the sidebar view button", () => {

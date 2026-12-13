@@ -84,7 +84,7 @@ function KeyFace({ spec }: { spec: ToolbarKeySpec }) {
         </StrokeIcon>
       );
     default:
-      return <span className="font-mono text-[12px] font-medium tracking-tight">{spec.label}</span>;
+      return <span className="font-mono text-[12px] md:text-meta font-medium tracking-tight">{spec.label}</span>;
   }
 }
 
