@@ -2942,7 +2942,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         const PROFILE: &str = "legacy-hook-rules-precedence-test";
         let _registry = install_status_rules(
             PROFILE,
-            "settl",
+            "kiro",
             vec![crate::session::config::StatusRule {
                 status: crate::agents::HookStatus::Waiting,
                 contains: Some("approve this?".to_string()),
@@ -2952,11 +2952,11 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         let mut inst = Instance::new("legacy-rules", "/tmp/legacy-rules");
         inst.source_profile = PROFILE.to_string();
-        inst.tool = "settl".to_string();
+        inst.tool = "kiro".to_string();
         inst.status = Status::Idle;
         assert!(
             !tmux::detect::has_manifest(&inst.tool),
-            "fixture invariant: settl must still be on the legacy hook path"
+            "fixture invariant: kiro must still be on the legacy hook path"
         );
         write_hook_status(&inst.id, "running");
 
@@ -2964,7 +2964,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let guard = crate::tmux::SessionCacheGuard::capture();
         guard.force_present(&[name.as_str()]);
 
-        let metadata = agent_pane_metadata("settl", None);
+        let metadata = agent_pane_metadata("kiro", None);
         inst.update_status_with_metadata_inner(Some(&metadata), None);
         crate::hooks::cleanup_hook_status_dir(&inst.id);
 
@@ -2982,13 +2982,13 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[serial_test::serial]
     fn legacy_error_hook_keeps_an_explanation() {
         const PROFILE: &str = "legacy-hook-error-explanation-test";
-        // An empty config under a profile of its own: no rules for settl, so
+        // An empty config under a profile of its own: no rules for kiro, so
         // this exercises the hook short-circuit rather than the rules path.
-        let _registry = install_status_rules(PROFILE, "settl", Vec::new());
+        let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
 
         let mut inst = Instance::new("legacy-error", "/tmp/legacy-error");
         inst.source_profile = PROFILE.to_string();
-        inst.tool = "settl".to_string();
+        inst.tool = "kiro".to_string();
         inst.status = Status::Running;
         inst.last_error.clear();
         write_hook_status(&inst.id, "error");
@@ -2996,7 +2996,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let guard = crate::tmux::SessionCacheGuard::capture();
         guard.force_present(&[name.as_str()]);
-        let metadata = agent_pane_metadata("settl", None);
+        let metadata = agent_pane_metadata("kiro", None);
 
         inst.update_status_with_metadata_inner(Some(&metadata), None);
         assert_eq!(inst.status, Status::Error);
@@ -3219,23 +3219,17 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // Every case runs before the assertion, so each one shows on its own.
         {
             const PROFILE: &str = "pane-back-hook-test";
-            let _registry = install_status_rules(PROFILE, "settl", Vec::new());
-            let settl = || {
+            let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
+            let kiro = || {
                 let mut inst = Instance::new("pane-back", "/tmp/pane-back");
                 inst.source_profile = PROFILE.to_string();
-                inst.tool = "settl".into();
+                inst.tool = "kiro".into();
                 inst.status = Status::Running;
                 inst
             };
             let mut mismatches = Vec::new();
             for (label, mut inst, agent, hook, dead) in [
-                (
-                    "an Error the pane reports",
-                    settl(),
-                    "settl",
-                    "error",
-                    false,
-                ),
+                ("an Error the pane reports", kiro(), "kiro", "error", false),
                 (
                     "a refused row whose pane ended",
                     conflicting(),
@@ -3283,14 +3277,14 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         }
 
         // A live pane's Error hook keeps the pane's own explanation. A `detect_as` alias whose
-        // target has no manifest (settl) takes such a row down the hook path.
+        // target has no manifest (kiro) takes such a row down the hook path.
         {
             const PROFILE: &str = "selector-alias-hook-test";
-            let _registry = install_status_rules(PROFILE, "settl", Vec::new());
+            let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
             let mut inst = conflicting();
             inst.source_profile = PROFILE.to_string();
-            inst.detect_as = "settl".to_string();
-            assert!(!crate::tmux::detect::has_manifest("settl"));
+            inst.detect_as = "kiro".to_string();
+            assert!(!crate::tmux::detect::has_manifest("kiro"));
             assert!(inst.command_selector_refuses_launch());
             write_hook_status(&inst.id, "error");
             let name = tmux::Session::generate_name(&inst.id, &inst.title);
@@ -3746,7 +3740,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         const PROFILE: &str = "selector-dead-pane-test";
         let _registry = install_status_rules(
             PROFILE,
-            "settl",
+            "kiro",
             vec![crate::session::config::StatusRule {
                 status: crate::agents::HookStatus::Idle,
                 contains: Some("turn over".to_string()),
@@ -3756,11 +3750,11 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let printed = home.path().join("printed.txt");
         std::fs::write(&printed, "API Error: 401\nturn over\n").expect("write printed");
         let mut mismatches = Vec::new();
-        for (label, hooked) in [("hooked", true), ("detect_as settl, hookless", false)] {
+        for (label, hooked) in [("hooked", true), ("detect_as kiro, hookless", false)] {
             let mut inst = conflicting();
             if !hooked {
                 inst.source_profile = PROFILE.to_string();
-                inst.detect_as = "settl".to_string();
+                inst.detect_as = "kiro".to_string();
             }
             let name = tmux::Session::generate_name(&inst.id, &inst.title);
             let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&printed)));
