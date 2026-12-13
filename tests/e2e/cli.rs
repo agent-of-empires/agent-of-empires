@@ -3048,8 +3048,8 @@ async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
     use axum::{extract::Request, response::IntoResponse, routing::get, Json, Router};
     use std::sync::{Arc, Mutex};
 
-    let sessions_requests = Arc::new(Mutex::new(Vec::<String>::new()));
-    let recorded = sessions_requests.clone();
+    let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = posts.clone();
     let app = Router::new()
         .route(
             "/api/runtime",
@@ -3070,10 +3070,15 @@ async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
         .fallback(move |request: Request| {
             let recorded = recorded.clone();
             async move {
-                if request.uri().path() == "/api/sessions" {
-                    recorded.lock().unwrap().push(request.method().to_string());
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/sessions"
+                {
+                    return Json(json!({"sessions": []})).into_response();
                 }
-                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal")
+                if request.method() == axum::http::Method::POST {
+                    recorded.lock().unwrap().push(request.uri().path().to_string());
+                }
+                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal").into_response()
             }
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3081,7 +3086,7 @@ async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     for no_sandbox in [false, true] {
-        sessions_requests.lock().unwrap().clear();
+        posts.lock().unwrap().clear();
         let url = url.clone();
         let error = tokio::task::spawn_blocking(move || {
             let h = TuiTestHarness::new_in_tmp("cli_add_no_sandbox_old_daemon");
@@ -3102,13 +3107,13 @@ async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
         .await
         .unwrap();
         let refusal = "Daemon does not support --no-sandbox; upgrade the Daemon";
-        let requests = sessions_requests.lock().unwrap().clone();
+        let requests = posts.lock().unwrap().clone();
         if no_sandbox {
             assert!(error.contains(refusal), "{error:?}");
             assert!(requests.is_empty(), "{requests:?}");
         } else {
             assert!(!error.contains(refusal), "{error:?}");
-            assert!(!requests.is_empty(), "{error:?}");
+            assert_eq!(requests, ["/api/sessions/creation-trust"], "{error:?}");
         }
     }
     server.abort();
