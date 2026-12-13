@@ -44,7 +44,7 @@ fn subagent_limit_notice() -> Event {
         severity: "warning".into(),
         title: "Subagent tracking limit reached".into(),
         description: Some(
-            "Too many subagents are running at once, so new ones are not tracked in this view until one goes idle and the agent announces them again."
+            "Too many subagents are tracked at once, so new ones are not shown in this view until one goes idle and the agent announces them again."
                 .into(),
         ),
         key: Some("subagent-route-limit".into()),
