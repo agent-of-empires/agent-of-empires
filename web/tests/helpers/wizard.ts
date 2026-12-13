@@ -36,11 +36,6 @@ export async function selectProject(page: Page, pathText: string) {
   await recent.click();
 }
 
-/** Opens every wizard with More options unfolded, as for a user who has opened it before. */
-export async function keepMoreOptionsOpen(page: Page) {
-  await page.addInitScript(() => localStorage.setItem("aoe-new-session-more-options", "1"));
-}
-
 /** Unfolds More options in the open wizard, where Title, View, Yolo, Worktree, Sandbox and Group live. */
 export async function showMoreOptions(page: Page) {
   const toggle = wizard(page).getByTestId("wizard-more-options");

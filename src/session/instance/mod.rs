@@ -294,6 +294,9 @@ pub struct PendingInitialTurn {
         skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
     )]
     pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
 }
 
 impl PendingInitialTurn {
@@ -904,6 +907,32 @@ pub struct Instance {
     /// #2609.
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
+
+    /// Runtime-only, launch-scoped: the leading positional words of `extra_args` the
+    /// outgoing launch already delivered. `None` strips every positional word;
+    /// `Some(words)` drops only those. Set by the restart handler; never serialized.
+    #[serde(skip)]
+    pub(crate) extra_args_delivered_turns: Option<Vec<String>>,
+
+    /// Runtime-only, launch-scoped: the `extra_args` the restart replaced, so a launch
+    /// that never started can put them back and keep the prompt undelivered.
+    #[serde(skip)]
+    pub(crate) replaced_extra_args: Option<String>,
+
+    /// Runtime-only, launch-scoped: the same as `extra_args_delivered_turns`, for the
+    /// stored command.
+    #[serde(skip)]
+    pub(crate) command_delivered_turns: Option<Vec<String>>,
+
+    /// Runtime-only, launch-scoped: the command the restart replaced, kept for the same
+    /// reason as `replaced_extra_args`.
+    #[serde(skip)]
+    pub(crate) replaced_command: Option<String>,
+
+    /// Runtime-only, launch-scoped: this launch created the pane that runs its command, so
+    /// its startup prompt may have been read already.
+    #[serde(skip)]
+    pub(crate) launch_created_pane: bool,
 
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.

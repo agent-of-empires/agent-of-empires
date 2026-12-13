@@ -98,7 +98,7 @@ function LoginLink({ url, copied, onCopy }: { url: string; copied: boolean; onCo
       <button type="button" onClick={onCopy} className={BUTTON_SECONDARY_SM}>
         Copy link
       </button>
-      {copied && <span className="text-xs text-text-muted">Copied</span>}
+      {copied && <span className="text-xs md:text-meta text-text-muted">Copied</span>}
     </div>
   );
 }
@@ -291,7 +291,7 @@ export function McpLoginDialog({
   let footer: React.ReactNode;
   if (phase.kind === "starting") {
     body = (
-      <div className="flex items-center gap-2 text-xs text-text-muted">
+      <div className="flex items-center gap-2 text-xs md:text-meta text-text-muted">
         <Spinner /> Starting the login...
       </div>
     );
@@ -299,11 +299,11 @@ export function McpLoginDialog({
   } else if (phase.kind === "ready" && !pasting) {
     body = (
       <div>
-        <p className="text-xs text-text-muted">
+        <p className="text-meta text-text-secondary">
           Sign in on the login page. This dialog finishes on its own once the browser is back at aoe.
         </p>
         <LoginLink url={phase.url} copied={copied} onCopy={() => void writeClipboard(phase.url).then(setCopied)} />
-        <p role="status" className="mt-4 flex items-center gap-2 text-xs text-text-muted">
+        <p role="status" className="mt-4 flex items-center gap-2 text-xs md:text-meta text-text-muted">
           <Spinner /> Waiting for the browser...
         </p>
         <button type="button" onClick={() => setPasting(true)} className={`mt-3 ${BUTTON_SECONDARY_SM}`}>
@@ -320,13 +320,13 @@ export function McpLoginDialog({
           void submit();
         }}
       >
-        <p className="text-xs text-text-muted">
+        <p className="text-meta text-text-secondary">
           {phase.mode === "daemon"
             ? "Sign in on the login page, then copy the full address the browser ends up on and paste it here."
             : "Sign in on the login page. The browser then lands on an address that does not load; copy that full address and paste it here."}
         </p>
         <LoginLink url={phase.url} copied={copied} onCopy={() => void writeClipboard(phase.url).then(setCopied)} />
-        <label htmlFor="mcp-login-redirect" className="mt-4 block text-xs text-text-secondary">
+        <label htmlFor="mcp-login-redirect" className="mt-4 block text-xs md:text-meta text-text-secondary">
           Address the browser ended up on
         </label>
         <input
@@ -348,7 +348,7 @@ export function McpLoginDialog({
           className={`mt-1 ${INPUT} [-webkit-text-security:disc] read-only:opacity-50`}
         />
         {phase.notice && (
-          <p role="alert" className="mt-3 text-xs text-status-error">
+          <p role="alert" className="mt-3 text-xs md:text-meta text-status-error">
             {phase.notice}
           </p>
         )}
@@ -369,7 +369,7 @@ export function McpLoginDialog({
     );
   } else if (phase.kind === "done") {
     body = (
-      <div className="space-y-2 text-xs">
+      <div className="space-y-2 text-xs md:text-meta">
         <p role="status" className="text-text-primary">
           Logged in. Running sessions need a respawn.
         </p>
@@ -387,7 +387,7 @@ export function McpLoginDialog({
     );
   } else {
     body = (
-      <p role="alert" className="text-xs text-status-error">
+      <p role="alert" className="text-xs md:text-meta text-status-error">
         {phase.message}
       </p>
     );
@@ -469,7 +469,7 @@ export function McpLoginState({
         </button>
       )}
       {action === "check_login" && (
-        <span data-testid="mcp-login-unknown" className="text-xs text-text-muted">
+        <span data-testid="mcp-login-unknown" className="text-meta text-text-secondary">
           {supportReasonText(server.loginSupportReason)}
         </span>
       )}

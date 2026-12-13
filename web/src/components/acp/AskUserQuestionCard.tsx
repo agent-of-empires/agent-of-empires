@@ -224,14 +224,16 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
         <HelpCircle className="h-3.5 w-3.5 shrink-0 text-brand-500" />
         <span className={PROMPT_KIND}>Question</span>
         {elicitation.title && (
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{elicitation.title}</span>
+          <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{elicitation.title}</span>
         )}
       </div>
 
       <div className="flex flex-col gap-4 px-3 py-3">
-        <p className="whitespace-pre-wrap break-words text-[13px] text-text-primary">{elicitation.message}</p>
+        <p className="whitespace-pre-wrap break-words text-[13px] md:text-body text-text-primary">
+          {elicitation.message}
+        </p>
         {elicitation.description && (
-          <p className="whitespace-pre-wrap break-words text-[12px] text-text-dim">{elicitation.description}</p>
+          <p className="whitespace-pre-wrap break-words text-meta text-text-secondary">{elicitation.description}</p>
         )}
         {elicitation.questions.map((q) => (
           <QuestionField
@@ -302,19 +304,19 @@ function QuestionField({
   return (
     <fieldset className="min-w-0 border-0 p-0">
       {question.kind !== "boolean" && question.title && (
-        <legend className="mb-1 text-[13px] font-medium text-text-primary">
+        <legend className="mb-1 text-[13px] md:text-body font-medium text-text-primary">
           {question.title}
           {question.required && <span className="ml-1 text-status-error-text">*</span>}
         </legend>
       )}
       {question.kind !== "boolean" && question.description && (
-        <p className="mb-1.5 text-[12px] text-text-dim">{question.description}</p>
+        <p className="mb-1.5 text-meta text-text-secondary">{question.description}</p>
       )}
 
       {question.kind === "boolean" ? (
         <label
           className={[
-            `flex items-center gap-2 px-2.5 py-1.5 text-[13px] ${PROMPT_CHOICE}`,
+            `flex items-center gap-2 px-2.5 py-1.5 text-[13px] md:text-body ${PROMPT_CHOICE}`,
             single === "true" ? PROMPT_CHOICE_ON : PROMPT_CHOICE_OFF,
             disabled ? "cursor-not-allowed opacity-60" : "",
           ].join(" ")}
@@ -378,7 +380,7 @@ function QuestionField({
               <div key={opt.value}>
                 <label
                   className={[
-                    `flex items-start gap-2 px-2.5 py-1.5 text-[13px] ${PROMPT_CHOICE}`,
+                    `flex items-start gap-2 px-2.5 py-1.5 text-[13px] md:text-body ${PROMPT_CHOICE}`,
                     checked ? PROMPT_CHOICE_ON : PROMPT_CHOICE_OFF,
                     disabled ? "cursor-not-allowed opacity-60" : "",
                   ].join(" ")}
@@ -393,11 +395,11 @@ function QuestionField({
                   />
                   <span className="min-w-0 break-words">
                     <span className={description ? "font-medium" : undefined}>{label}</span>
-                    {description && <span className="block text-[12px] text-text-dim">{description}</span>}
+                    {description && <span className="block text-meta text-text-secondary">{description}</span>}
                   </span>
                 </label>
                 {opt.preview && (
-                  <details className="mt-1 ml-6 text-[11px] text-text-subtle">
+                  <details className="mt-1 ml-6 text-meta text-text-secondary">
                     <summary className="cursor-pointer">Preview</summary>
                     <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-surface-700/50 bg-surface-950 p-2 font-mono">
                       {opt.preview}

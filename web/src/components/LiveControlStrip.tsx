@@ -42,7 +42,7 @@ export function LiveControlStrip({
           type="button"
           onClick={onExpand}
           aria-label="View only. Show notice"
-          className="h-8 px-3 rounded-md text-xs text-text-primary bg-surface-800 hover:bg-surface-700 cursor-pointer"
+          className="h-8 px-3 rounded-md text-xs md:text-meta text-text-primary bg-surface-800 hover:bg-surface-700 cursor-pointer"
         >
           View only
         </button>
@@ -58,7 +58,7 @@ export function LiveControlStrip({
   return (
     <div
       data-live-control-strip={hold ? "hold" : mode}
-      className={`flex shrink-0 items-center gap-2 min-h-10 pl-3 pr-1 py-1 text-xs border-t ${
+      className={`flex shrink-0 items-center gap-2 min-h-10 pl-3 pr-1 py-1 text-xs md:text-meta border-t ${
         viewOnly
           ? "bg-brand-600/14 border-brand-600/30 text-text-primary"
           : "bg-surface-850 border-surface-700/60 text-text-primary"
@@ -80,7 +80,7 @@ export function LiveControlStrip({
             type="button"
             onClick={onTakeControl}
             data-live-take-control
-            className="h-8 shrink-0 px-3 rounded-md text-xs font-semibold bg-brand-600 hover:bg-brand-500 text-text-on-brand cursor-pointer"
+            className="h-8 shrink-0 px-3 rounded-md text-xs md:text-meta font-semibold bg-brand-600 hover:bg-brand-500 text-text-on-brand cursor-pointer"
           >
             Take control
           </button>

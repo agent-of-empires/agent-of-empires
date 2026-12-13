@@ -46,7 +46,7 @@ function ResultCount({ id, query }: { id: string; query: string }) {
   const count = useCommandState((state) => state.filtered.count);
   const shown = `${count} ${count === 1 ? "result" : "results"}`;
   return (
-    <span id={id} role="status" className="shrink-0 whitespace-nowrap text-[12px] text-text-muted">
+    <span id={id} role="status" className="shrink-0 whitespace-nowrap text-[12px] md:text-meta text-text-muted">
       {!query ? null : count === 0 ? (
         <>
           <span aria-hidden>{shown}</span>
@@ -65,9 +65,9 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
     <div data-testid="settings-search-empty" className="flex flex-col items-center px-6 py-8 text-center">
       <Search className="size-7 text-text-muted" strokeWidth={1.25} aria-hidden />
       <p className="mt-2.5 text-[16px] font-semibold text-text-bright">{noMatch(query)}</p>
-      <p className="mt-1.5 max-w-[440px] text-[13.5px] leading-normal text-text-muted">
+      <p className="mt-1.5 max-w-[440px] text-[13.5px] md:text-body leading-normal text-text-muted">
         Check the spelling, try a shorter word, or search by config key, like{" "}
-        <code className="rounded border border-surface-700 bg-surface-900 px-1 font-mono text-[12px] text-text-primary">
+        <code className="rounded border border-surface-700 bg-surface-900 px-1 font-mono text-[12px] md:text-meta text-text-primary">
           sandbox.default_image
         </code>
         .
@@ -76,7 +76,7 @@ function SearchEmpty({ query, onClear }: { query: string; onClear: () => void })
         type="button"
         onClick={onClear}
         onKeyDown={keepEnter}
-        className="mt-4 inline-flex h-11 md:h-8 items-center rounded-md bg-surface-700 px-3 text-[13px] font-medium text-text-primary cursor-pointer"
+        className="mt-4 inline-flex h-11 md:h-8 items-center rounded-md bg-surface-700 px-3 text-[13px] md:text-body font-medium text-text-primary cursor-pointer"
       >
         Clear search
       </button>
@@ -119,7 +119,7 @@ export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
           placeholder={loading ? "Loading settings..." : "Search settings..."}
           disabled={loading}
           aria-describedby={open ? countId : undefined}
-          className={`w-full h-10 md:h-8 rounded-full float-control px-4 text-[15px] md:text-[13px] text-text-primary outline-none placeholder:text-text-dim focus:border-brand-500 disabled:opacity-50 ${open ? "pr-28" : ""}`}
+          className={`w-full h-10 md:h-8 rounded-full float-control px-4 text-[15px] md:text-body text-text-primary outline-none placeholder:text-text-dim focus:border-brand-500 disabled:opacity-50 ${open ? "pr-28" : ""}`}
         />
         <div className="absolute inset-y-0 right-1 flex items-center gap-1">
           <ResultCount id={countId} query={query.trim()} />
@@ -153,17 +153,17 @@ export function SettingsSearch({ schema, sidebar, loading, onJump }: Props) {
               <span className="flex items-center gap-2 min-w-0">
                 <span className="truncate">{hit.label}</span>
                 <span className="flex-1" />
-                <span className="shrink-0 text-[10px] font-mono uppercase tracking-wider text-text-muted">
+                <span className="shrink-0 text-[10px] md:text-meta font-mono uppercase tracking-wider text-text-muted">
                   {KIND_LABEL[hit.kind]}
                 </span>
               </span>
               {(hit.location || hit.plain) && (
-                <span data-testid="settings-search-hit-detail" className="truncate text-[12px] text-text-dim">
+                <span data-testid="settings-search-hit-detail" className="truncate text-meta text-text-secondary">
                   {[hit.location, hit.plain].filter(Boolean).join(" · ")}
                 </span>
               )}
               {hit.kind === "setting" && (
-                <span className="truncate font-mono text-[11px] text-text-muted">{hit.key}</span>
+                <span className="truncate font-mono text-[11px] md:text-meta text-text-muted">{hit.key}</span>
               )}
             </Command.Item>
           ))}

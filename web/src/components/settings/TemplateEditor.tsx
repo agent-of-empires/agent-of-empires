@@ -52,7 +52,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
     onChange(value.slice(0, start) + token + value.slice(end));
   };
 
-  const text = "w-full whitespace-pre-wrap break-words px-3 py-2 font-mono text-xs leading-5";
+  const text = "w-full whitespace-pre-wrap break-words px-3 py-2 font-mono text-xs md:text-meta leading-5";
   return (
     <div>
       <div className="relative rounded-md border border-surface-700 bg-surface-950">
@@ -78,7 +78,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
             disabled={disabled}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => insert(name)}
-            className={`h-7 items-center rounded-md border border-surface-700 px-2 font-mono text-[11px] text-text-secondary hover:bg-surface-800 disabled:opacity-50 ${
+            className={`h-7 items-center rounded-md border border-surface-700 px-2 font-mono text-[11px] md:text-meta text-text-secondary hover:bg-surface-800 disabled:opacity-50 ${
               i >= 3 && !showAll ? "hidden sm:inline-flex" : "inline-flex"
             }`}
           >
@@ -89,7 +89,7 @@ export function TemplateEditor({ value, variables, disabled, label, onChange }: 
           <button
             type="button"
             onClick={() => setShowAll(true)}
-            className="inline-flex h-7 items-center px-1 font-mono text-[11px] text-text-dim sm:hidden"
+            className="inline-flex h-7 items-center px-1 text-meta text-text-secondary sm:hidden"
           >
             +{variables.length - 3}
           </button>

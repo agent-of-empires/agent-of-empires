@@ -199,6 +199,7 @@ test.describe("Phone session stack", () => {
       "Stop",
       "Move to Trash",
       "Help",
+      "Docs",
       "Symbol legend",
       "Tips",
       "About",

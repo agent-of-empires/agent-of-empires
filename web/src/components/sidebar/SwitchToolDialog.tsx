@@ -119,21 +119,21 @@ export function SwitchToolDialog({
         </>
       }
     >
-      <p className="text-[13px] text-text-subtle">
+      <p className="text-[13px] md:text-body text-text-secondary">
         <span className="font-mono text-text-primary">{sessionTitle}</span> restarts on the tool you pick. It resumes
         that agent&apos;s earlier conversation when the agent supports it and AoE saved its context, and starts fresh
         otherwise. Switching to another account of the same agent carries this conversation over when it can. AoE keeps
         the current agent&apos;s saved conversation when it can, so switching back resumes it if that agent supports it.
       </p>
       {isSandboxed && (
-        <p data-testid="switch-tool-container-warning" className="mt-2 text-[13px] text-text-subtle">
+        <p data-testid="switch-tool-container-warning" className="mt-2 text-[13px] md:text-body text-text-secondary">
           Switching discards this Session&apos;s container. Files outside the Working directory and the Sandbox&apos;s
           mounted folders are lost, including anything installed inside the container.
         </p>
       )}
-      {!loaded && <p className="mt-3 text-[13px] text-text-subtle">Loading agents…</p>}
+      {!loaded && <p className="mt-3 text-[13px] md:text-body text-text-secondary">Loading agents…</p>}
       {loaded && !agents && (
-        <p role="alert" className="mt-3 text-[13px] text-text-primary">
+        <p role="alert" className="mt-3 text-[13px] md:text-body text-text-primary">
           Couldn&apos;t list the installed agents. Please try again.
         </p>
       )}
@@ -163,14 +163,14 @@ export function SwitchToolDialog({
                     (deprecated)
                   </span>
                 )}
-                {current && <span className="text-text-subtle">(current)</span>}
+                {current && <span className="text-text-secondary">(current)</span>}
               </label>
             );
           })}
         </div>
       )}
       {error && (
-        <p role="alert" className="mt-3 text-[13px] text-text-primary">
+        <p role="alert" className="mt-3 text-[13px] md:text-body text-text-primary">
           Couldn&apos;t switch the agent: {error}.{mayHaveApplied && ` ${MAY_HAVE_APPLIED}`}
         </p>
       )}

@@ -76,7 +76,7 @@ export function LaunchFooter({
           </>
         ) : (
           <span>
-            Launch session {hasFinePointer() && <span className="opacity-60">({isMac ? "⌘" : "Ctrl"}+Enter)</span>}
+            Launch session {hasFinePointer() && <span className="font-normal">({isMac ? "⌘" : "Ctrl"}+Enter)</span>}
           </span>
         )}
       </button>

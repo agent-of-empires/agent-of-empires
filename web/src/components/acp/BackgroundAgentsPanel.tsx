@@ -123,7 +123,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
 
   if (agents.length === 0 && shells.length === 0 && lifecycleRuns.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] leading-normal text-text-dim">
+      <div className="flex h-full items-center justify-center px-4 text-center text-[13px] md:text-body leading-normal text-text-secondary">
         No background work yet. Async <span className="font-mono">Task</span> sub-agents,{" "}
         <span className="font-mono">Workflow</span> runs and background shell commands show up here.
       </div>
@@ -171,7 +171,7 @@ export function BackgroundAgentsPanel({ sessionId, readOnly, focus, onShowThread
       type="button"
       aria-pressed={kind === value}
       onClick={() => setKind(value)}
-      className={`h-6 max-md:h-9 cursor-pointer rounded-md px-2 text-[12px] transition-colors ${kind === value ? "bg-surface-700/70 text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
+      className={`h-6 max-md:h-9 cursor-pointer rounded-md px-2 text-[12px] md:text-meta transition-colors ${kind === value ? "bg-surface-700/70 text-text-primary" : "text-text-dim hover:text-text-secondary"}`}
     >
       {label}
     </button>
@@ -267,7 +267,7 @@ function AgentDetailView({
   const NAV = "rounded p-1 text-text-dim hover:text-text-secondary disabled:opacity-30";
   return (
     <div className="flex h-full flex-col overflow-y-auto">
-      <div className="flex items-center gap-2 border-b border-surface-700/50 px-2 py-1.5 text-[12px] text-text-dim">
+      <div className="flex items-center gap-2 border-b border-surface-700/50 px-2 py-1.5 text-[12px] md:text-meta text-text-dim">
         <button type="button" onClick={onBack} className="inline-flex items-center gap-0.5 hover:text-text-secondary">
           <ChevronLeft className="h-3.5 w-3.5" />
           All background work
@@ -334,10 +334,10 @@ function LifecycleRunRow({ run }: { run: LifecycleRun }) {
       <div className="flex items-center gap-2">
         <StatusDot status="running" />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-        <span className="min-w-0 flex-1 truncate text-xs text-text-secondary" title={label || run.runId}>
+        <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary" title={label || run.runId}>
           {label || run.runId}
         </span>
-        {count && <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{count}</span>}
+        {count && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{count}</span>}
       </div>
       <span className="sr-only" role="status" aria-live="polite">
         {label || run.runId}
@@ -385,8 +385,8 @@ function WorkflowGroup({
       >
         <StatusDot status={live ? "running" : "completed"} />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-        <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">{name}</span>
-        <span className="shrink-0 text-[11px] tabular-nums text-text-dim">
+        <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">{name}</span>
+        <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">
           {done} of {agents.length} done
         </span>
         <ChevronDown
@@ -434,7 +434,7 @@ function AgentRow({
         >
           <StatusDot status={agent.status} />
           <Bot className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-          <span className="min-w-0 flex-1 truncate text-xs text-text-secondary">
+          <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary">
             {agent.description || "Sub-agent"}
           </span>
           <Elapsed startedAt={agent.startedAt} endedAt={agent.endedAt} active={isActiveAgent(agent)} />
@@ -448,8 +448,10 @@ function AgentRow({
           />
         )}
       </div>
-      {stopError && <div className="px-3 pb-1.5 pl-9 text-[11px] text-status-error">{stopError}</div>}
-      {agent.lastText && <div className="truncate px-3 pb-1.5 pl-9 text-[11px] text-text-dim">{agent.lastText}</div>}
+      {stopError && <div className="px-3 pb-1.5 pl-9 text-[11px] md:text-meta text-status-error">{stopError}</div>}
+      {agent.lastText && (
+        <div className="truncate px-3 pb-1.5 pl-9 text-meta text-text-secondary">{agent.lastText}</div>
+      )}
     </div>
   );
 }
@@ -481,14 +483,14 @@ const STATUS_LABELS: Record<Exclude<BackgroundAgentStatus, "running">, string> =
 function StatusLabel({ status, toolCount }: { status: BackgroundAgentStatus; toolCount: number }) {
   if (status === "running") {
     return (
-      <span className="shrink-0 text-[11px] text-text-dim">
+      <span className="shrink-0 text-[11px] md:text-meta text-text-dim">
         running{toolCount > 0 ? ` · ${toolCount} ${toolCount === 1 ? "tool" : "tools"}` : ""}
       </span>
     );
   }
   const label = STATUS_LABELS[status];
   const tone = status === "error" ? "text-status-error" : "text-text-dim";
-  return <span className={`shrink-0 text-[11px] ${tone}`}>{label}</span>;
+  return <span className={`shrink-0 text-[11px] md:text-meta ${tone}`}>{label}</span>;
 }
 
 /** Live-ticking while active, fixed once ended; absent for a terminal agent with no end time. */
@@ -505,7 +507,9 @@ function Elapsed({ startedAt, endedAt, active }: { startedAt: string; endedAt: s
   const end = endedAt ? Date.parse(endedAt) : now;
   if (!Number.isFinite(end)) return null;
   return (
-    <span className="shrink-0 text-[11px] tabular-nums text-text-dim">{formatElapsed(Math.max(0, end - start))}</span>
+    <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">
+      {formatElapsed(Math.max(0, end - start))}
+    </span>
   );
 }
 

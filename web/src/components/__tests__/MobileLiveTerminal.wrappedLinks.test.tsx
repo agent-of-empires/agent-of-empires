@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-// A URL spread over several rows links as one target on every row it covers.
+// A URL spread over several rows links as one target on every row it covers. 240px holds 28 columns.
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { installResizeObserver, linesFrame, renderLiveTerminal, stubElementSize } from "./liveTerminalHarness";
+import { alt, installResizeObserver, linesFrame, renderLiveTerminal, stubElementSize } from "./liveTerminalHarness";
 
 vi.mock("../../hooks/useWebSettings", () => ({
   useWebSettings: () => ({ settings: { mobileFontSize: 14, desktopFontSize: 14 }, update: vi.fn() }),
@@ -35,12 +35,33 @@ it.each([
   expect(anchors.map((a) => a.textContent).join("")).toBe(HREF);
 });
 
-it("keeps an unflagged row break, since a hyphen cannot say the URL goes on", () => {
+it("links a URL Claude Code broke in its prompt, the cursor's row included", () => {
+  // Claude Code draws a pasted URL two cells short of the edge and parks the cursor after it.
+  const href = "https://ex.com/aaa/bbbb/cccc/dddd/eeee/ffff/ggggend";
+  const lines = [
+    "\u2500".repeat(28),
+    "\u276f\u00a0https://ex.com/aaa/bbbb/",
+    "  cccc/dddd/eeee/ffff/gggg",
+    "  end",
+    "\u2500".repeat(28),
+  ];
+  const view = renderLiveTerminal({ frame: linesFrame(lines, { rows: 5, cursor: { x: 5, y: 3 }, ...alt }) });
+  observers.settle();
+  expect(view.container.querySelector("[data-live-cursor]")?.textContent).toBe(" ");
+  const anchors = [...view.container.querySelectorAll("a")];
+  expect(anchors.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+    ["https://ex.com/aaa/bbbb/", href],
+    ["cccc/dddd/eeee/ffff/gggg", href],
+    ["end", href],
+  ]);
+});
+
+it("keeps an unflagged row break short of the edge, since a hyphen cannot say the URL goes on", () => {
   const view = renderLiveTerminal({
-    frame: linesFrame(["see https://example.com/abcd", "-efgh/ijkl done", "$ "], { rows: 3 }),
+    frame: linesFrame(["see https://example.com/a", "-efgh/ijkl done", "$ "], { rows: 3 }),
   });
   observers.settle();
   expect([...view.container.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-    "https://example.com/abcd",
+    "https://example.com/a",
   ]);
 });

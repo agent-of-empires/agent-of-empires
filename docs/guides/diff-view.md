@@ -68,7 +68,7 @@ confinement to that session's artifact directory.
 
 ### Split view
 
-Split layout shows old on the left and new on the right, with an aligned placeholder opposite a pure addition or deletion. The TUI stores the choice in `[diff].split_view`; the web dashboard stores it per browser (**Settings > Diff**). Both fall back to unified on a narrow pane.
+Split layout shows old on the left and new on the right, with an aligned placeholder opposite a pure addition or deletion. The TUI stores the choice in `[diff].split_view`; the web dashboard stores it per browser (**Settings > Layout**). Both fall back to unified on a narrow pane.
 
 ### Diff comments (web)
 

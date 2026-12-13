@@ -2035,11 +2035,17 @@ impl PluginManagerDialog {
             return;
         }
         let width = area.width.clamp(1, 72);
-        let inner_width = width.saturating_sub(2).max(1);
-        let body_rows = wrapped_rows_total(&body, inner_width);
+        let block = Block::default()
+            .title(title.to_string())
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent))
+            .padding(Padding::horizontal(1));
+        let text_width = block.inner(Rect { width, ..area }).width.max(1);
+        let body_rows = wrapped_rows_total(&body, text_width);
         // The footer is pinned in full but never starves the body.
-        let footer_rows = wrapped_rows_total(&footer, inner_width)
-            .min((area.height.saturating_sub(2) / 2).max(1));
+        let footer_rows =
+            wrapped_rows_total(&footer, text_width).min((area.height.saturating_sub(2) / 2).max(1));
         let height = body_rows
             .saturating_add(footer_rows)
             .saturating_add(2)
@@ -2048,12 +2054,6 @@ impl PluginManagerDialog {
         f.render_widget(Clear, rect);
         // The popup owns the keyboard, so only its own hints are clickable.
         self.mouse.borrow_mut().clear_hints();
-        let block = Block::default()
-            .title(title.to_string())
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .padding(Padding::horizontal(1));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         let footer_rows = if footer.is_empty() {
@@ -2326,7 +2326,8 @@ impl PluginManagerDialog {
 
 #[cfg(test)]
 mod wrapped_rows_tests {
-    use super::{wrapped_rows, wrapped_rows_total};
+    use super::{wrapped_rows, wrapped_rows_total, PluginManagerDialog, PopupContent};
+    use crate::tui::dialogs::test_render::{draw, find};
     use ratatui::prelude::*;
 
     fn line(s: &str) -> Line<'static> {
@@ -2352,6 +2353,35 @@ mod wrapped_rows_tests {
         }
         let lines = [line("alpha bravo"), line(""), line("x")];
         assert_eq!(wrapped_rows_total(&lines, 7), 4);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn popup_shows_last_rows_of_lines_that_only_wrap_inside_the_padding() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dialog = PluginManagerDialog::new();
+        dialog.popup_scroll.set(u16::MAX);
+        let prefix = "abcd ".repeat(13);
+        let sixty_nine_columns = line(&format!("{prefix}abcd"));
+        let mut body = vec![sixty_nine_columns.clone(), sixty_nine_columns];
+        body.extend((0..10).map(|i| line(&format!("row {i}"))));
+        body.push(line("END OF BODY"));
+        let footer = vec![line(&format!("{prefix}TAIL"))];
+        let buffer = draw(72, 10, |f, theme| {
+            dialog.draw_popup(
+                f,
+                f.area(),
+                theme,
+                PopupContent {
+                    body,
+                    footer,
+                    follow_tail: false,
+                    title: "Install",
+                },
+            )
+        });
+        find(&buffer, "END OF BODY");
+        find(&buffer, "TAIL");
     }
 }
 

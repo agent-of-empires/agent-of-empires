@@ -566,7 +566,7 @@ impl ContainerRuntime {
                     .filter(|path| std::path::Path::new(path).is_absolute())
                     .ok_or_else(malformed)?;
                 bind_mounts.push(VolumeMount {
-                    host_path: source,
+                    host_path: docker_bind_host_path(&source).to_owned(),
                     container_path: target.to_owned(),
                     read_only: !writable,
                 });
@@ -1019,6 +1019,20 @@ impl ContainerState {
     }
 }
 
+/// The host path of a bind source as `docker inspect` reports it. Docker Desktop
+/// for macOS reports host paths under its VM's `/host_mnt`, sometimes with a
+/// trailing slash.
+pub(super) fn docker_bind_host_path(source: &str) -> &str {
+    let source = source
+        .strip_prefix("/host_mnt")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(source);
+    match source.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    }
+}
+
 /// `--filter name=` matches substrings, so names are post-filtered to the exact prefix.
 fn parse_batch_states(stdout: &str, prefix: &str) -> HashMap<String, ContainerState> {
     stdout
@@ -1199,6 +1213,32 @@ mod tests {
         );
         for invalid in ["", " ", "junk", "7:", ":1", "7:x", "7:42:1"] {
             assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn docker_bind_sources_resolve_to_host_paths() {
+        let project = std::path::Path::new("/Users/me/repo");
+        for (source, is_project) in [
+            ("/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo/", true),
+            ("/host_mnt/Users/me/other", false),
+            ("/host_mntUsers/me/repo", false),
+        ] {
+            let payload = serde_json::json!([{
+                "Id": "container-id",
+                "State": {"Running": true},
+                "Mounts": [{
+                    "Type": "bind",
+                    "Source": source,
+                    "Destination": "/workspace",
+                    "RW": true,
+                }],
+            }]);
+            let inspected = ContainerRuntime::parse_inspected_container(&payload).unwrap();
+            let host = std::path::Path::new(&inspected.bind_mounts[0].host_path);
+            assert_eq!(host == project, is_project, "{source}");
         }
     }
 

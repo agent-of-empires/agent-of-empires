@@ -28,10 +28,10 @@ export function ShellRow({ shell, onOpen }: { shell: BackgroundTask; onOpen: (ta
         className={`h-2 w-2 shrink-0 rounded-full ${finished ? "bg-text-dim/60" : "bg-status-waiting animate-pulse"}`}
       />
       <Terminal className="h-3.5 w-3.5 shrink-0 text-text-dim" />
-      <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-secondary">
+      <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">
         {shell.command || shell.taskId}
       </span>
-      <span className="shrink-0 text-[11px] text-text-dim">{finished ? "done" : "running"}</span>
+      <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{finished ? "done" : "running"}</span>
       <Maximize2 className="h-3.5 w-3.5 shrink-0 text-text-dim" />
     </button>
   );
@@ -110,10 +110,10 @@ export function ShellDetailModal({
         <div className="flex items-center gap-2 border-b border-surface-700/50 px-4 py-3">
           <Terminal className="h-4 w-4 shrink-0 text-text-dim" />
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-text-bright">Background shell</span>
-          <span className="shrink-0 text-[11px] text-text-dim">{finished ? "done" : "running"}</span>
+          <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{finished ? "done" : "running"}</span>
           <CloseButton onClick={onClose} />
         </div>
-        <div className="flex min-h-0 flex-col gap-3 overflow-y-auto px-4 py-3 text-[12px]">
+        <div className="flex min-h-0 flex-col gap-3 overflow-y-auto px-4 py-3 text-[12px] md:text-meta">
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center justify-between">
               <span className={CAPTION_INLINE}>command</span>
@@ -124,7 +124,9 @@ export function ShellDetailModal({
             </pre>
           </div>
           {shell.startedAt && (
-            <div className="text-[11px] text-text-dim">started {new Date(shell.startedAt).toLocaleString()}</div>
+            <div className="text-[11px] md:text-meta text-text-dim">
+              started {new Date(shell.startedAt).toLocaleString()}
+            </div>
           )}
           <div className="flex flex-col gap-0.5">
             <div className="flex items-center justify-between">
@@ -134,12 +136,16 @@ export function ShellDetailModal({
               </button>
             </div>
             {out === undefined ? (
-              <span className="text-text-dim">{failed ? "Could not load output. Retrying…" : "Loading output…"}</span>
+              <span className="text-meta text-text-secondary">
+                {failed ? "Could not load output. Retrying…" : "Loading output…"}
+              </span>
             ) : !out.exists ? (
-              <span className="text-text-dim">Output not available.</span>
+              <span className="text-meta text-text-secondary">Output not available.</span>
             ) : (
               <>
-                {out.truncated && <span className="text-text-dim">Showing the end of a long output.</span>}
+                {out.truncated && (
+                  <span className="text-meta text-text-secondary">Showing the end of a long output.</span>
+                )}
                 <pre
                   ref={preRef}
                   tabIndex={0}
