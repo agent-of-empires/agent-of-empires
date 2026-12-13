@@ -2310,11 +2310,7 @@ impl SessionService {
                     }
                     service.invalidate_disk_snapshots();
                 }
-                if error.is::<crate::session::SessionCommitApplied>() {
-                    QueuePersistFailed::Unconfirmed
-                } else {
-                    QueuePersistFailed::RolledBack
-                }
+                QueuePersistFailed::RolledBack
             })
         })
         .await

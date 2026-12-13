@@ -1897,7 +1897,9 @@ describe("server queue", () => {
       await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
       expect(textsOnServer()).toEqual(["shown", "in flight"]);
       expect(JSON.parse(clearRequests(id)[0]!.body!)).toEqual({ ids: selection });
-      expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+      await waitFor(() =>
+        expect(reopened.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(fallback ? [] : ["in flight"]),
+      );
       expect(posts("/acp/prompt")).toHaveLength(1);
     } finally {
       await act(async () => {
@@ -2342,24 +2344,29 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["refused", ["A", "B"]],
-    ["lost", ["B"]],
+    ["refused", ["A", "hidden", "B"]],
+    ["lost", ["hidden", "B"]],
   ] as const)("reads the Daemon queue after a %s Clear reply even without a poll change", async (reply, expected) => {
+    const id = `sess-clear-${reply}`;
     serverQueue.set("A", row("A", "shown at click"));
-    const hook = await openSession(`sess-clear-${reply}`);
-    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["A"]));
+    serverQueue.set("hidden", row("hidden", "not selected"));
+    const hook = await openSession(id);
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(2));
 
     const finish = Promise.withResolvers<void>();
     queueDeleteHeld = finish.promise;
     clearReply = reply;
     act(() => hook.result.current.clearQueue(["A"]));
     await waitFor(() => expect(calls.some((c) => c.method === "DELETE")).toBe(true));
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["hidden"]);
+    expect(getLiveQueueCount(id)).toBe(1);
     serverQueue.set("B", row("B", "added by another client"));
     finish.resolve();
 
     if (reply === "lost") {
       await waitFor(() => expect(hook.result.current.queueClearState).toBe("resumable"));
-      await waitFor(() => expect(cacheGet(`sess-clear-${reply}`)?.queuedPrompts.map((q) => q.id)).toEqual(expected));
+      await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(expected));
+      expect(getLiveQueueCount(id)).toBe(2);
       act(() => hook.result.current.resumeAfterClear());
     } else {
       await waitFor(() => expect(reportError).toHaveBeenCalledWith(expect.stringMatching(/could not clear/i)));
@@ -2433,6 +2440,7 @@ describe("server queue", () => {
         await waitFor(() => expect(hook.result.current.queueClearState).toBe("resumable"));
         act(() => hook.result.current.resumeAfterClear());
         await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]));
+        expect(hook.result.current.state.queuedPrompts[1]?.clearPending).toBe(true);
         hook.unmount();
         expect(loadPersistedState(id)?.queuedPrompts.find((q) => q.id === "B")).toMatchObject({
           pending: true,
@@ -2454,6 +2462,7 @@ describe("server queue", () => {
           await waitFor(() => expect(lists()).toBeGreaterThan(listed));
           expect(postIds()).toEqual(["A", "C"]);
           expect(again.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["C", "B"]);
+          expect(again.result.current.state.queuedPrompts[1]?.clearPending).toBe(true);
           again.unmount();
         };
         if (reloadThenFail) await reopenAndCheck();
@@ -2600,6 +2609,27 @@ describe("server queue", () => {
     deleteCommit.resolve();
     await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["later"]));
     expect([...serverQueue.values()].map((q) => q.text)).toEqual(["later"]);
+  });
+
+  it("clears a re-sent row once a queue list confirms it despite a lost POST reply", async () => {
+    const id = "sess-clear-replay-receipt";
+    cacheSet(id, {
+      ...emptyAcpState(),
+      queuedPrompts: [{ id: "A", text: "cached", queuedAt: "2026-01-01T00:00:00.000Z", pending: true }],
+    });
+    const reply = Promise.withResolvers<void>();
+    queuePostHeld = reply.promise;
+    const hook = await openSession(id);
+    await waitFor(() => expect(serverQueue.has("A")).toBe(true));
+    reply.reject(new TypeError("reply lost"));
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(1));
+    expect(hook.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+
+    act(() => hook.result.current.clearQueue(["A"]));
+    await waitFor(() => expect(hook.result.current.queueClearState).toBeNull());
+    expect(clearRequests(id)).toHaveLength(1);
+    expect(serverQueue.has("A")).toBe(false);
+    expect(posts("/queue")).toHaveLength(1);
   });
 
   it("clears a confirmed enqueue while its POST response remains stalled", async () => {

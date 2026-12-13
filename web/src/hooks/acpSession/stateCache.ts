@@ -200,6 +200,15 @@ export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
   return false;
 }
 
+// Project saved pauses onto the strip without copying them into the stored drafts.
+export function withQueueClearPauses(sessionId: string, rows: QueuedPrompt[]): QueuedPrompt[] {
+  if (!rows.some((q) => q.pending)) return rows;
+  const pauses = queueClearPauses(sessionId);
+  if (!pauses) return rows;
+  const paused = new Set([...pauses.values()].flatMap((pause) => pause.ids));
+  return rows.map((q) => (q.pending && paused.has(q.id) ? { ...q, clearPending: true } : q));
+}
+
 function retireQueueClearPauses(sessionId: string): void {
   const finished: string[] = [];
   for (const [key, pause] of queueClearPauses(sessionId) ?? []) {

@@ -2749,15 +2749,13 @@ impl Storage {
                 files
                     .sessions
                     .replace_preserving_permissions(&instances_buf)?;
-                files.sessions.sync_parent().context(SessionCommitApplied)?;
+                files.sessions.sync_parent()?;
             }
             None => atomic_write(&self.sessions_path, &instances_buf)?,
         }
         self.file_watch.notify_local_change(&self.sessions_path);
         if let ReadPolicy::Complete(files) = policy {
-            files
-                .verify_current(&self.sessions_path)
-                .context(SessionCommitApplied)?;
+            files.verify_current(&self.sessions_path)?;
         }
         if let Some((profile, before)) = observed {
             let after = super::lifecycle::rows_of(&instances, &profile);

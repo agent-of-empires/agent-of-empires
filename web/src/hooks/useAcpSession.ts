@@ -37,6 +37,7 @@ import {
   isQueuedReplayBlocked,
   persistQueueClearPause,
   sweepExpiredStorage,
+  withQueueClearPauses,
 } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
@@ -175,7 +176,7 @@ interface QueuePosts {
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, string>;
-  unconfirmed: Map<string, boolean>;
+  unconfirmed: Set<string>;
 }
 const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
@@ -284,7 +285,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
   notifyQueueClears();
 
   const pause = (state: "unconfirmed" | "resumable") => {
-    clear.state = state;
+    order.clear = { ...clear, state };
     release(false);
     notifyQueueClears();
   };
@@ -375,12 +376,16 @@ function showServerQueued(
   dispatchQueueAction(sessionId, { kind: "confirm_queued_prompt", id });
 }
 
+function forgetSettledPosts(sessionId: string, entry: QueuePosts): void {
+  if (!entry.tail && !entry.unconfirmed.size) queuePosts.delete(sessionId);
+}
+
 function postQueuedInOrder(sessionId: string, task: (entry: QueuePosts) => Promise<void>): Promise<void> {
   const entry: QueuePosts = queuePosts.get(sessionId) ?? {
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map<string, string>(),
-    unconfirmed: new Map<string, boolean>(),
+    unconfirmed: new Set<string>(),
   };
   const run = (entry.tail ?? Promise.resolve()).then(() => task(entry));
   entry.tail = run;
@@ -388,7 +393,7 @@ function postQueuedInOrder(sessionId: string, task: (entry: QueuePosts) => Promi
   const settle = () => {
     if (entry.tail !== run) return;
     entry.tail = undefined;
-    if (entry.unconfirmed.size === 0) queuePosts.delete(sessionId);
+    forgetSettledPosts(sessionId, entry);
   };
   run.then(settle, settle);
   return run;
@@ -416,7 +421,7 @@ async function postQueuedRow(
   const outcome = await response;
   entry.posting = undefined;
   if (outcome !== "accepted") {
-    if (outcome === "unconfirmed" && !entry.removed.has(row.id)) entry.unconfirmed.set(row.id, fresh);
+    if (outcome === "unconfirmed" && !entry.removed.has(row.id)) entry.unconfirmed.add(row.id);
     return "failed";
   }
   entry.unconfirmed.delete(row.id);
@@ -455,11 +460,10 @@ async function selectedEnqueuesSettled(sessionId: string, ids: ReadonlySet<strin
       await posting.response;
     }
   }
-  const unconfirmed = [...entry.unconfirmed].filter(([id]) => ids.has(id));
+  const unconfirmed = [...entry.unconfirmed].filter((id) => ids.has(id));
   if (!unconfirmed.length) return true;
-  if (unconfirmed.some(([, fresh]) => !fresh)) return false;
   const rows = await listServerQueue(sessionId);
-  return unconfirmed.every(([id]) => rows?.some((row) => row.id === id));
+  return unconfirmed.every((id) => rows?.some((row) => row.id === id));
 }
 
 function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {
@@ -489,7 +493,7 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
     entry?.removed.add(id);
     entry?.unconfirmed.delete(id);
   }
-  if (entry && !entry.tail && !entry.unconfirmed.size) queuePosts.delete(sessionId);
+  if (entry) forgetSettledPosts(sessionId, entry);
 }
 
 function markQueuedEdited(sessionId: string, id: string, text: string): void {
@@ -534,15 +538,17 @@ export function useAcpSession(
 ) {
   sweepExpiredStorage();
   const [state, dispatch] = useReducer(reducer, sessionId, initialState);
-  const queueClearState = useSyncExternalStore(
+  const queueClear = useSyncExternalStore(
     subscribeQueueClears,
-    () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear?.state ?? null)),
+    () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),
     () => null,
   );
-  const visibleState = useMemo(
-    () => (queueClearState ? { ...state, queuedPrompts: [] } : state),
-    [queueClearState, state],
-  );
+  const queueClearState = queueClear?.state ?? null;
+  const visibleQueue = useMemo(() => {
+    const rows = queueClear ? state.queuedPrompts.filter((q) => !queueClear.ids.has(q.id)) : state.queuedPrompts;
+    return sessionId ? withQueueClearPauses(sessionId, rows) : rows;
+  }, [sessionId, queueClear, state.queuedPrompts]);
+  const visibleState = visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue };
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
   const sessionIdRef = useLatestRef(sessionId);
@@ -816,11 +822,13 @@ export function useAcpSession(
         if (rows !== null) {
           const order = queueAdmissionOrder.get(sessionId);
           if (order?.clear && order.clear.state !== "resumable") return;
-          if (order) {
-            // A listed prompt id proves admission even if the POST reply is stalled.
-            for (const row of rows) order.pending.delete(row.id);
-            forgetSettledOrder(sessionId, order);
+          const posts = queuePosts.get(sessionId);
+          for (const row of rows) {
+            order?.pending.delete(row.id);
+            posts?.unconfirmed.delete(row.id);
           }
+          if (order) forgetSettledOrder(sessionId, order);
+          if (posts) forgetSettledPosts(sessionId, posts);
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows });
           return;

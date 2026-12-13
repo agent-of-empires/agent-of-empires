@@ -978,6 +978,16 @@ describe("queue Clear receipts", () => {
   const supported = () => new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
   const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
 
+  it("keeps the Clear deadline off queue uploads", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "q1" }));
+    await api.enqueueServerPrompt("s1", {
+      id: "q1",
+      text: "upload",
+      attachments: [{ kind: "image", mimeType: "image/png", dataB64: "AA==" }],
+    });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
   it("probes the Daemon before sending an encoded URL and explicit scope", async () => {
     fetchSpy.mockResolvedValueOnce(supported()).mockResolvedValueOnce(new Response(null, { status: 204 }));
     expect(await api.clearServerQueue("a/b", ["q/1", "q 2"])).toBe("accepted");
@@ -985,6 +995,7 @@ describe("queue Clear receipts", () => {
       ["/api/sessions/a%2Fb/queue", "HEAD"],
       ["/api/sessions/a%2Fb/queue", "DELETE"],
     ]);
+    for (const [, init] of fetchSpy.mock.calls) expect(init?.signal).toBeInstanceOf(AbortSignal);
     expect(bodyOf(lastCall().init)).toEqual({ ids: ["q/1", "q 2"] });
   });
 

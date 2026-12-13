@@ -183,7 +183,7 @@ test("an older admission cannot expose queue editors or recall while Clear waits
     await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: id } });
   });
   const strip = page.getByTestId("queued-strip");
-  const firstBubble = page.getByText(old[0]!.text, { exact: true });
+  const firstBubble = page.getByTestId("user-message-bubble").filter({ hasText: old[0]!.text });
   try {
     for (const admission of old) {
       await composer.fill(admission.text);
@@ -196,7 +196,9 @@ test("an older admission cannot expose queue editors or recall while Clear waits
 
     old[0]!.reply.resolve();
     await expect(firstBubble).toHaveCount(0);
-    await expect(strip).toHaveCount(0);
+    await expect(strip.getByRole("button", { name: old[0]!.text, exact: true })).toBeDisabled();
+    await expect(strip.getByTitle("Drop this queued message")).toBeDisabled();
+    await expect(strip.getByTestId("queued-send-now")).toHaveCount(0);
     await composer.press("ArrowUp");
     await expect(composer).toHaveValue("");
 

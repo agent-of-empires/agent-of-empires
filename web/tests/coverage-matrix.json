@@ -4955,7 +4955,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-tooltip.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "reason": "The queued-messages header is a keyboard-reachable Tooltip trigger, not a title, and says the Daemon holds the queue; a strip with an unconfirmed row says it isn't sent yet."
+      "reason": "Keyboard users can focus the queue header for a tooltip about Daemon-held and unconfirmed messages. Paused rows explain how to clear or remove them and have no send action."
     },
     {
       "id": "acp.queue-send-now",
@@ -6079,7 +6079,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts", "src/hooks/acpSession/stateCache.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
-      "notes": "Clear orders both admission paths per Session and re-lists after a deadline or manual recovery (#6602). A queue read can confirm an enqueue whose reply is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
+      "notes": "Clear orders both admission paths per Session and re-lists after a deadline or manual recovery (#6602). A queue read confirms a fresh enqueue with a stalled reply or a replay with a lost reply. The strip and sidebar count retain unselected rows during Clear. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
     },
     {
       "id": "acp.story.queue-clear-visible-rows",
@@ -6087,7 +6087,7 @@
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/hooks/useAcpSession.ts", "web/src/lib/api.ts"],
-      "notes": "The phone queue offers Clear all when expanded and Clear shown when collapsed. Clear shown sends only the visible row ID. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes."
+      "notes": "The phone queue offers Clear all when expanded and Clear shown when collapsed. Clear shown sends only the visible row ID and reveals the remaining row while waiting. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes."
     },
     {
       "id": "acp.story.queue-clear-order",
@@ -6103,7 +6103,7 @@
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
-      "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
+      "notes": "Clear works without Promise.withResolvers. Other rows remain visible with editing and recall disabled until Clear settles. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",

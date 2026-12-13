@@ -123,6 +123,17 @@ describe("QueuedPromptsStrip", () => {
     expect(box(screen.getByTitle("Save (Enter)"))).toBe(true);
   });
 
+  it("identifies a paused row and offers sending only for the other row", () => {
+    renderWithProfile("codex", [mk("a", "hello"), { ...mk("b", "later"), pending: true, clearPending: true }]);
+    const header = screen.getByTestId("queued-strip-header");
+    act(() => header.focus());
+    expect(screen.getByRole("tooltip").textContent).toMatch(/clear or remove/i);
+    const paused = screen.getByRole("button", { name: "later" }).closest("li")!;
+    expect(paused.textContent).toMatch(/paused/i);
+    expect(paused.querySelector('[data-testid="queued-send-now"]')).toBeNull();
+    expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
+  });
+
   it.each<[string, QueuedPrompt[], string]>([
     // The Daemon holds confirmed rows, so they send with no tab open.
     ["Daemon-held rows", [mk("a", "hello")], "Sends when Codex is free, even if you close this tab."],

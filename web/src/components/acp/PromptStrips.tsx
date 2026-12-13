@@ -273,6 +273,7 @@ interface QueuedPromptsStripProps {
   onRemove: (id: string) => void;
   onEdit: (id: string, text: string) => void;
   onClear: (ids: string[]) => void;
+  clearing?: boolean;
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
   canSendNow: boolean;
@@ -295,6 +296,7 @@ export function QueuedPromptsStrip({
   onRemove,
   onEdit,
   onClear,
+  clearing = false,
   onSendNow,
   canSendNow,
   reason,
@@ -310,6 +312,8 @@ export function QueuedPromptsStrip({
   if (queued.length === 0) return null;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
   const visible = queued.slice(0, layout.visibleCount);
+  const paused = queued.filter((q) => q.clearPending).length;
+  const detail = paused ? `${paused} paused after Clear` : reason.reason;
   return (
     <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
@@ -317,9 +321,11 @@ export function QueuedPromptsStrip({
         <Tooltip
           multiline
           text={
-            queued.some((q) => q.pending)
-              ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-              : `Sends when ${agent} is free, even if you close this tab.`
+            paused
+              ? "This browser won't resend paused messages. Clear or remove them from the queue."
+              : queued.some((q) => q.pending)
+                ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
+                : `Sends when ${agent} is free, even if you close this tab.`
           }
         >
           <span
@@ -329,17 +335,17 @@ export function QueuedPromptsStrip({
           >
             <span className="flex shrink-0 items-center gap-1 uppercase tracking-wider">
               <Clock className="h-3 w-3 shrink-0" />
-              {`${reason.label} (${queued.length})`}
+              {`${paused ? "Queue" : reason.label} (${queued.length})`}
             </span>
             {/* Sentence case after the label; at a narrow width it wraps under it rather than truncating. */}
-            {reason.reason && (
+            {detail && (
               <span data-testid="queued-strip-reason" className="min-w-0 wrap-anywhere">
-                · {reason.reason}
+                · {detail}
               </span>
             )}
           </span>
         </Tooltip>
-        {queued.length > 1 && (
+        {!clearing && queued.length > 1 && (
           <button
             type="button"
             onClick={() => onClear(visible.map((q) => q.id))}
@@ -372,6 +378,7 @@ export function QueuedPromptsStrip({
               )}
               <QueuedPromptRow
                 prompt={q}
+                clearing={clearing}
                 onRemove={() => onRemove(q.id)}
                 onEdit={(text) => onEdit(q.id, text)}
                 onSendNow={() => onSendNow(q)}
@@ -393,9 +400,11 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-meta text-text-secondary">
-        {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
-      </p>
+      {!clearing && (
+        <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-meta text-text-secondary">
+          {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
+        </p>
+      )}
       {layout.toggleLabel && (
         <button
           type="button"
@@ -426,6 +435,7 @@ const ACTION_TEXT: Partial<Record<QueuedAction, string>> = {
 
 function QueuedPromptRow({
   prompt,
+  clearing,
   onRemove,
   onEdit,
   onSendNow,
@@ -436,6 +446,7 @@ function QueuedPromptRow({
   disabledReason,
 }: {
   prompt: QueuedPrompt;
+  clearing: boolean;
   onRemove: () => void;
   onEdit: (text: string) => void;
   onSendNow: () => void;
@@ -471,8 +482,9 @@ function QueuedPromptRow({
           <div className={isLong && rowExpanded ? "max-h-48 overflow-y-auto" : ""}>
             <button
               type="button"
+              disabled={clearing}
               onClick={() => setEditing(true)}
-              title="Click to edit"
+              title={clearing ? undefined : "Click to edit"}
               className={[
                 "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
@@ -494,6 +506,9 @@ function QueuedPromptRow({
             >
               {rowExpanded ? "Show less" : "…"}
             </button>
+          )}
+          {prompt.clearPending && (
+            <p className="text-meta text-text-secondary">Paused. Clear or remove this message.</p>
           )}
           {prompt.attachments && prompt.attachments.length > 0 && (
             <div className="mt-1 flex flex-wrap gap-1.5" data-testid="queued-attachments">
@@ -520,7 +535,7 @@ function QueuedPromptRow({
           )}
         </div>
       )}
-      {!editing && action !== "dropOnly" && (
+      {!editing && !clearing && !prompt.clearPending && action !== "dropOnly" && (
         <QueuedRowAction
           action={action}
           disabledReason={disabledReason}
@@ -532,6 +547,7 @@ function QueuedPromptRow({
       )}
       <button
         type="button"
+        disabled={clearing}
         onClick={onRemove}
         title="Drop this queued message"
         className={`${ROW_CONTROL} text-text-subtle hover:bg-surface-800 hover:text-text-secondary`}

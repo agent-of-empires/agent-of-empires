@@ -2274,10 +2274,7 @@ type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
 async function queueWrite(sessionId: string, init: RequestInit, successStatus: number): Promise<QueueWriteOutcome> {
   try {
-    const response = await fetch(queuePath(sessionId), {
-      ...init,
-      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
-    });
+    const response = await fetch(queuePath(sessionId), init);
     if (response.status === successStatus) return "accepted";
     if (
       (response.status >= 400 && response.status < 500 && response.status !== 408) ||
@@ -2362,7 +2359,7 @@ export async function clearServerQueue(
     } catch {
       return "refused" as const;
     }
-    return queueWrite(sessionId, request, 204);
+    return queueWrite(sessionId, { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) }, 204);
   };
   const first = await sendClear();
   if (first !== "unconfirmed") return first;

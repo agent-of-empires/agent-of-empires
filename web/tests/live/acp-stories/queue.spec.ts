@@ -110,6 +110,9 @@ test.describe("collapsed phone queue", () => {
     });
     await page.getByRole("button", { name: "Clear shown", exact: true }).click();
     const original = await intercepted.promise;
+    await expect(row(visible!.text)).toHaveCount(0);
+    await expect(row(hidden!.text)).toBeVisible();
+    await expect(page.getByTestId("queued-strip-header")).toContainText("Queued (1)");
 
     await openStructuredView(page, serve, sessionId);
     const bytes = Buffer.from("The later follow-up's attachment.");
