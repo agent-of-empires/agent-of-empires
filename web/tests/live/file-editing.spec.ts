@@ -29,7 +29,7 @@ async function showNotes(page: Page) {
 }
 
 async function enableEditing(page: Page, serve: ServeHandle) {
-  await page.goto(`${serve.baseUrl}/settings/panels`);
+  await page.goto(`${serve.baseUrl}/settings/layout`);
   const persisted = page.waitForResponse(
     (response) =>
       response.url().endsWith("/api/app-state/web-ui-state") &&

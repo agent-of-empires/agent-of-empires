@@ -125,7 +125,7 @@ pub(crate) async fn ensure_node() {
     let Ok(app_dir) = crate::session::get_app_dir() else {
         return;
     };
-    if let Err(error) = crate::acp::node::download(&app_dir).await {
+    if let Err(error) = crate::acp::node::download(&app_dir, None).await {
         tracing::warn!(target: "plugin.install", %error, "bundled Node download failed");
     }
 }
@@ -282,6 +282,7 @@ command = {command}
                 grant: Some(CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

@@ -856,11 +856,23 @@ fn apply_import_mode(
     }
 }
 
+fn structured_import_refusal(registry: &crate::acp::AgentRegistry) -> Option<&'static str> {
+    (!crate::session::claude_import::disk_import_allowed(registry, "claude")).then_some(
+        "the Claude adapter is provided by a plugin, so Claude's bundled conversation store \
+         does not apply to structured sessions; import without --structured to resume in a terminal",
+    )
+}
+
 async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::session::claude_import::{scan_sessions, sessions_under_paths};
     use crate::session::import::{worktree_dir_markers, Owned, MAX_SESSIONS};
 
     let structured = args.structured;
+    if structured {
+        if let Some(msg) = structured_import_refusal(&crate::acp::AgentRegistry::with_defaults()) {
+            bail!(msg);
+        }
+    }
 
     let provisioned = Owned::new(&[], worktree_dir_markers());
     let mut discovered = scan_sessions();
@@ -1025,44 +1037,76 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
 }
 
 async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+    use crate::acp::client::{daemon_manager::require_config_daemon, HttpClient};
+    use crate::daemon::{StopTerminalBody, StopTerminalOutcome};
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "stop")?;
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-    let session_id = inst.id.clone();
-    let title = inst.title.clone();
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
-    let was_running = tmux_session.exists();
-    let had_container = inst.is_sandboxed()
-        && match crate::containers::DockerContainer::from_session_id(&inst.id).probe_running() {
-            crate::containers::Probe::Running | crate::containers::Probe::Unknown(_) => true,
-            crate::containers::Probe::NotRunning => false,
-        };
-
-    if !was_running && !had_container {
-        println!("Session is not running: {}", title);
-        return Ok(());
-    }
-
-    working.stop()?;
-
-    let landed = storage.load()?.iter().any(|stored| stored.id == session_id);
-    if !landed {
-        bail!(
-            "Session {} was removed by another process before stop could land",
-            title
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = require_config_daemon().await?;
+    let local = endpoint.unix_path().is_some();
+    let client = HttpClient::new(endpoint)?;
+    let (daemon, info, row) = row_from_snapshot(
+        client.daemon_client().await?,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
+    anyhow::ensure!(
+        row.view == crate::daemon::View::Terminal,
+        "`aoe session stop` only stops Terminal sessions; use `aoe acp stop` for Structured sessions"
+    );
+    if local {
+        let socket = info
+            .tmux_socket
+            .as_deref()
+            .context("The Daemon's tmux socket is unknown")?;
+        let expected = std::path::Path::new(socket);
+        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+            local == expected
+                || local.canonicalize().is_ok_and(|local| {
+                    expected
+                        .canonicalize()
+                        .is_ok_and(|expected| local == expected)
+                })
+        });
+        anyhow::ensure!(
+            matches,
+            "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
         );
     }
-
-    if had_container {
-        println!("✓ Stopped session and container: {}", title);
-    } else {
-        println!("✓ Stopped session: {}", title);
+    let result = daemon
+        .stop_terminal_session(
+            &row.id,
+            &StopTerminalBody {
+                expected_profile: row.profile,
+            },
+            &info.epoch,
+        )
+        .await;
+    let receipt = match result {
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        }) => {
+            bail!("The selected Terminal session changed; nothing was stopped. Refresh and retry.")
+        }
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ..
+        }) => bail!("Stop outcome unconfirmed. Check canonical state before retrying."),
+        result => result?,
+    };
+    match receipt.outcome {
+        StopTerminalOutcome::AlreadyStopped => {
+            println!("Session already marked stopped: {}", row.title)
+        }
+        StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
-
     Ok(())
 }
 
@@ -3239,7 +3283,10 @@ mod session_mutation_tests {
             "#!/bin/sh\nexit 0\n",
         );
 
-        let mut inst = Instance::new("marked_session", "/tmp/x");
+        let mut inst = Instance::new(
+            "marked_session",
+            &crate::session::test_support::project_dir(temp.path()),
+        );
         inst.agent_session_id = Some(SID_A.to_string());
         inst.resume_probe_failed_sid = Some(SID_A.to_string());
         let (storage, id) = seed("set-sid-clear-marker", inst);
@@ -3822,5 +3869,29 @@ mod daemon_route_tests {
         let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
         assert!(result.is_err());
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod structured_import_refusal_tests {
+    use super::structured_import_refusal;
+    use crate::acp::resolved_agent::AcpAgentSource;
+    use crate::acp::AgentRegistry;
+
+    #[test]
+    fn structured_import_is_refused_only_for_a_takeover() {
+        let fresh = || {
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
+                Vec::new(),
+            ))
+        };
+        assert!(structured_import_refusal(&fresh()).is_none());
+
+        let mut takeover = fresh();
+        takeover.agents.remove("claude-code");
+        takeover.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
+            plugin_id: "p".into(),
+        };
+        assert!(structured_import_refusal(&takeover).is_some());
     }
 }

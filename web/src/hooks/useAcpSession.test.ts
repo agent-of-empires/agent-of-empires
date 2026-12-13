@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyAcpState } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
 import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
+import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
@@ -105,6 +106,76 @@ describe("reconnect (#1130)", () => {
     await flushAsync();
     expect(sockets).toHaveLength(before + 1);
     expect(result.current.retryCount).toBe(0);
+  });
+
+  it("dials with the protocol version", async () => {
+    render("sess-protocol");
+    await flushAsync();
+    expect(new URL(lastSocket().url).searchParams.get("protocol")).toBe(String(RUNTIME_PROTOCOL_VERSION));
+  });
+
+  it.each([
+    ["an older hello", { kind: "protocol", version: RUNTIME_PROTOCOL_VERSION - 1 }],
+    ["a legacy snapshot first", { kind: "reduced_state", state: { background_tasks: ["legacy"] } }],
+  ])("refuses a peer that opens with %s", async (_name, first) => {
+    FakeWebSocket.closeFiresOnClose = true;
+    const { result } = render("sess-peer-mismatch");
+    await flushAsync();
+    lastSocket().openRaw();
+    lastSocket().message(first);
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+  });
+
+  it("refuses a peer whose first frame is not parseable", async () => {
+    FakeWebSocket.closeFiresOnClose = true;
+    const { result } = render("sess-peer-malformed");
+    await flushAsync();
+    lastSocket().openRaw();
+    act(() => {
+      lastSocket().onmessage?.({ data: "not json" } as MessageEvent);
+    });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+    expect(result.current.state.backgroundTasks ?? []).toEqual([]);
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+  });
+
+  it.each([
+    ["123", 123],
+    ["a string", "x"],
+    ["null", null],
+    ["true", true],
+  ])("refuses a peer whose first frame is the JSON primitive %s", async (_name, first) => {
+    const { result } = render("sess-peer-primitive");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(() => lastSocket().message(first)).not.toThrow();
+    expect(lastSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    await flushAsync();
+    expect(result.current.status).not.toBe("open");
+    expect(result.current.hasEverOpened).toBe(false);
+  });
+
+  it("applies frames only after a matching hello", async () => {
+    const { result } = render("sess-peer-match");
+    await flushAsync();
+    lastSocket().openRaw();
+    expect(result.current.status).not.toBe("open");
+    lastSocket().message({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION });
+    expect(result.current.status).toBe("open");
+    lastSocket().message({
+      kind: "transcript_snapshot",
+      rows: [{ id: "r1", kind: "user_prompt", at: "t", text: "hi" }],
+      base_seq: 0,
+      has_more_history: false,
+    });
+    expect(result.current.state.activity).toMatchObject([{ id: "r1", text: "hi" }]);
   });
 
   it("dials anyway when the replay fetch hangs", async () => {
@@ -259,7 +330,7 @@ describe("reconnect (#1130)", () => {
     expect(sockets).toHaveLength(2);
     for (const socket of sockets) {
       const params = new URL(socket.url).searchParams;
-      expect(params.get("projection")).toBe("web");
+      expect(params.has("projection")).toBe(false);
       expect(params.has("frames")).toBe(false);
     }
     expect(calls.some((c) => new URL(c.url, "http://x").searchParams.has("since"))).toBe(true);
@@ -326,12 +397,72 @@ describe("persisted state hydration", () => {
     expect(sockets).toHaveLength(1);
     const params = new URL(sockets[0]!.url).searchParams;
     expect(params.get("since")).toBe(String(since));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
+  });
+
+  it("reports no snapshot for cached pending state until each dial's first reduced_state", async () => {
+    const sid = "sess-snapshot-gate";
+    const elicitation = {
+      mode: "url" as const,
+      nonce: "n1",
+      message: "Sign in",
+      url: "https://auth.example.com/",
+      elicitation_id: "el-1",
+      requested_at: "2026-01-01T00:00:00Z",
+      resolved: null,
+    };
+    cacheSet(sid, { ...emptyAcpState(), lastSeq: 3, pendingElicitations: [elicitation] });
+    vi.useFakeTimers();
+    FakeWebSocket.closeFiresOnClose = true;
+    const snapshot = {
+      kind: "reduced_state",
+      seq: 3,
+      state: {
+        agent: "claude",
+        model: "m",
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: false,
+        cancelling: false,
+        compacting: false,
+      },
+    };
+    const { result } = render(sid);
+    await flushAsync();
+    sockets[0]!.open();
+    expect(result.current.state.pendingElicitations).toHaveLength(1);
+    expect(result.current.snapshotSeen).toBe(false);
+
+    sockets[0]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
+    expect(result.current.state.pendingElicitations).toHaveLength(0);
+
+    sockets[0]!.drop();
+    expect(result.current.snapshotSeen).toBe(false);
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    sockets[1]!.open();
+    expect(result.current.snapshotSeen).toBe(false);
+    sockets[1]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
+
+    sockets[1]!.message({ kind: "lagged", skipped: 2 });
+    expect(result.current.snapshotSeen).toBe(false);
+    sockets[1]!.message(snapshot);
+    expect(result.current.snapshotSeen).toBe(true);
   });
 });
 
-describe("lightweight control projection", () => {
+describe("background agents in reduced_state", () => {
   it("keeps full background-agent details through reconnect without replayed agent events", async () => {
     const sid = "sess-web-agents";
     let highestSeq = 0;
@@ -341,7 +472,7 @@ describe("lightweight control projection", () => {
         : undefined,
     );
     const { result } = await openSession(sid);
-    expect(new URL(lastSocket().url).searchParams.get("projection")).toBe("web");
+    expect(new URL(lastSocket().url).searchParams.has("projection")).toBe(false);
     lastSocket().message({
       session_id: sid,
       seq: 10,
@@ -411,6 +542,21 @@ describe("lightweight control projection", () => {
         turn_active: false,
         cancelling: false,
         compacting: false,
+        background_agents: [
+          {
+            agent_id: "agent-1",
+            tool_call_id: "tool-1",
+            description: "inspect code",
+            prompt: "complete original instructions",
+            model: "test-model",
+            status: "completed",
+            started_at: "2026-01-01T00:00:00Z",
+            ended_at: "2026-01-01T00:00:01Z",
+            tool_count: 1,
+            tools,
+            result: "complete final report",
+          },
+        ],
       },
     };
     lastSocket().message(webSnapshot);
@@ -433,7 +579,7 @@ describe("lightweight control projection", () => {
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     const params = new URL(lastSocket().url).searchParams;
     expect(params.get("since")).toBe(String(highestSeq));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
     expect(calls.filter((call) => call.url.includes("/acp/replay")).length).toBeGreaterThan(replayCount);
 
@@ -443,6 +589,210 @@ describe("lightweight control projection", () => {
     expect(result.current.status).toBe("open");
     expect(result.current.state.lastSeq).toBe(highestSeq);
     expect(result.current.state.backgroundAgents).toEqual(agentsBeforeReconnect);
+  });
+});
+
+describe("bounded reset snapshot (#6787)", () => {
+  const row = (id: string) => ({ id, kind: "user_prompt" as const, at: "t", text: id });
+  const ids = (r: { current: { state: { activity: { id: string }[] } } }) => r.current.state.activity.map((a) => a.id);
+  const cached = (sid: string, lastSeq: number, activity: ReturnType<typeof row>[]) =>
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${sid}`,
+      JSON.stringify({
+        savedAt: Date.now(),
+        state: { ...emptyAcpState(), lastSeq, oldestSeq: 1, activity: activity.map((r) => ({ ...r })) },
+      }),
+    );
+  const snapshot = (rows: string[], seq: number, baseSeq: number, hasMoreHistory: boolean) => ({
+    kind: "transcript_snapshot",
+    rows: rows.map(row),
+    seq,
+    base_seq: baseSeq,
+    has_more_history: hasMoreHistory,
+  });
+  // The tail request is the only `before=` rows read on a dial that starts from a cached cursor.
+  const tailFake = (tailIds: string[], failTail: boolean | "reject" = false) => {
+    const tailCalls: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const rows = params.get("view") === "rows";
+      if (params.has("before")) {
+        tailCalls.push(url);
+        if (failTail === "reject") throw new TypeError("network down");
+        if (failTail) return new Response("boom", { status: 500 });
+      }
+      return json({
+        frames: [],
+        rows: rows && params.has("before") ? tailIds.map(row) : [],
+        lost: false,
+        highest_seq: params.has("before") ? 2000 : 100,
+        next_cursor: params.has("before") ? 1500 : 100,
+        has_more: params.has("before"),
+      });
+    });
+    return tailCalls;
+  };
+
+  it("drops the stale cached rows and reloads the tail when history is bounded", async () => {
+    cached("sess-bounded", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1", "snap-1"]);
+    const { result } = await openSession("sess-bounded");
+    expect(ids(result)).toEqual(["old-1", "old-2"]);
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1", "snap-2"]);
+    });
+    expect(tailCalls.length).toBeGreaterThan(0);
+    expect(result.current.state.oldestSeq).toBe(1500);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps only the snapshot, with base_seq as the older-page hint, when the tail fails", async () => {
+    cached("sess-bounded-fail", 100, [row("old-1"), row("old-2")]);
+    tailFake([], true);
+    const { result } = await openSession("sess-bounded-fail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps the snapshot, with base_seq as the older-page hint, when the tail request rejects", async () => {
+    cached("sess-bounded-reject", 100, [row("old-1")]);
+    tailFake([], "reject");
+    const { result } = await openSession("sess-bounded-reject");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("drops a snapshot that lies wholly below the reloaded tail", async () => {
+    cached("sess-below-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 5000 : 100,
+        next_cursor: tail ? 4001 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-below-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(4001);
+  });
+
+  it("drops a snapshot whose head sits right below the reloaded tail", async () => {
+    cached("sess-adjacent-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2501 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-adjacent-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2501);
+  });
+
+  it("leaves sparse snapshot rows to paging when the tail scan began below the snapshot head", async () => {
+    cached("sess-sparse-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2401 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-sparse-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2401);
+  });
+
+  it("takes the older cursor and has_more from the rows response, not the frames response", async () => {
+    cached("sess-split-cursor", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      const rows = params.get("view") === "rows";
+      return json({
+        frames: [],
+        rows: tail && rows ? [row("tail-1")] : [],
+        lost: false,
+        highest_seq: tail ? 2000 : 100,
+        next_cursor: tail ? (rows ? 1800 : 1500) : 100,
+        has_more: tail && !rows,
+      });
+    });
+    const { result } = await openSession("sess-split-cursor");
+
+    lastSocket().message(snapshot(["tail-1", "snap-1"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1800);
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
+  it("keeps the rows held when the snapshot is not a bounded reset", async () => {
+    cached("sess-resume", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1"]);
+    const { result } = await openSession("sess-resume");
+    expect(new URL(lastSocket().url).searchParams.get("since")).toBe("100");
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["old-2", "new-1"], 110, 100, false));
+    await flushAsync();
+    expect(ids(result)).toEqual(["old-1", "old-2", "new-1"]);
+    expect(tailCalls).toHaveLength(0);
+    expect(result.current.state.oldestSeq).toBe(1);
   });
 });
 
@@ -495,7 +845,7 @@ describe("mid-turn cache recovery (#4530)", () => {
     await waitFor(() => expect(reads).toBe(4), { timeout: 2000 });
     await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 2000 });
     lastSocket().open();
-    lastSocket().message({ kind: "transcript_snapshot", rows: [] });
+    lastSocket().message({ kind: "transcript_snapshot", rows: [], base_seq: 0, has_more_history: false });
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     expect(result.current.state.activity.map((row) => row.id)).toEqual(rows.map((row) => row.id));
     expect(result.current.state.oldestSeq).toBe(1);
@@ -568,14 +918,453 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(result.current.hasMoreOlder).toBe(false);
   });
 
-  it("flags a lagged transcript when the tail reports lost", async () => {
-    installAcpFakes(({ url }) =>
-      url.includes("/acp/replay") ? json({ frames: [], lost: true, highest_seq: 9999, has_more: false }) : undefined,
-    );
-    const { result } = render("sess-lost");
+  it("drops stale rows, control state and cursor when the socket reports the cursor outside retained history", async () => {
+    vi.useFakeTimers();
+    FakeWebSocket.closeFiresOnClose = true;
+    const staleRow = { id: "stale-row", kind: "user_prompt", at: "t", text: "stale" } as const;
+    cacheSet("sess-cursor-lost", {
+      ...emptyAcpState(),
+      lastSeq: 900,
+      oldestSeq: 40,
+      activity: [staleRow],
+    });
+    let hangForward = false;
+    let hungForwardRequests = 0;
+    const tailCalls: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const rows = params.get("view") === "rows";
+      if (params.has("since")) {
+        if (hangForward) {
+          hungForwardRequests += 1;
+          return new Promise<Response>(() => {});
+        }
+        return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 900 });
+      }
+      if (rows) tailCalls.push(url);
+      return json({
+        frames: [],
+        rows: rows ? [{ id: "tail-row", kind: "user_prompt", at: "t", text: "tail" }] : null,
+        lost: false,
+        highest_seq: 50,
+        next_cursor: 1,
+        has_more: false,
+      });
+    });
+    const { result } = await openSession("sess-cursor-lost");
+    lastSocket().message({
+      kind: "reduced_state",
+      seq: 900,
+      state: {
+        agent: "claude",
+        model: "test-model",
+        mode: "default",
+        current_plan: null,
+        in_flight_tool: null,
+        pending_approvals: [],
+        pending_elicitations: [],
+        thinking: null,
+        rate_limit: null,
+        available_commands: [],
+        available_modes: [],
+        current_mode_id: null,
+        turn_active: true,
+        cancelling: false,
+        compacting: false,
+      },
+    });
+    hangForward = true;
+    lastSocket().message({ kind: "lagged", skipped: 3 });
+    await vi.waitFor(() => expect(hungForwardRequests).toBeGreaterThan(0));
     await flushAsync();
-    expect(result.current.state.lagged).toBe(true);
-    expect(result.current.hasMoreOlder).toBe(false);
+    expect(result.current.state).toMatchObject({ lagged: true, turnActive: true });
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["stale-row"]);
+
+    lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
+    });
+    expect(tailCalls).toHaveLength(1);
+    expect(result.current.state).toMatchObject({ lagged: false, turnActive: false });
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["tail-row"]);
+
+    hangForward = false;
+    lastSocket().drop();
+    await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
+    await flushAsync();
+    expect(lastSocket().url).toContain("/acp/ws?since=50&");
+  });
+
+  it("drops an older page still in flight when the cursor reset reloads the tail", async () => {
+    let releaseOlder: (res: Response) => void = () => {};
+    let olderStarted = false;
+    let lost = false;
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      if (params.get("view") !== "rows")
+        return json({
+          frames: [],
+          rows: null,
+          lost: false,
+          highest_seq: 10,
+          next_cursor: lost ? 40 : 6,
+          has_more: true,
+        });
+      if (params.get("before") === "6") {
+        olderStarted = true;
+        return new Promise<Response>((resolve) => (releaseOlder = resolve));
+      }
+      if (!lost) return page([6, 7, 8, 9, 10], 6, true);
+      return json({
+        frames: [],
+        rows: [{ id: "new-tail", kind: "user_prompt", at: "t", text: "new" }],
+        lost: false,
+        highest_seq: 50,
+        next_cursor: 40,
+        has_more: true,
+      });
+    });
+    const { result } = await openSession("sess-rf");
+    expect(result.current.state.oldestSeq).toBe(6);
+
+    let older: Promise<void> = Promise.resolve();
+    act(() => {
+      older = result.current.loadOlder();
+    });
+    await vi.waitFor(() => expect(olderStarted).toBe(true));
+    expect(result.current.loadingOlder).toBe(true);
+
+    lost = true;
+    lastSocket().message({
+      kind: "cursor_outside_retained_history",
+      since: 900,
+    });
+    await vi.waitFor(() => expect(result.current.state.activity.map((r) => r.id)).toEqual(["new-tail"]));
+    expect(result.current.loadingOlder).toBe(false);
+
+    await act(async () => {
+      releaseOlder(page([2, 3, 4, 5], 2, false));
+      await older;
+    });
+    expect(result.current.state.activity.map((r) => r.id)).toEqual(["new-tail"]);
+    expect(result.current.state.oldestSeq).toBe(40);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  describe("snapshot after a lost cursor", () => {
+    const row = (id: string) => ({ id, kind: "user_prompt", at: "t", text: id });
+    const ids = (r: { current: { state: { activity: { id: string }[] } } }) =>
+      r.current.state.activity.map((a) => a.id);
+
+    type TailFailure = "none" | "not-ok" | "rejected";
+
+    type TailShape = { rows?: string[]; rowsHead?: number; framesHead?: number };
+
+    async function setup(initialFailure: TailFailure = "none", shape: TailShape = {}) {
+      const { rows: tailIds = ["t2"], rowsHead = 50, framesHead = 50 } = shape;
+      let failure = initialFailure;
+      let lost = false;
+      let tailStarted = false;
+      let releaseTail: () => void = () => {};
+      const gate = new Promise<void>((resolve) => (releaseTail = resolve));
+      let gateTail = false;
+      installAcpFakes(({ url }) => {
+        if (!url.includes("/acp/replay")) return undefined;
+        const params = new URL(url, "http://x").searchParams;
+        const rows = params.get("view") === "rows";
+        if (!lost) return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 1 });
+        const body = () => {
+          if (failure === "rejected") throw new Error("network down");
+          if (failure === "not-ok") return new Response("boom", { status: 500 });
+          return json({
+            frames: [],
+            rows: rows ? tailIds.map(row) : null,
+            lost: false,
+            highest_seq: rows ? rowsHead : framesHead,
+            next_cursor: 40,
+            has_more: false,
+          });
+        };
+        if (!gateTail) return body();
+        tailStarted = true;
+        return gate.then(body);
+      });
+      const hook = await openSession("sess-snap");
+      const loseCursor = async (hold: boolean) => {
+        lost = true;
+        gateTail = hold;
+        lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+        if (hold) await vi.waitFor(() => expect(tailStarted).toBe(true));
+      };
+      return { ...hook, loseCursor, releaseTail: () => releaseTail(), setFailure: (f: TailFailure) => (failure = f) };
+    }
+
+    it("drops snapshot rows older than the tail, which loadOlder fetches", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t0"), row("t1"), row("t2")] });
+      await flushAsync();
+      expect(ids(result)).toEqual(["t2"]);
+    });
+
+    it("keeps the tail copy of a row when the snapshot was read before the tail head", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        seq: 45,
+        rows: [{ ...row("t2"), text: "partial" }, row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3"]));
+      expect(result.current.state.activity[0]!.text).toBe("t2");
+    });
+
+    it("lets a snapshot read after the tail head win and appends newer rows", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        seq: 55,
+        rows: [{ ...row("t2"), text: "newer" }, row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3"]));
+      expect(result.current.state.activity[0]!.text).toBe("newer");
+    });
+
+    it("places a held snapshot around the tail, rows newer than the tail rows head after it", async () => {
+      const { result, loseCursor, releaseTail } = await setup();
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2"), row("t3")] });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "t3", "live"]));
+    });
+
+    it("drops a later lagged-repair snapshot's older rows and appends its newer ones", async () => {
+      const { result, loseCursor } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("live") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+
+      lastSocket().message({
+        kind: "transcript_snapshot",
+        rows: [row("t0"), row("t1"), row("t2"), row("live"), row("t3")],
+      });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live", "t3"]));
+    });
+
+    it.each<[string, TailFailure]>([
+      ["a non-ok response", "not-ok"],
+      ["a rejected request", "rejected"],
+    ])("falls back to the snapshot when the tail fails with %s, snapshot after", async (_name, failure) => {
+      const { result, loseCursor } = await setup(failure);
+      await loseCursor(false);
+      await flushAsync();
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2"]));
+    });
+
+    it.each<[string, TailFailure]>([
+      ["a non-ok response", "not-ok"],
+      ["a rejected request", "rejected"],
+    ])("falls back to the snapshot when the tail fails with %s, snapshot before", async (_name, failure) => {
+      const { result, loseCursor, releaseTail } = await setup(failure);
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2"]));
+    });
+
+    it("applies a live delta after the tail, not before it", async () => {
+      const { result, loseCursor, releaseTail } = await setup();
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+    });
+
+    it("drops held deltas the tail already covers and applies the newer ones", async () => {
+      const { result, loseCursor, releaseTail } = await setup("none", { rows: ["t2", "covered"] });
+      await loseCursor(true);
+
+      lastSocket().message({
+        kind: "transcript_delta",
+        seq: 50,
+        delta: { Append: { ...row("covered"), text: "stale" } },
+      });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered", "newer"]));
+      expect(JSON.stringify(result.current.state.activity)).not.toContain("stale");
+    });
+
+    it("applies a held delta past the rows head even when the frames head covers it", async () => {
+      const { result, loseCursor, releaseTail } = await setup("none", { rowsHead: 49, framesHead: 50 });
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("missed") } });
+      await flushAsync();
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "missed"]));
+    });
+
+    it("drops a live delta the tail rows cover once recovery has settled", async () => {
+      const { result, loseCursor } = await setup("none", { rows: ["t2", "covered"] });
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered"]));
+
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("replayed") } });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "covered", "newer"]));
+    });
+
+    it("keeps every held delta when the snapshot fallback applies", async () => {
+      const { result, loseCursor, releaseTail } = await setup("not-ok");
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", seq: 50, delta: { Append: row("old") } });
+      lastSocket().message({ kind: "transcript_delta", seq: 51, delta: { Append: row("newer") } });
+      await flushAsync();
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "old", "newer"]));
+    });
+
+    it("applies a late snapshot when a second recovery's tail fails after a first one succeeded", async () => {
+      const { result, loseCursor, setFailure } = await setup();
+      await loseCursor(false);
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2"]));
+
+      setFailure("not-ok");
+      await loseCursor(false);
+      await flushAsync();
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2"), row("t3")] });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "t3"]));
+    });
+
+    it("applies a live delta after the snapshot fallback when the tail fails", async () => {
+      const { result, loseCursor, releaseTail } = await setup("not-ok");
+      await loseCursor(true);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      releaseTail();
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t1", "t2", "live"]));
+    });
+  });
+
+  describe("lost-cursor recovery stalls", () => {
+    const row = (id: string) => ({ id, kind: "user_prompt", at: "t", text: id });
+    const ids = (r: { current: { state: { activity: { id: string }[] } } }) =>
+      r.current.state.activity.map((a) => a.id);
+
+    // Requests matching `hang` stay pending until their signal aborts, like a stalled fetch.
+    async function setup(hang: "tail" | "handshake") {
+      let lost = false;
+      let hung = 0;
+      installAcpFakes(({ url }) => {
+        if (!url.includes("/acp/replay")) return undefined;
+        const params = new URL(url, "http://x").searchParams;
+        const rows = params.get("view") === "rows";
+        if (!lost) return json({ frames: [], rows: rows ? [] : null, lost: false, highest_seq: 1 });
+        return json({
+          frames: [],
+          rows: rows ? [row("t2")] : null,
+          lost: false,
+          highest_seq: 50,
+          next_cursor: 40,
+          has_more: true,
+        });
+      });
+      const inner = fetch;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+        const params = new URL(String(input), "http://x").searchParams;
+        const stalled = hang === "tail" ? params.has("before") : params.get("since") === "0";
+        if (!lost || !stalled) return inner(input, init);
+        hung += 1;
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+        );
+      });
+      const hook = await openSession("sess-stall");
+      const loseCursor = () => {
+        lost = true;
+        lastSocket().message({ kind: "cursor_outside_retained_history", since: 900 });
+      };
+      return { ...hook, loseCursor, hung: () => hung };
+    }
+
+    it("applies a live delta once the tail commits while the handshake is still pending", async () => {
+      const { result, loseCursor, hung } = await setup("handshake");
+      loseCursor();
+      await vi.waitFor(() => expect(hung()).toBe(1));
+      expect(ids(result)).toEqual(["t2"]);
+
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await vi.waitFor(() => expect(ids(result)).toEqual(["t2", "live"]));
+    });
+
+    it("keeps the merged tail and snapshot when a lagged frame aborts the pending handshake", async () => {
+      const { result, loseCursor, hung } = await setup("handshake");
+      loseCursor();
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      await vi.waitFor(() => expect(hung()).toBe(1));
+      expect(ids(result)).toEqual(["t2"]);
+
+      lastSocket().message({ kind: "lagged", skipped: 1 });
+      await flushAsync(20);
+      expect(ids(result)).toEqual(["t2"]);
+    });
+
+    it("applies the snapshot fallback and held deltas when the tail request stalls past the timeout", async () => {
+      vi.useFakeTimers();
+      const { result, loseCursor, hung } = await setup("tail");
+      loseCursor();
+      await flushAsync();
+      expect(hung()).toBeGreaterThan(0);
+
+      lastSocket().message({ kind: "transcript_snapshot", rows: [row("t1"), row("t2")] });
+      lastSocket().message({ kind: "transcript_delta", delta: { Append: row("live") } });
+      await flushAsync();
+      expect(ids(result)).toEqual([]);
+
+      await act(() => vi.advanceTimersByTimeAsync(ACP_DIAL_TIMEOUT_MS));
+      await flushAsync();
+      expect(ids(result)).toEqual(["t1", "t2", "live"]);
+    });
   });
 
   it("resets older-paging state when the session changes", async () => {
@@ -1086,6 +1875,8 @@ describe("server queue", () => {
     await flushAsync();
     expect(getLiveQueueCount(id)).toBeUndefined();
 
+    act(() => hook.result.current.manualReconnect());
+    await flushAsync();
     lastSocket().open();
     await flushAsync();
     expect(getLiveQueueCount(id)).toBe(2);
@@ -1848,5 +2639,18 @@ describe("setConfigOption", () => {
     expect(result.current.state.configOptionSwitchFailed?.reason).toBe("rate limited");
     act(() => result.current.dismissConfigOptionSwitchFailed());
     expect(result.current.state.configOptionSwitchFailed).toBeNull();
+  });
+});
+
+describe("restart callbacks", () => {
+  it("markRestartStarted and markRestartFailed reach the reducer for the current epoch only", async () => {
+    const { result } = await openSession("sess-restart-1");
+    const epoch = result.current.state.restartEpoch;
+    act(() => result.current.markRestartStarted(epoch));
+    expect(result.current.state.restartInFlight).toBe(true);
+    act(() => result.current.markRestartFailed(epoch + 1, "stale"));
+    expect(result.current.state.restartFailure).toBeNull();
+    act(() => result.current.markRestartFailed(epoch, "spawn failed"));
+    expect(result.current.state.restartFailure).toBe("spawn failed");
   });
 });

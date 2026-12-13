@@ -125,6 +125,95 @@ pub async fn update_session_group(
     }
 }
 
+/// Holds the profile namespace and each session's lock in id order, so a caller can re-check its authority
+/// against the committed state and then write with no other write in between.
+pub(crate) async fn lock_sessions_for_write<'a>(
+    state: &'a Arc<AppState>,
+    ids: &[&str],
+) -> impl Sized + use<'a> {
+    let namespace = state.profile_namespace.read().await;
+    let mut ordered: Vec<&str> = ids.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    let mut guards = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        guards.push(state.instance_lock(id).await.lock_owned().await);
+    }
+    (namespace, guards)
+}
+
+/// Stores the session's own `mcp.access` layer. The caller has already decided it may.
+pub(crate) async fn commit_session_mcp_access(
+    state: &Arc<AppState>,
+    id: &str,
+    level: aoe_daemon_client::McpAccess,
+) -> Result<(), axum::response::Response> {
+    let _held = lock_sessions_for_write(state, &[id]).await;
+    commit_session_mcp_access_locked(state, id, level).await
+}
+
+/// [`commit_session_mcp_access`] for a caller that already holds [`lock_sessions_for_write`].
+pub(crate) async fn commit_session_mcp_access_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    level: aoe_daemon_client::McpAccess,
+) -> Result<(), axum::response::Response> {
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return Err(crate::server::api::session_not_found());
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.to_string();
+    commit_profile_update(
+        state,
+        profile,
+        "mcp access update",
+        move |instances| {
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == persist_id) {
+                inst.mcp_access = level;
+            }
+        },
+        None,
+    )
+    .await?;
+    tracing::info!(target: "session.sync", session = %id, field = "mcp_access", value = level.as_str(), "session updated");
+    Ok(())
+}
+
+/// `PATCH /api/sessions/:id/mcp-access`. Sets the session's own `mcp.access` layer; the
+/// route needs a recent passphrase like every other write of that setting.
+pub async fn update_session_mcp_access(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateMcpAccessBody>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
+    let Json(body) = match body {
+        Ok(b) => b,
+        Err(rej) => return rej.into_response(),
+    };
+    let (task_state, task_id, level) = (state.clone(), id.clone(), body.mcp_access);
+    let committed =
+        tokio::spawn(async move { commit_session_mcp_access(&task_state, &task_id, level).await })
+            .await;
+    match committed {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "The level write did not finish.",
+            )
+        }
+    }
+    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
 /// Return the mutation result and its complete committed profile bundle.
 /// Callers must leave the mirror and side effects untouched on failure.
 pub(crate) async fn persist_session_update<F, R>(
@@ -412,6 +501,59 @@ pub async fn update_session_notifications(
     drop(_guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+pub(crate) async fn set_session_mcp_toggle(
+    state: &Arc<AppState>,
+    id: String,
+    key: String,
+    enabled: Option<bool>,
+) -> axum::response::Response {
+    let unknown = || {
+        api_error_with_code_header(
+            crate::daemon::ApiErrorCode::SessionNotFound,
+            "Session not found",
+        )
+    };
+    let namespace = state.profile_namespace.read().await;
+    let lock = state.instance_lock(&id).await;
+    let _guard = lock.lock().await;
+    let profile = {
+        let instances = state.instances.read().await;
+        let Some(inst) = instances.iter().find(|i| i.id == id) else {
+            return unknown();
+        };
+        inst.source_profile.clone()
+    };
+    let persist_id = id.clone();
+    let committed = commit_profile_update_with_refusal(
+        state,
+        profile,
+        "mcp toggle update",
+        move |instances| {
+            let inst = instances
+                .iter_mut()
+                .find(|i| i.id == persist_id)
+                .ok_or_else(unknown)?;
+            match enabled {
+                Some(enabled) => {
+                    inst.mcp_toggles.insert(key, enabled);
+                }
+                None => {
+                    inst.mcp_toggles.remove(&key);
+                }
+            }
+            Ok(())
+        },
+        None,
+    )
+    .await;
+    if let Err(response) = committed {
+        return response;
+    }
+    drop(_guard);
+    drop(namespace);
+    crate::server::runtime::session_mutation_response(state, &id, None::<()>).await
 }
 
 fn diff_base_refusal(error: DiffBaseUpdateError) -> axum::response::Response {

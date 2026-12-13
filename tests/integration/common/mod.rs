@@ -9,6 +9,8 @@ use tempfile::TempDir;
 #[cfg(debug_assertions)]
 use tokio::process::Command;
 
+pub mod fake_oauth;
+
 /// Hermetic tmux socket shared by the lib and by raw `tmux` calls, and set on
 /// `AOE_TMUX_SOCKET` as a side effect. aoe caches the socket once per process,
 /// so the path is per-process (pid-named, never per test home) and `#[serial]`

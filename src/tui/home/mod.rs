@@ -55,10 +55,10 @@ use super::dialogs::ServeView;
 use super::dialogs::{
     AttachProjectDialog, ChangelogDialog, CommandPaletteDialog, ConfirmDialog, ContextMenuDialog,
     CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
-    InfoDialog, IntroDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
+    InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
     ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
     SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
-    WorktreeNameDialog,
+    WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
@@ -82,6 +82,13 @@ pub(super) enum DragKind {
     StackedListDivider,
     PreviewSelect,
     SettingsScrollbar,
+}
+
+/// What the serve probe read: whether a web Daemon runs, and the URL a local browser opens.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ServeProbe {
+    pub(super) running: bool,
+    pub(super) url: Option<String>,
 }
 
 pub(super) struct GroupRenameContext {
@@ -197,15 +204,6 @@ pub(super) enum NamespaceIntent {
 pub(super) enum CreationConfirmation {
     Receipt(crate::daemon::MutationReceipt<crate::daemon::SessionResponse>),
     Canonical(crate::daemon::SessionResponse),
-}
-
-/// One wizard save the Daemon has not answered yet, and the agent the first
-/// session is seeded with once it does.
-pub(super) struct IntroAcpSave {
-    pub(super) agent: String,
-    /// The task's result, filled in when it finishes so the tick loop can read it
-    /// without awaiting.
-    pub(super) outcome: std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>,
 }
 
 /// What the wizard submitted, kept so a creation refused by its `on_create` hook can be sent
@@ -394,15 +392,9 @@ pub struct HomeView {
     pub(super) pending_hooks_install_data: Option<NewSessionData>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
-    pub(super) intro_dialog: Option<IntroDialog>,
-    pub(super) pending_intro_theme: Option<String>,
-    /// Agent the first-run wizard chose for the first Structured session. No
-    /// terminal tool maps to the bundled agent, so the wizard's choice has to
-    /// reach the session explicitly; the next creation consumes it.
-    pub(super) first_session_agent: Option<String>,
-    /// The wizard's ACP default while the Daemon write is still unanswered. It
-    /// seeds `first_session_agent` only once that write landed.
-    pub(super) intro_acp_save: Option<IntroAcpSave>,
+    pub(super) welcome_dialog: Option<WelcomeDialog>,
+    /// Set when the welcome hands first run to the dashboard; read after the TUI exits.
+    pub(super) browser_handoff: Option<crate::tui::first_run::BrowserHandoff>,
     pub(super) no_agents_dialog: Option<NoAgentsDialog>,
     pub(super) changelog_dialog: Option<ChangelogDialog>,
     pub(super) info_dialog: Option<InfoDialog>,
@@ -432,6 +424,7 @@ pub struct HomeView {
     pub(super) sandbox_login_clock: super::sandbox_login_poller::QuitClock,
     /// What the open dialog logs in, resolved once when it opened.
     pub(super) sandbox_login_selection: Option<sandbox_login::LoginSelection>,
+    pub(super) mcp_login_dialog: Option<super::dialogs::McpLoginDialog>,
     pub(super) command_palette: Option<CommandPaletteDialog>,
     pub(super) serve_view: Option<ServeView>,
     pub(super) serve_jobs: super::dialogs::ServeJobs,
@@ -441,12 +434,18 @@ pub struct HomeView {
     pub(super) dashboard_launch: Option<super::dialogs::DashboardLaunch>,
     pub(super) dashboard_stop: Option<super::dialogs::DashboardStop>,
     pub(super) update_confirm_dialog: Option<UpdateConfirmDialog>,
-    pub(super) telemetry_consent_dialog: Option<super::dialogs::TelemetryConsentDialog>,
+    /// The one-line usage-count question on Home, answered with `+` or `-`.
+    pub(super) telemetry_ask: bool,
+    /// Click targets on that line: `true` shares, `false` declines.
+    pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
     pub(super) tips_unseen: usize,
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
     pub(super) tips_badge_rect: Option<ratatui::layout::Rect>,
     pub(super) tips_badge_hovered: bool,
+    /// The sidebar header's web dashboard link, when drawn.
+    pub(super) web_link_rect: Option<Rect>,
+    pub(super) web_link_hover: crate::tui::components::hover::HoverState,
     pub(super) send_message_dialog: Option<super::dialogs::SendMessageDialog>,
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,
@@ -623,7 +622,9 @@ pub struct HomeView {
 
     pub(super) active_tui_count: usize,
     pub(super) serve_running: bool,
-    pub(super) serve_probe: crate::tui::worker::Worker<(), bool>,
+    /// The running dashboard's local browser URL, from the same probe as `serve_running`.
+    pub(super) serve_url: Option<String>,
+    pub(super) serve_probe: crate::tui::worker::Worker<(), ServeProbe>,
     pub(super) serve_probe_in_flight: bool,
 
     pub(super) settings_view: Option<SettingsView>,

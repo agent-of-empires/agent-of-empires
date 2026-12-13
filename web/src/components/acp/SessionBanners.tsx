@@ -39,8 +39,8 @@ export function SessionBanners({
   startingAgent: string | null;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
-  onRestarted?: (epoch: number, stoppedSent: boolean, retriedError?: string) => void;
-  onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
+  onRestarted?: (epoch: number, retriedError?: string) => void;
+  onRestartFailed?: (epoch: number, message: string) => void;
   recreateContainer: RecreateContainer;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSession?: NewSessionLike;
@@ -73,7 +73,7 @@ export function SessionBanners({
           newSession={newSession}
           onRestore={onRestore}
           // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
-          onRecreated={() => onRestarted?.(state.restartEpoch, false, state.startupError ?? "")}
+          onRecreated={() => onRestarted?.(state.restartEpoch, state.startupError ?? "")}
         />
       )}
       {state.startupError && state.startupCause?.kind !== "container_missing" && (
@@ -82,11 +82,11 @@ export function SessionBanners({
           tool={tool}
           message={state.startupError}
           acpWorkerState={acpWorkerState}
-          sentStopped={state.restartStoppedSent}
           retriedError={state.retriedError}
+          restartFailed={state.restartFailedStart}
           restartEpoch={state.restartEpoch}
-          onRetryStarted={(epoch, message) => onRestarted?.(epoch, false, message)}
-          onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message, false)}
+          onRetryStarted={(epoch, message) => onRestarted?.(epoch, message)}
+          onRetryFailed={(epoch, message) => onRestartFailed?.(epoch, message)}
           cause={state.startupCause}
           onSwitchToTerminal={onSwitchToTerminal}
         />
@@ -97,13 +97,7 @@ export function SessionBanners({
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
-      {variant === "generic" && (
-        <WorkerStoppedBanner
-          sessionId={sessionId}
-          restartFailure={state.restartFailure}
-          sentStopped={state.restartStoppedSent}
-        />
-      )}
+      {variant === "generic" && <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} />}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
       )}
@@ -111,11 +105,9 @@ export function SessionBanners({
         <StartupWaitLine
           sessionId={sessionId}
           agent={startingAgent}
-          sentPending={state.turnActive}
           queuedPending={state.queuedPrompts.length > 0}
           canRestart={canRestart}
           restartEpoch={state.restartEpoch}
-          sentStopped={state.restartStoppedSent}
           onRestarted={onRestarted}
           onRestartFailed={onRestartFailed}
         />
@@ -160,26 +152,20 @@ const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce
 export function StartupWaitLine({
   sessionId,
   agent,
-  sentPending,
   queuedPending,
   canRestart,
   restartEpoch,
-  sentStopped,
   onRestarted,
   onRestartFailed,
 }: {
   sessionId: string;
   agent: string;
-  /** A sent prompt waits on this start; a restart stops it. */
-  sentPending: boolean;
   /** Queued prompts wait on this start; the Daemon sends them to the replacement. */
   queuedPending: boolean;
   canRestart: boolean;
   restartEpoch: number;
-  /** A restart stopped the sent message and it hasn't been sent again. */
-  sentStopped: boolean;
-  onRestarted?: (epoch: number, stoppedSent: boolean) => void;
-  onRestartFailed?: (epoch: number, message: string, stoppedSent: boolean) => void;
+  onRestarted?: (epoch: number) => void;
+  onRestartFailed?: (epoch: number, message: string) => void;
 }) {
   const [startedAt, setStartedAt] = useState(() => Date.now());
   const [seconds, setSeconds] = useState(0);
@@ -201,7 +187,7 @@ export function StartupWaitLine({
     // A mounted line shows the failure itself; once the restart's stop has unmounted it, or for a server
     // error, which only follows the stop, the stopped banner names it.
     onFailed: (status, error) => {
-      if ((status !== null && status >= 500) || !mounted.current) onRestartFailed?.(restartEpoch, error, sentPending);
+      if ((status !== null && status >= 500) || !mounted.current) onRestartFailed?.(restartEpoch, error);
     },
   });
   useEffect(() => {
@@ -217,27 +203,20 @@ export function StartupWaitLine({
   const elapsed = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const restart = async () => {
     const epoch = restartEpoch;
-    const stopsSent = sentPending;
     if (!(await respawn())) return;
-    onRestarted?.(epoch, stopsSent);
+    onRestarted?.(epoch);
     setStartedAt(Date.now());
     setSeconds(0);
   };
   const costId = useId();
-  const cost = [
-    sentPending && `Restarting stops the message you sent. Send it again once ${agent} is ready.`,
-    !sentPending && sentStopped && `The message you sent was stopped. Send it again once ${agent} is ready.`,
-    queuedPending && `Queued messages are sent once ${agent} is ready.`,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const cost = queuedPending ? `Queued messages are sent once ${agent} is ready.` : "";
   const offerRestart =
     canRestart && (seconds >= RESTART_OFFERED_AFTER_S || restartState === "retrying" || restartState === "failed");
   return (
     <div
       data-testid="startup-wait-line"
       // Right padding below md clears the header collapse toggle that overhangs this edge.
-      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs text-text-muted md:pr-4"
+      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-surface-700/60 bg-surface-850 py-2 pl-4 pr-12 text-xs md:text-meta text-text-muted md:pr-4"
     >
       <span aria-hidden className="w-3 shrink-0 font-mono text-text-secondary">
         {glyph}
@@ -284,7 +263,7 @@ const PULSE_TONES = {
 function PulseBanner({ tone = "warning", children }: { tone?: keyof typeof PULSE_TONES; children: React.ReactNode }) {
   const [box, dot] = PULSE_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span className={`inline-block h-2 w-2 animate-pulse rounded-full ${dot}`} aria-hidden />
       <span>{children}</span>
     </div>
@@ -309,7 +288,7 @@ function ChipBanner({
 }) {
   const [box, dim] = CHIP_TONES[tone];
   return (
-    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs`}>
+    <div className={`flex items-center gap-2 border-b ${box} px-4 py-2 text-xs md:text-meta`}>
       <span aria-hidden className="text-base leading-none">
         {icon}
       </span>
@@ -422,7 +401,7 @@ function StoppedPanel({
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="text-sm font-medium">{title}</div>
-          <div className="mt-1 text-xs text-status-warning/90">{children}</div>
+          <div className="mt-1 text-xs md:text-meta text-status-warning/90">{children}</div>
         </div>
         {action}
       </div>
@@ -431,15 +410,7 @@ function StoppedPanel({
   );
 }
 
-function WorkerStoppedBanner({
-  sessionId,
-  restartFailure,
-  sentStopped,
-}: {
-  sessionId: string;
-  restartFailure: string | null;
-  sentStopped: boolean;
-}) {
+function WorkerStoppedBanner({ sessionId, restartFailure }: { sessionId: string; restartFailure: string | null }) {
   const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
   return (
     <StoppedPanel
@@ -452,18 +423,20 @@ function WorkerStoppedBanner({
       footer={
         <>
           {restartFailure && (
-            <div data-testid="worker-stopped-restart-failure" className="mt-2 text-xs text-status-warning/90">
-              Restart failed: {restartFailure}
-              {sentStopped && " The message you sent was stopped. Send it again once you reconnect."}
+            <div
+              data-testid="worker-stopped-restart-failure"
+              className="mt-2 text-xs md:text-meta text-status-warning/90"
+            >
+              Restart failed: {restartFailure} Any message you sent was stopped. Send it again once you reconnect.
             </div>
           )}
           {retryState === "ok" && (
-            <div className="mt-2 text-xs text-status-running">
+            <div className="mt-2 text-xs md:text-meta text-status-running">
               Spawn requested. The composer will re-enable when the agent is back online.
             </div>
           )}
           {retryState === "failed" && retryError && (
-            <div className="mt-2 text-xs text-status-warning/90">Reconnect failed: {retryError}</div>
+            <div className="mt-2 text-xs md:text-meta text-status-warning/90">Reconnect failed: {retryError}</div>
           )}
         </>
       }

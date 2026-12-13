@@ -10,7 +10,8 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ToastBusBridge, ToastProvider } from "./components/Toasts";
 import { installFetchErrorToasts } from "./lib/fetchInterceptor";
 import { installFileEditGuards } from "./lib/fileEditGuard";
-import { installEditingFocus } from "./lib/editingFocus";
+import { markIosStandalone } from "./lib/editingFocus";
+import { installIosViewportRemeasure } from "./lib/iosViewportRemeasure";
 import "./index.css";
 
 if ("serviceWorker" in navigator) {
@@ -18,7 +19,8 @@ if ("serviceWorker" in navigator) {
 }
 
 installFetchErrorToasts();
-installEditingFocus();
+markIosStandalone();
+installIosViewportRemeasure();
 installFileEditGuards();
 
 createRoot(document.getElementById("root")!).render(

@@ -355,7 +355,7 @@ hotkey = "Alt+t"
     let tool_target = targets[0];
 
     let resume = h.terminal_resume_sequence();
-    h.send_keys("Enter");
+    h.send_keys("Tab");
     crate::harness::wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         let output = h
             .tmux()
@@ -1002,7 +1002,7 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
         let resume = h.terminal_resume_sequence();
         let target = match kind {
             "agent" => {
-                h.send_keys_unfenced("Enter");
+                h.send_keys_unfenced("Tab");
                 Session::generate_name(&id, "ExactAttachTarget")
             }
             "terminal" => {
@@ -1011,7 +1011,7 @@ fn native_attach_has_one_input_reader_and_survives_peer_delete_on_detach() {
             }
             "tool" => {
                 h.send_keys("M-t");
-                h.send_keys_unfenced("Enter");
+                h.send_keys_unfenced("Tab");
                 ToolSession::generate_name(&id, "ExactAttachTarget", "handoffprobe")
             }
             _ => unreachable!(),
@@ -1187,7 +1187,8 @@ done
         Ok((pid, name.to_owned()))
     };
     let resume = h.terminal_resume_sequence();
-    h.send_keys_unfenced("Enter");
+    // Tab attaches tmux; Enter opens live mode.
+    h.send_keys_unfenced("Tab");
     let attached = wait_until(
         Duration::from_secs(10),
         Duration::from_millis(20),

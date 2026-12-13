@@ -172,13 +172,23 @@ impl RateLimiter {
         false
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn failure_count(&self, ip: IpAddr, budget: AuthBudget) -> u32 {
         self.failures
             .read()
             .await
             .get(&(ip, budget))
             .map_or(0, |r| r.count)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self, ip: IpAddr, budget: AuthBudget) {
+        let mut failures = self.failures.write().await;
+        let mut now = Instant::now();
+        for _ in 0..MAX_FAILURES {
+            Self::record_failure_at(&mut failures, (ip, budget), now);
+            now += COALESCE_WINDOW;
+        }
     }
 
     /// Clear the failure count an IP spent on one budget after the

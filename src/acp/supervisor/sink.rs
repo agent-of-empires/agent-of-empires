@@ -7,7 +7,7 @@ use tokio::sync::broadcast;
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::approvals::Nonce;
 use crate::acp::event_store::{
-    AttachmentBlob, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
+    AttachmentBlob, CheckpointWrite, EventStore, ResetProvenance, UnresolvedBackgroundAgentLaunch,
 };
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord};
 
@@ -47,6 +47,16 @@ pub trait BroadcastSink: Send + Sync + 'static {
     /// Publish an event pumped from a worker, tagged with that worker's generation.
     fn publish_from_worker(&self, session_id: &str, seq: u64, event: &Event, _generation: u64) {
         self.publish(session_id, seq, event);
+    }
+    /// Like `publish_from_worker`, reporting whether the event reached the durable store.
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        _generation: u64,
+    ) -> Persisted {
+        self.queue_persisted(session_id, seq, event)
     }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
@@ -106,6 +116,12 @@ enum Receipt {
 }
 
 impl Persisted {
+    /// A publication whose outcome arrives later on `wait`, for test sinks.
+    #[cfg(test)]
+    pub(crate) fn pending(wait: std::sync::mpsc::Receiver<bool>) -> Self {
+        Self(Receipt::Pending(wait))
+    }
+
     pub fn wait(self) -> bool {
         match self.0 {
             Receipt::Ready(stored) => stored,
@@ -133,6 +149,8 @@ struct Persister {
     event_store: Arc<EventStore>,
     /// Live control-state projection read by prompt dispatch.
     control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+    /// Runs transcript rung builds off the writer thread; none outside a runtime.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct Publication {
@@ -161,6 +179,7 @@ impl ChannelSink {
             tx,
             event_store,
             control_cache,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         });
         let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
@@ -286,6 +305,25 @@ impl BroadcastSink for ChannelSink {
             worker_generation: Some(generation),
             persisted: None,
         })));
+    }
+
+    fn queue_from_worker(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        generation: u64,
+    ) -> Persisted {
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        self.submit(Job::Publish(Box::new(Publication {
+            session_id: session_id.to_string(),
+            seq,
+            event: event.clone(),
+            attachments: Vec::new(),
+            worker_generation: Some(generation),
+            persisted: Some(done),
+        })));
+        Persisted(Receipt::Pending(wait))
     }
 
     fn clear_session_events(&self, session_id: &str) {
@@ -444,6 +482,28 @@ impl Persister {
                 if let Some(persisted) = persisted {
                     let _ = persisted.send(stored);
                 }
+                // After the receipt, so no publisher waits on it. On this
+                // thread, so it lands before later events for the session.
+                if let Some(due) = self.control_cache.take_due_checkpoint(&session_id) {
+                    let written = due.gate.write(|| {
+                        blocking_io(|| {
+                            self.event_store.write_checkpoint(
+                                &session_id,
+                                due.last_seq,
+                                due.sidebar_status,
+                                &due.state_json,
+                            )
+                        })
+                    });
+                    // The next event's checkpoint is newer, so the store
+                    // takes it. A failing store waits for the next due one.
+                    if written == Some(CheckpointWrite::Refused) {
+                        self.control_cache.rearm_checkpoint(&session_id, &due);
+                    }
+                }
+                if stored {
+                    self.submit_transcript_rung(&session_id, seq);
+                }
             }
             Job::Flush(done) => {
                 let _ = done.send(());
@@ -451,6 +511,26 @@ impl Persister {
             #[cfg(test)]
             Job::Test(run) => run(),
         }
+    }
+
+    /// Start a transcript rung build every interval, without waiting on it:
+    /// this thread writes every session's events.
+    fn submit_transcript_rung(&self, session_id: &str, seq: u64) {
+        use crate::acp::control_cache::CHECKPOINT_INTERVAL;
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        if !seq.is_multiple_of(CHECKPOINT_INTERVAL) || !self.event_store.keeps_full_history() {
+            return;
+        }
+        let cache = Arc::clone(&self.control_cache);
+        let store = Arc::clone(&self.event_store);
+        let session_id = session_id.to_string();
+        drop(runtime.spawn_blocking(move || {
+            if let Err(e) = cache.ensure_transcript_rung(&store, &session_id) {
+                tracing::warn!(target: "acp.event_store", session = %session_id, "build a transcript rung: {e:#}");
+            }
+        }));
     }
 
     fn publish_tagged(
@@ -541,6 +621,69 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    /// The writer starts a transcript rung build at each interval and moves on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_writer_builds_a_transcript_rung_each_interval() {
+        use crate::acp::control_cache::{ControlStateCache, CHECKPOINT_INTERVAL};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(EventStore::open(&tmp.path().join("acp.db"), 0).unwrap());
+        let (tx, _rx) = broadcast::channel(16);
+        let sink = ChannelSink::new(tx, store.clone(), Arc::new(ControlStateCache::new()));
+        for seq in 1..=CHECKPOINT_INTERVAL {
+            sink.publish("s-1", seq, &crate::acp::state::test_support::chunk("x"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store
+            .load_transcript_checkpoint("s-1", CHECKPOINT_INTERVAL)
+            .unwrap()
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "no rung was built");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn a_warm_fold_checkpoints_when_its_turn_ends() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.persister
+            .control_cache
+            .get_or_hydrate("s-1", |_| (crate::acp::state::AcpState::default(), 0, 0));
+        assert!(sink.publish_persisted("s-1", 1, &prompt("go")));
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 2, &stopped("end_turn")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").unwrap().last_seq, 2);
+    }
+
+    #[test]
+    fn a_failed_checkpoint_write_waits_for_the_next_due_checkpoint() {
+        use crate::acp::state::test_support::{prompt, stopped};
+        let (sink, store, _rx, _tmp) = channel_sink();
+        sink.persister
+            .control_cache
+            .get_or_hydrate("s-1", |_| (crate::acp::state::AcpState::default(), 0, 0));
+        let rename = |from: &str, to: &str| {
+            store
+                .hold_writer()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap()
+        };
+        rename("acp_control_checkpoint", "parked_checkpoint");
+        assert!(sink.publish_persisted("s-1", 1, &stopped("end_turn")));
+        sink.flush();
+        rename("parked_checkpoint", "acp_control_checkpoint");
+        assert!(store.load_checkpoint("s-1").is_none());
+        // A failing store is not retried on every event.
+        assert!(sink.publish_persisted("s-1", 2, &prompt("go")));
+        sink.flush();
+        assert!(store.load_checkpoint("s-1").is_none());
+        assert!(sink.publish_persisted("s-1", 3, &stopped("end_turn")));
+        sink.flush();
+        assert_eq!(store.load_checkpoint("s-1").map(|c| c.last_seq), Some(3));
+    }
 
     /// A failed writer job must not discard the publications queued behind it.
     #[test]

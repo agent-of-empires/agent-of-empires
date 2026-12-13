@@ -206,8 +206,10 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     // rather than from the config read above: that read predates the write, so it
     // could pin a value the Daemon has since replaced, and it is empty when the
     // write failed.
-    let own_gateway =
-        plan.bundled && detection.gateway_credential == Some(GatewayCredential::Gateway) && !otari;
+    let credential = plan
+        .bundled
+        .then_some(detection.gateway_credential)
+        .flatten();
     let session_model = plan
         .bundled
         .then(|| applied.effective_model.clone())
@@ -217,8 +219,10 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         println!("Once the key is exported, start a session on an Otari model:");
     } else if plan.bundled && session_model.is_some() {
         println!("Start a session with the configured model:");
-    } else if plan.bundled && own_gateway {
+    } else if credential == Some(GatewayCredential::Gateway) {
         println!("Start a session, pinning a model id your gateway serves:");
+    } else if credential == Some(GatewayCredential::Anthropic) {
+        println!("Start a structured session on the adapter's Anthropic default:");
     } else if plan.bundled {
         println!("Start a session on an Otari model:");
     } else if !adapter_ready {
@@ -232,7 +236,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
             &plan.agent,
             plan.bundled,
             session_model.as_deref(),
-            own_gateway
+            credential
         )
     );
 
@@ -266,15 +270,23 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
 /// The `aoe add` line setup prints, given the model the first session runs on.
 /// `None` means no model was established or preserved, so the bundled agent's
-/// line falls back to the example its gateway credential needs.
-fn session_command(agent: &str, bundled: bool, model: Option<&str>, own_gateway: bool) -> String {
-    if !bundled {
-        return format!("aoe add . --agent {agent} --structured-view");
-    }
-    let model = match model {
-        Some(model) => model.to_string(),
-        None if own_gateway => "openai-compatible:<vendor>/<model>".to_string(),
-        None => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
+/// line falls back to what its credential needs: a placeholder for the user's own
+/// gateway, no model for an Anthropic key, else the Otari example.
+fn session_command(
+    agent: &str,
+    bundled: bool,
+    model: Option<&str>,
+    credential: Option<GatewayCredential>,
+) -> String {
+    let model = match (bundled, model, credential) {
+        (false, _, _) | (true, None, Some(GatewayCredential::Anthropic)) => {
+            return format!("aoe add . --agent {agent} --structured-view");
+        }
+        (true, Some(model), _) => model.to_string(),
+        (true, None, Some(GatewayCredential::Gateway)) => {
+            "openai-compatible:<vendor>/<model>".to_string()
+        }
+        (true, None, _) => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
     };
     format!(
         "aoe add . --agent {agent} --structured-view --model {}",
@@ -449,7 +461,7 @@ mod tests {
     fn the_session_line_keeps_the_configured_model() {
         let saved = "openai-compatible:moonshotai/kimi-k3.1-pro";
         assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(saved), false),
+            session_command(quickstart::BUNDLED_AGENT, true, Some(saved), None),
             format!(
                 "aoe add . --agent {} --structured-view --model '{saved}'",
                 quickstart::BUNDLED_AGENT
@@ -458,7 +470,7 @@ mod tests {
         // Whitespace and an embedded quote survive as a single argument.
         let spaced = "openai-compatible:vendor/a model with 'quotes'";
         assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, Some(spaced), false),
+            session_command(quickstart::BUNDLED_AGENT, true, Some(spaced), None),
             format!(
                 "aoe add . --agent {} --structured-view --model \
                  'openai-compatible:vendor/a model with '\\''quotes'\\'''",
@@ -468,7 +480,12 @@ mod tests {
         // A gateway the user already runs names a placeholder: its model ids
         // are not the Otari example.
         assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, None, true),
+            session_command(
+                quickstart::BUNDLED_AGENT,
+                true,
+                None,
+                Some(GatewayCredential::Gateway)
+            ),
             format!(
                 "aoe add . --agent {} --structured-view \
                  --model 'openai-compatible:<vendor>/<model>'",
@@ -478,15 +495,28 @@ mod tests {
         // Nothing established and no own gateway: the Otari example still
         // routes the first turn through the key setup describes.
         assert_eq!(
-            session_command(quickstart::BUNDLED_AGENT, true, None, false),
+            session_command(quickstart::BUNDLED_AGENT, true, None, None),
             format!(
                 "aoe add . --agent {} --structured-view --model '{}'",
                 quickstart::BUNDLED_AGENT,
                 quickstart::OTARI_MODEL_EXAMPLE
             )
         );
+        // An Anthropic key runs the adapter's default, so no model is named.
         assert_eq!(
-            session_command("claude", false, None, false),
+            session_command(
+                quickstart::BUNDLED_AGENT,
+                true,
+                None,
+                Some(GatewayCredential::Anthropic)
+            ),
+            format!(
+                "aoe add . --agent {} --structured-view",
+                quickstart::BUNDLED_AGENT
+            )
+        );
+        assert_eq!(
+            session_command("claude", false, None, None),
             "aoe add . --agent claude --structured-view"
         );
     }

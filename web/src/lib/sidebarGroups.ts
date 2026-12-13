@@ -35,8 +35,8 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
-  /** A Repository subgroup whose rows render straight under the repo header: Ungrouped, or a Group named after
-   *  its repository. Never collapsed, since it has no header to expand it. */
+  /** Rows that render without a header of their own: a lone Ungrouped, or a Repository's Ungrouped or Group named
+   *  after it. Never collapsed, since it has no header to expand it. */
   headerless?: boolean;
 }
 
@@ -206,6 +206,11 @@ export function buildSessionGroups(
     return comparePaths ? comparePaths(a.groupPath!, b.groupPath!) : compareNames(a.displayName, b.displayName);
   });
 
+  // With no other Group to tell it apart from, Ungrouped needs no header.
+  const live = groups.filter(sidebarGroupHasLiveWorkspace);
+  if (live.length === 1 && live[0]!.id === UNGROUPED_GROUP_ID) {
+    return groups.map((g) => (g.id === UNGROUPED_GROUP_ID ? { ...g, headerless: true, collapsed: false } : g));
+  }
   return groups;
 }
 

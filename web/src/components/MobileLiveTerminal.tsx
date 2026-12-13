@@ -12,7 +12,6 @@ import {
 } from "../lib/liveTermLines";
 import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
-import type { TypedLineEvent } from "../lib/typedLine";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
@@ -105,11 +104,9 @@ export interface MobileLiveTerminalProps {
   /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
    *  so showing or hiding the row never changes what tmux gets. */
   transientRowHeight?: number;
-  /** What the pane received from the keyboard, for the typing bar. */
-  onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
   onProxyFocusChange?: (focused: boolean) => void;
-  /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
   inputDescription?: string;
 }
 
@@ -118,7 +115,7 @@ function viewportDebugLine(): string {
   const html = document.documentElement;
   const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
   const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
-  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
   return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
@@ -164,7 +161,6 @@ export function MobileLiveTerminal({
   chatStyle,
   keyboardOpen,
   transientRowHeight = 0,
-  onTyped,
   onProxyFocusChange,
   inputDescription,
 }: MobileLiveTerminalProps) {
@@ -252,8 +248,8 @@ export function MobileLiveTerminal({
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -758,7 +754,6 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
-    onTyped,
     onProxyFocusChange,
   });
 
@@ -848,7 +843,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -858,7 +854,7 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && (
         <div
           aria-hidden="true"
-          className="absolute top-1 left-1 z-20 font-mono text-[10px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
           data-live-debug
         >
           {[
@@ -917,7 +913,6 @@ export function MobileLiveTerminal({
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
         onCompositionStart={() => input.onCompositionStart()}
-        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
       {inputDescription && (

@@ -129,7 +129,7 @@ export function PluginsSettings({
               aria-selected={tab === t}
               onClick={() => setTab(t)}
               data-testid={`plugins-tab-${t}`}
-              className={`-mb-px min-h-9 max-md:min-h-11 cursor-pointer border-b-2 text-[13px] max-md:text-[15px] capitalize transition-colors ${
+              className={`-mb-px min-h-9 max-md:min-h-11 cursor-pointer border-b-2 md:text-body max-md:text-[15px] capitalize transition-colors ${
                 tab === t
                   ? "border-brand-500 font-medium text-text-primary"
                   : "border-transparent text-text-dim hover:text-text-secondary"
@@ -265,7 +265,7 @@ export function PluginsSettings({
         >
           <div className={`w-full max-w-sm ${DIALOG} p-5 text-sm`} onClick={(e) => e.stopPropagation()}>
             <h2 className="mb-2 text-[15px] font-semibold text-text-primary">Uninstall {confirmUninstall.name}?</h2>
-            <p className="mb-4 text-[13px] leading-normal text-text-secondary">
+            <p className="mb-4 text-[13px] md:text-body leading-normal text-text-secondary">
               This removes the plugin's files, config entry, and lockfile entry from the host. You can reinstall it
               later from the marketplace.
             </p>
@@ -337,7 +337,7 @@ function WebDashboardOffConfirm({ onConfirm, onCancel }: { onConfirm: () => void
         </>
       }
     >
-      <p className="text-[13px] text-text-secondary">
+      <p className="text-[13px] md:text-body text-text-secondary">
         It keeps running until the Daemon restarts, then <code>aoe serve</code> won&apos;t start until you turn it back
         on.
       </p>

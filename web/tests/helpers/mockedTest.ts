@@ -34,6 +34,16 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
   await inert("/api/push/status", { enabled: false });
+  // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.
+  await page.route(
+    (url) => url.pathname.startsWith("/api/sessions/create-progress/"),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 404, body: "" }) : r.fallback()),
+  );
+  // A Creating row with no key asks whether its create is still running; it is, until a spec says not.
+  await page.route(
+    (url) => /^\/api\/sessions\/[^/]+\/creation$/.test(url.pathname),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 204, body: "" }) : r.fallback()),
+  );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
   await inert("/api/suggestions/presets", { presets: [] });
@@ -57,11 +67,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/setup", {
     finished: true,
     deferred: false,
-    banner_dismissed: true,
-    steps: [],
-    tmux: true,
-    git: true,
-    access: { serve_mode: "local" },
+    agent_installed: true,
   });
   await inert("/api/sandbox/image-status", {
     state: "unknown",
@@ -94,9 +100,12 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/sessions/search", { results: [] });
   await inert(/^\/api\/sessions\/[^/]+\/account-targets$/, { targets: [] });
   await inert("/api/docker/status", {});
+  await inert("/api/mcp/toggles", { rows: [], plugins: [] });
+  await inert("/api/mcp/auth", { logins: [] });
   await page.route("**/api/sessions/*/ensure", (r) =>
     r.request().method() === "POST" ? r.fulfill({ json: { ok: true } }) : r.fallback(),
   );
+  await inert("/api/mcp/toggles", { rows: [], plugins: [], layers_unreadable: false });
   await inert("/api/sandbox/login", { status: { state: "not_applicable" }, running: null, held_sessions: 0 });
   await inert(/^\/api\/sessions\/[^/]+\/queue$/, []);
   await inert(/^\/api\/sessions\/[^/]+\/diff\/files$/, { files: [], per_repo_bases: [], warning: null });

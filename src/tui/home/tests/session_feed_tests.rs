@@ -385,6 +385,7 @@ fn tool_preview_enter_upgrades_one_canonical_preparation() {
         Some(PanePresence::Unknown),
     ] {
         let mut env = create_test_env_with_sessions(1);
+        pin_tmux_attach();
         env.view.tool_configs.insert(
             "probe".into(),
             crate::session::config::ToolSessionConfig {
@@ -3484,7 +3485,16 @@ fn projects_home_dispatch_reads_current_policy_for_keyboard_mouse_and_auto_add()
                         for character in repo.to_string_lossy().chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }
-                        env.view.handle_key(key(KeyCode::Tab), None);
+                        // Scope, Override, More options; → opens it; Tab to Base branch.
+                        for code in [
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Right,
+                            KeyCode::Tab,
+                        ] {
+                            env.view.handle_key(key(code), None);
+                        }
                         for character in "retained-base".chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }

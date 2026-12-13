@@ -762,12 +762,7 @@ impl SessionService {
         mut spec: StructuredSessionSpec,
         plugin_id: Option<&str>,
         idempotency_key: Option<&str>,
-        initial_turn: Option<(&str, crate::daemon::PromptOrigin)>,
     ) -> anyhow::Result<(SpawnOutcome, bool)> {
-        // Persisted with the instance in the same Storage::update, so the
-        // create and its first turn are accepted atomically; the drain paths
-        // deliver it once the worker is live.
-        spec.pending_initial_turn = initial_turn.map(|(text, origin)| (text.to_string(), origin));
         let Some(plugin_id) = plugin_id else {
             let outcome = spawn_structured_session(self, spec).await?;
             return Ok((outcome, true));
@@ -1929,7 +1924,7 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return;
         };
-        let Some((text, attachment_refs, synthesized, origin, profile, caller)) = ({
+        let Some((turn, profile, caller)) = ({
             let instances = self.instances.read().await;
             instances
                 .iter()
@@ -1948,19 +1943,20 @@ impl SessionService {
                                 },
                                 None => SessionCaller::User,
                             };
-                            (
-                                turn.text,
-                                turn.attachments,
-                                turn.synthesized,
-                                turn.origin,
-                                i.source_profile.clone(),
-                                caller,
-                            )
+                            (turn, i.source_profile.clone(), caller)
                         })
                 })
         }) else {
             return;
         };
+        let crate::session::PendingInitialTurn {
+            text,
+            attachments: attachment_refs,
+            synthesized,
+            origin,
+            origin_session,
+            ..
+        } = turn;
         // Reload the attachment blobs so a rate-limit resume continuation replays the
         // interrupted prompt's images/files, not just its text.
         let attachments = if attachment_refs.is_empty() {
@@ -2001,7 +1997,7 @@ impl SessionService {
                     prompt_ids: Vec::new(),
                     synthesized,
                     origin,
-                    origin_session: None,
+                    origin_session,
                     no_revive: false,
                 },
             )
@@ -2072,6 +2068,7 @@ impl SessionService {
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin,
+            origin_session: None,
         };
         let profile = {
             let mut instances = self.instances.write().await;
@@ -2602,9 +2599,9 @@ impl SessionService {
     /// whereas `Instance.status` is a mirror the broadcast listener applies
     /// afterwards, one serial task behind every session's event stream.
     ///
-    /// The fold is cached because rebuilding it per call measured 68ms at 20k
-    /// events and 342ms at 100k, holding the event store's connection mutex
-    /// for the whole scan, which stalls event recording daemon-wide.
+    /// The fold is cached because rebuilding it means reading and decoding the
+    /// session's log (68ms at 20k events, 342ms at 100k). A miss starts from the
+    /// persisted checkpoint and replays only the events after it.
     pub(crate) async fn fold_control_state(&self, id: &str) -> crate::acp::state::AcpState {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         let (agent, model) = {
@@ -2626,20 +2623,14 @@ impl SessionService {
         // The hydrate closure runs under the cache's per-session lock and does a locking
         // SQLite scan, so the whole thing goes off the runtime rather than just the scan.
         tokio::task::spawn_blocking(move || {
-            cache.get_or_hydrate(&sid.clone(), || {
-                let mut reduced = AcpState::new(AcpSessionId(sid.clone()), agent, model);
-                let mut last_seq = 0;
-                for (seq, event) in store.replay_from(&sid, 0) {
-                    let _ = reduced.apply_event(seq, event);
-                    last_seq = seq;
+            let mark = cache.unresolved_mark(&sid);
+            cache.get_or_hydrate(&sid, |gate| {
+                let (state, last_seq, checkpointed, at_mark) =
+                    crate::acp::control_cache::hydrate(&store, &sid, agent, model, mark, gate);
+                if let (Some(seq), Some(status)) = (mark, at_mark) {
+                    cache.resolve_mark(&sid, seq, status);
                 }
-                tracing::debug!(
-                    target: "acp.control_fold",
-                    session = %sid,
-                    last_seq,
-                    "hydrated a cold control fold from the log"
-                );
-                (reduced, last_seq)
+                (state, last_seq, checkpointed)
             })
         })
         .await
@@ -2714,11 +2705,16 @@ impl SessionService {
         let behind = fold.last_seq > seq;
         tokio::task::spawn_blocking(move || {
             if behind {
-                let mut state =
-                    AcpState::new(AcpSessionId(sid.clone()), AgentName(String::new()), None);
+                let (mut state, since, tail) =
+                    crate::acp::control_cache::checkpoint_through(&store, &sid, seq)
+                        .unwrap_or_else(|| {
+                            let fresh = AcpSessionId(sid.clone());
+                            let fresh = AcpState::new(fresh, AgentName(String::new()), None);
+                            (fresh, 0, store.replay_through(&sid, 0, seq))
+                        });
                 let mut folded = 0usize;
-                let mut found_event = false;
-                for (at, event) in store.replay_before(&sid, seq.saturating_add(1)) {
+                let mut found_event = since > 0;
+                for (at, event) in tail {
                     found_event = true;
                     if state.apply_event(at, event).is_ok() {
                         folded += 1;
@@ -2727,7 +2723,7 @@ impl SessionService {
                 tracing::debug!(
                     target: "acp.sidebar_projection",
                     session = %sid,
-                    since = 0,
+                    since,
                     seq,
                     folded,
                     "projected sidebar status from the event log"
@@ -3903,7 +3899,7 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
         "initial_turn",
         spec.pending_initial_turn
             .as_ref()
-            .map_or("", |(text, _)| text.as_str()),
+            .map_or("", |turn| turn.text.as_str()),
     );
     field(
         "acp_mode_id",
@@ -4611,6 +4607,7 @@ mod tests {
             suggestion: None,
             pending_initial_turn: None,
             parent_session_id: None,
+            mcp_access: None,
             acp_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
@@ -4619,6 +4616,7 @@ mod tests {
             import_acp_session_id: None,
             import_binding: None,
             fork_seed: None,
+            mcp_toggles: Default::default(),
             session_id: None,
             progress: None,
             cli: None,
@@ -4648,7 +4646,7 @@ mod tests {
             spec.create_new_branch = true;
             let error = state
                 .session_service
-                .create_structured_session(spec, Some("cron"), None, None)
+                .create_structured_session(spec, Some("cron"), None)
                 .await
                 .err()
                 .expect("plugin trust decisions must be refused");
@@ -4685,7 +4683,7 @@ mod tests {
         spec.skip_on_create = true;
         let error = state
             .session_service
-            .create_structured_session(spec, Some("cron"), None, None)
+            .create_structured_session(spec, Some("cron"), None)
             .await
             .err()
             .expect("the hook still runs and fails");
@@ -4721,9 +4719,13 @@ mod tests {
         ] {
             let mut spec = test_spec();
             spec.scratch = true;
+            spec.pending_initial_turn = Some(crate::server::session_spawn::InitialTurn::new(
+                "go".into(),
+                origin,
+            ));
             let (outcome, _) = state
                 .session_service
-                .create_structured_session(spec, plugin, None, Some(("go", origin)))
+                .create_structured_session(spec, plugin, None)
                 .await?;
             let turn = outcome.instance.pending_initial_turn.expect("pending turn");
             assert_eq!((turn.text.as_str(), turn.origin), ("go", origin));
@@ -4907,7 +4909,7 @@ mod tests {
         );
 
         let mut with_turn = test_spec();
-        with_turn.pending_initial_turn = Some((
+        with_turn.pending_initial_turn = Some(crate::server::session_spawn::InitialTurn::new(
             "run the nightly task".to_string(),
             crate::daemon::PromptOrigin::Unknown,
         ));
@@ -5148,6 +5150,7 @@ mod tests {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
 
         assert!(service.turn_is_deliverable("sess-switch", &turn("fresh", None)));
@@ -6286,6 +6289,7 @@ mod tests {
             error_code: None,
             id: String::new(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         inst
     }
@@ -6678,6 +6682,13 @@ mod tests {
             return;
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
+        // Each case kills its only session; without this one the server exits mid-case and the
+        // next `new-session` can reach it while it is dying.
+        let _keepalive = start_terminal_pane(
+            &terminal_turn_instance("sess-wait-keepalive", "keepalive", "unused"),
+            "exec cat",
+            false,
+        );
         enum Then {
             KillFirst,
             KillOnDraft,
@@ -7543,12 +7554,16 @@ ready_markers = ["ask anything"]
         assert_eq!(inst.ready_markers(), ["ask anything"]);
 
         let pane = start_terminal_pane(&inst, "echo 'ask anything'; exec sh", false);
+        // Both conditions, because the fixture's own `sh -c` reports as a shell before it
+        // prints the marker or execs the shell the pane settles on.
+        let pane_id = crate::tmux::test_helpers::only_pane_id(pane.name());
+        let shell = crate::tmux::test_helpers::wait_for_pane_shell(&pane_id);
         wait_for_pane(&pane, |screen| screen.contains("ask anything"));
         assert!(
             crate::server::api::sessions::ready_agent_session_for_automatic_input(&inst)
                 .unwrap()
                 .is_none(),
-            "a shell is not the agent, even with its marker on screen"
+            "a shell ({shell}) is not the agent, even with its marker on screen"
         );
     }
 
@@ -8317,6 +8332,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 error_code: None,
                 id: String::new(),
                 origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
             });
             inst
         }
@@ -8784,6 +8800,7 @@ blocked_markers = ["reached the concurrent session limit"]
             error_code: None,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         type Mutate = fn(Arc<SessionService>) -> futures_util::future::BoxFuture<'static, ()>;
         type Check = fn(&Instance) -> bool;
@@ -9250,6 +9267,7 @@ blocked_markers = ["reached the concurrent session limit"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let service = state.session_service.clone();
@@ -9310,6 +9328,7 @@ blocked_markers = ["reached the concurrent session limit"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         });
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         let profile = state.instances.read().await[0].source_profile.clone();
@@ -9354,6 +9373,7 @@ blocked_markers = ["reached the concurrent session limit"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-undo".to_string();
@@ -9408,6 +9428,7 @@ blocked_markers = ["reached the concurrent session limit"]
             synthesized: true,
             id: crate::session::PendingInitialTurn::fresh_id(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-cancel".to_string();
@@ -9589,8 +9610,8 @@ blocked_markers = ["reached the concurrent session limit"]
             .is_none());
     }
 
-    /// A session sender reaches the published prompt on an immediate send and, after the
-    /// queue, on a drain.
+    /// A session sender reaches the published prompt on an immediate send, a queue drain and
+    /// a stored first turn's drain.
     #[tokio::test]
     #[serial_test::serial]
     async fn session_sender_is_recorded_on_immediate_and_drained_prompts() {
@@ -9673,6 +9694,30 @@ blocked_markers = ["reached the concurrent session limit"]
             .await
             .unwrap();
         service.drain_queued_prompts_once(id).await;
+        assert_eq!(sent(&service, id), Some(expected.clone()));
+        crate::process::worker_registry::delete(id).ok();
+
+        let id = "session-sender-initial-turn";
+        let mut row = structured_idle_row(id, "claude");
+        row.pending_initial_turn = Some(crate::session::PendingInitialTurn {
+            text: "first".into(),
+            attachments: vec![],
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: crate::session::PendingInitialTurn::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Mcp,
+            origin_session: Some("peer-1".into()),
+        });
+        let service = crate::server::test_support::build_test_app_state(vec![row])
+            .session_service
+            .clone();
+        let _recorded = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        service.drain_pending_initial_turn(id).await;
         assert_eq!(sent(&service, id), Some(expected));
         crate::process::worker_registry::delete(id).ok();
     }
@@ -10184,8 +10229,14 @@ blocked_markers = ["reached the concurrent session limit"]
             state.acp_control_cache.apply_if_cached(id, 4, &ended),
             Some(Status::Idle)
         );
-        let behind = service.sidebar_status_at(id, 3).await;
-        assert_eq!(behind, Some(Status::Running));
+        // The hydrate checkpointed seq 2, so a frame behind the fold reads only
+        // the events after it, and one behind the checkpoint reads from the start.
+        for (seq, want, rows) in [(3, Status::Running, 1), (1, Status::Running, 1)] {
+            let before = store.rows_read();
+            let behind = service.sidebar_status_at(id, seq).await;
+            assert_eq!(behind, Some(want), "seq {seq}");
+            assert_eq!(store.rows_read() - before, rows, "seq {seq}");
+        }
         let folded = service.sidebar_status_at(id, 4).await;
         assert_eq!(folded, Some(Status::Idle));
     }

@@ -9,7 +9,7 @@ export function LiveSlowNotice({ sessionId }: { sessionId: string | null }) {
   const slow = useLivePanes(sessionId).find((p) => p.slow)?.slow;
   if (!slow) return null;
   return (
-    <div data-live-slow-notice className="flex shrink-0 items-center sm:gap-1 text-xs text-text-primary">
+    <div data-live-slow-notice className="flex shrink-0 items-center sm:gap-1 text-xs md:text-meta text-text-primary">
       {/* Phones keep the top bar's own controls in view; the sentence stays for screen readers. */}
       <span role="status" className="whitespace-nowrap max-sm:sr-only">
         Updates are slower.

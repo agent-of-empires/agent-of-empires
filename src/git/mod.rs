@@ -14,8 +14,7 @@ pub(crate) mod test_support;
 mod worktree;
 
 pub use remote::{
-    clone_bare_repo, clone_repo, get_remote_owner, get_remote_owner_with_key, get_remote_slug,
-    get_remote_url,
+    clone_repo, get_remote_owner, get_remote_owner_with_key, get_remote_slug, get_remote_url,
 };
 pub(crate) use worktree::WorktreeCreation;
 pub use worktree::{GitWorktree, PurgeClaim, WorktreeEntry};
@@ -28,6 +27,11 @@ pub(crate) fn open_repo_at(path: &Path) -> std::result::Result<git2::Repository,
         git2::RepositoryOpenFlags::NO_SEARCH,
         std::iter::empty::<&OsStr>(),
     )
+}
+
+/// Whether `path` lies in a git work tree, searching parent directories.
+pub(crate) fn is_in_work_tree(path: &Path) -> bool {
+    git2::Repository::discover(path).is_ok_and(|repo| !repo.is_bare())
 }
 
 /// An existing directory that is not itself a Repository. Like `open_repo_at`

@@ -592,6 +592,98 @@ done
         );
     }
 
+    /// A URL elicitation round trip answers with no content, and the agent's
+    /// `elicitation/complete` notification (no handler) leaves the connection
+    /// serving the next frame.
+    #[tokio::test]
+    async fn url_elicitation_round_trips_and_ignores_the_complete_notification() {
+        use crate::acp::elicitations::{ElicitationKind, ElicitationResolution};
+        let temp = tempfile::tempdir().unwrap();
+        let (script, capture) = FakeAgent::default().write(temp.path());
+        let url = "https://example.com/auth?state=abc";
+        let frames = [
+            serde_json::json!({"jsonrpc":"2.0","id":"el","method":"elicitation/create","params":{"sessionId":"sid-1","mode":"url","message":"Sign in","elicitationId":"el-1","url":url}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"el-1"}}),
+        ];
+        let injected: String = frames
+            .iter()
+            .map(|f| format!("      printf '%s\\n' '{f}'\n"))
+            .collect();
+        let source = std::fs::read_to_string(&script).unwrap();
+        std::fs::write(
+            &script,
+            source.replace(
+                r#"    *'"method":"session/prompt"'*)"#,
+                &format!(
+                    "    *'\"method\":\"session/prompt\"'*)\n      if [ ! -f \"$CAPTURE.once\" ]; then\n      touch \"$CAPTURE.once\"\n{injected}      fi"
+                ),
+            ),
+        )
+        .unwrap();
+        let mut client = AcpClient::spawn(
+            reset_fake_spawn_config(&script, temp.path()),
+            AcpSessionId("url-elicitation".into()),
+        )
+        .await
+        .unwrap();
+        async fn next(client: &mut AcpClient) -> Event {
+            tokio::time::timeout(Duration::from_secs(10), client.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        client.send_prompt("go", &[]).await.unwrap();
+        let mut stops = 0;
+        let elicitation = loop {
+            match next(&mut client).await {
+                Event::ElicitationRequested { elicitation } => break elicitation,
+                Event::Stopped { .. } => stops += 1,
+                _ => {}
+            }
+        };
+        assert_eq!(
+            elicitation.kind,
+            ElicitationKind::Url {
+                url: url.into(),
+                elicitation_id: "el-1".into()
+            }
+        );
+        client
+            .resolve_elicitation(elicitation.nonce.clone(), ElicitationResolution::Open)
+            .await
+            .unwrap();
+        let mut resolved = false;
+        while stops < 1 {
+            match next(&mut client).await {
+                Event::ElicitationResolved { nonce, .. } if nonce == elicitation.nonce => {
+                    resolved = true
+                }
+                Event::Stopped { .. } => stops += 1,
+                _ => {}
+            }
+        }
+        // A second prompt is a wire barrier: the connection survived the notification.
+        client.send_prompt("barrier", &[]).await.unwrap();
+        while stops < 2 || !resolved {
+            match next(&mut client).await {
+                Event::ElicitationResolved { nonce, .. } if nonce == elicitation.nonce => {
+                    resolved = true
+                }
+                Event::Stopped { .. } => stops += 1,
+                _ => {}
+            }
+        }
+        client.shutdown().await.unwrap();
+        let wire = std::fs::read_to_string(capture).unwrap();
+        let reply: serde_json::Value = wire
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|reply| reply["id"] == "el")
+            .expect("elicitation answered");
+        assert_eq!(reply["result"]["action"], "accept");
+        assert_eq!(reply["result"].get("content"), None);
+    }
+
     #[tokio::test]
     async fn native_identity_rolls_back_buffered_updates_after_failed_reset() {
         for same_id in [false, true] {

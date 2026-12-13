@@ -42,6 +42,8 @@ pub struct StructuredViewState {
     /// Row the last frame painted at the top of the transcript. Interior-mutable:
     /// the render borrows the state immutably.
     top_row: RefCell<Option<ScrollAnchor>>,
+    /// Row the last frame would paint at the top with the pane scrolled to the top.
+    head_row: RefCell<Option<ScrollAnchor>>,
     /// Row to find again after the projection changes height above the reader,
     /// set by a thought toggle taken while they are scrolled back.
     scroll_anchor: RefCell<Option<ScrollAnchor>>,
@@ -50,6 +52,9 @@ pub struct StructuredViewState {
     /// make the highlighted request diverge from the request the keys resolve.
     pub selected_approval: Option<String>,
     pub ws: Option<WsHandle>,
+    /// True once a reduced state has arrived since the socket last dropped or
+    /// lagged. Gates actions with side effects the Daemon may have outdated.
+    pub snapshot_fresh: bool,
     /// Toast banner that appears briefly above the composer, e.g.
     /// "prompt sent" or an HTTP error.
     pub toast: Option<ToastBanner>,
@@ -118,6 +123,10 @@ pub struct StructuredViewState {
     /// Clickable popup rows and buttons painted by the most recent draw.
     /// Interior-mutable because the render borrows the state immutably.
     pub mouse_targets: std::cell::RefCell<MouseTargets>,
+    /// Set by render: the open URL picker could not show its whole link.
+    pub link_clipped: std::cell::Cell<bool>,
+    /// Nonce whose URL elicitation link was already launched.
+    pub opened_link_nonce: Option<String>,
     /// The button under the pointer. Visual only; never moves keyboard focus.
     pub hover: HoverState,
     /// Floating single-choice picker: the permission-mode picker (Shift+Tab), or
@@ -212,15 +221,23 @@ pub struct ScrollAnchor {
 }
 
 impl StructuredViewState {
-    /// Remember the row the frame painted at the top of the transcript.
-    pub fn note_top_row(&self, row: Option<ScrollAnchor>) {
+    /// Remember the row the frame painted at the top of the pane, and the one it
+    /// would paint there scrolled to the top.
+    pub fn note_top_row(&self, row: Option<ScrollAnchor>, head: Option<ScrollAnchor>) {
         *self.top_row.borrow_mut() = row;
+        *self.head_row.borrow_mut() = head;
     }
 
-    /// Hold onto that row so the next projection can put it back under the
-    /// reader, for a toggle that grows the transcript above them.
+    /// Hold onto the top row so the next projection can put it back under the
+    /// reader. At offset 0 that is the head row: the scroll there may not have
+    /// painted yet.
     pub fn anchor_scroll_to_top_line(&self) {
-        *self.scroll_anchor.borrow_mut() = self.top_row.borrow().clone();
+        let row = if self.scroll_offset.get() == 0 {
+            &self.head_row
+        } else {
+            &self.top_row
+        };
+        *self.scroll_anchor.borrow_mut() = row.borrow().clone();
     }
 
     /// The row the next frame should scroll back to, if any.
@@ -257,6 +274,9 @@ pub enum ChoicePurpose {
     /// Accepting POSTs the approval with the chosen `option_id`, for a request
     /// whose options carry a question rather than an allow/deny vocabulary (#3741).
     Approval { nonce: String },
+    /// Accepting "open" launches the link and, only if that worked, answers the
+    /// URL elicitation; the other row declines it.
+    ElicitationUrl { nonce: String, url: String },
     /// Accepting records the answer and either advances to the next single-select
     /// question or, when `remaining` is empty, POSTs the accumulated answers.
     Elicitation {
@@ -452,9 +472,11 @@ impl StructuredViewState {
             focus: Focus::Composer,
             scroll_offset: Cell::new(u16::MAX), // stick to bottom; render clamps to the last row
             top_row: RefCell::new(None),
+            head_row: RefCell::new(None),
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
+            snapshot_fresh: false,
             toast: None,
             dismissed_notices: HashSet::new(),
             notice_policy: NoticePolicy::default(),
@@ -479,6 +501,8 @@ impl StructuredViewState {
             last_pane_scroll_max: std::cell::Cell::new(0),
             layout: None,
             mouse_targets: Default::default(),
+            link_clipped: Default::default(),
+            opened_link_nonce: None,
             hover: HoverState::default(),
             choice: None,
             auto_presented_elicitation: None,

@@ -714,7 +714,7 @@ impl Instance {
         // for either would then be watching the pane this launch is replacing.
         self.capture_poller.clear();
         if !self.is_sandboxed() {
-            self.with_hook_agent(|this, agent| this.install_agent_status_hooks(agent));
+            self.with_hook_agent(|this, agent| this.install_agent_hooks(agent));
             // A plugin-declared tool's extension ships with the plugin, so core
             // installs no hook file that would mark it launched.
             if self.resolved_capture_backend()
@@ -882,6 +882,9 @@ impl Instance {
             &prepared.launch_env.container,
             scope.as_ref(),
         )?;
+        // The pane runs the command from here on, so its startup prompt may be read before
+        // any later step of this launch can still fail.
+        self.launch_created_pane = true;
         if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
             crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
                 profile,
@@ -1699,7 +1702,7 @@ else:
                 format!("FORK_RECORD={}", record.display()),
                 format!("FORK_COUNT={}", forks.display()),
             ];
-            std::fs::write(config, format!("environment={}\n[session]\nagent_status_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
+            std::fs::write(config, format!("environment={}\n[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
             let mut instance = tool_instance("opencode", project.to_str().unwrap());
             instance.source_profile = profile.into();
             let parent = instance.asserted_resume_binding(PARENT, None).unwrap();

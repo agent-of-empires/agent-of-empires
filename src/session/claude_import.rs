@@ -215,10 +215,55 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// A plugin takeover or proxied row launches another adapter, so stock Claude's store would not resume under it.
+pub(crate) fn disk_import_allowed(registry: &crate::acp::AgentRegistry, agent: &str) -> bool {
+    registry.resolved(agent).is_none_or(|row| {
+        row.source == crate::acp::resolved_agent::AcpAgentSource::Builtin && row.proxy.is_none()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn disk_import_is_refused_for_takeover_and_proxied_claude() {
+        use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
+        use crate::acp::resolved_agent::AcpAgentSource;
+        use crate::acp::AgentRegistry;
+        let fresh = || {
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
+                Vec::new(),
+            ))
+        };
+        let registry = fresh();
+        assert!(disk_import_allowed(&registry, "claude"));
+        assert!(disk_import_allowed(&registry, "claude-code"));
+
+        // A takeover drops the built-in `claude-code` row, so the alias resolves to the takeover.
+        let mut registry = fresh();
+        registry.agents.remove("claude-code");
+        registry.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
+            plugin_id: "p".into(),
+        };
+        assert!(!disk_import_allowed(&registry, "claude"));
+        assert!(!disk_import_allowed(&registry, "claude-code"));
+
+        let mut registry = fresh();
+        registry.agents.remove("claude-code");
+        registry.agents.get_mut("claude").unwrap().proxy = Some(ProxySpec {
+            plugin_id: "p".into(),
+            command: "/bin/proxy".into(),
+            args: Vec::new(),
+            failure_policy: ProxyFailurePolicy::Refuse,
+            display_name: "P".into(),
+            compat: Default::default(),
+            adapter: None,
+        });
+        assert!(!disk_import_allowed(&registry, "claude"));
+        assert!(!disk_import_allowed(&registry, "claude-code"));
+    }
 
     fn write_jsonl(dir: &Path, name: &str, lines: &[&str]) -> PathBuf {
         let path = dir.join(format!("{name}.jsonl"));

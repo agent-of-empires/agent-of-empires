@@ -1456,6 +1456,8 @@ mod tests {
                     2,
                     &Event::BackgroundTaskFinished {
                         task_id: "task".into(),
+                        status: None,
+                        exit_code: None,
                         ended_at: None
                     }
                 ));

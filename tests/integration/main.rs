@@ -54,6 +54,8 @@ mod update_command;
 mod worktree_integration;
 
 mod acp_mcp;
+#[cfg(debug_assertions)]
+mod mcp_oauth;
 
 mod acp_smoke;
 

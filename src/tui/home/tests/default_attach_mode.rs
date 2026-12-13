@@ -19,9 +19,9 @@ fn write_global_default_attach_mode(mode: AttachMode) {
     .unwrap();
 }
 
-/// Enter (and double-click) keep tmux attach by default so upgrades don't change muscle
-/// memory; LiveSend moves Enter to live mode in every view and Tab becomes the tmux escape
-/// hatch. Structured rows ignore the setting. The help overlay's Enter label follows.
+/// Enter (and double-click) enter live mode by default in every view and Tab attaches tmux;
+/// Tmux swaps the two. Structured rows ignore the setting. The help overlay's Enter label
+/// follows.
 #[test]
 #[serial]
 fn enter_and_tab_route_by_default_attach_mode() {
@@ -34,13 +34,13 @@ fn enter_and_tab_route_by_default_attach_mode() {
         Structured,
     }
     let cases = [
-        (None, ViewMode::Structured, KeyCode::Enter, Expect::Attach),
         (
-            Some(AttachMode::LiveSend),
+            Some(AttachMode::Tmux),
             ViewMode::Structured,
             KeyCode::Enter,
-            Expect::Live,
+            Expect::Attach,
         ),
+        (None, ViewMode::Structured, KeyCode::Enter, Expect::Live),
         (
             Some(AttachMode::LiveSend),
             ViewMode::Terminal,
@@ -48,17 +48,12 @@ fn enter_and_tab_route_by_default_attach_mode() {
             Expect::Live,
         ),
         (
-            None,
+            Some(AttachMode::Tmux),
             ViewMode::Terminal,
             KeyCode::Enter,
             Expect::AttachTerminal,
         ),
-        (
-            Some(AttachMode::LiveSend),
-            ViewMode::Structured,
-            KeyCode::Tab,
-            Expect::Attach,
-        ),
+        (None, ViewMode::Structured, KeyCode::Tab, Expect::Attach),
         (
             Some(AttachMode::LiveSend),
             ViewMode::Structured,
@@ -84,11 +79,11 @@ fn enter_and_tab_route_by_default_attach_mode() {
         if !structured {
             assert_eq!(
                 env.view.default_attach_mode(&id),
-                Some(mode.unwrap_or(AttachMode::Tmux))
+                Some(mode.unwrap_or(AttachMode::LiveSend))
             );
             assert_eq!(
                 env.view.help_live_on_enter(),
-                Some(mode == Some(AttachMode::LiveSend))
+                Some(mode != Some(AttachMode::Tmux))
             );
         }
         env.view.view_mode = view_mode.clone();
@@ -356,16 +351,16 @@ fn profile_default_attach_mode_cache_refreshes_with_config() {
     assert_eq!(env.view.help_live_on_enter(), None);
     assert_eq!(
         env.view.profile_default_attach_mode,
-        AttachMode::Tmux,
-        "cache should initialize to the historical Tmux default"
+        AttachMode::LiveSend,
+        "cache should initialize to the LiveSend default"
     );
-    write_global_default_attach_mode(AttachMode::LiveSend);
+    write_global_default_attach_mode(AttachMode::Tmux);
     env.view
         .refresh_from_config(ConfigRefreshOrigin::Interactive);
     assert_eq!(
         env.view.profile_default_attach_mode,
-        AttachMode::LiveSend,
-        "refresh_from_config must pick up the saved LiveSend default"
+        AttachMode::Tmux,
+        "refresh_from_config must pick up the saved Tmux default"
     );
 }
 
@@ -543,6 +538,7 @@ fn switch_view_target_gated_on_structured_view_off() {
 #[serial]
 fn footer_advertises_tab_as_live_when_default_is_tmux() {
     let mut env = create_test_env_empty();
+    write_global_default_attach_mode(AttachMode::Tmux);
     let _id = add_session(&mut env.view, "session-one");
     env.view.flat_items = env.view.build_flat_items();
     env.view.cursor = 0;
@@ -842,6 +838,7 @@ fn activation_follows_keybind_overrides() {
     use crate::tui::home::keybinds;
     use ratatui::{backend::TestBackend, Terminal};
     let mut env = create_test_env_empty();
+    write_global_default_attach_mode(AttachMode::Tmux);
     let config = crate::session::Config {
         keybinds: [
             ("activate".to_string(), vec!["C-Enter".to_string()]),

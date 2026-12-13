@@ -78,7 +78,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
 
   return (
     <div className="relative" ref={panelRef}>
-      <div className="flex items-center gap-2 flex-nowrap">
+      <div className="flex flex-wrap items-center gap-2">
         <label htmlFor="settings-profile-select" className="text-[15px] md:text-sm text-text-primary shrink-0">
           Editing profile
         </label>
@@ -145,7 +145,7 @@ export function ProfileSelector({ selectedProfile, onSelect, onRenamed }: Props)
               {mode === "create" ? "Create" : "Rename"}
             </button>
           </div>
-          {error && <div className="text-[13px] text-status-error-text mt-1">{error}</div>}
+          {error && <div className="text-[13px] md:text-body text-status-error-text mt-1">{error}</div>}
         </div>
       )}
     </div>

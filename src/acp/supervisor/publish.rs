@@ -438,6 +438,9 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
             session_id,
             &Event::BackgroundTaskFinished {
                 task_id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: Some(crate::time::Timestamp::now()),
             },
         );

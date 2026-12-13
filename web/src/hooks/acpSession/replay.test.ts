@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { emptyAcpState, type ActivityRow, type TranscriptRow } from "../../lib/acpTypes";
 import { reducer } from "./reducer";
-import { fetchReplay } from "./replay";
+import { fetchReplay, reloadTailAfterBoundedReset } from "./replay";
 
 type Page = { rows: TranscriptRow[]; next_cursor: number | null; has_more: boolean; highest_seq?: number };
 
@@ -267,5 +267,92 @@ describe("fetchTail", () => {
     });
     const { frames } = await coldOpen(abort.signal);
     expect(frames).toEqual([]);
+  });
+});
+
+describe("cursor outside retained history", () => {
+  // `floor` is the lowest `since=` the server accepts; the tail answers `before=`.
+  function mockWindow(floor: number) {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        const params = new URLSearchParams(url.split("?")[1]);
+        if (params.has("since")) {
+          const lost = Number(params.get("since")) < floor;
+          return new Response(JSON.stringify({ frames: [], rows: [], lost, highest_seq: 1000 }));
+        }
+        const rows = params.get("view") === "rows" ? [row("u", "user_prompt")] : null;
+        return new Response(
+          JSON.stringify({ frames: [], rows, lost: false, highest_seq: 1000, next_cursor: 1, has_more: false }),
+        );
+      }),
+    );
+    return requests;
+  }
+
+  async function replayFrom(lastSeq: number, oldestSeq: number) {
+    const actions: { kind: string }[] = [];
+    const cursor = { current: lastSeq };
+    await fetchReplay("sid", cursor, oldestSeq, (a) => actions.push(a), vi.fn(), new AbortController().signal);
+    return { kinds: actions.map((a) => a.kind), cursor };
+  }
+
+  it("resets, reloads the tail once and adopts the server head instead of sticking lagged", async () => {
+    const requests = mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 40);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+    expect(requests.filter((u) => u.includes("before=") && u.includes("view=rows")).length).toBe(1);
+  });
+
+  it("recovers a cached cursor without history the same way", async () => {
+    mockWindow(990);
+    const { kinds, cursor } = await replayFrom(900, 0);
+    expect(kinds).toEqual(["reset", "frames", "lagged_resolved"]);
+    expect(cursor.current).toBe(1000);
+  });
+
+  it("keeps a cursor inside the window when only the overlap start is below it", async () => {
+    // Real cursor 900 is retained; 900 - 50 is not.
+    const requests = mockWindow(900);
+    const { kinds, cursor } = await replayFrom(900, 40);
+    expect(kinds).not.toContain("reset");
+    expect(kinds.at(-1)).toBe("lagged_resolved");
+    expect(requests.some((u) => u.includes("before="))).toBe(false);
+    expect(requests.filter((u) => u.includes("since=850")).length).toBeGreaterThan(0);
+    expect(requests.some((u) => u.includes("since=900"))).toBe(true);
+    expect(cursor.current).toBe(900);
+  });
+});
+
+describe("reloadTailAfterBoundedReset", () => {
+  const run = async (signal = new AbortController().signal) => {
+    const kinds: string[] = [];
+    const committed = vi.fn();
+    const cursor = { current: 900 };
+    const ok = await reloadTailAfterBoundedReset("sid", cursor, (a) => kinds.push(a.kind), vi.fn(), signal, committed);
+    return { ok, kinds, committed, cursor };
+  };
+
+  it("drops the held rows right before the tail lands, without a control reset", async () => {
+    mockReplay({ [TAIL]: { rows: [row("t1", "user_prompt")], next_cursor: 80, has_more: true } });
+    const { ok, kinds, committed, cursor } = await run();
+    expect(ok).toBe(true);
+    expect(kinds).toEqual(["drop_rows", "frames", "lagged_resolved"]);
+    expect(committed).toHaveBeenCalledOnce();
+    expect(cursor.current).toBe(900);
+  });
+
+  it("keeps the rows held when the tail cannot be read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("boom", { status: 500 })),
+    );
+    const { ok, kinds, committed } = await run();
+    expect(ok).toBe(false);
+    expect(kinds).toEqual([]);
+    expect(committed).not.toHaveBeenCalled();
   });
 });

@@ -18,8 +18,8 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     TrashSessionBody, Tristate, UpdateArchiveBody, UpdateDiffBaseBody, UpdateGroupBody,
-    UpdateIgnoredBody, UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
-    WorkspaceRepoSummary,
+    UpdateIgnoredBody, UpdateMcpAccessBody, UpdateNotificationsBody, UpdatePinBody,
+    UpdateSnoozeBody, UpdateUnreadBody, WorkspaceRepoSummary,
 };
 
 use crate::git::error::GitError;
@@ -49,7 +49,7 @@ mod send;
 mod update;
 
 pub use artifacts::*;
-pub(crate) use cli_create::resolve_cli_parent;
+pub(crate) use cli_create::{resolve_cli_parent, unknown_agent_message};
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
@@ -81,4 +81,4 @@ pub(super) fn validate_shell_fields(checks: &[(&str, &str)]) -> Result<(), Strin
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

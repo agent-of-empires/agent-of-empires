@@ -46,7 +46,7 @@ impl<'a> SessionProjection<'a> {
             tool: &inst.tool,
             command: &inst.command,
             profile,
-            status: inst.status,
+            status: inst.shown_status(),
             bucket: inst.effective_bucket(),
             created_at: inst.created_at,
             last_accessed_at: inst.last_accessed_at,

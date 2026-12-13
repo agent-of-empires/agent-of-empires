@@ -1662,6 +1662,7 @@ pub(super) fn merge_loaded_rows(
                     new: row.status,
                     at: now,
                     restores_prior: false,
+                    boot_seed: false,
                 });
             }
         }

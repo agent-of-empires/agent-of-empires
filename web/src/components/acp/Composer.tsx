@@ -22,7 +22,6 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { TOUR_ANCHORS, tourAnchor } from "../../lib/tourSteps";
 import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
@@ -212,7 +211,6 @@ export function Composer(props: Props) {
     <div className={wrapperLayout.className} style={wrapperLayout.style}>
       <div
         data-session-composer
-        {...tourAnchor(TOUR_ANCHORS.composer)}
         className={TRANSCRIPT_COLUMN}
         onDragOver={(e) => {
           if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
@@ -229,12 +227,11 @@ export function Composer(props: Props) {
             className={[
               "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
               "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
-              "focus-within:border-brand-600/70 focus-within:shadow-[inset_0_1px_0_rgba(255,255,255,0.02),0_0_0_3px_rgba(217,119,6,0.12)]",
               "transition-colors duration-150",
             ].join(" ")}
           >
             {recall.recallInfo && (
-              <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs text-text-secondary">
+              <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs md:text-meta text-text-secondary">
                 <span className="flex items-center gap-1.5 font-medium text-text-primary">
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
@@ -325,9 +322,9 @@ export function Composer(props: Props) {
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex items-end gap-2 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
             >
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
+              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
@@ -396,7 +393,7 @@ export function Composer(props: Props) {
                 </div>
               </div>
 
-              <div data-testid="composer-actions" className="flex shrink-0 items-center gap-2">
+              <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
                 <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
                 {turnActive ? (
                   <>

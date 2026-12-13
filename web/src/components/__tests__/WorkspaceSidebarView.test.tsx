@@ -9,13 +9,14 @@ import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import { buildNestedSidebarGroups, buildSessionGroups } from "../../lib/sidebarGroups";
 import { compareWorkspacesByCustomOrder } from "../../lib/sidebarSort";
 import type { RepoGroup, SessionResponse, Workspace } from "../../lib/types";
-import type { PluginUiEntry } from "../../lib/api";
+import type { PluginPage, PluginUiEntry } from "../../lib/api";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
-const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[] }));
+const plugin = vi.hoisted(() => ({ entries: [] as PluginUiEntry[], pages: null as PluginPage[] | null }));
 vi.mock("../../lib/pluginUiContext", async (importActual) => ({
   ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
   usePluginUiEntries: () => plugin.entries,
+  usePluginPages: () => plugin.pages,
 }));
 const tally = vi.hoisted(() => ({ spy: null as null | ReturnType<typeof vi.fn> }));
 vi.mock("../../lib/pluginUi", async (importActual) => {
@@ -65,6 +66,17 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   plugin.entries = [];
+  plugin.pages = null;
+});
+
+it("lists plugin pages in the phone drawer only", () => {
+  plugin.pages = [{ plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] }];
+  renderSidebar([ws("a")]);
+  expect(screen.queryByRole("navigation", { name: "Plugin pages" })).toBeNull();
+  cleanup();
+  renderSidebar([ws("a")], { drawer: true });
+  const nav = screen.getByRole("navigation", { name: "Plugin pages" });
+  expect(within(nav).getByRole("button", { name: "Board" })).toBeTruthy();
 });
 
 describe("the sidebar view button", () => {
@@ -204,11 +216,12 @@ describe("the Repository grouping", () => {
 
 describe("the Needs you filter", () => {
   it("shows only workspaces needing attention, under their headers, and hides the footer", () => {
+    const team = { group_path: "team" };
     const workspaces = [
-      ws("calm"),
-      ws("waiting", { status: "Waiting" }),
-      ws("broken", { status: "Error" }),
-      ws("archived", { status: "Waiting", archived_at: "2026-01-01T00:00:00Z" }),
+      ws("calm", team),
+      ws("waiting", { status: "Waiting", ...team }),
+      ws("broken", { status: "Error", ...team }),
+      ws("archived", { status: "Waiting", archived_at: "2026-01-01T00:00:00Z", ...team }),
     ];
     renderSidebar(workspaces);
     expect(screen.getByTestId("sidebar-sunk-section")).toBeTruthy();
@@ -481,7 +494,6 @@ describe("the filter bar", () => {
   const input = () => screen.getByTestId("sidebar-filter-input") as HTMLInputElement;
   const type = (value: string) => fireEvent.change(input(), { target: { value } });
   const result = () => screen.getByTestId("sidebar-filter-result").textContent;
-  const headerCounts = () => screen.queryAllByTestId("sidebar-group-session-count").map((el) => el.textContent);
   /** One workspace whose Sessions have these statuses, each in the Group of the same index (none by default). */
   const multi = (id: string, statuses: SessionResponse["status"][], groupPaths: string[] = []) =>
     makeWorkspace(
@@ -508,6 +520,13 @@ describe("the filter bar", () => {
     collapsed: false,
     registeredProjects: [{ name: "deploy-tools", path: "/repos/deploy-tools", scope: "global" }],
   };
+  const webTools: RepoGroup = {
+    ...deployTools,
+    id: "/repos/web-tools",
+    repoPath: "/repos/web-tools",
+    displayName: "web-tools",
+    registeredProjects: [{ name: "web-tools", path: "/repos/web-tools", scope: "global" }],
+  };
 
   it("says how many Sessions show, and Clear all brings back the full list", () => {
     renderSidebar([ws("alpha"), ws("beta"), ws("gamma", { status: "Waiting" })]);
@@ -529,7 +548,7 @@ describe("the filter bar", () => {
   });
 
   it("names the filters when nothing matches, and Clear filters restores the list", () => {
-    renderSidebar([ws("alpha"), ws("beta")]);
+    renderSidebar([ws("alpha"), ws("beta")], { savedProjects: [webTools] });
     toggleFilter();
     type("deploy");
     expect(titles()).toHaveLength(0);
@@ -543,7 +562,7 @@ describe("the filter bar", () => {
   });
 
   it("leaves the Projects section out while the filter shows Sessions but no Project", () => {
-    renderSidebar([ws("alpha"), ws("beta")]);
+    renderSidebar([ws("alpha"), ws("beta")], { savedProjects: [webTools] });
     toggleFilter();
     type("alpha");
     expect(titles()).toHaveLength(1);
@@ -568,41 +587,36 @@ describe("the filter bar", () => {
     expect(screen.queryByTestId("sidebar-projects-section")).toBeNull();
   });
 
-  it("counts Sessions, not rows, in the line and the headers: a row of two, and a workspace split across Groups", () => {
+  // A filter opens every header, and an open header shows no count, so only the line counts here.
+  it("counts Sessions, not rows, in the line: a row of two, and a workspace split across Groups", () => {
     renderSidebar([multi("twin", ["Waiting", "Waiting"]), ws("beta")]);
-    expect(headerCounts()).toEqual(["(3)"]);
     toggleFilter();
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("2");
     type("twin");
     expect(result()).toBe("2 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(2)"]);
     cleanup();
     renderSidebar([multi("split", ["Idle", "Idle", "Idle"], ["a", "a", "b"]), ws("beta")]);
     toggleFilter();
     type("split");
     expect(result()).toBe("3 of 4 Sessions");
-    expect(headerCounts().sort()).toEqual(["(1)", "(2)"]);
   });
 
-  it("with Needs you on, the line and the header count only the Sessions that need you, as the chip does", () => {
+  it("with Needs you on, the line counts only the Sessions that need you, as the chip does", () => {
     renderSidebar([multi("mix", ["Waiting", "Idle"]), ws("beta")]);
     toggleFilter();
     type("mix");
     expect(result()).toBe("2 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(2)"]);
     fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
     expect(result()).toBe("1 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(1)"]);
     expect(screen.getByTestId("sidebar-filter-needs-you-count").textContent).toBe("1");
   });
 
-  it("with a Status picked, the line and the header count only the Sessions of that Status", () => {
+  it("with a Status picked, the line counts only the Sessions of that Status", () => {
     renderSidebar([multi("mix", ["Running", "Idle"]), ws("beta")]);
     toggleFilter();
     fireEvent.click(screen.getByTestId("sidebar-filter-menu"));
     fireEvent.click(screen.getByTestId("sidebar-filter-option-status-Running"));
     expect(result()).toBe("1 of 3 Sessions");
-    expect(headerCounts()).toEqual(["(1)"]);
   });
 
   it("counts the Sessions an expanded row lists, an archived sibling included, and no footer row", () => {
@@ -639,9 +653,13 @@ describe("the filter bar", () => {
     expect(count()).toBe("2");
   });
 
-  it("gives a header the count and pill of the rows it shows, collapsed or not", () => {
+  it("gives a header the count and pill of the rows it shows, the count only while collapsed", () => {
     for (const collapsed of [false, true]) {
-      const workspaces = [ws("calm"), ws("waiting", { status: "Waiting" }), ws("broken", { status: "Error" })];
+      const workspaces = [
+        ws("calm", { group_path: "team" }),
+        ws("waiting", { status: "Waiting", group_path: "team" }),
+        ws("broken", { status: "Error", group_path: "team" }),
+      ];
       const groups = buildSessionGroups(workspaces, {
         idleDecayWindowMs: 60_000,
         compareWorkspace: compareWorkspacesByCustomOrder(workspaces.map((w) => w.id)),
@@ -649,13 +667,15 @@ describe("the filter bar", () => {
       });
       renderSidebar(workspaces, { groups });
       const header = () => screen.getAllByTestId("sidebar-group-header")[0]!;
+      const count = () => within(header()).queryByTestId("sidebar-group-session-count")?.textContent;
       expect(titles()).toHaveLength(collapsed ? 0 : 3);
-      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(3)");
+      expect(count()).toBe(collapsed ? "(3)" : undefined);
       expect(within(header()).queryByTestId("sidebar-group-waiting-badge")).not.toBeNull();
       expect(within(header()).queryByTestId("sidebar-group-attention-badge")).not.toBeNull();
       toggleFilter();
       type("calm");
-      expect(within(header()).getByTestId("sidebar-group-session-count").textContent).toBe("(1)");
+      // A filter opens every header, so none counts.
+      expect(count()).toBeUndefined();
       expect(within(header()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
       expect(within(header()).queryByTestId("sidebar-group-attention-badge")).toBeNull();
       cleanup();
@@ -684,5 +704,20 @@ describe("the filter bar", () => {
     expect(input().value).toBe("");
     expect(document.activeElement).toBe(input());
     expect(screen.queryByRole("button", { name: "Clear text" })).toBeNull();
+  });
+});
+
+describe("the Groups grouping", () => {
+  it("lists a lone Ungrouped's sessions without its header, which returns beside another Group", () => {
+    renderSidebar([ws("alpha"), ws("beta")]);
+    expect(titles()).toHaveLength(2);
+    expect(screen.queryByTestId("sidebar-group-header")).toBeNull();
+    cleanup();
+
+    renderSidebar([ws("alpha"), ws("beta", { group_path: "team" })]);
+    expect(screen.getAllByTestId("sidebar-group-header").map((h) => h.textContent)).toEqual([
+      expect.stringContaining("Ungrouped"),
+      expect.stringContaining("team"),
+    ]);
   });
 });

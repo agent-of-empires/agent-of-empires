@@ -6,7 +6,7 @@ export function ServerSettingsBanner({ onRetry }: { onRetry: () => void }) {
   return (
     <div
       role="alert"
-      className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-xs font-mono text-text-primary animate-fade-in"
+      className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-primary animate-fade-in"
     >
       <span>Couldn't load this server's settings, so actions that change things are hidden.</span>
       <button

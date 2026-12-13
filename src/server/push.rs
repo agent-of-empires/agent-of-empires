@@ -33,6 +33,9 @@ pub struct StatusChange {
     pub at: Timestamp,
     /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
     pub restores_prior: bool,
+    /// Corrects a status persisted before this daemon booted rather than reporting a live move,
+    /// so push, callbacks and sound cues skip it.
+    pub boot_seed: bool,
 }
 
 /// Publish once after the authoritative status commit; unchanged rows emit nothing.
@@ -41,7 +44,16 @@ pub fn publish_status_change(
     inst: &crate::session::Instance,
     old: Status,
 ) {
-    publish_committed(status_tx, inst, old, false);
+    publish_committed(status_tx, inst, old, false, false);
+}
+
+/// [`publish_status_change`] for a deferred boot seed ([`StatusChange::boot_seed`]).
+pub fn publish_boot_seed(
+    status_tx: &tokio::sync::broadcast::Sender<StatusChange>,
+    inst: &crate::session::Instance,
+    old: Status,
+) {
+    publish_committed(status_tx, inst, old, false, true);
 }
 
 /// [`publish_status_change`] for a failed Retry's rollback to the status it replaced.
@@ -50,7 +62,7 @@ pub fn publish_retry_rollback(
     inst: &crate::session::Instance,
     old: Status,
 ) {
-    publish_committed(status_tx, inst, old, true);
+    publish_committed(status_tx, inst, old, true, false);
 }
 
 fn publish_committed(
@@ -58,6 +70,7 @@ fn publish_committed(
     inst: &crate::session::Instance,
     old: Status,
     restores_prior: bool,
+    boot_seed: bool,
 ) {
     if inst.status == old {
         return;
@@ -72,6 +85,7 @@ fn publish_committed(
             new: inst.status,
             at: Timestamp::now(),
             restores_prior,
+            boot_seed,
         },
     );
 }
@@ -94,6 +108,7 @@ pub fn publish_new_failure(
             new: Status::Error,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         },
     );
 }
@@ -641,6 +656,9 @@ pub async fn spawn_consumer(state: std::sync::Arc<super::AppState>) {
 }
 
 fn handle_status_change(dwell: &mut HashMap<String, DwellState>, change: StatusChange) {
+    if change.boot_seed {
+        return;
+    }
     let entry = dwell.entry(change.instance_id.clone()).or_default();
     entry.title = change.instance_title;
     entry.put_back_since = None;
@@ -1992,6 +2010,7 @@ mod tests {
                 new: Status::Waiting,
                 at: Timestamp::now(),
                 restores_prior: false,
+                boot_seed: false,
             },
         );
         assert!(dwell.get(&id).unwrap().waiting_since.is_some());
@@ -2009,6 +2028,7 @@ mod tests {
                 new: Status::Running,
                 at: Timestamp::now(),
                 restores_prior: false,
+                boot_seed: false,
             },
         );
         assert!(dwell.get(&id).unwrap().waiting_since.is_none());
@@ -2027,6 +2047,7 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior,
+            boot_seed: false,
         };
         let watch = crate::server::state::WebWatch::Nothing;
         let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
@@ -2081,6 +2102,7 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         };
         let watch = crate::server::state::WebWatch::Nothing;
         let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
@@ -2097,6 +2119,29 @@ mod tests {
         handle_status_change(&mut dwell, change(Status::Error, Status::Error));
         selected.push(due_events(&mut dwell, &watch, later).len());
         assert_eq!(selected, [1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_boot_seed_arms_no_push() {
+        let watch = crate::server::state::WebWatch::Nothing;
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        for new in [Status::Idle, Status::Waiting, Status::Error] {
+            let mut dwell: HashMap<String, DwellState> = HashMap::new();
+            handle_status_change(
+                &mut dwell,
+                StatusChange {
+                    instance_id: "sess-seed".into(),
+                    instance_title: "seed".into(),
+                    effective_profile: "default".into(),
+                    old: Status::Running,
+                    new,
+                    at: Timestamp::now(),
+                    restores_prior: false,
+                    boot_seed: true,
+                },
+            );
+            assert!(due_events(&mut dwell, &watch, later).is_empty(), "{new:?}");
+        }
     }
 
     #[test]
@@ -2155,6 +2200,7 @@ mod tests {
             new,
             at: Timestamp::now(),
             restores_prior: false,
+            boot_seed: false,
         };
 
         handle_status_change(&mut dwell, ev(Status::Waiting));
@@ -2252,6 +2298,7 @@ mod tests {
                 new: Status::Waiting,
                 at: Timestamp::now(),
                 restores_prior: false,
+                boot_seed: false,
             },
         );
         assert!(dwell.contains_key(&id));
@@ -2265,6 +2312,7 @@ mod tests {
                 new: Status::Stopped,
                 at: Timestamp::now(),
                 restores_prior: false,
+                boot_seed: false,
             },
         );
         assert!(!dwell.contains_key(&id));

@@ -69,7 +69,7 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
         return (
           <span
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] ${toneTextClass(entryTone(e))}`}
+            className={`max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}`}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
@@ -115,7 +115,7 @@ export function PluginCards() {
         return (
           <div key={entryKey(e)} className={`${TONED_CARD} ${toneClasses(entryTone(e))}`} data-plugin-id={e.plugin_id}>
             <div className="font-semibold text-sm">{payloadStr(e, "title")}</div>
-            {body && <div className="mt-1 text-xs text-text-secondary whitespace-pre-wrap">{body}</div>}
+            {body && <div className="mt-1 text-meta text-text-secondary whitespace-pre-wrap">{body}</div>}
           </div>
         );
       })}
@@ -225,7 +225,7 @@ function ComposerActionButton({
       aria-label={label}
       aria-busy={posting || undefined}
       data-testid="plugin-composer-action"
-      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
+      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] md:text-meta ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
     >
       {posting ? (
         <Spinner className="size-3.5" />

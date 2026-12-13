@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The opt-in forward-mode scrollbar: where it appears, the width it reserves, and the wheel it forwards.
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent } from "@testing-library/react";
 import { alt, installResizeObserver, liveFrame, renderLiveTerminal } from "./liveTerminalHarness";
 
 const state = vi.hoisted(() => ({ coarse: false }));
@@ -20,6 +20,7 @@ const STRIP = "[data-forward-scrollbar]";
 beforeEach(() => {
   state.coarse = false;
 });
+afterEach(() => vi.useRealTimers());
 
 describe("MobileLiveTerminal forward scrollbar", () => {
   it("reserves a strip beside a full-screen mouse app and forwards its notches as wheels", () => {
@@ -45,6 +46,19 @@ describe("MobileLiveTerminal forward scrollbar", () => {
     });
     fireEvent.click(container.querySelector<HTMLElement>("[aria-label='Page down']")!);
     expect(props.forwardWheel).toHaveBeenCalledTimes(3);
+  });
+
+  it("ends a held arrow when its terminal goes inactive", () => {
+    vi.useFakeTimers();
+    const { container, props, rerenderWith } = renderLiveTerminal({ frame: liveFrame({ ...alt }) });
+    fireEvent.pointerDown(container.querySelector<HTMLElement>("[aria-label='Scroll down']")!, { button: 0 });
+    act(() => vi.advanceTimersByTime(400));
+    const sent = (props.forwardWheel as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(sent, "held").toBeGreaterThan(0);
+    rerenderWith({ active: false });
+    rerenderWith({ active: true });
+    act(() => vi.advanceTimersByTime(80 * 5));
+    expect(props.forwardWheel).toHaveBeenCalledTimes(sent);
   });
 
   it.each([

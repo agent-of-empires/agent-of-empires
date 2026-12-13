@@ -278,6 +278,9 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
         .filter_map(|(ns, id)| match ns {
             LeaseNamespace::BackgroundTask => Some(Event::BackgroundTaskFinished {
                 task_id: id,
+                // Tracking ended; this does not prove the process died.
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+                exit_code: None,
                 ended_at: None,
             }),
             LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished { run_id: id }),
@@ -323,7 +326,7 @@ mod tests {
     #[test]
     fn an_expired_lease_clears_busy_with_no_further_frames() {
         let i = ingress(true);
-        let lease = json!({"v":2,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":1000}});
+        let lease = json!({"v":3,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":1000}});
         assert_eq!(ids(i.ingest(frame("t1", lease), true, 0, 0)), ["t1"]);
         assert!(i.leases.working(999));
         assert!(!i.leases.working(1000));
@@ -337,7 +340,7 @@ mod tests {
             if let Some(ttl) = ttl {
                 t["ttl_ms"] = json!(ttl);
             }
-            json!({"v":2,"key":key,"background_task":t})
+            json!({"v":3,"key":key,"background_task":t})
         };
         ids(i.ingest(frame("a", task("k1", "started", Some(1000))), true, 0, 0));
         assert!(i.leases.working(999));
@@ -354,7 +357,7 @@ mod tests {
     fn an_expired_task_and_run_finish_and_clear_state() {
         use crate::acp::state::AcpState;
         let i = ingress(true);
-        let aoe = json!({"v":2,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":1000},
+        let aoe = json!({"v":3,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":1000},
             "workflow_run":{"id":"w","state":"started","ttl_ms":1000}});
         let Ingested::Deliver(frames) = i.ingest(frame("a", aoe), true, 0, 0) else {
             panic!("expected delivery");
@@ -378,7 +381,10 @@ mod tests {
             apply(event);
         }
         assert!(i.lapsed_events(2000).is_empty(), "reported once");
-        assert!(state.background_tasks.is_empty());
+        assert!(state
+            .background_tasks
+            .iter()
+            .all(|t| t.status != crate::acp::state::BackgroundTaskStatus::Running));
         assert!(!state.has_active_background_agent());
     }
 
@@ -386,7 +392,7 @@ mod tests {
     fn replayed_frames_leave_nothing_to_expire() {
         let i = ingress(true);
         let aoe =
-            json!({"v":2,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":10}});
+            json!({"v":3,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":10}});
         ids(i.ingest(frame("a", aoe), false, 0, 0));
         assert!(i.lapsed_events(1000).is_empty());
     }
@@ -394,9 +400,9 @@ mod tests {
     #[test]
     fn a_derived_lease_does_not_release_an_explicit_one_of_the_same_id() {
         let i = ingress(true);
-        let busy = json!({"v":2,"key":"l1","lease":{"id":"x","kind":"busy","ttl_ms":60000}});
+        let busy = json!({"v":3,"key":"l1","lease":{"id":"x","kind":"busy","ttl_ms":60000}});
         ids(i.ingest(frame("a", busy), true, 0, 0));
-        let ended = json!({"v":2,"key":"k2","background_task":{"id":"x","state":"ended"}});
+        let ended = json!({"v":3,"key":"k2","background_task":{"id":"x","state":"ended"}});
         ids(i.ingest(frame("b", ended), true, 0, 1));
         assert!(i.leases.working(2), "the explicit lease stays");
     }
@@ -405,7 +411,7 @@ mod tests {
     fn lifecycle_is_delivered_for_live_frames_only() {
         let i = ingress(true);
         let aoe =
-            json!({"v":2,"key":"k","background_task":{"id":"b","state":"started","ttl_ms":1000}});
+            json!({"v":3,"key":"k","background_task":{"id":"b","state":"started","ttl_ms":1000}});
         let lifecycle = |ingested| match ingested {
             Ingested::Deliver(frames) => {
                 frames.into_iter().map(|d| d.lifecycle).collect::<Vec<_>>()
@@ -419,12 +425,12 @@ mod tests {
             .is_some_and(|l| l.envelope.background_task.is_some()));
 
         let aoe =
-            json!({"v":2,"key":"k2","background_task":{"id":"b2","state":"started","ttl_ms":1000}});
+            json!({"v":3,"key":"k2","background_task":{"id":"b2","state":"started","ttl_ms":1000}});
         let replayed = lifecycle(i.ingest(frame("b", aoe.clone()), false, 0, 0));
         assert!(replayed[0].is_none(), "replay emits no lifecycle");
         i.set_loading_history(true);
         let aoe =
-            json!({"v":2,"key":"k3","background_task":{"id":"b3","state":"started","ttl_ms":1000}});
+            json!({"v":3,"key":"k3","background_task":{"id":"b3","state":"started","ttl_ms":1000}});
         let loading = lifecycle(i.ingest(frame("c", aoe), true, 0, 0));
         assert!(loading[0].is_none(), "a load emits no lifecycle");
     }
@@ -433,9 +439,9 @@ mod tests {
     fn replayed_task_and_run_frames_take_no_lease() {
         let i = ingress(true);
         let task =
-            json!({"v":2,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":1000}});
+            json!({"v":3,"key":"k1","background_task":{"id":"b","state":"started","ttl_ms":1000}});
         let run =
-            json!({"v":2,"key":"k2","workflow_run":{"id":"w","state":"started","ttl_ms":1000}});
+            json!({"v":3,"key":"k2","workflow_run":{"id":"w","state":"started","ttl_ms":1000}});
         ids(i.ingest(frame("a", task), false, 0, 0));
         ids(i.ingest(frame("b", run), false, 0, 0));
         assert!(!i.leases.any_live(1));
@@ -446,10 +452,10 @@ mod tests {
         use crate::acp::aoe_meta::lease::MAX_LEASES;
         let i = ingress(true);
         for n in 0..MAX_LEASES {
-            let run = json!({"v":2,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
+            let run = json!({"v":3,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
             ids(i.ingest(frame("r", run), true, 0, 0));
         }
-        let over = json!({"v":2,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
+        let over = json!({"v":3,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
         assert!(matches!(
             i.ingest(frame("o", over), true, 0, 0),
             Ingested::Lost(IntegrationLostReason::LeaseOverflow, _)
@@ -459,14 +465,14 @@ mod tests {
     #[test]
     fn replayed_frames_do_not_hold_leases() {
         let i = ingress(true);
-        let lease = json!({"v":2,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":1000}});
+        let lease = json!({"v":3,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":1000}});
         ids(i.ingest(frame("t1", lease), false, 0, 0));
         assert!(!i.leases.working(1));
     }
 
     #[test]
     fn contract_breaks_end_a_proxied_integration_only() {
-        let broken = || frame("t", json!({"v": 2}));
+        let broken = || frame("t", json!({"v": 3}));
         // (name, proxied)
         for (name, proxied) in [("proxied", true), ("plain agent", false)] {
             let i = ingress(proxied);
@@ -487,10 +493,10 @@ mod tests {
         use crate::acp::aoe_meta::ordering::MAX_HELD;
         let i = ingress(true);
         for n in 0..MAX_HELD {
-            let aoe = json!({"v":2,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
+            let aoe = json!({"v":3,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
             assert!(ids(i.ingest(frame("h", aoe), true, 0, 0)).is_empty());
         }
-        let aoe = json!({"v":2,"key":"over","after_adapter_sequence":u64::MAX});
+        let aoe = json!({"v":3,"key":"over","after_adapter_sequence":u64::MAX});
         assert!(matches!(
             i.ingest(frame("h", aoe), true, 0, 0),
             Ingested::Lost(IntegrationLostReason::HoldOverflow, _)
@@ -500,7 +506,7 @@ mod tests {
     #[test]
     fn a_held_frame_keeps_the_epoch_it_arrived_in() {
         let i = ingress(true);
-        let held = json!({"v":2,"key":"k","after_adapter_sequence":1});
+        let held = json!({"v":3,"key":"k","after_adapter_sequence":1});
         assert!(ids(i.ingest(frame("t", held), true, 7, 0)).is_empty());
         let Ingested::Deliver(out) = i.ingest(frame("a", json!(null)), true, 9, 0) else {
             panic!("expected delivery");
@@ -513,19 +519,19 @@ mod tests {
         use crate::acp::aoe_meta::ordering::MAX_HELD;
         let i = ingress(false);
         for n in 0..MAX_HELD {
-            let aoe = json!({"v":2,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
+            let aoe = json!({"v":3,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
             assert!(ids(i.ingest(frame("h", aoe), true, 0, 0)).is_empty());
         }
-        let aoe = json!({"v":2,"key":"over","after_adapter_sequence":u64::MAX});
+        let aoe = json!({"v":3,"key":"over","after_adapter_sequence":u64::MAX});
         assert_eq!(ids(i.ingest(frame("over", aoe), true, 0, 0)), ["over"]);
     }
 
     #[test]
     fn a_session_reset_forgets_keys_and_held_frames() {
         let i = ingress(true);
-        let held = json!({"v":2,"key":"old","after_adapter_sequence":9});
+        let held = json!({"v":3,"key":"old","after_adapter_sequence":9});
         assert!(ids(i.ingest(frame("old", held), true, 0, 0)).is_empty());
-        let keyed = json!({"v":2,"key":"k"});
+        let keyed = json!({"v":3,"key":"k"});
         assert_eq!(ids(i.ingest(frame("a", keyed.clone()), true, 0, 0)), ["a"]);
         i.session_reset();
         assert_eq!(
@@ -539,7 +545,7 @@ mod tests {
     fn a_session_reset_restores_a_lost_integration() {
         let i = ingress(true);
         assert!(matches!(
-            i.ingest(frame("bad", json!({"v": 2})), true, 0, 0),
+            i.ingest(frame("bad", json!({"v": 3})), true, 0, 0),
             Ingested::Lost(..)
         ));
         assert!(ids(i.ingest(frame("a", json!(null)), true, 0, 0)).is_empty());
@@ -551,14 +557,14 @@ mod tests {
     fn frames_lost_integration_swallows_still_advance_the_adapter_count() {
         let i = ingress(true);
         assert!(matches!(
-            i.ingest(frame("bad", json!({"v": 2})), true, 0, 0),
+            i.ingest(frame("bad", json!({"v": 3})), true, 0, 0),
             Ingested::Lost(..)
         ));
         // The bad frame was adapter frame 1; frames 2 and 3 arrive while lost.
         assert!(ids(i.ingest(frame("a", json!(null)), true, 0, 0)).is_empty());
         assert!(ids(i.ingest(frame("b", json!(null)), true, 0, 0)).is_empty());
         i.session_reset();
-        let anchored = json!({"v":2,"key":"t","after_adapter_sequence":3});
+        let anchored = json!({"v":3,"key":"t","after_adapter_sequence":3});
         assert_eq!(ids(i.ingest(frame("t", anchored), true, 0, 0)), ["t"]);
     }
 
@@ -567,7 +573,7 @@ mod tests {
         let i = ingress(true);
         assert_eq!(ids(i.ingest(frame("f1", json!(null)), true, 0, 0)), ["f1"]);
         // Anchored but with an empty key: invalid, yet still a tailer frame.
-        let bad = json!({"v":2,"key":"","after_adapter_sequence":9});
+        let bad = json!({"v":3,"key":"","after_adapter_sequence":9});
         assert!(matches!(
             i.ingest(frame("bad", bad.clone()), true, 0, 0),
             Ingested::Lost(..)
@@ -575,7 +581,7 @@ mod tests {
         // Swallowed while lost: also uncounted.
         assert!(ids(i.ingest(frame("bad2", bad), true, 0, 0)).is_empty());
         i.session_reset();
-        let anchored = json!({"v":2,"key":"t","after_adapter_sequence":2});
+        let anchored = json!({"v":3,"key":"t","after_adapter_sequence":2});
         assert!(
             ids(i.ingest(frame("t", anchored), true, 0, 0)).is_empty(),
             "held for frame 2"
@@ -590,9 +596,9 @@ mod tests {
     fn a_plain_agent_invalid_anchored_frame_takes_no_adapter_frame_number() {
         let i = ingress(false);
         assert_eq!(ids(i.ingest(frame("f1", json!(null)), true, 0, 0)), ["f1"]);
-        let bad = json!({"v":2,"key":"","after_adapter_sequence":9});
+        let bad = json!({"v":3,"key":"","after_adapter_sequence":9});
         assert_eq!(ids(i.ingest(frame("bad", bad), true, 0, 0)), ["bad"]);
-        let anchored = json!({"v":2,"key":"t","after_adapter_sequence":2});
+        let anchored = json!({"v":3,"key":"t","after_adapter_sequence":2});
         assert!(
             ids(i.ingest(frame("t", anchored), true, 0, 0)).is_empty(),
             "held for frame 2"
@@ -606,13 +612,13 @@ mod tests {
     #[test]
     fn a_session_reset_releases_leases_taken_before_the_commit() {
         let i = ingress(true);
-        let lease = json!({"v":2,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
+        let lease = json!({"v":3,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
         assert_eq!(ids(i.ingest(frame("t1", lease), true, 0, 0)), ["t1"]);
         assert!(i.leases.working(1) && i.leases.any_live(1));
         i.session_reset();
         assert!(!i.leases.working(1) && !i.leases.any_live(1));
         // The new session can still take its own.
-        let again = json!({"v":2,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
+        let again = json!({"v":3,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
         ids(i.ingest(frame("t2", again), true, 0, 2));
         assert!(i.leases.working(3));
     }
@@ -621,7 +627,7 @@ mod tests {
     fn history_replayed_by_a_load_takes_no_lease() {
         let i = ingress(true);
         let lease = |key: &str, anchor: Option<u64>| {
-            let mut aoe = json!({"v":2,"key":key,"lease":{"id":key,"kind":"busy","ttl_ms":60000}});
+            let mut aoe = json!({"v":3,"key":key,"lease":{"id":key,"kind":"busy","ttl_ms":60000}});
             if let Some(n) = anchor {
                 aoe["after_adapter_sequence"] = json!(n);
             }
@@ -646,7 +652,7 @@ mod tests {
         use crate::acp::aoe_meta::lease::MAX_LEASES;
         let i = ingress(true);
         let lease = |key: String, anchor: Option<u64>| {
-            let mut aoe = json!({"v":2,"key":key,"lease":{"id":key,"kind":"task","ttl_ms":60000}});
+            let mut aoe = json!({"v":3,"key":key,"lease":{"id":key,"kind":"task","ttl_ms":60000}});
             if let Some(n) = anchor {
                 aoe["after_adapter_sequence"] = json!(n);
             }
@@ -656,7 +662,7 @@ mod tests {
             ids(i.ingest(frame("l", lease(format!("l{n}"), None)), true, 0, 0));
         }
         let next = MAX_LEASES as u64 + 1;
-        let plain_tailer = json!({"v":2,"key":"plain","after_adapter_sequence":next});
+        let plain_tailer = json!({"v":3,"key":"plain","after_adapter_sequence":next});
         assert!(ids(i.ingest(frame("tail", plain_tailer), true, 0, 0)).is_empty());
         let over = lease("over".into(), Some(next));
         assert!(ids(i.ingest(frame("over", over), true, 0, 0)).is_empty());
@@ -678,18 +684,18 @@ mod tests {
     #[test]
     fn a_lost_integration_drops_its_leases() {
         let i = ingress(true);
-        let lease = json!({"v":2,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":3600000}});
+        let lease = json!({"v":3,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":3600000}});
         ids(i.ingest(frame("t1", lease), true, 0, 0));
         assert!(i.leases.any_live(1));
         assert!(matches!(
-            i.ingest(frame("bad", json!({"v": 2})), true, 0, 1),
+            i.ingest(frame("bad", json!({"v": 3})), true, 0, 1),
             Ingested::Lost(..)
         ));
         assert!(!i.leases.any_live(1) && !i.leases.working(1));
     }
 
     fn open_task(i: &AoeIngress) {
-        let aoe = json!({"v":2,"key":"k0","background_task":{"id":"b","state":"started","ttl_ms":60000},
+        let aoe = json!({"v":3,"key":"k0","background_task":{"id":"b","state":"started","ttl_ms":60000},
             "workflow_run":{"id":"w","state":"started","ttl_ms":60000}});
         ids(i.ingest(frame("a", aoe), true, 0, 0));
     }
@@ -711,7 +717,7 @@ mod tests {
     fn loss_finishes_open_tasks_and_runs() {
         let i = ingress(true);
         open_task(&i);
-        let Ingested::Lost(_, finished) = i.ingest(frame("bad", json!({"v": 2})), true, 0, 1)
+        let Ingested::Lost(_, finished) = i.ingest(frame("bad", json!({"v": 3})), true, 0, 1)
         else {
             panic!("expected loss");
         };
@@ -753,10 +759,10 @@ mod tests {
         use crate::acp::aoe_meta::lease::MAX_LEASES;
         let i = ingress(true);
         for n in 0..MAX_LEASES {
-            let run = json!({"v":2,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
+            let run = json!({"v":3,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
             ids(i.ingest(frame("r", run), true, 0, 0));
         }
-        let over = json!({"v":2,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
+        let over = json!({"v":3,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
         let Ingested::Lost(_, finished) = i.ingest(frame("o", over), true, 0, 0) else {
             panic!("expected loss");
         };
@@ -768,10 +774,10 @@ mod tests {
         use crate::acp::aoe_meta::lease::MAX_LEASES;
         let i = ingress(false);
         for n in 0..MAX_LEASES {
-            let run = json!({"v":2,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
+            let run = json!({"v":3,"key":format!("k{n}"),"workflow_run":{"id":format!("w{n}"),"state":"started","ttl_ms":60000}});
             ids(i.ingest(frame("r", run), true, 0, 0));
         }
-        let over = json!({"v":2,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
+        let over = json!({"v":3,"key":"over","background_task":{"id":"b","state":"started","ttl_ms":60000}});
         let Ingested::Deliver(frames) = i.ingest(frame("o", over), true, 0, 0) else {
             panic!("a plain agent keeps its frames");
         };
@@ -783,7 +789,7 @@ mod tests {
     fn a_renewal_does_not_restart_the_task_until_it_lapses() {
         let i = ingress(true);
         let started = |key: &str, now: i64| {
-            let aoe = json!({"v":2,"key":key,"background_task":{"id":"b","state":"started","ttl_ms":100}});
+            let aoe = json!({"v":3,"key":key,"background_task":{"id":"b","state":"started","ttl_ms":100}});
             let Ingested::Deliver(mut frames) = i.ingest(frame("t", aoe), true, 0, now) else {
                 panic!("expected delivery");
             };

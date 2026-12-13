@@ -615,7 +615,12 @@ impl ContainerExecutionSnapshot {
                         .ok_or_else(|| anyhow::anyhow!("inspected bind has no access mode"))?
                 };
                 binds.push(super::VolumeMount {
-                    host_path: source.into(),
+                    host_path: if apple {
+                        source
+                    } else {
+                        super::runtime::docker_bind_host_path(source)
+                    }
+                    .into(),
                     container_path: destination.into(),
                     read_only,
                 });
@@ -730,6 +735,24 @@ mod tests {
             Some(std::path::PathBuf::from("/host/project/src/main.rs"))
         );
         assert_eq!(snapshot(false).host_path(target, false), None);
+    }
+
+    #[test]
+    fn capture_resolves_docker_desktop_bind_sources_to_host_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let docker = temp.path().join("docker");
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+echo '{"id":"container-id","mounts":[{"Type":"bind","Source":"/host_mnt/Users/me/repo/","Destination":"/workspace/project","RW":true}]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut runtime = snapshot(true).runtime;
+        runtime.program = docker;
+        let container = ContainerExecutionSnapshot::capture(runtime, "aoe-test").unwrap();
+        assert_eq!(container.mounts[0].host_path, "/Users/me/repo");
     }
 
     #[test]

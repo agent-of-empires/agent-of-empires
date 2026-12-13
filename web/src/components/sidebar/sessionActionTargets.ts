@@ -15,7 +15,8 @@ export type SessionAction =
   | "autoName"
   | "summarize"
   | "showOnly"
-  | "openOwnWindow";
+  | "openOwnWindow"
+  | "mcpServers";
 
 const isStructured = (s: SessionResponse) => s.view === "structured";
 
@@ -66,6 +67,7 @@ const ELIGIBLE: Record<SessionAction, (s: SessionResponse, archived: boolean) =>
   summarize: isStructured,
   showOnly: (s) => !s.trashed_at,
   openOwnWindow: (s) => !s.trashed_at,
+  mcpServers: (s) => isStructured(s) && !s.trashed_at && s.status !== "Deleting",
 };
 
 /** Whether one Session may take `action`, as its sidebar row menu decides. */
@@ -96,5 +98,6 @@ export function resolveActionTargets(sessions: SessionResponse[], optimistic: Ro
     summarize: targets("summarize"),
     showOnly: targets("showOnly"),
     openOwnWindow: targets("openOwnWindow"),
+    mcpServers: targets("mcpServers"),
   };
 }

@@ -123,6 +123,7 @@ pub enum ActionId {
     /// Log the sandboxes in (palette only; no chord). Listed only while
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
+    McpLogin,
     /// Open the selected session the way `default_attach_mode` says, or toggle the
     /// group under the cursor.
     Activate,
@@ -1469,6 +1470,18 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    Binding {
+        id: ActionId::McpLogin,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Log in to an MCP server",
+            keywords: &["mcp", "login", "log in", "oauth", "sign in", "server"],
+            group: PaletteGroup::Actions,
+        }),
+    },
     // The mnemonic keys (a/A, n/N, r/R, t/T) are taken and the home keyspace is saturated
     // (see Fork), so "Auto-name now" lands on the free v/V pair. Gated to a
     // still-default-named session by the daemon handler.
@@ -1583,6 +1596,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::PreviewScrollUp => "preview-scroll-up",
         ActionId::PreviewScrollDown => "preview-scroll-down",
         ActionId::SandboxLogin => "sandbox-login",
+        ActionId::McpLogin => "mcp-login",
         ActionId::Activate => "activate",
         ActionId::ActivateAlt => "activate-alt",
     }
@@ -1870,6 +1884,24 @@ mod tests {
             Some("Log the sandboxes in")
         );
         assert_eq!(palette_id(ActionId::SandboxLogin), "sandbox-login");
+    }
+
+    #[test]
+    fn mcp_login_is_a_palette_entry() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::McpLogin)
+            .unwrap();
+        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
+        assert!(binding.help.is_none());
+        assert_eq!(
+            binding.palette.as_ref().map(|p| p.title),
+            Some("Log in to an MCP server")
+        );
+        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
+        assert!(crate::tui::dialogs::builtin_commands(false)
+            .iter()
+            .any(|c| c.id == "mcp-login"));
     }
 
     #[test]

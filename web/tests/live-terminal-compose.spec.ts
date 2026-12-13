@@ -43,9 +43,50 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("a swipe down minimizes the sheet and keeps the draft, which survives a reload with the caret at the end", async ({
+    page,
+  }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await page.keyboard.type("keep this");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("for later");
+
+    // The drag starts on the header's title, which belongs to the swipe area.
+    const box = (await page.getByRole("dialog").getByText("Compose", { exact: true }).boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: string, y: number) =>
+      cdp.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x: box.x + box.width / 2, y }],
+      } as never);
+    const y = box.y + box.height / 2;
+    await touch("touchStart", y);
+    for (const dy of [30, 60, 100]) await touch("touchMove", y + dy);
+    await touch("touchEnd", y + 100);
+    await expect(page.getByRole("dialog", { name: /^Compose a message/ })).toHaveCount(0);
+
+    const draft = page.getByRole("button", { name: "Compose, draft saved. Tap to continue" });
+    await expect(draft).toHaveText("Draft");
+    await page.reload();
+    await draft.tap();
+    const kept = "keep this\nfor later";
+    await expect(message).toHaveValue(kept);
+    expect(await message.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([
+      kept.length,
+      kept.length,
+    ]);
+  });
+
   test("with the keyboard up, the bar's Compose moves typing into the sheet", async ({ page }) => {
     await openLiveTerminal(page, { mobile: true });
-    await page.getByRole("button", { name: "Message pinch-test", exact: true }).tap();
+    await page
+      .getByRole("button", {
+        name: "Type in terminal. Opens the keyboard; keys go straight to pinch-test",
+        exact: true,
+      })
+      .tap();
     await expect(page.getByLabel("Live terminal input")).toBeFocused();
 
     await page.getByRole("button", { name: "Compose" }).tap();
@@ -142,61 +183,122 @@ test.describe("Live terminal mobile controls", () => {
     expect(await layout()).toMatchObject({ barGap: 0, left: 8, height: 40 });
   });
 
-  test("a long-press moves the joystick to the left edge, clear of the bars below, and it stays there", async ({
+  test("the joystick ends the bottom row after Compose, a drag that leaves it keeps steering, and Tab from Compose shows its arrow buttons above Back to live", async ({
     page,
   }) => {
-    await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
-    const start = (await pad.boundingBox())!;
+    const handle = await openLiveTerminal(page, { mobile: true });
+    const pad = page.locator("[data-arrow-joystick]");
+    const row = page.locator("[data-terminal-typing-bar]");
+    const layout = await row.evaluate((bar) => {
+      const pad = bar.querySelector("[data-arrow-joystick]")!.getBoundingClientRect();
+      const compose = [...bar.querySelectorAll("button")].find((b) => b.textContent === "Compose")!;
+      const c = compose.getBoundingClientRect();
+      return {
+        last: bar.lastElementChild!.contains(bar.querySelector("[data-arrow-joystick]")),
+        afterCompose: pad.left >= c.right,
+        size: [pad.width, pad.height],
+        inside: pad.left >= 0 && pad.right <= innerWidth && pad.top >= 0 && pad.bottom <= innerHeight,
+        sameRow: Math.abs(pad.top + pad.height / 2 - (c.top + c.height / 2)) <= 1,
+      };
+    });
+    expect(layout).toEqual({ last: true, afterCompose: true, size: [48, 48], inside: true, sameRow: true });
+
+    // 20px up is still on the pad (its half is 24px) and sends Up. The drag then goes 90px left, off the pad: only a
+    // move seen there can turn it to Left.
+    const box = (await pad.boundingBox())!;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
     const cdp = await page.context().newCDPSession(page);
     const touch = (type: string, x: number, y: number) =>
       cdp.send("Input.dispatchTouchEvent", {
         type,
         touchPoints: type === "touchEnd" ? [] : [{ x, y }],
       } as never);
-    const cx = start.x + start.width / 2;
-    const cy = start.y + start.height / 2;
+    const sent = (from: number) => handle.liveInput.slice(from).map((b) => b.toString());
+    const typedBefore = handle.liveInput.length;
     await touch("touchStart", cx, cy);
-    await expect(pad).toHaveAttribute("data-moving", "true");
-    // Dropped low on the left, past the bottom of the terminal area, so the clamp has to hold it above the bars.
-    for (const step of [20, 60, 120, 200, 260]) await touch("touchMove", cx - step, cy + step);
-    await touch("touchEnd", cx - 260, cy + 260);
-    await expect(pad).not.toHaveAttribute("data-moving");
+    for (const step of [6, 20]) await touch("touchMove", cx, cy - step);
+    await expect.poll(() => sent(typedBefore)).toContain("\x1b[A");
+    const offPad = { x: cx - 90, y: cy - 20 };
+    expect(offPad.x < box.x || offPad.x > box.x + box.width || offPad.y < box.y || offPad.y > box.y + box.height).toBe(
+      true,
+    );
+    const leftBefore = handle.liveInput.length;
+    for (const dx of [40, 90]) await touch("touchMove", cx - dx, offPad.y);
+    await expect.poll(() => sent(leftBefore)).toContain("\x1b[D");
+    await touch("touchEnd", offPad.x, offPad.y);
 
-    const placed = async () => {
-      const r = await pad.evaluate((el) => {
-        const own = el.getBoundingClientRect();
-        const area = el.parentElement!.getBoundingClientRect();
-        const below = [...document.querySelectorAll("[data-terminal-toolbar], [data-live-control-strip]")].map(
-          (bar) => bar.getBoundingClientRect().top,
-        );
+    // Scrolled up, so Back to live shows in the terminal's bottom right corner, under where the cluster opens.
+    await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>("[data-live-terminal] > div")!;
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await expect(page.getByRole("button", { name: "Back to live" })).toBeVisible();
+
+    const keys = page.getByRole("group", { name: "Arrow keys" });
+    expect((await keys.boundingBox())!.width).toBeLessThanOrEqual(1);
+    await page.getByRole("button", { name: "Compose", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    const up = page.getByRole("button", { name: "Up", exact: true });
+    await expect(up).toBeFocused();
+    await expect.poll(async () => (await keys.boundingBox())?.width ?? 0).toBeGreaterThan(100);
+    const shown = (await keys.boundingBox())!;
+    expect(shown.y + shown.height).toBeLessThanOrEqual(box.y);
+    // Every button is a 44px target and is the topmost element at its centre, Right included.
+    for (const name of ["Up", "Down", "Left", "Right"]) {
+      const b = page.getByRole("button", { name, exact: true });
+      const r = (await b.boundingBox())!;
+      expect([Math.round(r.width), Math.round(r.height)], name).toEqual([44, 44]);
+      const top = await page.evaluate(
+        ({ x, y }) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label") ?? null,
+        { x: r.x + r.width / 2, y: r.y + r.height / 2 },
+      );
+      expect(top, name).toBe(name);
+    }
+    const before = handle.liveInput.length;
+    await page.keyboard.press("Enter");
+    await expect.poll(() => sent(before)).toEqual(["\x1b[A"]);
+  });
+
+  test("at 375px the Draft button, its dot and the joystick share the bottom row without overlapping, keyboard closed or up", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    await page.keyboard.type("keep this");
+    await page.getByRole("button", { name: "Minimize. Your draft is kept" }).tap();
+    const draft = page.getByRole("button", { name: "Compose, draft saved. Tap to continue" });
+    await expect(draft).toHaveText("Draft");
+
+    const row = page.locator("[data-terminal-typing-bar]");
+    const layout = () =>
+      row.evaluate((bar) => {
+        const r = (el: Element) => el.getBoundingClientRect();
+        const draft = bar.querySelector('[aria-label="Compose, draft saved. Tap to continue"]')!;
+        const dot = r(draft.querySelector("span[aria-hidden]")!);
+        const pad = r(bar.querySelector("[data-arrow-joystick]")!);
+        const items = [...bar.children].map(r).filter((b) => b.width > 0);
+        const apart = items.every((a, i) => items.slice(i + 1).every((b) => a.right <= b.left || b.right <= a.left));
         return {
-          leftGap: own.left - area.left,
-          top: own.top,
-          bottom: own.bottom,
-          areaTop: area.top,
-          areaBottom: area.bottom,
-          below,
+          apart,
+          inside: items.every((b) => b.left >= 0 && b.right <= innerWidth),
+          dotInDraft: dot.left >= r(draft).left && dot.right <= r(draft).right,
+          dotClearOfPad: dot.right <= pad.left,
+          draftUntruncated: draft.scrollWidth <= draft.clientWidth,
         };
       });
-      return { ...r, clearOfBars: r.below.every((top) => r.bottom <= top) };
-    };
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    const dropped = await placed();
-    // Dropped below the area, it rests on the left side's floor: an 8px gap above the area's bottom.
-    expect(dropped.areaBottom - dropped.bottom).toBe(8);
-    expect(dropped.top).toBeGreaterThanOrEqual(dropped.areaTop);
-    expect(dropped.below.length).toBeGreaterThan(0);
-    expect(dropped.clearOfBars).toBe(true);
-
-    await openLiveTerminal(page, { mobile: true });
-    await expect.poll(async () => (await placed()).leftGap).toBe(8);
-    expect((await placed()).bottom).toBe(dropped.bottom);
+    const ok = { apart: true, inside: true, dotInDraft: true, dotClearOfPad: true, draftUntruncated: true };
+    expect(await layout(), "keyboard closed").toEqual(ok);
+    await page.getByRole("button", { name: /^Type in terminal/ }).tap();
+    await expect(page.getByRole("button", { name: "Hide keyboard" })).toBeVisible();
+    expect(await layout(), "keyboard up").toEqual(ok);
   });
 
   test("dragging the joystick sends arrows and never opens the sidebar", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const pad = page.locator("[data-arrow-joystick]");
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;
     const cy = box.y + box.height / 2;

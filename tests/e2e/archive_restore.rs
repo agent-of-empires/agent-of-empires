@@ -1069,7 +1069,7 @@ fn trash_retained_transcript_is_read_only() {
     h.wait_for("retained-0010");
     h.type_text("must_not_send");
     h.send_paste("must_not_send");
-    h.send_keys("Tab");
+    h.send_keys("Enter");
     h.assert_screen_not_contains("Message the agent");
     h.assert_screen_not_contains("Live send failed");
     let top = h.capture_screen();

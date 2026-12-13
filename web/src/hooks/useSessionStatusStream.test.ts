@@ -33,6 +33,7 @@ describe("useSessionStatusStream", () => {
 
   afterEach(() => {
     setServerDown(false);
+    Reflect.deleteProperty(document, "visibilityState");
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -149,6 +150,98 @@ describe("useSessionStatusStream", () => {
     act(() => setServerDown(false));
     act(() => void vi.advanceTimersByTime(DELAYED_AFTER_MS * 3));
     expect(result.current.delayed).toBe(false);
+  });
+
+  it("keeps a stream the browser never closed through a short hide", () => {
+    mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(1_000));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(1);
+  });
+
+  it("redials a stream the browser never closed once the page is resumed, and only once per resume", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(ws.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
+
+    // The pageshow that accompanies the same resume must not close the fresh socket.
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(FakeSocket.all[1]!.close).not.toHaveBeenCalled();
+    expect(handlers.onResync).not.toHaveBeenCalled();
+  });
+
+  it("redials a suspend-length hide's stream on a pageshow or an online alone", () => {
+    for (const event of ["pageshow", "online"]) {
+      FakeSocket.all = [];
+      const { unmount } = mount();
+      const ws = FakeSocket.all[0]!;
+      act(() => ws.onopen?.());
+
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      act(() => document.dispatchEvent(new Event("visibilitychange")));
+      act(() => void vi.advanceTimersByTime(5_000));
+      // The page is back, but only the network event announces it.
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      act(() => window.dispatchEvent(new Event(event)));
+
+      expect(ws.close).toHaveBeenCalled();
+      expect(FakeSocket.all, event).toHaveLength(2);
+      unmount();
+    }
+  });
+
+  it("does not answer a later network event with the resume a fresh dial absorbed", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => void vi.advanceTimersByTime(5_000));
+    // The stream drops while hidden and its backoff dial comes up inside the resume's grace.
+    act(() => ws.onclose?.());
+    act(() => void vi.advanceTimersByTime(200));
+    expect(FakeSocket.all).toHaveLength(2);
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(FakeSocket.all).toHaveLength(2);
+
+    // An hour later a Wi-Fi flap must not inherit that absorbed resume.
+    act(() => void vi.advanceTimersByTime(3_600_000));
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(handlers.onResync).not.toHaveBeenCalled();
+  });
+
+  it("leaves a live stream alone when the network returns without a suspend", () => {
+    const { handlers } = mount();
+    const ws = FakeSocket.all[0]!;
+    act(() => ws.onopen?.());
+
+    // A Wi-Fi flap on a page that never hid says nothing about the stream, and a redial refetches the list.
+    act(() => window.dispatchEvent(new Event("online")));
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(handlers.onResync).not.toHaveBeenCalled();
   });
 
   it("redials at once when the Daemon answers again instead of waiting out the backoff", () => {

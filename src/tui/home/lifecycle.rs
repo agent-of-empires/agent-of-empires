@@ -170,11 +170,9 @@ impl HomeView {
             pending_hooks_install_data: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
-            intro_dialog: None,
-            pending_intro_theme: None,
+            welcome_dialog: None,
+            browser_handoff: None,
             no_agents_dialog: None,
-            first_session_agent: None,
-            intro_acp_save: None,
             changelog_dialog: None,
             info_dialog: None,
             pending_indeterminate_resolution: None,
@@ -194,6 +192,7 @@ impl HomeView {
             sandbox_login_retiring: Vec::new(),
             sandbox_login_clock: Default::default(),
             sandbox_login_selection: None,
+            mcp_login_dialog: None,
             command_palette: None,
             serve_view: None,
             serve_jobs: super::super::dialogs::ServeJobs::default(),
@@ -203,11 +202,14 @@ impl HomeView {
             dashboard_launch: None,
             dashboard_stop: None,
             update_confirm_dialog: None,
-            telemetry_consent_dialog: None,
+            telemetry_ask: false,
+            telemetry_ask_targets: Vec::new(),
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
             tips_badge_rect: None,
+            web_link_rect: None,
+            web_link_hover: Default::default(),
             tips_badge_hovered: false,
             send_message_dialog: None,
             permission_response_dialog: None,
@@ -334,8 +336,16 @@ impl HomeView {
             host_tab_title,
             active_tui_count: 1,
             serve_running: false,
+            serve_url: None,
             serve_probe: crate::tui::worker::Worker::spawn("aoe-serve-probe", |()| {
-                crate::cli::serve::web_daemon_pid().is_some()
+                let running = crate::cli::serve::web_daemon_pid().is_some();
+                // A build without the dashboard bundle serves only the API: no page to link.
+                let url = (running && cfg!(feature = "web"))
+                    .then(|| {
+                        crate::cli::serve::local_browser_url(&crate::cli::serve::read_serve_urls())
+                    })
+                    .flatten();
+                ServeProbe { running, url }
             }),
             serve_probe_in_flight: false,
             idle_decay_window,
@@ -498,6 +508,7 @@ impl HomeView {
     /// Refresh read-only presentation metadata, retaining the last acknowledged canonical projection.
     pub fn reload(&mut self) {
         self.refresh_shortcut_bar_tip();
+        self.drop_telemetry_ask_if_answered();
         self.reload_storage_only();
     }
 

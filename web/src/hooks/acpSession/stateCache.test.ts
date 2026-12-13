@@ -10,7 +10,7 @@ import {
   type AcpState,
   type ActivityRow,
   type BackgroundAgent,
-  type BackgroundShell,
+  type BackgroundTask,
 } from "../../lib/acpTypes";
 import { PENDING_DONE_KEY_PREFIX, PENDING_KEY_PREFIX, STORAGE_KEY_PREFIX } from "../../lib/acpStateStorage";
 import {
@@ -22,7 +22,7 @@ import {
   loadPersistedState,
   persistState,
   useBackgroundAgents,
-  useBackgroundShells,
+  useBackgroundTasks,
 } from "./stateCache";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
@@ -48,8 +48,39 @@ describe("loadPersistedState", () => {
     });
   });
 
+  it("drops background task ids an older bundle stored", () => {
+    writeEntry("ids", { ...emptyAcpState(), backgroundTasks: ["t-1"] });
+    expect(loadPersistedState("ids")?.backgroundTasks).toEqual([]);
+  });
+
+  it("resets background tasks that are not valid records and keeps valid ones", () => {
+    const valid = {
+      taskId: "t-1",
+      command: "sleep",
+      status: "running",
+      exitCode: null,
+      startedAt: null,
+      endedAt: null,
+    };
+    for (const [id, tasks, expected] of [
+      ["null", [null], []],
+      ["status", [{ ...valid, status: "bogus" }], []],
+      ["taskId", [{ ...valid, taskId: 1 }], []],
+      ["valid", [valid], [valid]],
+    ] as const) {
+      writeEntry(`bt-${id}`, { ...emptyAcpState(), backgroundTasks: tasks });
+      expect(loadPersistedState(`bt-${id}`)?.backgroundTasks).toEqual(expected);
+    }
+  });
+
+  it("tags a cached elicitation without a mode as a form", () => {
+    const { mode: _mode, ...legacy } = { mode: "form", nonce: "e-old", message: "Pick", questions: [], resolved: null };
+    writeEntry("legacy-mode", { ...emptyAcpState(), pendingElicitations: [legacy] });
+    expect(loadPersistedState("legacy-mode")?.pendingElicitations).toEqual([{ ...legacy, mode: "form" }]);
+  });
+
   it("preserves stored values", () => {
-    const elicitation = { nonce: "e-1", message: "Pick", questions: [], resolved: null };
+    const elicitation = { mode: "form", nonce: "e-1", message: "Pick", questions: [], resolved: null };
     const activity = [{ id: "u", kind: "user_prompt", text: "u", at: "t" }];
     writeEntry("seq", { ...emptyAcpState(), oldestSeq: 42, activity, pendingElicitations: [elicitation] });
     const loaded = loadPersistedState("seq");
@@ -476,8 +507,8 @@ describe("persistState (#1833)", () => {
       optimisticRows: [row],
       inflightPromptIds: ["o1"],
       restartInFlight: true,
-      restartStoppedSent: true,
       restartFailure: "Server returned 500.",
+      restartFailedStart: true,
       retriedError: "boom",
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
@@ -485,10 +516,10 @@ describe("persistState (#1833)", () => {
       state.optimisticRows,
       state.inflightPromptIds,
       state.restartInFlight,
-      state.restartStoppedSent,
       state.restartFailure,
+      state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, false, null, null]);
+    ]).toEqual([[], [], false, null, false, null]);
   });
 
   it("drops what a failed Retry retried, so a reload reads as a first failure", () => {
@@ -535,15 +566,15 @@ describe("useBackgroundAgents", () => {
   });
 });
 
-describe("useBackgroundShells", () => {
+describe("useBackgroundTasks", () => {
   it("follows cache writes for its session without a socket", () => {
-    const { result, unmount } = renderHook(() => useBackgroundShells("sess-sh"));
+    const { result, unmount } = renderHook(() => useBackgroundTasks("sess-sh"));
     expect(result.current).toEqual([]);
-    const shells: BackgroundShell[] = [
-      { taskId: "t1", command: "sleep 9", startedAt: null, endedAt: null, finished: false },
+    const tasks: BackgroundTask[] = [
+      { taskId: "t1", command: "sleep 9", status: "running", exitCode: null, startedAt: null, endedAt: null },
     ];
-    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundShells: shells }));
-    expect(result.current).toBe(shells);
+    act(() => cacheSet("sess-sh", { ...emptyAcpState(), backgroundTasks: tasks }));
+    expect(result.current).toBe(tasks);
     unmount();
     clearAcpCache("sess-sh");
   });
