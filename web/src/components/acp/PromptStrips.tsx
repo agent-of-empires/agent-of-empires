@@ -317,9 +317,11 @@ export function QueuedPromptsStrip({
         <Tooltip
           multiline
           text={
-            queued.some((q) => q.pending)
-              ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-              : `Sends when ${agent} is free, even if you close this tab.`
+            queued.some((q) => q.waiting)
+              ? "A message isn't sent yet. This browser sends it after your earlier message."
+              : queued.some((q) => q.pending)
+                ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
+                : `Sends when ${agent} is free, even if you close this tab.`
           }
         >
           <span
@@ -379,7 +381,13 @@ export function QueuedPromptsStrip({
                 onStopTurn={onStopTurn}
                 canSendNow={canSendNow}
                 action={
-                  blockedReason ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
+                  q.waiting
+                    ? "dropOnly"
+                    : blockedReason
+                      ? "disabled"
+                      : isClearAlias(q.text, soloAliases)
+                        ? reason.soloAction
+                        : reason.action
                 }
                 disabledReason={
                   blockedReason ??

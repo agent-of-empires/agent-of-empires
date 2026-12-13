@@ -957,6 +957,8 @@ export interface QueuedPrompt {
   attachments?: PromptAttachmentInput[];
   /** Unconfirmed optimistic row, kept by a hydrate that races the enqueue POST. */
   pending?: boolean;
+  /** Display only: this browser sends the row after an earlier message is answered. Never stored. */
+  waiting?: boolean;
 }
 
 export interface ActivityRow {
