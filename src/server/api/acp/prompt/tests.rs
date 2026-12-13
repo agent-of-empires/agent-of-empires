@@ -127,6 +127,8 @@ async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
 
 #[tokio::test]
 async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
+    use crate::server::api::queue::{queue_enqueue, EnqueueRequest};
+
     for (after_publish, delivered) in [(false, false), (true, false), (true, true)] {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let id = "receipt-write-failure";
@@ -206,6 +208,29 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
                 body,
                 serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
             );
+
+            let enqueue = queue_enqueue(
+                State(state.clone()),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(EnqueueRequest {
+                    id: "new".into(),
+                    text: "new prompt".into(),
+                    origin_device: None,
+                    attachments: vec![],
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(enqueue.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_str(&body_text(enqueue).await).unwrap();
+            assert_eq!(body, serde_json::json!({"id": "new", "delivered": true}));
+            assert!(state
+                .session_service
+                .queued_prompts_snapshot(id)
+                .await
+                .is_empty());
+
             assert_eq!(
                 submit(state.clone(), "other").await.status(),
                 StatusCode::INTERNAL_SERVER_ERROR
