@@ -2538,6 +2538,7 @@ describe("server queue", () => {
       const tab = await openSecondTab(id);
       try {
         expect(posts("/queue")).toEqual([]);
+        expect(waitingTexts(tab)).toEqual(["second"]);
         await answerFirst();
         await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
         await waitFor(() => expect(tab.result.current.state.queuedPrompts).toEqual([]));
@@ -2562,10 +2563,34 @@ describe("server queue", () => {
         await act(async () => tabLocks.releaseHeld());
         await waitFor(() => expect(textsOnServer()).toEqual(["second edited"]));
         expect(posts("/queue")).toHaveLength(1);
+        await waitFor(() => expect(tab.result.current.state.queuedPrompts).toMatchObject([{ pending: false }]));
+        expect(waitingTexts(tab)).toEqual([]);
       } finally {
         tab.unmount();
         await finish();
       }
+    });
+
+    it.each([
+      { name: "the second tab's edit", here: undefined, sent: "edited there" },
+      { name: "its own edit when both tabs edited", here: "edited here", sent: "edited here" },
+    ])("sends $name from the tab that holds a waiting prompt", async ({ here, sent }) => {
+      serverBusy = true;
+      const id = `sess-tabs-edit-${here ?? "there"}`.replace(" ", "-");
+      const hook = await openSession(id);
+      const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      const tab = await openSecondTab(id);
+      try {
+        const rowId = tab.result.current.state.queuedPrompts[0]!.id;
+        if (here) act(() => hook.result.current.editQueuedPrompt(rowId, here));
+        act(() => tab.result.current.editQueuedPrompt(rowId, "edited there"));
+        await answerFirst();
+        await waitFor(() => expect(promptTexts()).toEqual(["first", sent]));
+      } finally {
+        tab.unmount();
+        await finish();
+      }
+      expect(posts("/queue")).toEqual([]);
     });
 
     it("never sends a waiting prompt that the second tab removed", async () => {

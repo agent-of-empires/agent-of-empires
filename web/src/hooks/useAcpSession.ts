@@ -232,6 +232,7 @@ const heldBackIds = new Set<string>();
 
 // Held by the tab that will send a pending row. Plain http has no locks, so there two tabs can both send it.
 const pendingRowLock = (id: string) => `aoe-pending-prompt:${id}`;
+const heldByOtherTabIds = new Set<string>();
 
 /** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row meanwhile. */
 function orderPromptSend(
@@ -264,11 +265,11 @@ function orderPromptSend(
       await earlier;
       const edited = order.waiting.get(id);
       if (edited === undefined) return;
+      current = edited === text ? (storedPendingText(sessionId, id) ?? text) : edited;
       const removedElsewhere = isPendingRowFinished(sessionId, id);
       order.waiting.delete(id);
       flushSync(() => dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id }));
       if (removedElsewhere) return;
-      current = edited;
     }
     const sending = send(id, current, earlier !== undefined);
     void beforeDeadline(sending, limitMs).then(done, done);
@@ -448,8 +449,12 @@ async function recoverPendingRow(sessionId: string, entry: QueuePosts, row: Queu
     return !lock;
   });
   if (!heldElsewhere) return;
+  heldByOtherTabIds.add(row.id);
   void navigator.locks
-    .request(name, () => postQueuedInOrder(sessionId, (later) => settlePendingRow(sessionId, later, row)))
+    .request(name, () => {
+      heldByOtherTabIds.delete(row.id);
+      return postQueuedInOrder(sessionId, (later) => settlePendingRow(sessionId, later, row));
+    })
     .catch(() => {});
 }
 
@@ -533,8 +538,9 @@ export function useAcpSession(
   const visibleQueue = useMemo(() => {
     if (queueClearState) return [];
     const waiting = sessionId ? queueAdmissionOrder.get(sessionId)?.waiting : undefined;
-    if (!waiting?.size) return state.queuedPrompts;
-    return state.queuedPrompts.map((q) => (waiting.has(q.id) ? { ...q, waiting: true } : q));
+    const waits = (q: QueuedPrompt) => waiting?.has(q.id) || heldByOtherTabIds.has(q.id);
+    if (!state.queuedPrompts.some(waits)) return state.queuedPrompts;
+    return state.queuedPrompts.map((q) => (waits(q) ? { ...q, waiting: true } : q));
   }, [queueClearState, state.queuedPrompts, sessionId]);
   const visibleState = useMemo(
     () => (visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue }),
