@@ -153,13 +153,15 @@ fn install_hooks_with(
             }
             remove_empty_events(settings_hooks);
             for (event_name, aoe_groups) in build_aoe_hooks(events.as_ref(), target) {
-                match settings_hooks
-                    .get_mut(&event_name)
-                    .and_then(Value::as_array_mut)
-                {
-                    Some(existing) => {
+                match settings_hooks.get_mut(&event_name) {
+                    Some(Value::Array(existing)) => {
                         existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
                     }
+                    Some(_) => anyhow::bail!(
+                        "hooks.{} in {} is not a JSON array",
+                        event_name,
+                        settings_path.display()
+                    ),
                     None => {
                         settings_hooks.insert(event_name, aoe_groups);
                     }
