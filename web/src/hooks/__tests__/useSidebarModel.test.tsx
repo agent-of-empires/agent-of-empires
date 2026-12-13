@@ -601,7 +601,7 @@ describe("plugin sorts", () => {
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
   });
 
-  it("restores the pick in a normal window but not in a focus window, which sets no marker", async () => {
+  it("restores the pick in a normal window but not in a focus window, which sets no marker and clears none on close", async () => {
     localStorage.setItem(PICK_KEY, JSON.stringify(cost));
     const url = window.location.href;
     const normal = mount();
@@ -621,6 +621,10 @@ describe("plugin sorts", () => {
       expect(rows(focus.result)).toEqual(sharedCustomRows);
       expect(writes).toEqual([]);
       expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
+      const sent = vi.spyOn(globalThis, "fetch");
+      window.dispatchEvent(new Event("pagehide"));
+      expect(sent).not.toHaveBeenCalled();
+      sent.mockRestore();
     } finally {
       window.history.replaceState(null, "", url);
     }
