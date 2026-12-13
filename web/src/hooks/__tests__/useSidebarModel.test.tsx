@@ -557,8 +557,8 @@ describe("plugin sorts", () => {
     first.unmount();
 
     const second = mount();
-    await waitFor(() => expect(second.result.current.model.pluginSortRef).toEqual(cost));
-    expect(rows(second.result)).toEqual(costRows);
+    await waitFor(() => expect(rows(second.result)).toEqual(costRows));
+    expect(second.result.current.model.pluginSortRef).toEqual(cost);
     act(() => second.result.current.model.selectSort("custom"));
     expect(storedPick()).toBeNull();
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
