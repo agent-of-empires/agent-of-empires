@@ -72,7 +72,7 @@ fn live_footer_explains_pinned_agent_clipboard_after_recovery() {
         tmux_name,
         None,
         lease,
-        Some("%42".into()),
+        Some(crate::tmux::test_helpers::test_agent_identity("%42")),
     ));
     env.view.mutate_instance(&id, |inst| {
         inst.status = crate::session::Status::Running;
@@ -738,7 +738,7 @@ fn recovered_live_send_previews_and_types_into_the_same_pane() {
             name,
             LiveSendTarget::Agent,
             NativeLease::valid_for_test(),
-            Some(pane.to_owned()),
+            Some(crate::tmux::test_helpers::observe_test_agent(name, pane)),
         )
         .expect("enter recovered live send");
     };
@@ -1736,7 +1736,7 @@ fn recovered_send_keeps_the_draft_when_the_agent_changes_before_delivery() {
     let id = inst.id.clone();
     let receipt = RecoveryPane {
         generation: inst.lifecycle_generation,
-        pane_id: "%42".into(),
+        identity: crate::tmux::test_helpers::test_agent_identity("%42"),
     };
     Storage::new_unwatched("test")
         .unwrap()
@@ -2186,6 +2186,7 @@ fn a_refused_send_keeps_its_text() {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
                     agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };
@@ -2502,6 +2503,7 @@ fn a_send_draft_belongs_to_its_session_until_sent() {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
                     agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 };

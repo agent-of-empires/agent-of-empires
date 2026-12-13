@@ -2893,7 +2893,7 @@ impl HomeView {
         let pinned = self
             .live_send_worker
             .as_ref()
-            .and_then(live_send::LiveSendWorker::pinned_pane)
+            .and_then(live_send::LiveSendWorker::pinned_identity)
             .filter(|_| live);
         let retargeted = self.preview_capture_worker.as_mut().is_some_and(|worker| {
             worker.set_target(desired.as_deref().unwrap_or_default(), pinned)
@@ -2922,7 +2922,11 @@ impl HomeView {
                     TerminalMode::Host => &mut self.terminal_preview_cache,
                 },
             };
-            if cache.capture_target.as_deref() != pinned.or(desired.as_deref()) {
+            if cache.capture_target.as_deref()
+                != pinned
+                    .map(|pane| pane.pane_id.as_str())
+                    .or(desired.as_deref())
+            {
                 *cache = super::PreviewCache::default();
             } else {
                 cache.cursor = None;

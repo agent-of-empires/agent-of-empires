@@ -1425,6 +1425,7 @@ async fn native_agent_hooks_can_reenter_without_releasing_launch_ownership() {
             .unwrap();
         let terminal_name = terminal["tmux_session"].as_str().unwrap();
         assert!(terminal.get("agent_pane_id").is_none());
+        assert!(terminal.get("agent_pane_identity").is_none());
         std::fs::write(&hook, format!(r#"#!/bin/sh
 set -eu
 if [ -f "{completed}" ]; then exit 0; fi
@@ -1476,6 +1477,7 @@ printf done > "{completed}"
         } else {
             assert_eq!(started_response["status"], "restarted");
             assert!(started_response.get("agent_pane_id").is_none());
+            assert!(started_response.get("agent_pane_identity").is_none());
         }
         let snapshot: RuntimeSnapshot = http
             .get("http://localhost/api/runtime/snapshot")
@@ -1522,7 +1524,7 @@ printf done > "{completed}"
                 "-p",
                 "-t",
                 &format!("={}:^.0", ready.outcome.tmux_session),
-                "#{pane_width}x#{pane_height} #{pane_id}",
+                "#{pane_width}x#{pane_height} #{pane_id} #{pane_pid} #{pane_current_command}",
             ])
             .output()
             .unwrap();
@@ -1531,14 +1533,22 @@ printf done > "{completed}"
             "{}",
             String::from_utf8_lossy(&grid.stderr)
         );
-        let (size, pane_id) = std::str::from_utf8(&grid.stdout)
-            .unwrap()
-            .trim()
-            .split_once(' ')
-            .unwrap();
+        let grid = std::str::from_utf8(&grid.stdout).unwrap().trim();
+        let (size, pane) = grid.split_once(' ').unwrap();
+        let (pane_id, process) = pane.split_once(' ').unwrap();
+        let (pane_pid, command) = process.split_once(' ').unwrap();
         assert_eq!(size, "137x41");
         assert!(ready.outcome.agent_process_confirmed);
         assert_eq!(ready.outcome.agent_pane_id.as_deref(), Some(pane_id));
+        let identity = ready
+            .outcome
+            .agent_pane_identity
+            .as_ref()
+            .expect("warm ensure omitted the live agent identity");
+        assert_eq!(identity.pane_id, pane_id);
+        assert_eq!(identity.pane_pid, pane_pid.parse::<u32>().unwrap());
+        assert!(identity.foreground_pid > 0);
+        assert_eq!(identity.foreground_command, command);
         assert_eq!(ready.cursor.epoch, epoch);
         assert_eq!(
             std::fs::read_to_string(&launched).unwrap(),

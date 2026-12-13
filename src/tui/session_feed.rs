@@ -381,7 +381,7 @@ pub(crate) struct PreparedTerminal {
 
 pub(crate) struct RecoveryPane {
     pub generation: u64,
-    pub pane_id: String,
+    pub identity: crate::daemon::AgentPaneIdentity,
 }
 
 enum CommandRequest {
@@ -2382,13 +2382,10 @@ impl SessionFeed {
                             let ready = outcome.ok_or("Prepared target unavailable").and_then(|outcome| {
                                 let recovery = match recovery_generation {
                                     Some(generation) => {
-                                        if !outcome.agent_process_confirmed {
+                                        let Some(identity) = outcome.agent_pane_identity else {
                                             return Err("Could not confirm the agent process is running. Restart the session and try again.");
-                                        }
-                                        Some(RecoveryPane {
-                                            generation,
-                                            pane_id: outcome.agent_pane_id.ok_or("Prepared target unavailable")?,
-                                        })
+                                        };
+                                        Some(RecoveryPane { generation, identity })
                                     }
                                     None => None,
                                 };
@@ -3676,6 +3673,7 @@ mod tests {
                             status: crate::daemon::TerminalTargetStatus::Exists,
                             agent_process_confirmed: false,
                             agent_pane_id: None,
+                            agent_pane_identity: None,
                             lifecycle_generation: 4,
                             profile: "test".into(),
                         },
@@ -5190,6 +5188,7 @@ mod tests {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
                     agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 3,
                     profile: "test".into(),
                 },
@@ -5241,6 +5240,7 @@ mod tests {
                     status: crate::daemon::TerminalTargetStatus::Alive,
                     agent_process_confirmed: false,
                     agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },
@@ -5274,7 +5274,6 @@ mod tests {
         let unconfirmed_process = Err(
             "Could not confirm the agent process is running. Restart the session and try again.",
         );
-        let unavailable = Err("Prepared target unavailable");
         for (statuses, pane, tmux_session, generations, receipt, expected) in [
             (
                 unknown,
@@ -5321,7 +5320,7 @@ mod tests {
                 same,
                 (4, 4),
                 (Existing, (true, None)),
-                unavailable,
+                unconfirmed_process,
             ),
             (
                 starting,
@@ -5391,6 +5390,9 @@ mod tests {
                         status: receipt_status,
                         agent_process_confirmed,
                         agent_pane_id: agent_pane_id.map(str::to_owned),
+                        agent_pane_identity: agent_pane_id
+                            .filter(|_| agent_process_confirmed)
+                            .map(crate::tmux::test_helpers::test_agent_identity),
                         lifecycle_generation: receipt_generation,
                         profile: "test".into(),
                     },
@@ -5516,6 +5518,7 @@ mod tests {
                     status: crate::daemon::TerminalTargetStatus::Exists,
                     agent_process_confirmed: false,
                     agent_pane_id: None,
+                    agent_pane_identity: None,
                     lifecycle_generation: 4,
                     profile: "test".into(),
                 },

@@ -44,12 +44,12 @@ fn deliver_to_live_pane(
     check_draft: bool,
     message: &str,
     delay: u64,
-    pinned_pane: Option<&str>,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
 ) -> Result<(), String> {
     let failed = |e: anyhow::Error| format!("Failed to send message: {e}");
     let resolved;
     let pane = match pinned_pane {
-        Some(pane) => pane,
+        Some(pane) => pane.pane_id.as_str(),
         None => {
             resolved = tmux
                 .live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())
@@ -66,8 +66,8 @@ fn deliver_to_live_pane(
     }
     #[cfg(test)]
     crate::tmux::test_helpers::after_input_check(pane);
-    if pinned_pane.is_some() {
-        tmux.send_keys_to_agent_pane(pane, message, delay)
+    if let Some(pinned) = pinned_pane {
+        tmux.send_keys_to_agent_pane(pinned, message, delay)
     } else {
         tmux.send_keys_to_pane(pane, message, delay)
     }
@@ -327,7 +327,7 @@ impl HomeView {
             check_draft,
             message,
             delay,
-            recovery.map(|r| r.pane_id.as_str()),
+            recovery.map(|r| &r.identity),
         ) {
             self.refuse_send(session_id, target, &inst.title, message, &refusal);
             return;
@@ -591,18 +591,40 @@ mod deliver_to_live_pane_tests {
         crate::tmux::test_helpers::wait_for_pane_command(&pinned, "cat");
         let inst = crate::session::Instance::new("recovered-send", "/tmp");
         let tmux = crate::tmux::Session::from_name(session.name());
+        let identity = crate::tmux::test_helpers::observe_test_agent(session.name(), &pinned);
 
-        deliver_to_live_pane(&inst, &tmux, true, "original", 0, Some(&pinned)).unwrap();
+        deliver_to_live_pane(&inst, &tmux, true, "original", 0, Some(&identity)).unwrap();
         wait_for("receipt pane", "input not delivered", || {
             pane_shows(&pinned, "original")
         });
+        let pane = pinned.clone();
+        crate::tmux::test_helpers::on_input_checked(&pinned, move || {
+            assert!(crate::tmux::tmux_command()
+                .args(["respawn-pane", "-k", "-t", &pane, "exec cat"])
+                .status()
+                .unwrap()
+                .success());
+            crate::tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        });
+        let error = deliver_to_live_pane(&inst, &tmux, true, "wrong-process", 0, Some(&identity))
+            .unwrap_err();
+        assert!(error.contains("confirmed agent process changed"), "{error}");
+        crate::tmux::InputPane::Resolved(&pinned)
+            .send_literal("same-pane-fence")
+            .unwrap();
+        wait_for("replacement", "replacement never echoed the fence", || {
+            pane_shows(&pinned, "same-pane-fence")
+        });
+        assert!(!pane_shows(&pinned, "wrong-process"));
         assert!(crate::tmux::tmux_command()
             .args(["kill-pane", "-t", &pinned])
             .status()
             .unwrap()
             .success());
         assert_eq!(only_pane_id(session.name()), first);
-        assert!(deliver_to_live_pane(&inst, &tmux, true, "replacement", 0, Some(&pinned)).is_err());
+        assert!(
+            deliver_to_live_pane(&inst, &tmux, true, "replacement", 0, Some(&identity)).is_err()
+        );
         let remaining = captured(&first);
         assert!(!remaining.contains("original") && !remaining.contains("replacement"));
     }

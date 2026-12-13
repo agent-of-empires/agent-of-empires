@@ -13,6 +13,7 @@ use super::{
     SessionExistence, SESSION_PREFIX,
 };
 use crate::cli::truncate_id;
+use crate::daemon::AgentPaneIdentity;
 use crate::process;
 use crate::session::environment::shell_escape_script_word;
 use crate::session::Status;
@@ -813,10 +814,25 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
+        self.attach_target(None)
+    }
+
+    pub(crate) fn attach_agent_pane(&self, pane: &AgentPaneIdentity) -> Result<()> {
+        self.attach_target(Some(pane))
+    }
+
+    fn attach_target(&self, pinned: Option<&AgentPaneIdentity>) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
-        let target = format!("={}:", self.name);
+        let target = match pinned {
+            Some(pane) => {
+                let window =
+                    self.confirmed_agent_window(pane, &crate::tmux::TmuxCommandDeadline::new())?;
+                format!("={}:@{window}.{}", self.name, pane.pane_id)
+            }
+            None => format!("={}:", self.name),
+        };
 
         let switch_existing = if crate::tmux::utils::inside_tmux() {
             match crate::tmux::current_session_for_current_pane()? {
@@ -1560,12 +1576,12 @@ impl Session {
     pub(crate) fn capture_plain_for_preview(
         &self,
         lines: usize,
-        pinned_pane: Option<&str>,
+        pinned_pane: Option<&AgentPaneIdentity>,
     ) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = match pinned_pane {
-            Some(pane) if self.probe_live_agent_in(pane, &deadline)? => {
-                std::borrow::Cow::Borrowed(pane)
+            Some(pane) if self.matches_agent_pane(pane, &deadline)? => {
+                std::borrow::Cow::Borrowed(pane.pane_id.as_str())
             }
             Some(_) => return Ok(String::new()),
             None if self.exists_with_deadline(&deadline) => {
@@ -1662,25 +1678,39 @@ impl Session {
             .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))
     }
 
-    /// Verify the receipt pane in this session's own list, including linked windows.
-    pub(crate) fn confirms_live_agent_in(
+    /// Sample the foreground identity of a pane while it belongs to this session.
+    pub(crate) fn agent_pane_identity(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> bool {
-        self.probe_live_agent_in(pane, deadline).unwrap_or(false)
+    ) -> Result<Option<AgentPaneIdentity>> {
+        Ok(self
+            .observe_agent_pane(pane, deadline)?
+            .map(|(identity, _)| identity))
     }
 
-    fn probe_live_agent_in(
+    pub(crate) fn matches_agent_pane(
+        &self,
+        expected: &AgentPaneIdentity,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
+        Ok(self
+            .agent_pane_identity(&expected.pane_id, deadline)?
+            .as_ref()
+            == Some(expected))
+    }
+
+    fn observe_agent_pane(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
-    ) -> Result<bool> {
+    ) -> Result<Option<(AgentPaneIdentity, u32)>> {
         if !super::utils::is_pane_id(pane) {
-            return Ok(false);
+            return Ok(None);
         }
         // Only this pane may contribute command text to the result.
-        const FIELDS: &str = "#{pane_dead}\t#{pane_current_command}\t#{pane_start_command}";
+        const FIELDS: &str =
+            "#{pane_dead}\t#{pane_pid}\t#{window_id}\t#{pane_current_command}\t#{pane_start_command}";
         let mut command = crate::tmux::tmux_query_command();
         command.args([
             "list-panes",
@@ -1693,7 +1723,7 @@ impl Session {
         let output = deadline.run(&mut command)?;
         if !output.status.success() {
             if super::utils::session_confirmed_absent(&output.stderr, &self.name, deadline) {
-                return Ok(false);
+                return Ok(None);
             }
             bail!(
                 "tmux list-panes failed: {}",
@@ -1702,30 +1732,86 @@ impl Session {
         }
         let fields = std::str::from_utf8(&output.stdout)?.trim_matches('\n');
         if fields.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut fields = fields.splitn(3, '\t');
-        match (fields.next(), fields.next(), fields.next()) {
-            (Some("1"), _, _) => Ok(false),
-            (Some("0"), Some(current), Some(start)) if !current.is_empty() => {
-                Ok(!super::utils::is_pane_running_shell_command(
-                    current,
-                    start.contains(PANE_ENV_FILE_PREFIX),
-                ))
-            }
-            _ => bail!("tmux did not report the state of pane {pane}"),
+        let mut fields = fields.splitn(5, '\t');
+        let dead = fields.next().unwrap_or_default();
+        if dead == "1" {
+            return Ok(None);
         }
+        let (Some(pane_pid), Some(window), Some(command), Some(start)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            bail!("tmux did not report the state of pane {pane}");
+        };
+        anyhow::ensure!(
+            dead == "0" && !command.is_empty(),
+            "tmux did not report a live command for pane {pane}"
+        );
+        if super::utils::is_pane_running_shell_command(
+            command,
+            start.contains(PANE_ENV_FILE_PREFIX),
+        ) {
+            return Ok(None);
+        }
+        let pane_pid = pane_pid.parse::<u32>()?;
+        let foreground_pid = process::foreground_group_leader(pane_pid)?.ok_or_else(|| {
+            anyhow::anyhow!("Could not identify the foreground process of pane {pane}")
+        })?;
+        let foreground_birth =
+            process::process_birth_identity(foreground_pid)?.ok_or_else(|| {
+                anyhow::anyhow!("The foreground process of pane {pane} changed during inspection")
+            })?;
+        let foreground_image = process::foreground_image_identity(foreground_pid)?;
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            foreground_image.is_some(),
+            "The foreground executable of pane {pane} is unavailable"
+        );
+        anyhow::ensure!(
+            process::foreground_group_leader(pane_pid)? == Some(foreground_pid),
+            "The foreground process of pane {pane} changed during inspection"
+        );
+        Ok(Some((
+            AgentPaneIdentity {
+                pane_id: pane.to_owned(),
+                pane_pid,
+                foreground_pid,
+                foreground_birth,
+                foreground_image,
+                foreground_command: command.to_owned(),
+            },
+            window
+                .strip_prefix('@')
+                .ok_or_else(|| anyhow::anyhow!("tmux did not report the window for pane {pane}"))?
+                .parse()?,
+        )))
+    }
+
+    fn confirmed_agent_window(
+        &self,
+        expected: &AgentPaneIdentity,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<u32> {
+        self.observe_agent_pane(&expected.pane_id, deadline)?
+            .filter(|(current, _)| current == expected)
+            .map(|(_, window)| window)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The confirmed agent process changed before input could be delivered"
+                )
+            })
     }
 
     pub(crate) fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
-        pinned_pane: Option<&str>,
+        pinned_pane: Option<&AgentPaneIdentity>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
         let target = match pinned_pane {
-            Some(pane) if self.probe_live_agent_in(pane, deadline)? => {
-                std::borrow::Cow::Borrowed(pane)
+            Some(pane) if self.matches_agent_pane(pane, deadline)? => {
+                std::borrow::Cow::Borrowed(pane.pane_id.as_str())
             }
             Some(_) => return Ok((String::new(), None)),
             None => std::borrow::Cow::Owned(self.live_pane_target_with_deadline(deadline)?),
@@ -1912,7 +1998,7 @@ impl Session {
     /// Submit only while the receipt's pane still holds a live agent, including after the delay.
     pub(crate) fn send_keys_to_agent_pane(
         &self,
-        pane: &str,
+        pane: &AgentPaneIdentity,
         text: &str,
         enter_delay_ms: u64,
     ) -> Result<()> {
@@ -2429,6 +2515,7 @@ impl Session {
     fn resize_window_if_format_with_deadline(
         &self,
         condition: &str,
+        pinned: Option<(u32, &AgentPaneIdentity)>,
         cols: u16,
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -2436,7 +2523,32 @@ impl Session {
         if cols == 0 || rows == 0 {
             return None;
         }
-        let pane_target = format!("={}:^", self.name);
+        let (pane_target, window_target, guard_target, condition) = match pinned {
+            Some((window, pane)) => {
+                let window = format!("={}:@{window}", self.name);
+                let target = format!("{window}.{}", pane.pane_id);
+                let pane_matches = format!(
+                    "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
+                    pane.pane_id, pane.pane_pid,
+                );
+                let guard = format!("#{{&&:{condition},{pane_matches}}}");
+                (
+                    target.clone(),
+                    window,
+                    target,
+                    std::borrow::Cow::Owned(guard),
+                )
+            }
+            None => {
+                let first = format!("={}:^", self.name);
+                (
+                    first.clone(),
+                    first,
+                    format!("={}:", self.name),
+                    std::borrow::Cow::Borrowed(condition),
+                )
+            }
+        };
         let window_rows = self
             .pane_chrome_rows_with_deadline(&pane_target, deadline)
             .map(|chrome| rows.saturating_add(chrome))
@@ -2444,26 +2556,12 @@ impl Session {
         // if-shell -F evaluates the owner/attachment guard and inserts this
         // branch in the same tmux command queue. No other client can replace
         // the guarded state between the check and resize-window.
-        //
-        // Target the FIRST window (`:^`) explicitly: a bare session target
-        // resolves to the session's current window, so on a session where the
-        // user created more windows the resize would land on the wrong one
-        // while the chrome probe above and the preview capture both use the
-        // first. The observed-size reconcile also reads the first window, so
-        // resizing any other would loop forever chasing a mismatch.
-        let target = Self::tmux_command_string_literal(&format!("={}:^", self.name));
+        let target = Self::tmux_command_string_literal(&window_target);
         let resize = format!(
             "resize-window -t {target} -x {cols} -y {window_rows} ; display-message -p aoe-resize-applied"
         );
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            condition,
-            &resize,
-        ]);
+        command.args(["if-shell", "-t", &guard_target, "-F", &condition, &resize]);
         deadline
             .run(&mut command)
             .is_ok_and(|output| {
@@ -2659,6 +2757,35 @@ impl Session {
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
+        self.resize_at_if_owner_with_deadline(owner_id, cols, rows, None, deadline)
+    }
+
+    pub(crate) fn resize_agent_window_if_owner(
+        &self,
+        pane: &AgentPaneIdentity,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<bool> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let window = self.confirmed_agent_window(pane, &deadline)?;
+        Ok(self.resize_at_if_owner_with_deadline(
+            owner_id,
+            cols,
+            rows,
+            Some((window, pane)),
+            &deadline,
+        ))
+    }
+
+    fn resize_at_if_owner_with_deadline(
+        &self,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        pinned: Option<(u32, &AgentPaneIdentity)>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> bool {
         loop {
             let Ok(Some((observed_owner, heartbeat))) =
                 self.owner_at_result_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, deadline)
@@ -2675,7 +2802,7 @@ impl Session {
                 &heartbeat.to_string(),
             );
             if self
-                .resize_window_if_format_with_deadline(&condition, cols, rows, deadline)
+                .resize_window_if_format_with_deadline(&condition, pinned, cols, rows, deadline)
                 .is_some()
             {
                 return true;
@@ -2742,7 +2869,7 @@ impl Session {
             Err(_) => return None,
         };
         let condition = format!("#{{&&:#{{==:#{{session_attached}},0}},{owner_condition}}}");
-        self.resize_window_if_format_with_deadline(&condition, cols, rows, deadline)
+        self.resize_window_if_format_with_deadline(&condition, None, cols, rows, deadline)
     }
 
     /// Whether at least one tmux client is attached to this session, from
@@ -2872,21 +2999,23 @@ impl Session {
 #[derive(Clone, Copy)]
 pub(crate) enum InputPane<'a> {
     Resolved(&'a str),
-    Agent(&'a Session, &'a str),
+    Agent(&'a Session, &'a AgentPaneIdentity),
 }
 
 impl<'a> InputPane<'a> {
     fn id(self) -> &'a str {
         match self {
-            Self::Resolved(id) | Self::Agent(_, id) => id,
+            Self::Resolved(id) => id,
+            Self::Agent(_, pane) => &pane.pane_id,
         }
     }
 
     pub(crate) fn checked_id(self) -> Result<&'a str> {
         if let Self::Agent(session, pane) = self {
-            if !session.confirms_live_agent_in(pane, &crate::tmux::TmuxCommandDeadline::new()) {
-                bail!("The confirmed agent pane is no longer live in this session");
-            }
+            anyhow::ensure!(
+                session.matches_agent_pane(pane, &crate::tmux::TmuxCommandDeadline::new())?,
+                "The confirmed agent process changed before input could be delivered"
+            );
         }
         Ok(self.id())
     }
@@ -4282,33 +4411,26 @@ mod tests {
         let pane = only_pane_id(fixture.name());
         wait_for_pane_command(&pane, "cat");
 
-        // The replacement reads a FIFO, never terminal input.
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("hold");
-        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
         let target = pane.clone();
         super::super::test_helpers::on_text_typed(&pane, move || {
             assert!(crate::tmux::tmux_command()
-                .args([
-                    "respawn-pane",
-                    "-k",
-                    "-t",
-                    &target,
-                    "/bin/bash",
-                    "--noprofile",
-                    "--norc",
-                    "-c",
-                    "read -r marker < \"$1\"",
-                    "bash",
-                ])
-                .arg(fifo)
+                .args(["respawn-pane", "-k", "-t", &target, "exec cat"])
                 .status()
                 .unwrap()
                 .success());
-            wait_for_pane_command(&target, "bash");
+            wait_for_pane_command(&target, "cat");
         });
-        assert!(session.send_keys_to_agent_pane(&pane, "marker", 0).is_err());
-        assert_eq!(pane_field(&pane, "#{pane_current_command}"), "bash");
+        let error = session
+            .send_keys_to_agent_pane(&identity, "marker", 0)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("confirmed agent process changed"),
+            "{error}"
+        );
+        assert_eq!(only_pane_id(fixture.name()), pane);
     }
 
     #[test]

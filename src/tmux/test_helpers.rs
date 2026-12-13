@@ -175,6 +175,27 @@ pub(crate) fn pane_pipe_pid_supported(pane: &str) -> bool {
     supported
 }
 
+pub(crate) fn test_agent_identity(pane_id: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::daemon::AgentPaneIdentity {
+        pane_id: pane_id.to_owned(),
+        pane_pid: 42,
+        foreground_pid: 42,
+        foreground_birth: crate::daemon::ProcessBirthIdentity {
+            boot_id: "fixture".into(),
+            start_id: "fixture".into(),
+        },
+        foreground_command: "cat".into(),
+        foreground_image: None,
+    }
+}
+
+pub(crate) fn observe_test_agent(session: &str, pane: &str) -> crate::daemon::AgentPaneIdentity {
+    crate::tmux::Session::from_name(session)
+        .agent_pane_identity(pane, &crate::tmux::TmuxCommandDeadline::new())
+        .expect("probe agent pane")
+        .expect("agent identity")
+}
+
 pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

@@ -109,7 +109,7 @@ impl HomeView {
         tmux_name: &str,
         target: crate::tui::home::live_send::LiveSendTarget,
         lease: crate::tui::session_feed::NativeLease,
-        pinned_pane: Option<String>,
+        pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
     ) -> Result<(), ()> {
         if !lease.is_valid() || !self.session_feed.native_interaction_available() {
             return Err(());
@@ -140,7 +140,13 @@ impl HomeView {
                 return Err(());
             }
         };
-        if pinned_pane.as_deref() != self.live_pinned_pane() {
+        if pinned_pane.as_ref()
+            != self
+                .live_send_worker
+                .as_ref()
+                .and_then(live_send::LiveSendWorker::pinned_identity)
+                .map(std::sync::Arc::as_ref)
+        {
             self.preview_cache = PreviewCache::default();
             self.preview_scroll_offset = 0;
             self.preview_explicit_tail = false;

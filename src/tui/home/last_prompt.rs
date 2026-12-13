@@ -55,7 +55,11 @@ pub(super) struct LastPromptCache {
 }
 
 /// Capture the pane for `tmux_name` and return its last submitted prompt.
-fn scrape(tmux_name: &str, pinned_pane: Option<&str>, tool: &str) -> Option<String> {
+fn scrape(
+    tmux_name: &str,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
+    tool: &str,
+) -> Option<String> {
     let pane = Session::from_name(tmux_name)
         .capture_plain_for_preview(CAPTURE_LINES, pinned_pane)
         .ok()?;
@@ -202,14 +206,19 @@ impl super::HomeView {
             let epoch = epoch.to_owned();
             let session_id = id.to_owned();
             let tool = self.last_prompt_row().map(footer_tool).unwrap_or_default();
-            let pinned_pane = self.live_pinned_pane().map(str::to_owned);
+            let pinned_pane = self
+                .live_send_worker
+                .as_ref()
+                .filter(|_| self.live_send.is_some())
+                .and_then(super::live_send::LiveSendWorker::pinned_identity)
+                .cloned();
             self.last_prompt_in_flight = true;
             let slot = self.last_prompt_slot.clone();
             std::thread::spawn(move || {
                 let text = scrape(&pane, pinned_pane.as_deref(), &tool);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(LastPromptCache {
-                        pane: pinned_pane.unwrap_or(pane),
+                        pane: pinned_pane.map_or(pane, |pin| pin.pane_id.clone()),
                         epoch,
                         session_id,
                         lifecycle_generation,

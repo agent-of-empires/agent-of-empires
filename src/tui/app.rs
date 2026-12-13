@@ -1474,7 +1474,7 @@ impl App {
                             &ready.tmux_name,
                             target,
                             ready.lease,
-                            ready.recovery.map(|target| target.pane_id),
+                            ready.recovery.map(|target| target.identity),
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -3785,8 +3785,13 @@ impl App {
             terminal,
             Box::new(move || {
                 anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-                target.reset_size_to_latest_client();
-                target.attach()
+                match ready.recovery {
+                    Some(recovery) => target.attach_agent_pane(&recovery.identity),
+                    None => {
+                        target.reset_size_to_latest_client();
+                        target.attach()
+                    }
+                }
             }),
         )?;
         self.needs_redraw = true;

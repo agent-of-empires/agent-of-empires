@@ -495,14 +495,17 @@ pub(super) enum WorkerMsg {
 }
 
 struct PinnedAgentPane {
-    id: String,
+    identity: std::sync::Arc<crate::daemon::AgentPaneIdentity>,
     lost: std::sync::atomic::AtomicBool,
 }
 
 impl PinnedAgentPane {
     /// Retry a missed heartbeat once before notifying the UI. This does not authorize input.
-    fn confirm_loss(&self, mut probe: impl FnMut(&str) -> bool) -> bool {
-        if probe(&self.id) || probe(&self.id) {
+    fn confirm_loss(
+        &self,
+        mut probe: impl FnMut(&crate::daemon::AgentPaneIdentity) -> bool,
+    ) -> bool {
+        if probe(&self.identity) || probe(&self.identity) {
             return false;
         }
         self.lost.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -531,16 +534,16 @@ impl LiveSendWorker {
         tmux_name: String,
         capture_wake: Option<LiveCaptureWake>,
         lease: crate::tui::session_feed::NativeLease,
-        pinned_pane: Option<String>,
+        pinned_pane: Option<crate::daemon::AgentPaneIdentity>,
     ) -> Self {
         let (tx, rx) = channel::<WorkerMsg>();
         let lock_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_lock_lost = std::sync::Arc::clone(&lock_lost);
         let resize_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_resize_failed = std::sync::Arc::clone(&resize_failed);
-        let pinned_pane = pinned_pane.map(|id| {
+        let pinned_pane = pinned_pane.map(|identity| {
             std::sync::Arc::new(PinnedAgentPane {
-                id,
+                identity: std::sync::Arc::new(identity),
                 lost: std::sync::atomic::AtomicBool::new(false),
             })
         });
@@ -651,7 +654,7 @@ impl LiveSendWorker {
                                 &owner_id,
                                 batch,
                                 &lease,
-                                input_pane.as_ref().map(|pane| pane.id.as_str()),
+                                input_pane.as_ref().map(|pane| pane.identity.as_ref()),
                             ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
@@ -683,13 +686,14 @@ impl LiveSendWorker {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                // A shell may replace the agent without changing either the session or
-                // pane ID. Detect it even when nobody types; never probe on the UI thread.
+                // Detect a replaced foreground process even when nobody types.
                 if let Some(pane) = &input_pane {
                     if last_pin_check.elapsed() >= crate::tmux::SIZE_OWNER_HEARTBEAT {
-                        if pane.confirm_loss(|id| {
+                        if pane.confirm_loss(|identity| {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
-                            session.confirms_live_agent_in(id, &deadline)
+                            session
+                                .matches_agent_pane(identity, &deadline)
+                                .unwrap_or(false)
                         }) {
                             break;
                         }
@@ -708,7 +712,13 @@ impl LiveSendWorker {
     }
 
     pub(super) fn pinned_pane(&self) -> Option<&str> {
-        self.pinned_pane.as_ref().map(|pane| pane.id.as_str())
+        self.pinned_identity().map(|pane| pane.pane_id.as_str())
+    }
+
+    pub(super) fn pinned_identity(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>> {
+        self.pinned_pane.as_ref().map(|pane| &pane.identity)
     }
 
     pub(super) fn pinned_pane_lost(&self) -> bool {
@@ -1023,13 +1033,15 @@ struct ClipboardFrame {
 #[derive(Default)]
 struct CaptureTarget {
     session: String,
-    pane: Option<String>,
+    pane: Option<std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
     generation: u64,
 }
 
 impl CaptureTarget {
     fn key(&self) -> &str {
-        self.pane.as_deref().unwrap_or(&self.session)
+        self.pane
+            .as_ref()
+            .map_or(&self.session, |pane| &pane.pane_id)
     }
 }
 
@@ -2089,13 +2101,17 @@ impl LiveCaptureWorker {
     }
 
     /// Retarget both the transport and its mailboxes, even for a new pane in the same session.
-    pub(in crate::tui) fn set_target(&mut self, session: &str, pane: Option<&str>) -> bool {
-        if self.target.session == session && self.target.pane.as_deref() == pane {
+    pub(in crate::tui) fn set_target(
+        &mut self,
+        session: &str,
+        pane: Option<&std::sync::Arc<crate::daemon::AgentPaneIdentity>>,
+    ) -> bool {
+        if self.target.session == session && self.target.pane.as_ref() == pane {
             return false;
         }
         self.target = std::sync::Arc::new(CaptureTarget {
             session: session.to_owned(),
-            pane: pane.map(str::to_owned),
+            pane: pane.cloned(),
             generation: self.target.generation.wrapping_add(1),
         });
         if let Ok(mut latest) = self.latest.lock() {
@@ -2262,7 +2278,7 @@ fn dispatch_batch(
     resize_owner: &str,
     batch: Vec<WorkerMsg>,
     lease: &crate::tui::session_feed::NativeLease,
-    pinned_pane: Option<&str>,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
 ) -> ResizeDispatchResult {
     let actions = coalesce(batch);
     // A Paste can only go through tmux (`paste-buffer -p` decides whether the pane gets
@@ -2307,7 +2323,7 @@ fn dispatch_via_fork(
     action: &TmuxAction,
     force_tmux: bool,
     resize_owner: Option<&str>,
-    pinned_pane: Option<&str>,
+    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
 ) -> anyhow::Result<()> {
     use crate::tmux::InputPane;
 
@@ -2371,8 +2387,13 @@ fn dispatch_via_fork(
             // later subprocess.
             let owner = resize_owner
                 .ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
-            pane.checked_id()?;
-            if !session.resize_window_if_owner(owner, *cols, *rows) {
+            let resized = match pinned_pane {
+                Some(identity) => {
+                    session.resize_agent_window_if_owner(identity, owner, *cols, *rows)?
+                }
+                None => session.resize_window_if_owner(owner, *cols, *rows),
+            };
+            if !resized {
                 anyhow::bail!("live-send resize lost ownership, failed, or timed out");
             }
             Ok(())
@@ -3493,7 +3514,8 @@ mod tests {
         assert!(worker.set_target("a", None));
         let before = worker.current_generation_for_test();
         assert!(!worker.set_target("a", None));
-        assert!(worker.set_target("a", Some("%1")));
+        let pin = std::sync::Arc::new(crate::tmux::test_helpers::test_agent_identity("%1"));
+        assert!(worker.set_target("a", Some(&pin)));
         assert!(worker.set_target("a", None));
         assert!(!worker.capture_identity_is_current("a", before));
     }
@@ -3584,7 +3606,8 @@ mod tests {
         });
         assert!(unwind.is_err());
         worker.set_capture_lines(10);
-        worker.set_target("session", Some("%2"));
+        let pin = std::sync::Arc::new(crate::tmux::test_helpers::test_agent_identity("%2"));
+        worker.set_target("session", Some(&pin));
         wait_for_capture_cycle(&worker, &done, 10);
         let frame = worker.take_latest().expect("new pane preview");
         assert!(worker.frame_is_current(&frame));
@@ -3851,12 +3874,12 @@ mod tests {
     #[test]
     fn pinned_heartbeat_tolerates_one_missed_probe_without_signalling_loss() {
         let pane = PinnedAgentPane {
-            id: "%42".to_owned(),
+            identity: crate::tmux::test_helpers::test_agent_identity("%42").into(),
             lost: false.into(),
         };
         let mut results = [false, true].into_iter();
-        assert!(!pane.confirm_loss(|id| {
-            assert_eq!(id, "%42");
+        assert!(!pane.confirm_loss(|identity| {
+            assert_eq!(identity.pane_id, "%42");
             results.next().expect("at most two probes")
         }));
         assert!(results.next().is_none(), "must recheck the first miss");
@@ -3885,7 +3908,7 @@ mod tests {
         wait_for_pane_command(&pane, "cat");
         let target = CaptureTarget {
             session: fixture.name().into(),
-            pane: Some(pane.clone()),
+            pane: Some(crate::tmux::test_helpers::observe_test_agent(fixture.name(), &pane).into()),
             ..Default::default()
         };
         let capture = |deadline| capture_via_tmux(&target, 10, true, &deadline).0;
@@ -3927,9 +3950,10 @@ mod tests {
         wait_for_pane_command(&pinned, "cat");
         let session = crate::tmux::Session::from_name(name);
         for selector in [name, "%", ":^", ""] {
-            assert!(
-                !session.confirms_live_agent_in(selector, &crate::tmux::TmuxCommandDeadline::new())
-            );
+            assert!(session
+                .agent_pane_identity(selector, &crate::tmux::TmuxCommandDeadline::new())
+                .unwrap()
+                .is_none());
         }
 
         let wake = CaptureWake::default();
@@ -3939,7 +3963,7 @@ mod tests {
                 nudge: wake.clone(),
             }),
             crate::tui::session_feed::NativeLease::valid_for_test(),
-            Some(pinned.clone()),
+            Some(crate::tmux::test_helpers::observe_test_agent(name, &pinned)),
         );
         let send = |key| {
             let before = *wake.0.lock().unwrap();
@@ -3948,6 +3972,22 @@ mod tests {
             wait_for_capture_wake(&wake, &mut after, std::time::Duration::from_secs(5));
             assert_ne!(before, after, "input worker did not finish its dispatch");
         };
+        let first_width = crate::tmux::test_helpers::pane_field(&first, "#{window_width}");
+        assert!(crate::tmux::tmux_command()
+            .args(["break-pane", "-d", "-s", &pinned])
+            .status()
+            .unwrap()
+            .success());
+        worker.resize(101, 28);
+        wait_until(
+            "pinned window resized",
+            std::time::Duration::from_secs(5),
+            || crate::tmux::test_helpers::pane_field(&pinned, "#{window_width}") == "101",
+        );
+        assert_eq!(
+            crate::tmux::test_helpers::pane_field(&first, "#{window_width}"),
+            first_width
+        );
         for key in [
             TmuxKey::Literal("marker;;".into()),
             TmuxKey::Named("x".into()),

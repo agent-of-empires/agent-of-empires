@@ -3266,6 +3266,37 @@ pub(super) fn boot_id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub(super) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+    let stat = match fs::read(format!("/proc/{pane_pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading pane process stat"),
+    };
+    stat_foreground_group(&stat)
+}
+
+pub(super) fn foreground_image_identity(pid: u32) -> anyhow::Result<Option<String>> {
+    let metadata = match fs::metadata(format!("/proc/{pid}/exe")) {
+        Ok(metadata) => metadata,
+        Err(error) if process_disappeared(&error) => return Ok(None),
+        Err(error) => return Err(error).context("reading foreground executable identity"),
+    };
+    let (device, inode) = metadata_identity(&metadata);
+    Ok(Some(format!("{device}:{inode}")))
+}
+
+fn stat_foreground_group(stat: &[u8]) -> anyhow::Result<Option<u32>> {
+    // stat_fields starts at state (field 3); tty_nr and tpgid are fields 7 and 8.
+    let mut fields = stat_fields(stat)?;
+    let tty = fields
+        .nth(4)
+        .context("missing controlling terminal")?
+        .parse::<i32>()
+        .context("invalid controlling terminal")?;
+    let group = parse_process_group(fields.next().context("missing foreground process group")?)?;
+    Ok(group.filter(|&pid| tty != 0 && pid > 0))
+}
+
 pub fn get_foreground_pid(shell_pid: u32) -> Option<u32> {
     let stat_path = format!("/proc/{}/stat", shell_pid);
     let stat_content = fs::read_to_string(&stat_path).ok()?;
@@ -3455,6 +3486,22 @@ impl super::SleepInhibit for SystemdInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_group_requires_a_terminal_and_positive_group() {
+        assert_eq!(
+            stat_foreground_group(b"20 (odd) \xff name) S 19 20 20 34819 42 0").unwrap(),
+            Some(42)
+        );
+        for stat in [
+            &b"20 (shell) S 19 20 20 0 42 0"[..],
+            &b"20 (shell) S 19 20 20 34819 -1 0"[..],
+            &b"20 (shell) S 19 20 20 34819 0 0"[..],
+        ] {
+            assert_eq!(stat_foreground_group(stat).unwrap(), None);
+        }
+        assert!(stat_foreground_group(b"20 (shell) S 19 20 20 34819").is_err());
+    }
 
     #[test]
     fn a_reaped_process_is_gone_not_unreadable() {

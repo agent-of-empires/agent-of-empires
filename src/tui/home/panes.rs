@@ -362,7 +362,8 @@ impl HomeView {
                                 std::time::Instant::now() + std::time::Duration::from_millis(250),
                             );
                             let confirmed = crate::tmux::Session::from_name(&ready.tmux_name)
-                                .confirms_live_agent_in(&recovery.pane_id, &deadline);
+                                .matches_agent_pane(&recovery.identity, &deadline)
+                                .unwrap_or(false);
                             let result = if confirmed {
                                 Ok(ready)
                             } else {
