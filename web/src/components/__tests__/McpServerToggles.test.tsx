@@ -546,6 +546,7 @@ describe("McpServers inline default toggle", () => {
       const target = within(choices(managedRow()!, "docs")!).getByRole("button", { name: button });
       target.focus();
       expect(document.activeElement).toBe(target);
+      target.blur();
       fireEvent.click(target);
 
       await waitFor(() => {
@@ -662,6 +663,7 @@ describe("McpServers inline default toggle", () => {
 
     const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
     off.focus();
+    off.blur();
     fireEvent.click(off);
 
     await waitFor(() => {
@@ -746,6 +748,7 @@ describe("McpServers inline default toggle", () => {
 
     const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
     off.focus();
+    off.blur();
     fireEvent.click(off);
 
     await waitFor(
@@ -928,6 +931,7 @@ describe("McpServers inline default toggle", () => {
 
       const off = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
       off.focus();
+      off.blur();
       fireEvent.click(off);
 
       await waitFor(
