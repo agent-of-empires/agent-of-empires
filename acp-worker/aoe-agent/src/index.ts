@@ -24,6 +24,7 @@ import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
+import { applyEdit, EditError, type EditResult } from "./editTool.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -178,7 +179,7 @@ async function handlePrompt(
 }
 
 /**
- * Tool palette: Read, Write, Bash. Each tool's execute() body issues
+ * Tool palette: Read, Write, Edit, Bash. Each tool's execute() body issues
  * an ACP request back to aoe and returns the result. The model never
  * sees the file system or shell directly.
  */
@@ -211,6 +212,40 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
           content,
         });
         return { ok: true };
+      },
+    }),
+    Edit: tool({
+      description:
+        "Replace an exact string in an existing file. Prefer this over Write: it changes only the text you name, so the file keeps everything else. old_string must occur exactly once unless replace_all is set.",
+      inputSchema: z.object({
+        path: z.string().describe("Absolute path of the file to edit."),
+        old_string: z
+          .string()
+          .describe("Exact text to replace, including its indentation."),
+        new_string: z.string().describe("Text to put in its place."),
+        replace_all: z
+          .boolean()
+          .optional()
+          .describe("Replace every occurrence instead of requiring a unique one."),
+      }),
+      execute: async ({ path, old_string, new_string, replace_all }) => {
+        const file = await client.request("fs/read_text_file", {
+          sessionId,
+          path,
+        });
+        let edited: EditResult;
+        try {
+          edited = applyEdit(file.content, old_string, new_string, replace_all);
+        } catch (err) {
+          if (err instanceof EditError) return { error: err.message };
+          throw err;
+        }
+        await client.request("fs/write_text_file", {
+          sessionId,
+          path,
+          content: edited.content,
+        });
+        return { ok: true, replacements: edited.replacements };
       },
     }),
     Bash: tool({
