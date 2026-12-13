@@ -824,7 +824,7 @@ fn resolve_project_tool(
     profile: &str,
     project_path: &std::path::Path,
 ) -> Result<String, String> {
-    if super::sessions::validate_session_tool_identity(tool, profile, project_path) {
+    if super::sessions::session_tool_identity(tool, profile, project_path).is_some() {
         return Ok(tool.to_string());
     }
     if let Some(name) = crate::agents::canonical_agent_name(tool) {
@@ -1954,6 +1954,7 @@ aliases = ["helper-alias"]
             ("Claude", "default", "claude"),
             ("github-copilot", "default", "github-copilot"),
             ("b-agent", "b", "b-agent"),
+            ("aoe-agent", "default", "aoe-agent"),
         ] {
             assert_eq!(
                 super::resolve_project_tool(tool, profile, &repo),
