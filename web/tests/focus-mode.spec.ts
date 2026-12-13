@@ -305,8 +305,8 @@ test("Open in its own window keeps the dashboard's plugin sort marker", async ({
   const popup = await openOwnWindow(page);
   await installDefaultMocks(popup);
   const focus = await installSidebarMocks(popup, { sessions: SESSIONS, view: dashboard.view });
-  // A window is read-only until /api/about answers, and a read-only window never clears the marker.
-  const writable = popup.waitForEvent("requestfinished", (r) => new URL(r.url()).pathname === "/api/about");
+  // A read-only window never clears the marker. Only one that knows it is writable asks for /api/setup.
+  const writable = popup.waitForRequest((r) => new URL(r.url()).pathname === "/api/setup");
   let reads = 0;
   await popup.route(
     (url) => url.pathname === "/api/sessions",
