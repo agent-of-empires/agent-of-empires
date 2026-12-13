@@ -1379,6 +1379,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn no_sandbox_conflicts_with_every_sandbox_flag() {
+        for flags in [
+            &["-s"][..],
+            &["--sandbox"][..],
+            &["--sandbox-image", "img"][..],
+        ] {
+            let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
+            let Err(error) = parse_add(&argv) else {
+                panic!("{argv:?} parsed");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?}"
+            );
+        }
+    }
+
     /// `--terminal-view` states a view, so it conflicts with the flags that ask for the
     /// structured one.
     #[test]

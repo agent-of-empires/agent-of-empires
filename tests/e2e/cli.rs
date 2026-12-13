@@ -2945,7 +2945,12 @@ fn cli_sandbox_images_preserve_normalization_and_default_fallback() {
 #[test]
 #[parallel]
 fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
-    for (default_sandbox, create_hook) in [(false, false), (true, false), (false, true)] {
+    for (default_sandbox, create_hook, no_sandbox) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
         h.use_claude_agent();
         h.stop_daemon_on_drop();
@@ -2996,11 +3001,19 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         if !default_sandbox {
             args.push("--sandbox");
         }
+        if no_sandbox {
+            args.push("--no-sandbox");
+        }
         if create_hook {
             h.run_cli_err(&args);
             if h.sessions_path().exists() {
                 assert_eq!(h.read_sessions(), json!([]));
             }
+        } else if no_sandbox {
+            h.run_cli_ok(&args);
+            let rows = h.read_sessions();
+            let row = crate::harness::session_by_title(&rows, "deferred-sandbox");
+            assert!(row["sandbox_info"].is_null(), "{row}");
         } else {
             h.run_cli_ok(&args);
             let rows = h.read_sessions();
@@ -3023,6 +3036,82 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         assert!(!launch_effect.exists());
         assert!(!container_effect.exists());
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{extract::Request, response::IntoResponse, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    let sessions_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = sessions_requests.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async {
+                (
+                    [(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")],
+                    Json(json!({
+                        "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                        "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+                        "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                        "cli_creation": true,
+                        "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .fallback(move |request: Request| {
+            let recorded = recorded.clone();
+            async move {
+                if request.uri().path() == "/api/sessions" {
+                    recorded.lock().unwrap().push(request.method().to_string());
+                }
+                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal")
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for no_sandbox in [false, true] {
+        sessions_requests.lock().unwrap().clear();
+        let url = url.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            let h = TuiTestHarness::new_in_tmp("cli_add_no_sandbox_old_daemon");
+            let project = h.project_path();
+            let mut args = vec![
+                "--daemon-url",
+                &url,
+                "-p",
+                "default",
+                "add",
+                project.to_str().unwrap(),
+            ];
+            if no_sandbox {
+                args.push("--no-sandbox");
+            }
+            h.run_cli_err(&args)
+        })
+        .await
+        .unwrap();
+        let refusal = "Daemon does not support --no-sandbox; upgrade the Daemon";
+        let requests = sessions_requests.lock().unwrap().clone();
+        if no_sandbox {
+            assert!(error.contains(refusal), "{error:?}");
+            assert!(requests.is_empty(), "{requests:?}");
+        } else {
+            assert!(!error.contains(refusal), "{error:?}");
+            assert!(!requests.is_empty(), "{error:?}");
+        }
+    }
+    server.abort();
 }
 
 #[cfg(unix)]
