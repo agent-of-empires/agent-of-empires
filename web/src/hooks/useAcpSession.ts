@@ -220,15 +220,20 @@ function orderQueueAdmission(sessionId: string, task: () => Promise<void>): Prom
 // 2 Mbps.
 const UPLOAD_BYTES_PER_MS = 250;
 
+// Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
+const heldBackIds = new Set<string>();
+
 /** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row meanwhile. */
 function orderPromptSend(
   sessionId: string,
   text: string,
   attachments: PromptAttachmentInput[] | undefined,
-  send: (id: string, text: string) => Promise<void>,
+  send: (id: string, text: string, afterEarlier: boolean) => Promise<void>,
 ): Promise<void> {
   const order = admissionOrder(sessionId);
   const earlier = order.lastSend;
+  let mustWait = earlier !== undefined;
+  void earlier?.then(() => (mustWait = false));
   let finish!: () => void;
   const mine = new Promise<void>((resolve) => (finish = resolve));
   order.lastSend = mine;
@@ -241,7 +246,8 @@ function orderPromptSend(
   const run = orderQueueAdmission(sessionId, async () => {
     const id = newRandomId();
     let current = text;
-    if (earlier) {
+    if (mustWait) {
+      heldBackIds.add(id);
       order.waiting.set(id, text);
       dispatchQueueAction(sessionId, { kind: "enqueue_prompt", id, text, attachments });
       await earlier;
@@ -251,12 +257,11 @@ function orderPromptSend(
       flushSync(() => dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id }));
       current = edited;
     }
-    const sending = send(id, current);
+    const sending = send(id, current, earlier !== undefined);
     void beforeDeadline(sending, limitMs).then(done, done);
     await sending;
   });
-  const settle = () => void (earlier ?? Promise.resolve()).then(done);
-  void run.then(settle, settle);
+  void run.then(done, done);
   return run;
 }
 
@@ -413,9 +418,11 @@ async function postQueuedRow(
 }
 
 function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<boolean> {
-  // Checked now: by the time earlier rows are posted, a waiting row may have been sent already.
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
-  const rows = pending.filter((q) => !waiting?.has(q.id));
+  for (const { id } of pending) {
+    if (heldBackIds.has(id) && !waiting?.has(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+  }
+  const rows = pending.filter((q) => !heldBackIds.has(q.id));
   if (rows.length === 0) return Promise.resolve(true);
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
@@ -487,15 +494,16 @@ export function useAcpSession(
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear?.state ?? null)),
     () => null,
   );
-  const visibleState = useMemo(() => {
-    if (queueClearState) return { ...state, queuedPrompts: [] };
+  const visibleQueue = useMemo(() => {
+    if (queueClearState) return [];
     const waiting = sessionId ? queueAdmissionOrder.get(sessionId)?.waiting : undefined;
-    if (!waiting?.size) return state;
-    return {
-      ...state,
-      queuedPrompts: state.queuedPrompts.map((q) => (waiting.has(q.id) ? { ...q, waiting: true } : q)),
-    };
-  }, [queueClearState, state, sessionId]);
+    if (!waiting?.size) return state.queuedPrompts;
+    return state.queuedPrompts.map((q) => (waiting.has(q.id) ? { ...q, waiting: true } : q));
+  }, [queueClearState, state.queuedPrompts, sessionId]);
+  const visibleState = useMemo(
+    () => (visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue }),
+    [visibleQueue, state],
+  );
   const archivedAtRef = useLatestRef(archivedAt);
   const snoozedUntilRef = useLatestRef(snoozedUntil);
   const sessionIdRef = useLatestRef(sessionId);
@@ -575,6 +583,7 @@ export function useAcpSession(
       text: string,
       attachments?: PromptAttachmentInput[],
       queuedPromptId?: string,
+      afterEarlier = false,
     ): Promise<PromptSendResult> => {
       if (!sessionId) return { kind: "retryable_failure" };
       const previews: AcpAttachment[] = (attachments ?? []).map((a, i) => ({
@@ -590,6 +599,7 @@ export function useAcpSession(
         id: promptId,
         text,
         attachments: previews.length > 0 ? previews : undefined,
+        keepErrors: afterEarlier,
       });
       lastActivityRef.current = Date.now();
       try {
@@ -681,7 +691,7 @@ export function useAcpSession(
         dispatch({ kind: "error", message: "session is archived; unarchive it first" });
         return;
       }
-      await orderPromptSend(sessionId, text, attachments, async (promptId, sent) => {
+      await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           dispatchQueueAction(sessionId, {
@@ -690,7 +700,7 @@ export function useAcpSession(
           });
           return;
         }
-        const result = await dispatchPromptNow(promptId, sent, attachments);
+        const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, sent, attachments);
           reportAcpInteraction("prompt_queued");

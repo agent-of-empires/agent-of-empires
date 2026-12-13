@@ -105,7 +105,7 @@ In the dashboard, **Clear all** waits for earlier sends. If you press Send while
 
 If the dashboard cannot confirm a Clear it already sent, it pauses sending in that session and keeps the draft. A later confirmation or refusal lets you send again. If the browser's request ends without a clear result, click **Resume sending** to refresh the queue, then send the draft yourself. An earlier Clear can still finish after you resume or reload and remove a later queued message.
 
-A message you send while an earlier one is still uploading waits in the queued strip, where you can edit or remove it. It stops waiting after 15 seconds plus time for the earlier message's attachments. A waiting message with attachments is lost if you reload the page.
+In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Each earlier message holds back the next one for at most 15 seconds, plus time to upload its attachments. A waiting message with attachments is lost if you reload the page.
 
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 
