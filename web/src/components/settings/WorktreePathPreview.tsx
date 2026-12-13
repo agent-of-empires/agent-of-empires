@@ -19,7 +19,7 @@ export function WorktreePathPreview({ template }: { template: string }) {
           in Session <code className={VALUE}>{PREVIEW_SESSION_ID}</code>
         </>
       )}{" "}
-      → <code className={`${VALUE} break-all`}>{previewWorktreePath(template)}</code>
+      → <code className={`${VALUE} whitespace-pre-wrap break-all`}>{previewWorktreePath(template)}</code>
     </>
   );
 }

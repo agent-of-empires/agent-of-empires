@@ -1442,7 +1442,11 @@
       "id": "settings.worktrees-page",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/settings-worktrees.spec.ts", "src/components/__tests__/SettingsView.worktrees.test.tsx"],
+      "specs": [
+        "tests/settings-worktrees.spec.ts",
+        "src/components/__tests__/SettingsView.worktrees.test.tsx",
+        "src/lib/worktreePathPreview.test.ts"
+      ],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/WorktreePathPreview.tsx",
@@ -1450,7 +1454,7 @@
         "web/src/components/settings/SettingRow.tsx",
         "web/src/components/settings/FormFields.tsx"
       ],
-      "notes": "Settings › New Sessions › Worktrees draws the everyday worktree rows, then `session.pre_trust_agent_folders` and `session.tie_workdir_to_name` (both carry web_tab = \"worktrees\"; Defaults no longer draws them), then the worktree Advanced fold, closed, subtitled Bare repositories, workspaces, submodules. Under Where worktrees go a preview fills the sample repo my-app, branch fix-login and Session id 1a2b3c4d into the template as typed, before any save, leaving ~ and $VAR as written; the text field is aria-describedby it. A session row toggled here PATCHes `{ session: { ... } }`. Desktop and iPhone 13."
+      "notes": "Settings › New Sessions › Worktrees draws the everyday worktree rows, then `session.pre_trust_agent_folders` and `session.tie_workdir_to_name` (both carry web_tab = \"worktrees\"; Defaults no longer draws them), then the worktree Advanced fold, closed, subtitled Bare repositories, workspaces, submodules. Under Where worktrees go a preview fills the sample repo my-app, branch fix-login and Session id 1a2b3c4d into the template as the field shows it, before any save and back to the saved value when a save is rejected, in one pass as the Daemon does: ~, $VAR and ${VAR} stay as written and $$ reads $. Spaces show as typed, and a long path wraps on a phone. Typing sends no PATCH; only Enter or leaving the field saves. The text field is aria-describedby it. A session row toggled here PATCHes `{ session: { ... } }`. Desktop and iPhone 13."
     },
     {
       "id": "settings.advanced-fold",

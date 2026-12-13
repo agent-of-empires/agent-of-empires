@@ -162,18 +162,26 @@ async function checkWorktreesPage(page: Page) {
   // The preview describes the field and follows typing before anything saves.
   const input = page.getByRole("textbox", { name: "Where worktrees go" });
   await expect(input).toHaveAccessibleDescription(/For my-app on fix-login → \.\.\/my-app-worktrees\/fix-login/);
+  // The Daemon keeps every space in a folder name, so the preview shows both and still wraps on a phone.
+  await input.fill("../My  Worktrees/{branch}");
+  const path = page.locator('[data-settings-field="worktree.path_template"] [id$="-note"] code').last();
+  await expect.poll(() => path.evaluate((el) => (el as HTMLElement).innerText)).toBe("../My  Worktrees/fix-login");
+  await input.fill(`~/wt/{repo-name}/${"very-long-folder-name/".repeat(6)}{branch}`);
+  await expect(path).toContainText("very-long-folder-name/very-long-folder-name/");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await input.fill("~/wt/{repo-name}/{branch}-{session-id}");
   await expect(input).toHaveAccessibleDescription(
     /For my-app on fix-login in Session 1a2b3c4d → ~\/wt\/my-app\/fix-login-1a2b3c4d/,
   );
-  expect(patches).toEqual([]);
   await input.press("Enter");
-  await expect.poll(() => patches).toEqual([{ worktree: { path_template: "~/wt/{repo-name}/{branch}-{session-id}" } }]);
+  const typed = { worktree: { path_template: "~/wt/{repo-name}/{branch}-{session-id}" } };
+  await expect.poll(() => patches).toEqual([typed]);
 
   // A session row on this page saves to the session section.
   await page.getByRole("switch", { name: "Name the worktree folder after the Session title" }).click();
   await expect.poll(() => settings.session.tie_workdir_to_name).toBe(false);
-  expect(patches.at(-1)).toEqual({ session: { tie_workdir_to_name: false } });
+  // Both saves have landed, so one made while typing, with the first text, would show here too.
+  expect(patches).toEqual([typed, { session: { tie_workdir_to_name: false } }]);
 
   await fold.click();
   for (const label of FOLDED) await expect(page.getByText(label, { exact: true })).toBeVisible();

@@ -10,10 +10,13 @@ const VALUES: Record<string, string> = {
   "{session-id}": PREVIEW_SESSION_ID,
 };
 
-/** The template with its placeholders filled, in one pass as the Daemon does. `~` and `$VAR` stay as written: they
- *  name the host's values, which the browser doesn't know. */
+/** The template with its placeholders filled, in one left-to-right pass as the Daemon's `expand_env` does: `$$` is a
+ *  `$`, and `~`, `$VAR` and `${VAR}` stay as written, with no placeholder filled inside them, since they name the
+ *  host's values, which the browser doesn't know. */
 export function previewWorktreePath(template: string): string {
-  return template.replace(/\{(?:repo-name|branch|session-id)\}/g, (p) => VALUES[p]!);
+  return template.replace(/\$\$|\$\{[^}]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|\{(?:repo-name|branch|session-id)\}/g, (m) =>
+    m === "$$" ? "$" : (VALUES[m] ?? m),
+  );
 }
 
 export function usesSessionId(template: string): boolean {

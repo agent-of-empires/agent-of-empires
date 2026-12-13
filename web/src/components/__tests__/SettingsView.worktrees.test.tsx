@@ -7,6 +7,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
 import { resetSettingsStore } from "../../lib/settingsStore";
+import { previewWorktreePath } from "../../lib/worktreePathPreview";
 
 const PROFILES = [{ name: "main", is_default: true }];
 
@@ -135,11 +136,12 @@ describe("Worktrees", () => {
     expect(input.getAttribute("aria-describedby")!.split(" ")).toContain(preview().id);
 
     fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "~/wt/{branch}" } });
+    expect(preview().textContent).toBe("For my-app on fix-login → ~/wt/fix-login");
     fireEvent.change(input, { target: { value: "~/wt/{repo-name}/{branch}-{session-id}/$HOME" } });
     expect(preview().textContent).toBe(
       "For my-app on fix-login in Session 1a2b3c4d → ~/wt/my-app/fix-login-1a2b3c4d/$HOME",
     );
-    expect(api.updateSettings).not.toHaveBeenCalled();
 
     fireEvent.blur(input);
     await waitFor(() =>
@@ -148,6 +150,31 @@ describe("Worktrees", () => {
         "main",
       ),
     );
+    // Saves go out in order, so one made while typing would have been sent before this one.
+    expect(api.updateSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("rolls the preview back with the field when the save is rejected", async () => {
+    renderTab("worktrees");
+    await screen.findByText("Where worktrees go");
+    vi.mocked(api.updateSettings).mockResolvedValueOnce("rejected" as never);
+    fireEvent.focus(pathInput());
+    fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
+    fireEvent.blur(pathInput());
+    await waitFor(() => expect(api.fetchSettings).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(pathInput().value).toBe("../{repo-name}-worktrees/{branch}"));
+    expect(preview().textContent).toBe("For my-app on fix-login → ../my-app-worktrees/fix-login");
+  });
+
+  it("keeps the preview on the text the field shows after Enter", async () => {
+    renderTab("worktrees");
+    await screen.findByText("Where worktrees go");
+    fireEvent.focus(pathInput());
+    fireEvent.change(pathInput(), { target: { value: "~/a/{branch}" } });
+    fireEvent.keyDown(pathInput(), { key: "Enter" });
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
+    fireEvent.change(pathInput(), { target: { value: "~/b/{branch}" } });
+    expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(pathInput().value)}`);
   });
 
   it("saves a session row from this page to the session section", async () => {

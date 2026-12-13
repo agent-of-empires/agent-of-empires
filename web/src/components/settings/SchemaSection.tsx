@@ -97,7 +97,7 @@ function renderField(
   values: Record<string, unknown>,
   save: (value: unknown) => Promise<boolean>,
   row: RowLabel,
-  onDraft?: (typed: string) => void,
+  onDraft?: (typed: string | null) => void,
 ) {
   const raw = values[d.field];
   const widget = d.widget;
@@ -216,7 +216,7 @@ export function SchemaSection({
   hideFields,
   notes,
 }: Props) {
-  const [typed, setTyped] = useState<Record<string, { text: string; saved: unknown }>>({});
+  const [typed, setTyped] = useState<Record<string, string | null>>({});
   const fields = schema.filter(
     (d) =>
       d.section === section &&
@@ -243,19 +243,16 @@ export function SchemaSection({
     return () => cancelAnimationFrame(raf);
   }, [targetField]);
 
-  // The note follows the text as typed while the saved value is the one typing started from; once it changes (the
-  // save landed, or another client wrote it), the saved value wins.
+  // The note follows the text the field shows: the draft while it is edited, else the saved value, so a rejected save
+  // rolls both back together.
   const noteFor = (d: SettingsFieldDescriptor) => {
     const note = notes?.[d.field];
     if (!note) return undefined;
     const saved = values[d.field];
-    const draft = typed[d.field];
-    return note(draft && draft.saved === saved ? draft.text : typeof saved === "string" ? saved : "");
+    return note(typed[d.field] ?? (typeof saved === "string" ? saved : ""));
   };
   const onDraftFor = (d: SettingsFieldDescriptor) =>
-    notes?.[d.field]
-      ? (text: string) => setTyped((prev) => ({ ...prev, [d.field]: { text, saved: values[d.field] } }))
-      : undefined;
+    notes?.[d.field] ? (text: string | null) => setTyped((prev) => ({ ...prev, [d.field]: text })) : undefined;
 
   const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode) => {
     const isTarget = d.field === targetField;

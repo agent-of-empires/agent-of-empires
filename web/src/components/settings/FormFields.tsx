@@ -45,6 +45,8 @@ function useDraft(value: string, onCommit: (draft: string) => void) {
   };
   return {
     commit,
+    /** Whether the field shows the typed text; otherwise it shows `value`. */
+    editing: focused,
     props: {
       value: local,
       onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
@@ -196,10 +198,11 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
-  /** Called with the text as typed, before it is saved. */
-  onDraft?: (draft: string) => void;
+  /** Called with the text the field shows while it is being edited, and with null when it shows the saved value. */
+  onDraft?: (draft: string | null) => void;
 }) {
   const draft = useDraft(value, (next) => {
+    onDraft?.(null);
     if (next !== value) onChange(next);
   });
   const inputProps = onDraft
@@ -207,7 +210,7 @@ export function TextField({
         ...draft.props,
         onChange: (e: { target: { value: string } }) => {
           draft.props.onChange(e);
-          onDraft(e.target.value);
+          onDraft(draft.editing ? e.target.value : null);
         },
       }
     : draft.props;
