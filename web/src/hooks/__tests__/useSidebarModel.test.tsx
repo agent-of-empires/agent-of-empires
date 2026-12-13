@@ -652,6 +652,38 @@ describe("plugin sorts", () => {
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
   });
 
+  it("sets the marker again once after another page clears it, and leaves another label's marker", async () => {
+    const write = spyViewWrites();
+    const settled = () =>
+      act(async () => {
+        await write.mock.results.at(-1)?.value;
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    const { result } = mount();
+    await waitFor(() => expect(rows(result)).toHaveLength(3));
+    act(() => result.current.model.selectPluginSort(cost));
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
+    await settled();
+    await pollAt(result, daemon.revision + 1);
+    expect(writes).toEqual([{ method: "PATCH", body: { web_plugin_sort: "Cost" } }]);
+
+    daemon.sidebar_view = { ...daemon.sidebar_view, web_plugin_sort: "Tokens" };
+    await pollAt(result, daemon.revision + 1);
+    expect(writes).toHaveLength(1);
+    expect(daemon.sidebar_view.web_plugin_sort).toBe("Tokens");
+
+    const { web_plugin_sort: _, ...cleared } = daemon.sidebar_view;
+    daemon.sidebar_view = cleared;
+    await pollAt(result, daemon.revision + 1);
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
+    await settled();
+    await pollAt(result, daemon.revision + 1);
+    expect(writes).toEqual([
+      { method: "PATCH", body: { web_plugin_sort: "Cost" } },
+      { method: "PATCH", body: { web_plugin_sort: "Cost" } },
+    ]);
+  });
+
   it("retries a failed clear of a marker this tab set before a reload", async () => {
     sessionStorage.setItem("aoe-web-plugin-sort-marker", "Cost");
     daemon.sidebar_view = { ...daemon.sidebar_view, web_plugin_sort: "Cost" };
