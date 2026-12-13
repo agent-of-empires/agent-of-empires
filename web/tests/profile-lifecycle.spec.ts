@@ -73,7 +73,7 @@ function profileSelect(page: Page) {
 }
 
 async function openSessionSettings(page: Page) {
-  await page.goto("/settings/session");
+  await page.goto("/settings/defaults");
   await expect(page.getByTestId("settings-profile-picker")).toBeVisible();
 }
 

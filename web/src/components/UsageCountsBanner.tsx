@@ -26,7 +26,7 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
     };
   }, [hidden, ask]);
 
-  // An answer saved in Settings > Telemetry, or by another banner, ends the question. A
+  // An answer saved in Settings > Usage data, or by another banner, ends the question. A
   // failed save reports what the Daemon still holds, which may be no answer at all.
   useEffect(
     () =>
@@ -72,7 +72,7 @@ export function UsageCountsBanner({ hidden = false }: { hidden?: boolean }) {
       <button
         type="button"
         aria-label={USAGE_COUNTS_DECLINE_LABEL}
-        title="Don't share. Change it in Settings › Telemetry."
+        title="Don't share. Change it in Settings › Usage data."
         disabled={saving}
         onClick={() => void answer(false)}
         className="absolute right-1.5 top-1 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary"

@@ -48,6 +48,7 @@ fn required_nullable_fields_reject_omission_but_accept_null() {
                 "/data/resolved_default_profile",
                 "/data/status_freshness/observed_at",
                 "/data/profiles/0/projects/0/default_base_branch",
+                "/data/profiles/0/projects/0/default_tool",
                 "/data/sessions/0/last_accessed_at",
                 "/data/sessions/0/idle_entered_at",
                 "/data/sessions/0/last_error",

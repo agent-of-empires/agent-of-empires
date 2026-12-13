@@ -116,6 +116,7 @@ test.describe("essentials", () => {
       .click();
     await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
     await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await showMoreOptions(page);
     await expect(wizard(page).getByLabel(GROUP_LABEL, { exact: true })).toHaveValue("");
   });
 
@@ -927,7 +928,7 @@ test.describe("View row", () => {
           }),
         );
         await reason.getByRole("button", { name: "Change in Settings" }).click();
-        await expect(page).toHaveURL(/\/settings\/structured-view\?(.*&)?field=acp\.allowed_agents$/);
+        await expect(page).toHaveURL(/\/settings\/defaults\?(.*&)?field=acp\.allowed_agents$/);
         await expect(page.locator('[data-settings-field="acp.allowed_agents"]')).toBeVisible();
       });
 
