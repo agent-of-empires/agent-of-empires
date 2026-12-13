@@ -25,7 +25,7 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const [open, setOpen] = useState(false);
   // The request shown, by nonce, and where it was, to fall back to that place once it goes.
   const [selected, setSelected] = useState<{ nonce: string; index: number } | null>(null);
-  // Counts the user's own moves (opening, folding, stepping, a click in the sheet, a key while it's open), so a Keep
+  // Counts the user's own moves (opening, folding, stepping, a press or click in the sheet, a key while it's open), so a Keep
   // planning that settles late still acts after the queue moves on by itself, but not after the user did.
   const moves = useRef(0);
   const moved = () => {
@@ -97,7 +97,8 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
           Answer
         </button>
       </div>
-      <div data-needs-you-sheet onClickCapture={moved}>
+      {/* A press counts from its start: holding the next request's Allow runs its hold before any click. */}
+      <div data-needs-you-sheet onPointerDownCapture={moved} onClickCapture={moved}>
         <NeedsYouSheet
           items={items}
           index={current}

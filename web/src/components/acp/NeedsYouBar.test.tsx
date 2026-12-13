@@ -303,6 +303,15 @@ describe("NeedsYouBar", () => {
         0,
       ],
       [
+        "the plan goes first, then the user holds a button in the next request",
+        2,
+        (planGoes) => {
+          planGoes();
+          fireEvent.pointerDown(within(sheet()).getByRole("button", { name: "Keep planning" }));
+        },
+        0,
+      ],
+      [
         "the plan goes first, then the user types in the sheet",
         2,
         (planGoes) => {
