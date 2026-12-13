@@ -422,7 +422,7 @@ impl Shared {
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
-        let from_child = self.ingress.child_route(&notification.session_id).is_some();
+        let from_child = self.ingress.is_child(&notification.session_id);
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
         // Replayed children died with the old adapter; ingress already routed them.
         if suppressing

@@ -8,7 +8,8 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
     Agent, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, UntypedMessage,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StateMutex;
@@ -180,6 +181,9 @@ struct IdentityState {
     /// Subagent sessions announced by an admitted session. Routing metadata
     /// only; titles and state live in the reduced event state.
     children: HashMap<SessionId, ChildRoute>,
+    /// Routes evicted at the cap, so frames admitted before the eviction
+    /// still read as child traffic and a re-announcement keeps its capability.
+    evicted: Tombstones,
     pending: Option<Establishment>,
     generation: u64,
     failed: bool,
@@ -195,6 +199,32 @@ struct IdentityState {
 fn is_adapter_frame(notification: &SessionNotification) -> bool {
     !serde_json::to_value(&notification.update)
         .is_ok_and(|update| crate::acp::aoe_meta::is_anchored(&update))
+}
+
+/// Evicted child ids with their `cancel_capable`, bounded at `MAX_CHILDREN`.
+#[derive(Default)]
+struct Tombstones {
+    order: VecDeque<SessionId>,
+    capable: HashMap<SessionId, bool>,
+}
+
+impl Tombstones {
+    fn insert(&mut self, id: SessionId, capable: bool) {
+        if self.capable.insert(id.clone(), capable).is_none() {
+            self.order.push_back(id);
+        }
+        if self.order.len() > MAX_CHILDREN {
+            if let Some(oldest) = self.order.pop_front() {
+                self.capable.remove(&oldest);
+            }
+        }
+    }
+
+    fn take(&mut self, id: &SessionId) -> Option<bool> {
+        let capable = self.capable.remove(id)?;
+        self.order.retain(|queued| queued != id);
+        Some(capable)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,9 +249,11 @@ pub(super) enum RequestPolicy {
 /// cannot be re-parented. At the cap, when `evict` is set, the longest-idle
 /// leaf route is removed; only leaves go, so no live descendant is orphaned
 /// and no loop can form. An evicted id may be re-announced under any admitted
-/// parent. Returns true when the cap refused a new child.
+/// parent; an announcement that omits capabilities then inherits the evicted
+/// route's. Returns true when the cap refused a new child.
 fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
+    evicted: &mut Tombstones,
     idle_clock: &mut u64,
     root: Option<&SessionId>,
     notification: &SessionNotification,
@@ -264,15 +296,20 @@ fn register_child(
                 new_child = %child.0,
                 "evicted idle subagent route at the cap"
             );
-            children.remove(&idle);
+            if let Some(route) = children.remove(&idle) {
+                evicted.insert(idle, route.cancel_capable);
+            }
         }
         _ => {}
     }
-    let route = children.entry(child.clone()).or_insert_with(|| ChildRoute {
-        parent: parent.clone(),
-        cancel_capable: false,
-        idle_since: None,
-    });
+    let route = match children.entry(child.clone()) {
+        Entry::Occupied(route) => route.into_mut(),
+        Entry::Vacant(slot) => slot.insert(ChildRoute {
+            parent: parent.clone(),
+            cancel_capable: evicted.take(child).unwrap_or(false),
+            idle_since: None,
+        }),
+    };
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
     match &update.state {
         MaybeUndefined::Undefined => {}
@@ -388,10 +425,13 @@ impl SessionIngress {
             .map(|pending| pending.updates)
             .unwrap_or_default();
         // A failed reset keeps its session, so its children stay routable.
-        let mut children = if state.current == id {
-            std::mem::take(&mut state.children)
+        let (mut children, mut evicted) = if state.current == id {
+            (
+                std::mem::take(&mut state.children),
+                std::mem::take(&mut state.evicted),
+            )
         } else {
-            HashMap::new()
+            Default::default()
         };
         // Wire order: an announcement admits the child frames after it.
         let mut updates = Vec::with_capacity(pending.len());
@@ -404,6 +444,7 @@ impl SessionIngress {
             {
                 limit_hit |= register_child(
                     &mut children,
+                    &mut evicted,
                     &mut state.idle_clock,
                     id.as_ref(),
                     &notification,
@@ -418,6 +459,7 @@ impl SessionIngress {
         state.route_limit_hit = limit_hit;
         state.current = id;
         state.children = children;
+        state.evicted = evicted;
         drop(state);
         self.changed.notify_waiters();
         Ok(updates)
@@ -489,12 +531,19 @@ impl SessionIngress {
         let IdentityState {
             current,
             children,
+            evicted,
             route_limit_hit,
             idle_clock,
             ..
         } = &mut *state;
-        *route_limit_hit |=
-            register_child(children, idle_clock, current.as_ref(), &notification, true);
+        *route_limit_hit |= register_child(
+            children,
+            evicted,
+            idle_clock,
+            current.as_ref(),
+            &notification,
+            true,
+        );
         Ok(Some(notification))
     }
 
@@ -515,12 +564,11 @@ impl SessionIngress {
         std::mem::take(&mut self.state.lock().unwrap().route_limit_hit)
     }
 
-    /// Re-apply a capability an evicted route lost; the roster remembers it.
-    /// Live path only: a replayed batch registers whole before it is handled.
-    pub(super) fn restore_cancel_capable(&self, id: &SessionId, capable: bool) {
-        if let Some(route) = self.state.lock().unwrap().children.get_mut(id) {
-            route.cancel_capable = capable;
-        }
+    /// Whether `id` is a subagent session, routed or evicted since its frames
+    /// were admitted.
+    pub(super) fn is_child(&self, id: &SessionId) -> bool {
+        let state = self.state.lock().unwrap();
+        state.children.contains_key(id) || state.evicted.capable.contains_key(id)
     }
 
     /// Route of a subagent session as of now; a later live frame may evict it.
@@ -945,6 +993,100 @@ mod tests {
         assert!(admitted(&ingress, announce("root", "new")).await);
         assert!(admitted(&ingress, notif("new")).await);
         assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
+    }
+
+    fn announce_capable(
+        parent: &str,
+        child: &str,
+        capabilities: serde_json::Value,
+    ) -> SessionNotification {
+        let mut n = serde_json::to_value(announce_in_state(
+            parent,
+            child,
+            serde_json::json!({ "state": "idle" }),
+        ))
+        .unwrap();
+        n["update"]["capabilities"] = capabilities;
+        serde_json::from_value(n).expect("subagent_update")
+    }
+
+    /// Fills the cap with idle children, the first announced cancel-capable.
+    async fn full_with_capable_first() -> SessionIngress {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        let capable = serde_json::json!({ "cancel": {} });
+        admitted(&ingress, announce_capable("root", "c0", capable)).await;
+        for i in 1..MAX_CHILDREN {
+            let state = serde_json::json!({ "state": "idle" });
+            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
+        }
+        ingress
+    }
+
+    #[tokio::test]
+    async fn an_evicted_child_is_still_identified_as_a_child() {
+        let ingress = full_with_capable_first().await;
+        let c0 = SessionId::from("c0");
+        assert!(ingress.is_child(&c0));
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.child_route(&c0).is_none());
+        assert!(ingress.is_child(&c0));
+        assert!(!ingress.is_child(&SessionId::from("stranger")));
+    }
+
+    #[tokio::test]
+    async fn readmission_inherits_the_evicted_capability_unless_announced_otherwise() {
+        let c0 = SessionId::from("c0");
+        let state_only =
+            || announce_in_state("root", "c0", serde_json::json!({ "state": "running" }));
+        // Each case evicts c0, then re-announces it; the cap evicts "new" again.
+        let cases = [
+            ("omitted", None, true),
+            ("explicit object", Some(serde_json::json!({})), false),
+            ("explicit null", Some(serde_json::Value::Null), false),
+        ];
+        for (name, capabilities, expected) in cases {
+            let ingress = full_with_capable_first().await;
+            admitted(&ingress, announce("root", "new")).await;
+            let n = match capabilities {
+                None => state_only(),
+                Some(c) => announce_capable("root", "c0", c),
+            };
+            admitted(&ingress, n).await;
+            let route = ingress.child_route(&c0).expect(name);
+            assert_eq!(route.cancel_capable, expected, "{name}");
+            assert!(
+                !ingress
+                    .state
+                    .lock()
+                    .unwrap()
+                    .evicted
+                    .capable
+                    .contains_key(&c0),
+                "{name}: tombstone consumed"
+            );
+        }
+    }
+
+    #[test]
+    fn tombstones_are_bounded_and_drop_the_oldest() {
+        let mut tombstones = Tombstones::default();
+        for i in 0..=MAX_CHILDREN {
+            tombstones.insert(SessionId::from(format!("t{i}")), true);
+        }
+        assert_eq!(tombstones.capable.len(), MAX_CHILDREN);
+        assert_eq!(tombstones.order.len(), MAX_CHILDREN);
+        assert_eq!(tombstones.take(&SessionId::from("t0")), None);
+        assert_eq!(tombstones.take(&SessionId::from("t1")), Some(true));
+        assert_eq!(tombstones.order.len(), MAX_CHILDREN - 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_change_clears_the_tombstones() {
+        let ingress = full_with_capable_first().await;
+        admitted(&ingress, announce("root", "new")).await;
+        ingress.begin();
+        ingress.finish(Some(SessionId::from("fresh"))).unwrap();
+        assert!(!ingress.is_child(&SessionId::from("c0")));
     }
 
     #[tokio::test]
