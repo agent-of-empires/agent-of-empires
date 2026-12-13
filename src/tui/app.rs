@@ -477,7 +477,7 @@ impl App {
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
-        if !self.home.available_tools.any_available() && structured_off {
+        if !self.home.available_tools.any_in_profiles() && structured_off {
             self.home.show_no_agents();
             return true;
         }
@@ -559,7 +559,7 @@ impl App {
             match rx.try_recv() {
                 Ok(DetectedTools { tools, detection }) => {
                     if self.home.no_agents_dialog.is_some() {
-                        if tools.any_available() {
+                        if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
                         } else {
                             self.startup_dialogs_pending = false;
