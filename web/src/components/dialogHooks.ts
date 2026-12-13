@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 /** Focuses `target` on mount; on unmount returns focus to `returnTo`, else the previously focused element. */
 export function useDialogFocus(
@@ -37,7 +37,7 @@ const OWNS_ENTER = ["INPUT", "TEXTAREA", "BUTTON", "SELECT"];
 
 /** Escape cancels; Enter confirms unless a focused control already handles Enter. */
 export function useConfirmKeys(onCancel: () => void, onConfirm: () => void, busy = false) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") return onCancel();
       if (e.key !== "Enter" || busy || OWNS_ENTER.includes((e.target as HTMLElement).tagName)) return;
