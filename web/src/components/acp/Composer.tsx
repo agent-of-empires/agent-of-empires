@@ -35,6 +35,7 @@ import {
   AuthStatusHint,
   UsageHint,
 } from "./ComposerControls";
+import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
 import {
   acceptForCaps,
@@ -128,10 +129,11 @@ export function Composer(props: Props) {
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
   const recall = useQueueRecall(queuedPrompts, client, loadText);
   const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
-  // Send's name says what it will do, and the field keeps the line as its description. A recalled queued message is
-  // saved in place, which the strip above the field says, so no line.
-  const sendReason = recall.recallInfo ? "Save queued message" : props.sendReason;
-  const line = recall.recallInfo ? null : props.sendReason;
+  // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
+  // message needs no line: the strip above the field says Enter saves.
+  const saves = savesRecalled(queuedPrompts, recall.recallId, composerText);
+  const sendReason = saves ? "Save queued message" : props.sendReason;
+  const line = saves ? null : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   const sendTitle = props.blockedReason ?? (canSend ? sendReason : null);
   const sendLabel = props.blockedReason ?? sendReason ?? null;
@@ -141,10 +143,10 @@ export function Composer(props: Props) {
     const cur = recall.recallRef.current;
     if (cur) {
       recall.applyRecall(null);
-      const text = client.getState().text.trim();
-      // Submitting while browsing edits in place; if the entry drained, send normally so nothing is lost.
-      if (text && queuedPrompts.some((p) => p.id === cur.id)) {
-        props.editQueuedPrompt(cur.id, text);
+      const text = client.getState().text;
+      // Otherwise (no text, or the entry drained) it sends normally, so nothing is lost.
+      if (savesRecalled(queuedPrompts, cur.id, text)) {
+        props.editQueuedPrompt(cur.id, text.trim());
         client.setText("");
         if (taRef.current) taRef.current.style.height = "auto";
         return;

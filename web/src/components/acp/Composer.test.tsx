@@ -408,6 +408,8 @@ describe("queue recall", () => {
     });
   });
 
+  const IMAGE: PromptAttachmentInput = { kind: "image", mimeType: "image/png", name: "shot.png", dataB64: "AQID" };
+
   function mountRecall(props: Parameters<typeof Harness>[0] = {}) {
     const utils = mount({ isRunning: true, queuedPrompts: QUEUE, ...props });
     const key = async (key: string, expected: string) => {
@@ -464,6 +466,32 @@ describe("queue recall", () => {
     await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued"));
     expect(enqueuePrompt).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: reason }), "after the save").toBeTruthy();
+  });
+
+  it.each([
+    ["the recalled message's text is cleared, so Send sends the attachment", "clear", ["", [IMAGE]]],
+    ["the recalled message drains, so Send sends its text as a new message", "drain", ["second queued", [IMAGE]]],
+  ] as const)("names Send by its reason again once %s", async (_case, change, sent) => {
+    const [editQueuedPrompt, enqueuePrompt] = [vi.fn(), vi.fn()];
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const props = {
+      isRunning: false,
+      sendReason: reason,
+      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+      pendingAttachments: [IMAGE],
+      editQueuedPrompt,
+      enqueuePrompt,
+    };
+    const { textarea, enter, rerender } = mountRecall(props);
+    await enter();
+    expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
+    if (change === "clear") fireEvent.change(textarea(), { target: { value: "  " } });
+    else rerender(<Harness {...props} queuedPrompts={[QUEUE[0]!]} />);
+    const send = screen.getByRole("button", { name: reason }) as HTMLButtonElement;
+    expect([send.title, screen.getByTestId("composer-reason").textContent]).toEqual([reason, reason]);
+    fireEvent.click(send);
+    await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith(...sent));
+    expect(editQueuedPrompt).not.toHaveBeenCalled();
   });
 
   it("exits recall, keeping the text, when the browsed entry drains", async () => {

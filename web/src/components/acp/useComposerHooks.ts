@@ -190,10 +190,12 @@ export function useQueueRecall(
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
   const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
+  const [recallId, setRecallId] = useState<string | null>(null);
   const applyRecall = useCallback(
     (next: RecallCursor | null) => {
       recallRef.current = next;
       setRecallInfo(recallBannerInfo(queuedPrompts, next));
+      setRecallId(next?.id ?? null);
     },
     [queuedPrompts],
   );
@@ -229,7 +231,7 @@ export function useQueueRecall(
     loadText(cur.stashedDraft);
     applyRecall(null);
   }, [loadText, applyRecall]);
-  return { recallRef, recallInfo, applyRecall, recall, cancelToDraft };
+  return { recallRef, recallInfo, recallId, applyRecall, recall, cancelToDraft };
 }
 
 /** Attachments the agent accepts, capped per prompt; the server re-validates. */
