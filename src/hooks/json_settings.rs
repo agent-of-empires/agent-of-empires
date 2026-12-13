@@ -158,8 +158,7 @@ fn install_hooks_with(
                         existing.extend(aoe_groups.as_array().into_iter().flatten().cloned())
                     }
                     Some(_) => anyhow::bail!(
-                        "hooks.{} in {} is not a JSON array",
-                        event_name,
+                        "hooks.{event_name} in {} is not a JSON array",
                         settings_path.display()
                     ),
                     None => {
