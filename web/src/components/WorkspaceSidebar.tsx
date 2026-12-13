@@ -24,7 +24,7 @@ import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
 import { OverflowMenu, type OverflowItem } from "./OverflowMenu";
-import { Search, SquarePen, X } from "lucide-react";
+import { Plus, Search, X } from "lucide-react";
 import { usePersistedFlag } from "./usePersistedFlag";
 import { NAV_ITEM, ROWS, onSidebarArrowKey } from "./sidebar/keyboardNav";
 import { newDragClickGuard, useSuppressClickAfterDrag, type DragClickGuard } from "./sidebar/dnd";
@@ -697,7 +697,7 @@ export function WorkspaceSidebar(props: Props) {
               data-testid="sidebar-new-session-pill"
               className="md:hidden w-11 h-11 shrink-0 flex items-center justify-center rounded-full bg-text-primary text-surface-950 shadow-(--pill-shadow) cursor-pointer active:scale-95 transition-transform disabled:opacity-40"
             >
-              <SquarePen className="size-[19px]" strokeWidth={1.9} aria-hidden />
+              <Plus className="size-[22px]" strokeWidth={1.9} aria-hidden />
             </button>
           )}
         </div>
