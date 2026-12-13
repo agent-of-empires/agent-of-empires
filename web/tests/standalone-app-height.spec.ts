@@ -114,45 +114,20 @@ test("installed app, keyboard dropped with the input still focused: no band unde
   expect(l.rowBottom, "key row reaches the window's bottom").toBeCloseTo(l.innerHeight, 0);
 });
 
-test("installed app, window left short after the keyboard: the key row stays in the window iOS draws", async ({
+test("installed app, window short of the screen by the status bar: the key row stays in the window iOS draws", async ({
   page,
 }) => {
-  // iOS can leave an installed app's window short by the status bar once the keyboard closes, until a relaunch, and
-  // draws nothing below it. Its `screen` stays the phone's, where Chromium's follows the viewport.
-  await page.addInitScript(() => {
-    Object.defineProperty(Screen.prototype, "width", { get: () => 390 });
-    Object.defineProperty(Screen.prototype, "height", { get: () => 844 });
-  });
+  // An app added with a translucent status bar gets a window short by the bar and draws nothing below it.
   await markStandalone(page);
   await openTerminal(page);
   await focusTerminalInput(page);
   const short = 844 - STATUS_BAR;
   await page.setViewportSize({ width: 390, height: short });
-  // The app collapses `<html>` for two frames to make WebKit measure the window again; the layout must not move.
-  await page.evaluate(() => {
-    const samples: { collapsed: boolean; shell: number; row: number }[] = [];
-    (window as unknown as { collapseSamples: typeof samples }).collapseSamples = samples;
-    const bottom = (sel: string) => document.querySelector(sel)?.getBoundingClientRect().bottom ?? NaN;
-    new MutationObserver(() =>
-      samples.push({
-        collapsed: document.documentElement.style.height === "0px",
-        shell: bottom('div[class~="h-(--app-height)"]'),
-        row: bottom("[data-terminal-toolbar]"),
-      }),
-    ).observe(document.documentElement, { attributeFilter: ["style"] });
-  });
   await page.locator('textarea[aria-label="Live terminal input"]').blur();
-  const samples = () =>
-    page.evaluate(
-      () =>
-        (window as unknown as { collapseSamples: { collapsed: boolean; shell: number; row: number }[] })
-          .collapseSamples,
-    );
-  await expect.poll(async () => (await samples()).map((s) => s.collapsed)).toEqual([true, false]);
-  for (const s of await samples()) {
-    expect(s.shell, "app ends at the short window's bottom").toBeCloseTo(short, 0);
-    expect(s.row, "key row ends at the short window's bottom").toBeCloseTo(short, 0);
-  }
+  await expect
+    .poll(async () => (await layout(page)).shellBottom, "app ends at the window's bottom")
+    .toBeCloseTo(short, 0);
+  expect((await layout(page)).rowBottom, "key row ends at the window's bottom").toBeCloseTo(short, 0);
 
   // The next keyboard lifts the row onto the keyboard within the short window.
   await focusTerminalInput(page);
@@ -167,6 +142,29 @@ test("installed app, window left short after the keyboard: the key row stays in 
     { keyboard, short },
   );
   await expect.poll(async () => (await layout(page)).rowBottom).toBeCloseTo(short - keyboard, 0);
+});
+
+test("installed app with the translucent status bar's band: the app says to re-add it", async ({ page }) => {
+  // iOS keeps `screen` at the phone's size, where Chromium's follows the viewport, and reports the bar's inset,
+  // where Chromium reports none.
+  await page.addInitScript(() => {
+    Object.defineProperty(Screen.prototype, "width", { get: () => 390 });
+    Object.defineProperty(Screen.prototype, "height", { get: () => 844 });
+  });
+  await markStandalone(page);
+  await page.setViewportSize({ width: 390, height: 844 - STATUS_BAR });
+  // In place as soon as `<head>` parses, before the app's module script runs.
+  await page.addInitScript((px) => {
+    new MutationObserver((_, observer) => {
+      if (!document.head) return;
+      observer.disconnect();
+      const style = document.createElement("style");
+      style.textContent = `div[style*="safe-area-inset-top"] { height: ${px}px !important; }`;
+      document.head.appendChild(style);
+    }).observe(document, { childList: true, subtree: true });
+  }, STATUS_BAR);
+  await page.goto("/");
+  await expect(page.getByText("add it again from Safari")).toBeVisible();
 });
 
 test("installed app, keyboard up: the key row sits on the keyboard", async ({ page }) => {

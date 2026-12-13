@@ -12,7 +12,8 @@
     <meta name="theme-color" content="#1f1f1f" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <!-- Opaque, not black-translucent: iOS blurs whatever runs under a translucent status bar, which smeared the
-         header in the installed app. Content now starts below the bar; safe-area padding still applies. -->
+         header in the installed app. iOS reads this only when the app is added to the Home Screen, so a change
+         reaches an installed app only once it is re-added (see src/lib/staleIosInstall.ts). -->
     <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <link rel="icon" type="image/png" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
