@@ -43,7 +43,10 @@ fn subagent_limit_notice() -> Event {
     Event::SessionNotice {
         severity: "warning".into(),
         title: "Subagent limit reached".into(),
-        description: Some("New subagents are not tracked until a running one finishes.".into()),
+        description: Some(
+            "256 subagents are running, so new ones are not tracked in this view until one goes idle and the agent announces them again."
+                .into(),
+        ),
         key: Some("subagent-route-limit".into()),
     }
 }
