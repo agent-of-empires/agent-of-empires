@@ -1015,16 +1015,22 @@ pub async fn resolve_approval(
     // prefix decides which broker owns the answer.
     if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
         if !instance.is_structured() {
+            let approvals = state.pane_approvals.clone();
             let nonce_for_pane = nonce_str.clone();
             let decision = req.decision;
             let option_id = req.option_id.clone();
             let answered = tokio::task::spawn_blocking(move || {
-                super::pane_answer(&instance, &nonce_for_pane, decision, option_id)
+                super::pane_answer(&instance, &approvals, &nonce_for_pane, decision, option_id)
             })
             .await;
             match answered {
                 Ok(super::PaneAnswer::NotPane) => {}
-                Ok(super::PaneAnswer::Answered) => return StatusCode::NO_CONTENT.into_response(),
+                Ok(super::PaneAnswer::Answered) => {
+                    // The prompt is answered, so the row stops publishing it now
+                    // rather than when the plugin's report moves past it.
+                    state.runtime.bump_projection();
+                    return StatusCode::NO_CONTENT.into_response();
+                }
                 Ok(super::PaneAnswer::Gone(message)) => {
                     return (
                         StatusCode::NOT_FOUND,

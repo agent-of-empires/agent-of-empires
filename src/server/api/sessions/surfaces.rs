@@ -77,8 +77,8 @@ pub struct SurfacesResponse {
 struct PaneFeed {
     /// The plugin feeds the Session's transcript through `sessions.transcript.append`.
     transcript: bool,
-    /// The plugin answers an approval: `plugin::agent_integration::respond` writes its reply
-    /// file and sends its declared keys, and the Daemon calls it from the approval broker.
+    /// The plugin answers an approval: the Daemon's approval broker publishes its reply file
+    /// and sends its declared keys.
     approvals: bool,
 }
 

@@ -31,6 +31,7 @@ pub(crate) mod system;
 mod telemetry;
 
 pub(crate) use acp::structured_spawn_error_message;
+pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -41,7 +42,7 @@ pub use acp::{
     switch_acp_provider,
 };
 #[cfg(test)]
-pub(crate) use acp::{pane_answer, pane_pending_approvals, PaneAnswer};
+pub(crate) use acp::{pane_answer, pane_published_approval, PaneAnswer};
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,

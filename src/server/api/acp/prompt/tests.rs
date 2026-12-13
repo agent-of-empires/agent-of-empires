@@ -1,3 +1,4 @@
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 use super::*;
@@ -3971,27 +3972,177 @@ async fn resolve_approval_pane_unverifiable_returns_503_with_code() {
     );
 }
 
+/// The plugin a pane approval fixture answers through.
+const PANE_APPROVAL_PLUGIN: &str = "acme.pane-approval";
+/// The tool that plugin's integration claims.
+const PANE_APPROVAL_TOOL: &str = "pane-approval-agent";
+/// A pane nonce that matches no prompt: `prompt_nonce` derives it from the report.
+const STALE_PANE_NONCE: &str = "pane-0123456789abcdef0123456789abcdef";
+
+/// Kills a fixture's tmux session on drop.
+struct KillPane(crate::tmux::Session);
+
+impl Drop for KillPane {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// A pane Session whose plugin owns its replies and has published an approval, so the
+/// approval endpoint answers through the pane broker rather than the worker fallback.
+///
+/// The report goes to the host's own hook base rather than a test override: the handler
+/// answers on a blocking thread, which cannot see a test's thread-local base override.
+struct PaneApprovalFixture {
+    state: Arc<AppState>,
+    id: String,
+    title: String,
+    /// The nonce the report's approval is published under.
+    nonce: String,
+    /// Where the broker writes its reply.
+    reply_path: std::path::PathBuf,
+    /// The pane the broker wakes, started by [`Self::start_pane`].
+    pane: Option<KillPane>,
+    // Drop order: what reads this guard's HOME goes first.
+    _app_dir: crate::session::test_support::AppDirGuard,
+    _registry: crate::plugin::TestRegistryGuard,
+}
+
+impl Drop for PaneApprovalFixture {
+    fn drop(&mut self) {
+        let _ = crate::hooks::dir_guard::remove_instance_dir(&self.id);
+    }
+}
+
+impl PaneApprovalFixture {
+    fn new() -> Self {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&format!(
+                r#"
+id = "{PANE_APPROVAL_PLUGIN}"
+name = "Pane approval test"
+version = "1.0.0"
+api_version = 19
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "{PANE_APPROVAL_TOOL}"
+command = "{PANE_APPROVAL_TOOL}"
+provider_versions = ["^18"]
+replies = true
+"#
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+
+        // The generated id keeps concurrent fixtures apart in the shared hook base.
+        let mut inst = crate::session::Instance::new("pane-approval-http", "/tmp");
+        let id = inst.id.clone();
+        let title = inst.title.clone();
+        inst.view = crate::session::View::Terminal;
+        inst.tool = PANE_APPROVAL_TOOL.to_string();
+        inst.status = crate::session::Status::Running;
+
+        let report = aoe_plugin_api::agent_integration::AgentIntegrationSnapshot {
+            schema_version: 1,
+            instance_id: id.clone(),
+            provider_version: "18.11.1".into(),
+            provider_session_id: "provider-session".into(),
+            writer_pid: std::process::id(),
+            launch_id: None,
+            revision: 1,
+            status: aoe_plugin_api::agent_integration::AgentIntegrationStatus::Waiting,
+            reply_keys: vec!["F12".into()],
+            prompt: Some(
+                aoe_plugin_api::agent_integration::AgentIntegrationPrompt::Approval {
+                    id: "approval".into(),
+                    title: "Run command?".into(),
+                    allow_always: false,
+                },
+            ),
+        };
+        let dir = crate::hooks::dir_guard::open_instance_dir(&id).unwrap();
+        crate::hooks::dir_guard::write_atomic(
+            dir.as_fd(),
+            &format!("integration-{PANE_APPROVAL_PLUGIN}.json"),
+            &serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+
+        let nonce = crate::plugin::agent_integration::prompt_nonce(
+            &report,
+            report.prompt.as_ref().unwrap(),
+        );
+        let reply_path = crate::hooks::dir_guard::hook_base_path()
+            .join(&id)
+            .join(format!("integration-{PANE_APPROVAL_PLUGIN}.reply.json"));
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        Self {
+            state,
+            id,
+            title,
+            nonce,
+            reply_path,
+            pane: None,
+            _app_dir: app_dir,
+            _registry: registry,
+        }
+    }
+
+    /// Start the pane the broker writes its reply for and then wakes.
+    fn start_pane(&mut self) {
+        let tmux = crate::tmux::Session::new(&self.id, &self.title).unwrap();
+        tmux.create("/tmp", Some("od -An -tx1"), "default").unwrap();
+        self.pane = Some(KillPane(crate::tmux::Session::from_name(tmux.name())));
+    }
+
+    async fn answer(&self, decision: crate::acp::protocol::ApprovalDecisionWire) -> Response {
+        resolve_approval(
+            State(Arc::clone(&self.state)),
+            Path((self.id.clone(), self.nonce.clone())),
+            Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
+                decision,
+                option_id: None,
+            })),
+        )
+        .await
+        .into_response()
+    }
+
+    fn reply(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
+    }
+
+    /// The row the Daemon publishes for this Session.
+    async fn row(&self) -> crate::daemon::SessionResponse {
+        let snapshot = self.state.runtime.publish(&self.state).await.unwrap();
+        snapshot
+            .value
+            .contents
+            .sessions
+            .iter()
+            .find(|row| row.id == self.id)
+            .expect("the fixture's row")
+            .clone()
+    }
+}
+
+/// A pane nonce that no longer matches the report it was read from is gone, not answered.
 #[tokio::test]
-async fn resolve_approval_pane_gone_returns_404_with_code() {
-    // A pane nonce whose report is absent is Unverifiable, not Gone; this case
-    // documents that the handler surfaces a Gone as 404 + pending_target_gone.
-    // Exercised indirectly through the pane broker unit tests; here we only
-    // assert the worker-broker 404 path keeps its code.
-    let _app_dir = crate::session::test_support::isolate_app_dir();
-    let id = "pane-gone-http".to_string();
-    let mut inst = crate::session::Instance::new(&id, "/tmp");
-    inst.id = id.clone();
-    inst.view = crate::session::View::Structured;
-    inst.tool = "claude".to_string();
-    inst.status = crate::session::Status::Running;
-    inst.acp_session_id = Some("acp-1".to_string());
-    let state = crate::server::test_support::build_test_app_state(vec![inst]);
+#[serial_test::serial]
+async fn resolve_approval_pane_stale_nonce_returns_404_with_code() {
+    let fixture = PaneApprovalFixture::new();
     let response = resolve_approval(
-        State(state),
-        Path((
-            id.clone(),
-            "pane-0123456789abcdef0123456789abcdef".to_string(),
-        )),
+        State(Arc::clone(&fixture.state)),
+        Path((fixture.id.clone(), STALE_PANE_NONCE.to_string())),
         Ok(Json(crate::acp::protocol::ResolveApprovalRequest {
             decision: crate::acp::protocol::ApprovalDecisionWire::Allow,
             option_id: None,
@@ -3999,6 +4150,66 @@ async fn resolve_approval_pane_gone_returns_404_with_code() {
     )
     .await
     .into_response();
-    // Structured session skips the pane broker; the worker broker has no such nonce.
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("pending_target_gone")
+    );
+    assert!(
+        !fixture.reply_path.exists(),
+        "an answer the report does not name writes no reply"
+    );
+}
+
+/// Two Clients answering one nonce cannot both be told they answered: one decision is
+/// published, the other is refused under it, and the row drops the prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_answers_once_and_refuses_the_competing_answer() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    assert_eq!(
+        fixture.row().await.pending_approvals.len(),
+        1,
+        "the row publishes the plugin's approval under a nonce"
+    );
+
+    let allow = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Allow);
+    let deny = fixture.answer(crate::acp::protocol::ApprovalDecisionWire::Deny);
+    let (allow, deny) = tokio::join!(allow, deny);
+    let (winner, refused) = match (allow.status(), deny.status()) {
+        (StatusCode::NO_CONTENT, StatusCode::CONFLICT) => ("allow", deny),
+        (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => ("deny", allow),
+        (allow, deny) => {
+            panic!("one answer takes the prompt and the other is refused: {allow}, {deny}")
+        }
+    };
+    assert_eq!(
+        refused
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("approval_refused")
+    );
+    let body = body_text(refused).await;
+    assert!(
+        body.contains(&format!("already answered {winner}")),
+        "{body}"
+    );
+    assert_eq!(
+        fixture.reply()["response"]["choice"],
+        winner,
+        "the provider reads the one decision that was published"
+    );
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "an answered approval leaves the row"
+    );
 }

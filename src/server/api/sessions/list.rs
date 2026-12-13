@@ -131,7 +131,10 @@ pub(crate) async fn project_sessions(
                 // A pane runtime answers through its plugin, so its pending prompt is
                 // published here for whichever Client is attached, not only the one
                 // that read the snapshot file.
-                session.pending_approvals = crate::server::api::acp::pane_pending_approvals(inst);
+                session.pending_approvals =
+                    crate::server::api::acp::pane_published_approval(inst, &state.pane_approvals)
+                        .into_iter()
+                        .collect();
             }
             session
         })

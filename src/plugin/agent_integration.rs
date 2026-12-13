@@ -1921,6 +1921,20 @@ pub fn respond(
     expected: &AgentIntegrationSnapshot,
     response: AgentIntegrationResponse,
 ) -> Result<()> {
+    publish_reply(instance, expected, response)?;
+    wake_pane(instance, &expected.reply_keys)
+}
+
+/// Validate the current provider identity and publish its reply atomically.
+///
+/// The reply file is what settles the prompt, so a caller that holds the accepted
+/// decision records it between this and [`wake_pane`]: a wake that fails must not
+/// lose the decision the provider is about to read.
+pub fn publish_reply(
+    instance: &Instance,
+    expected: &AgentIntegrationSnapshot,
+    response: AgentIntegrationResponse,
+) -> Result<()> {
     ensure!(
         eligible(instance),
         "session does not support provider integration replies"
@@ -1990,13 +2004,19 @@ pub fn respond(
         dir.as_fd(),
         &format!("integration-{}.reply.json", plugin.id()),
         &bytes,
-    )?;
-    let tokens: Vec<_> = current
-        .reply_keys
+    )
+}
+
+/// Send the keys a reply's provider declared into its pane.
+///
+/// [`publish_reply`] checks the target is live before it writes, so a caller that
+/// published a reply only has to say whether the pane was woken.
+pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
+    let tokens: Vec<_> = reply_keys
         .iter()
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
-    tmux.send_key_tokens(&tokens)
+    crate::tmux::Session::new(&instance.id, &instance.title)?.send_key_tokens(&tokens)
 }
 
 /// Prefix of the nonce a pane prompt is published and answered under.
@@ -4029,7 +4049,7 @@ command = "acme-omp-shim"
 
     #[test]
     #[serial_test::serial(hook_base)]
-    fn respond_writes_private_reply_and_delivers_declared_wake_key() {
+    fn a_pane_approval_takes_one_decision_and_delivers_its_wake_key() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
             return;
@@ -4072,25 +4092,13 @@ command = "acme-omp-shim"
         )
         .unwrap();
 
-        let response = AgentIntegrationResponse::Approval {
-            choice: IntegrationApprovalChoice::Allow,
-        };
-        respond(&instance, &current, response).unwrap();
-
         let reply_path = _hook_tmp
             .path()
             .join("aoe-hooks")
             .join(&instance.id)
             .join("integration-acme.integration-reply.reply.json");
-        let reply_meta = std::fs::metadata(&reply_path).unwrap();
-        assert_eq!(reply_meta.mode() & 0o7777, 0o600);
-        let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
-        assert_eq!(reply["prompt_id"], "approval");
-        assert_eq!(reply["instance_id"], instance.id);
-        assert_eq!(reply["response"]["choice"], "allow");
 
-        // Count the wakes, so the broker's answer below is credited only with its own.
+        // Count the wakes, so each answer is credited only with its own.
         let wait_for_wakes = |wanted: usize| {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut pane = String::new();
@@ -4103,41 +4111,70 @@ command = "acme-omp-shim"
             }
             pane
         };
-        let pane = wait_for_wakes(1);
-        assert_eq!(
-            pane.matches("^[[24~").count(),
-            1,
-            "the direct answer delivers its declared F12, got {pane:?}"
-        );
 
         // The Daemon publishes this prompt under a nonce and answers it itself, so a
-        // Client that never read the file settles the same prompt.
-        let published = crate::server::api::pane_pending_approvals(&instance);
-        assert_eq!(published.len(), 1, "a pane prompt is published on the row");
-        assert_eq!(published[0].tool_name, "Run command?");
-        assert!(!published[0].choice, "the plugin's keys are allow and deny");
+        // Client that never read the file settles it.
+        let approvals = crate::server::api::PaneApprovals::default();
+        let published = crate::server::api::pane_published_approval(&instance, &approvals)
+            .expect("a pane prompt is published on the row");
+        assert_eq!(published.tool_name, "Run command?");
+        assert!(!published.choice, "the plugin's keys are allow and deny");
         assert_eq!(
-            published[0].nonce,
+            published.nonce,
             prompt_nonce(&current, current.prompt.as_ref().unwrap())
         );
+
         assert!(matches!(
             crate::server::api::pane_answer(
                 &instance,
-                &published[0].nonce,
+                &approvals,
+                &published.nonce,
                 crate::acp::protocol::ApprovalDecisionWire::Deny,
                 None,
             ),
             crate::server::api::PaneAnswer::Answered
         ));
+        let reply_meta = std::fs::metadata(&reply_path).unwrap();
+        assert_eq!(reply_meta.mode() & 0o7777, 0o600);
         let reply: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+        assert_eq!(reply["prompt_id"], "approval");
+        assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "deny");
-
-        let pane = wait_for_wakes(2);
+        let pane = wait_for_wakes(1);
         assert_eq!(
             pane.matches("^[[24~").count(),
-            2,
-            "the broker's answer delivers its own declared F12, got {pane:?}"
+            1,
+            "the answer delivers its declared F12, got {pane:?}"
+        );
+
+        // A second Client still holding the nonce cannot replace the decision the
+        // provider is about to read, and is told which one it lost to.
+        assert!(matches!(
+            crate::server::api::pane_answer(
+                &instance,
+                &approvals,
+                &published.nonce,
+                crate::acp::protocol::ApprovalDecisionWire::Allow,
+                None,
+            ),
+            crate::server::api::PaneAnswer::Refused(message)
+                if message.contains("already answered deny")
+        ));
+        let reply: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+        assert_eq!(
+            reply["response"]["choice"], "deny",
+            "the refused answer writes nothing"
+        );
+        assert_eq!(
+            tmux.capture_pane(20).unwrap().matches("^[[24~").count(),
+            1,
+            "the refused answer wakes nothing"
+        );
+        assert!(
+            crate::server::api::pane_published_approval(&instance, &approvals).is_none(),
+            "the row stops publishing an answered prompt"
         );
         drop(registry);
     }

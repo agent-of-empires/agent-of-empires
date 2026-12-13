@@ -1212,6 +1212,7 @@ pub(crate) async fn start_server(
         instance_locks,
         idempotency_locks,
         create_progress: Default::default(),
+        pane_approvals: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
