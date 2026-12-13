@@ -11,6 +11,11 @@ export function raisesKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
+/** A soft keyboard is only up for a focused editable; an iframe's focus is inside it, so it may be one. */
+export function mayHaveSoftKeyboard(el: Element | null): boolean {
+  return el instanceof HTMLIFrameElement || raisesKeyboard(el);
+}
+
 export function markIosStandalone(doc: Document = document, iosStandalone = isIOS() && isStandalone()): () => void {
   if (!iosStandalone) return () => {};
   doc.documentElement.setAttribute("data-ios-standalone", "");

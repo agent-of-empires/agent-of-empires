@@ -16,19 +16,17 @@ import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
 import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
+import { settingsPage, type TabId } from "../settings/settingsRoutes";
 
 interface Props {
   readOnly?: boolean;
   onRenamed: () => Promise<void> | void;
 }
 
-// Per-section editing stays in those Settings tabs, scoped via ?profile=.
-const EDIT_SECTIONS: ReadonlyArray<{ tab: string; label: string }> = [
-  { tab: "session", label: "Session" },
-  { tab: "theme", label: "Theme" },
-  { tab: "sandbox", label: "Sandbox" },
-  { tab: "worktree", label: "Worktree" },
-];
+// Per-section editing stays in those Settings pages, scoped via ?profile=.
+const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees"] as const satisfies readonly TabId[]).map(
+  (tab) => ({ tab, label: settingsPage(tab).label }),
+);
 
 const SECONDARY_BUTTON =
   "px-3 py-1.5 rounded-md border border-surface-700 text-xs md:text-meta text-text-secondary hover:bg-surface-800 cursor-pointer";
@@ -206,7 +204,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
             >
               <span className="truncate">{p.name}</span>
               {p.is_default && (
-                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] md:text-meta font-medium text-brand-400">
+                <span className="ml-2 shrink-0 rounded-md bg-brand-600/15 px-1.5 py-0.5 text-[11px] md:text-meta font-medium text-brand-300">
                   default
                 </span>
               )}

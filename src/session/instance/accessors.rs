@@ -78,9 +78,9 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
-            extra_args_replaced: false,
+            extra_args_delivered_turns: None,
             replaced_extra_args: None,
-            command_replaced: false,
+            command_delivered_turns: None,
             replaced_command: None,
             launch_created_pane: false,
             recovered_fork_child: None,
@@ -585,8 +585,8 @@ impl Instance {
     /// A command override names it; otherwise it is the resolved agent's own
     /// binary. Matching on this rather than on `agent.binary` is what lets the
     /// orphan scan see a renamed wrapper, which carries the pane's
-    /// `AOE_INSTANCE_ID` because [`status_hook_env_prefix`] injects the marker
-    /// on hook presence alone.
+    /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
+    /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)

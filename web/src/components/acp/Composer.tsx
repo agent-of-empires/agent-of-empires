@@ -322,9 +322,9 @@ export function Composer(props: Props) {
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex items-end gap-2 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
             >
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
+              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
@@ -393,7 +393,7 @@ export function Composer(props: Props) {
                 </div>
               </div>
 
-              <div data-testid="composer-actions" className="flex shrink-0 items-center gap-2">
+              <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
                 <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
                 {turnActive ? (
                   <>

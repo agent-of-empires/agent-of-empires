@@ -57,16 +57,16 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Settings profile for session defaults (Left/Right to cycle)",
     },
     FieldHelp {
-        name: "Title",
-        description: "Session name (auto-generates if empty)",
-    },
-    FieldHelp {
         name: "Path",
         description: "Working directory for the session",
     },
     FieldHelp {
         name: "Agent",
         description: "Which agent to run (1-9 to pick, Ctrl+P to configure command and extra args)",
+    },
+    FieldHelp {
+        name: "Title",
+        description: "Session name (auto-generates if empty)",
     },
     FieldHelp {
         name: "More options",
@@ -571,9 +571,9 @@ pub(super) struct FieldIndices {
     pub prompt: usize,
     pub path: usize,
     pub tool: usize,
+    pub title: usize,
     pub issue_text: usize,
     pub more: usize,
-    pub title: usize,
     pub profile: usize,
     pub structured: usize,
     pub yolo: usize,
@@ -595,9 +595,9 @@ impl FieldIndices {
             (before.prompt, self.prompt),
             (before.path, self.path),
             (before.tool, self.tool),
+            (before.title, self.title),
             (before.issue_text, self.issue_text),
             (before.more, self.more),
-            (before.title, self.title),
             (before.profile, self.profile),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
@@ -844,6 +844,15 @@ impl NewSessionDialog {
 
     pub fn set_group(&mut self, group: String) {
         self.group = Input::new(group);
+    }
+
+    #[cfg(test)]
+    pub fn title_focused(&self) -> bool {
+        self.focused_field == self.field_indices().title
+    }
+
+    pub fn focus_title(&mut self) {
+        self.focused_field = self.field_indices().title;
     }
 
     pub fn set_title(&mut self, title: String) {
@@ -1407,9 +1416,9 @@ impl NewSessionDialog {
             prompt: take(self.has_prompt()),
             path: take(true),
             tool: take(self.available_tools.len() > 1),
+            title: take(true),
             issue_text: take(self.has_issue_text()),
             more: take(true),
-            title: take(open),
             profile: take(open && self.has_profile_selection()),
             structured: take(open && self.structured_capable),
             yolo: take(open && !self.selected_tool_always_yolo()),
@@ -1443,7 +1452,6 @@ impl NewSessionDialog {
     /// What the folded rows would launch with that a glance at the form would miss: the view
     /// when it differs from the configured one, and every option that is on or filled in.
     pub(super) fn folded_summary(&self) -> String {
-        let title = self.title.value().trim();
         let group = self.group.value().trim();
         let view = (self.structured_capable && self.structured_enabled != self.structured_default)
             .then_some(if self.structured_enabled {
@@ -1453,7 +1461,6 @@ impl NewSessionDialog {
             });
         let host_only = self.selected_tool_host_only();
         [
-            (!title.is_empty()).then(|| format!("title {title}")),
             self.has_profile_selection()
                 .then(|| format!("profile {}", self.selected_profile())),
             view.map(str::to_string),

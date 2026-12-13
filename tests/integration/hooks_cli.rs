@@ -122,7 +122,7 @@ fn write_config(xdg: &Path, toml: &str) {
 
 /// The disclosure has to be derived from the effective config, not from
 /// defaults: a launch reads the profile environment, a declared
-/// `agent_config_dir`, and `agent_status_hooks` off, and each of those moves
+/// `agent_config_dir`, and `agent_hooks` off, and each of those moves
 /// what lands in the file. A disclosure built from the wrong layer names a
 /// path the launch never writes while staying silent about the one it does.
 #[test]
@@ -138,12 +138,12 @@ fn hooks_disclosure_follows_the_effective_config() {
     let socket = tmp.path().join("tmux.sock");
 
     // (label, config, agent launched, path a launch must write, identity fields
-    // to see when status hooks are off)
+    // to see when agent hooks are off)
     let cases: [(&str, String, &str, PathBuf, Option<(&str, &str)>); 4] = [
         (
             "profile environment reroutes the agent config dir",
             format!(
-                "environment = [\"CLAUDE_CONFIG_DIR={}\"]\n\n[session]\nagent_status_hooks = true\n",
+                "environment = [\"CLAUDE_CONFIG_DIR={}\"]\n\n[session]\nagent_hooks = true\n",
                 routed.display()
             ),
             "claude",
@@ -161,8 +161,8 @@ fn hooks_disclosure_follows_the_effective_config() {
             None,
         ),
         (
-            "status hooks off leaves only the identity events",
-            "[session]\nagent_status_hooks = false\n".to_string(),
+            "agent hooks off leaves only the identity events",
+            "[session]\nagent_hooks = false\n".to_string(),
             "claude",
             home.join(".claude").join("settings.json"),
             Some((
@@ -204,14 +204,14 @@ fn hooks_disclosure_follows_the_effective_config() {
                 );
                 assert!(
                     !status.stdout.contains("writes \""),
-                    "{label}: no status event survives agent_status_hooks = false.\n{}",
+                    "{label}: no status event survives agent_hooks = false.\n{}",
                     status.stdout
                 );
             }
             None => {
                 assert!(
                     status.stdout.contains("detect session status"),
-                    "{label}: status hooks are on, the header must say so.\n{}",
+                    "{label}: agent hooks are on, the header must say so.\n{}",
                     status.stdout
                 );
                 assert!(
