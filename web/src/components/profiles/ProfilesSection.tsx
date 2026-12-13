@@ -24,7 +24,7 @@ interface Props {
 }
 
 // Per-section editing stays in those Settings pages, scoped via ?profile=.
-const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees"] as const satisfies readonly TabId[]).map(
+const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees", "trash"] as const satisfies readonly TabId[]).map(
   (tab) => ({ tab, label: settingsPage(tab).label }),
 );
 
