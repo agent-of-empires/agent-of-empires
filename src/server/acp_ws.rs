@@ -898,8 +898,10 @@ fn approval_body(approval: &crate::acp::approvals::Approval) -> (String, bool) {
         &approval.tool_call.args_preview,
     );
     // A tool the summary cannot name (MCP, fetch, other) shows the name alone: its argument
-    // JSON can carry tokens or private text, and a lock screen is not the place for it.
-    let body = if target.trim().is_empty() {
+    // JSON can carry tokens or private text, and a lock screen is not the place for it. An
+    // agent that titles the call with the command itself (Claude's Bash) would otherwise
+    // spend the body's length on the same words twice.
+    let body = if target.trim().is_empty() || target == *name {
         name.clone()
     } else {
         format!("{name}: {target}")
@@ -3275,6 +3277,17 @@ mod tests {
         assert_eq!(
             approval_body(&approval),
             ("DESTRUCTIVE: Bash".to_string(), false)
+        );
+
+        // Claude titles the call with the command itself and sends the command again as an
+        // argument, so the body names it once and still stands for the whole request.
+        approval.destructive = false;
+        approval.tool_call.name = "cargo publish".into();
+        approval.tool_call.args_preview =
+            r#"{"command":"cargo publish","description":"Ship it"}"#.into();
+        assert_eq!(
+            approval_body(&approval),
+            ("cargo publish".to_string(), true)
         );
     }
 

@@ -113,18 +113,10 @@ pub struct ResolvedApproval {
 
 /// Heuristic for "this tool call is destructive enough that mobile UI
 /// should require long-press confirmation."
-pub fn is_destructive(tool_name: &str, args_preview: &str) -> bool {
+pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
     let lower_args = args_preview.to_lowercase();
     match tool_name {
-        "Bash" | "Terminal" => {
-            lower_args.contains("rm -rf")
-                || lower_args.contains("rm -fr")
-                || lower_args.contains("git push --force")
-                || lower_args.contains("git push -f ")
-                || lower_args.contains("drop table")
-                || lower_args.contains("truncate ")
-                || lower_args.contains("> /dev/sda")
-        }
+        "Bash" | "Terminal" => runs_a_destructive_command(&lower_args),
         "Write" | "Edit" => {
             // Writes outside the worktree get treated as destructive at the
             // approval layer; the actual sandbox check is in fs_handler.
@@ -133,8 +125,21 @@ pub fn is_destructive(tool_name: &str, args_preview: &str) -> bool {
                 || lower_args.contains("/system/")
                 || lower_args.contains("$home/.ssh")
         }
+        // Claude titles the call with the command itself, so the name matches no shell
+        // tool and `execute` is the only signal that these are command words.
+        _ if kind == "execute" => runs_a_destructive_command(&lower_args),
         _ => false,
     }
+}
+
+fn runs_a_destructive_command(lower_args: &str) -> bool {
+    lower_args.contains("rm -rf")
+        || lower_args.contains("rm -fr")
+        || lower_args.contains("git push --force")
+        || lower_args.contains("git push -f ")
+        || lower_args.contains("drop table")
+        || lower_args.contains("truncate ")
+        || lower_args.contains("> /dev/sda")
 }
 
 pub(crate) const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
@@ -162,9 +167,9 @@ pub(crate) fn tool_target<'a>(
 
 /// Whether `summarize_target` names everything the approval covers, so a lock-screen
 /// `Allow` stands on the whole request. A bare `read` path does. An `execute` command does
-/// when it is one line and carries nothing else, since the summary keeps only its first line
-/// and ignores any sibling argument. An edit's new content and a move's destination are not
-/// in the summary at all.
+/// when it is one line and carries no other argument that changes what runs, since the
+/// summary keeps only its first line and drops display-only keys. An edit's new content and
+/// a move's destination are not in the summary at all.
 pub fn target_summary_is_complete(kind: &str, args_preview: &str) -> bool {
     let Ok(serde_json::Value::Object(args)) = serde_json::from_str(args_preview) else {
         return false;
@@ -176,16 +181,29 @@ pub fn target_summary_is_complete(kind: &str, args_preview: &str) -> bool {
     }
 }
 
+/// Keys an agent adds for the person reading the card. They never change what runs, so
+/// their presence does not make the summary partial.
+const DISPLAY_ONLY_KEYS: &[&str] = &["description"];
+
 /// The whole request is one entry from `keys`, whose value is a non-empty single-line
-/// string. A second path, or an argument the summary drops, would be approved unseen.
+/// string, plus any display-only key. A second path, or an argument that changes what runs
+/// and the summary drops, would be approved unseen.
 fn names_one_target(args: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
-    args.len() == 1
-        && args.iter().all(|(key, value)| {
-            keys.contains(&key.as_str())
-                && value
-                    .as_str()
-                    .is_some_and(|target| !target.trim().is_empty() && !target.contains('\n'))
-        })
+    let mut named = 0;
+    for (key, value) in args {
+        if DISPLAY_ONLY_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        named += 1;
+        let names_it = keys.contains(&key.as_str())
+            && value
+                .as_str()
+                .is_some_and(|target| !target.trim().is_empty() && !target.contains('\n'));
+        if !names_it {
+            return false;
+        }
+    }
+    named == 1
 }
 
 /// Raw path or first command line for the home approval projection.
@@ -211,6 +229,18 @@ mod tests {
             ("read", r#"{"path":"/safe","file_path":"/secret"}"#, false),
             ("read", r#"{"path":"  "}"#, false),
             ("execute", r#"{"command":"ls"}"#, true),
+            // Claude's Bash calls carry a description for the reader; it runs nothing.
+            (
+                "execute",
+                r#"{"command":"cargo test","description":"Run tests"}"#,
+                true,
+            ),
+            ("execute", r#"{"description":"Run tests"}"#, false),
+            (
+                "execute",
+                r#"{"command":"ls","args":["/secret"],"description":"list"}"#,
+                false,
+            ),
             ("execute", r#"{"command":"ls","args":["/secret"]}"#, false),
             ("execute", r#"{"command":"ls\nrm -rf ~"}"#, false),
             (
@@ -299,14 +329,35 @@ mod tests {
 
     #[test]
     fn nonce_heuristics_target_summary_and_legacy_decode() {
-        assert!(is_destructive("Bash", r#"{"command":"rm -rf /tmp/foo"}"#));
         assert!(is_destructive(
             "Bash",
+            "execute",
+            r#"{"command":"rm -rf /tmp/foo"}"#
+        ));
+        assert!(is_destructive(
+            "Bash",
+            "execute",
             r#"{"command":"git push --force origin main"}"#
         ));
-        assert!(!is_destructive("Bash", r#"{"command":"ls -la"}"#));
-        assert!(is_destructive("Write", r#"{"path":"/etc/hosts"}"#));
-        assert!(!is_destructive("Read", r#"{"path":"/etc/hosts"}"#));
+        assert!(!is_destructive(
+            "Bash",
+            "execute",
+            r#"{"command":"ls -la"}"#
+        ));
+        assert!(is_destructive("Write", "write", r#"{"path":"/etc/hosts"}"#));
+        assert!(!is_destructive("Read", "read", r#"{"path":"/etc/hosts"}"#));
+        // Claude titles the call with the command, so the shell words reach the check
+        // through `execute` rather than through a tool name.
+        assert!(is_destructive(
+            "rm -rf ~/work",
+            "execute",
+            r#"{"command":"rm -rf ~/work","description":"Clean up"}"#
+        ));
+        assert!(!is_destructive(
+            "cargo test",
+            "execute",
+            r#"{"command":"cargo test","description":"Run tests"}"#
+        ));
 
         let cases = [
             // kind, args_preview, expected
