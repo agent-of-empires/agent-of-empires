@@ -3925,7 +3925,7 @@ impl HomeView {
         // nothing to create, so point at setup instead. Keeps `'N'` and the group menu's
         // New Session in step with `'n'` and the empty-sidebar menu.
         let tools = self.dialog_tools();
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4150,7 +4150,7 @@ impl HomeView {
             ));
             return;
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -6294,7 +6294,7 @@ impl HomeView {
             ));
             return;
         }
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }

@@ -231,6 +231,7 @@ pub struct NewSessionDialog {
     more_options_choice: Option<bool>,
     /// The agent last launched from this dialog, preselected unless the project names its own.
     last_tool: Option<String>,
+    tools: AvailableTools,
     pub(super) available_tools: Vec<String>,
     /// Set by a direct tool choice, so a later path pick keeps the user's choice.
     pub(super) tool_dirty: bool,
@@ -635,7 +636,6 @@ impl NewSessionDialog {
         let path_required = seeded.is_none();
         let current_dir = seeded.unwrap_or_default();
 
-        let available_tools: Vec<String> = tools.available_list().to_vec();
         let docker_available = containers::get_container_runtime().is_available();
 
         let config = if path_required {
@@ -646,6 +646,8 @@ impl NewSessionDialog {
                 std::path::Path::new(&current_dir),
             )
         };
+
+        let available_tools = tools.for_session(&config.session).available_list().to_vec();
 
         let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
             (None, false, None)
@@ -689,9 +691,8 @@ impl NewSessionDialog {
 
         let selected_tool = available_tools
             .get(tool_index)
-            .or_else(|| available_tools.first())
             .map(|s| s.as_str())
-            .unwrap_or("claude");
+            .unwrap_or("");
         let extra_args_value = config
             .session
             .agent_extra_args
@@ -738,6 +739,7 @@ impl NewSessionDialog {
             more_options: app_state.new_session_more_options.unwrap_or(false),
             more_options_choice: None,
             last_tool,
+            tools,
             available_tools,
             existing_groups,
             group_picker: ListPicker::new("Select Group"),
@@ -1313,16 +1315,20 @@ impl NewSessionDialog {
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
         self.agent_command_override = config.session.agent_command_override.clone();
-        self.structured_capable = !self.terminal_fork()
-            && compute_structured_capable(&self.available_tools[self.tool_index], config);
+        self.structured_capable =
+            !self.terminal_fork() && compute_structured_capable(self.selected_tool(), config);
         self.apply_structured_default();
         if self.selected_tool_always_yolo() != was_locked {
             self.reset_yolo();
         }
-        // Rows above focus can appear or vanish, so keep focus on its row, or its slot if hidden.
+        self.follow_focus(&before);
+    }
+
+    /// Rows above focus can appear or vanish, so keep focus on its row, or its slot if hidden.
+    fn follow_focus(&mut self, before: &FieldIndices) {
         let after = self.field_indices();
         self.focused_field = after
-            .follow(&before, self.focused_field)
+            .follow(before, self.focused_field)
             .unwrap_or(self.focused_field.min(after.count - 1));
     }
 
@@ -1357,7 +1363,7 @@ impl NewSessionDialog {
             }
         }
         crate::acp::runs_always_yolo(
-            &self.available_tools[self.tool_index],
+            self.selected_tool(),
             view,
             &self.agent_acp_cmd,
             &self.agent_detect_as,
@@ -1365,7 +1371,7 @@ impl NewSessionDialog {
     }
 
     fn selected_tool_host_only(&self) -> bool {
-        let tool_name = &self.available_tools[self.tool_index];
+        let tool_name = self.selected_tool();
         crate::agents::get_agent(tool_name).is_some_and(|a| a.host_only)
             || self.selected_declared_agent().is_some_and(|agent| {
                 agent
@@ -1377,7 +1383,7 @@ impl NewSessionDialog {
     }
 
     fn selected_declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-        let tool = &self.available_tools[self.tool_index];
+        let tool = self.selected_tool();
         if self
             .agent_command_override
             .get(tool)
@@ -1526,9 +1532,15 @@ impl NewSessionDialog {
     /// Re-resolve defaults on a profile change, preserving what the user
     /// typed (title, path, group, worktree).
     fn reload_config_defaults(&mut self) {
+        let before = self.field_indices();
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
+        self.available_tools = self
+            .tools
+            .for_session(&config.session)
+            .available_list()
+            .to_vec();
 
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
         // scratch session belongs to no project, so a retained path's overrides do not apply.
@@ -1572,25 +1584,20 @@ impl NewSessionDialog {
         }
         self.extra_env_overridden = false;
 
-        let selected_tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let selected_tool = self.selected_tool().to_string();
         self.extra_args = Input::new(
             config
                 .session
                 .agent_extra_args
-                .get(selected_tool)
+                .get(&selected_tool)
                 .cloned()
                 .unwrap_or_default(),
         );
-        self.command_override = Input::new(config.session.resolve_tool_command(selected_tool));
+        self.command_override = Input::new(config.session.resolve_tool_command(&selected_tool));
         self.structured_capable =
-            !self.terminal_fork() && compute_structured_capable(selected_tool, &config);
+            !self.terminal_fork() && compute_structured_capable(&selected_tool, &config);
         // Each Agent can carry its own default view, so switch tools switches it.
-        self.structured_default = starts_structured_in_tui(&config, selected_tool);
+        self.structured_default = starts_structured_in_tui(&config, &selected_tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -1606,10 +1613,13 @@ impl NewSessionDialog {
         self.sandbox_focused_field = 0;
         self.worktree_config_mode = false;
         self.worktree_config_focused_field = 0;
+
+        self.follow_focus(&before);
     }
 
     #[cfg(test)]
     pub(super) fn new_with_config(tools: Vec<&str>, path: String, config: Config) -> Self {
+        let listed = AvailableTools::with_tools(&tools);
         let tools: Vec<String> = tools.iter().map(|s| s.to_string()).collect();
         let tool_index = if let Some(ref default_tool) = config.session.default_tool {
             tools.iter().position(|t| t == default_tool).unwrap_or(0)
@@ -1630,6 +1640,7 @@ impl NewSessionDialog {
             more_options: false,
             more_options_choice: None,
             last_tool: None,
+            tools: listed,
             available_tools: tools,
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -1729,6 +1740,7 @@ impl NewSessionDialog {
             more_options: false,
             more_options_choice: None,
             last_tool: None,
+            tools: AvailableTools::with_tools(&tools),
             available_tools: tools.iter().map(|s| s.to_string()).collect(),
             existing_groups: Vec::new(),
             group_picker: ListPicker::new("Select Group"),
@@ -2190,6 +2202,14 @@ impl NewSessionDialog {
             }
             KeyCode::Enter => {
                 self.error_message = None;
+                if self.available_tools.is_empty() {
+                    self.error_message = Some(format!(
+                        "No agent is available in profile \"{}\".",
+                        self.selected_profile()
+                    ));
+                    self.reveal(|fields| fields.profile);
+                    return DialogResult::Continue;
+                }
                 if self.focused_field == self.path_field() {
                     self.seed_defaults_for_path();
                 }
@@ -2883,24 +2903,19 @@ impl NewSessionDialog {
     fn reload_tool_config(&mut self) {
         let profile = self.selected_profile().to_string();
         let config = self.resolve_config_for_path(&profile);
-        let tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let tool = self.selected_tool().to_string();
         self.extra_args = Input::new(
             config
                 .session
                 .agent_extra_args
-                .get(tool)
+                .get(&tool)
                 .cloned()
                 .unwrap_or_default(),
         );
-        self.command_override = Input::new(config.session.resolve_tool_command(tool));
+        self.command_override = Input::new(config.session.resolve_tool_command(&tool));
         self.structured_capable =
-            !self.terminal_fork() && compute_structured_capable(tool, &config);
-        self.structured_default = starts_structured_in_tui(&config, tool);
+            !self.terminal_fork() && compute_structured_capable(&tool, &config);
+        self.structured_default = starts_structured_in_tui(&config, &tool);
         self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
         self.agent_detect_as = config.session.agent_detect_as.clone();
         self.custom_agents = config.session.custom_agents.clone();
@@ -2977,7 +2992,7 @@ impl NewSessionDialog {
         if self.structured_fork() && !self.structured_capable {
             self.error_message = Some(format!(
                 "This fork continues a structured view conversation, but '{}' cannot run in the structured view here.",
-                self.available_tools[self.tool_index]
+                self.selected_tool()
             ));
             return false;
         }
@@ -2988,7 +3003,7 @@ impl NewSessionDialog {
         let config = self.resolve_config_for_path(&profile);
         let path = path_input::expand_tilde(self.path.value().trim());
         let choice = crate::session::builder::structured::StructuredChoice {
-            tool: &self.available_tools[self.tool_index],
+            tool: self.selected_tool(),
             agent_name: None,
             command_override: self.command_override.value(),
             sandboxed: self.sandbox_enabled,
@@ -3044,7 +3059,7 @@ impl NewSessionDialog {
                 path_input::expand_tilde(self.path.value().trim())
             },
             group: self.group.value().trim().to_string(),
-            tool: self.available_tools[self.tool_index].clone(),
+            tool: self.selected_tool().to_string(),
             worktree_enabled: !self.scratch && self.worktree_enabled,
             worktree_branch,
             create_new_branch: self.create_new_branch,
