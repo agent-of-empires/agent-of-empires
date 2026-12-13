@@ -25,6 +25,12 @@ import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
 import { applyEdit, EditError, type EditResult } from "./editTool.ts";
+import {
+  assistantMessage,
+  toolMessage,
+  type RecordedToolCall,
+  type RecordedToolResult,
+} from "./history.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -77,6 +83,9 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
+    const recordedCalls: RecordedToolCall[] = [];
+    const recordedResults: RecordedToolResult[] = [];
+    const namesById = new Map<string, string>();
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
       switch (part.type) {
@@ -95,6 +104,12 @@ async function handlePrompt(
         }
         case "tool-call": {
           const name = part.toolName;
+          recordedCalls.push({
+            toolCallId: part.toolCallId,
+            toolName: name,
+            input: part.input,
+          });
+          namesById.set(part.toolCallId, name);
           await update({
             sessionUpdate: "tool_call",
             toolCallId: part.toolCallId,
@@ -109,6 +124,21 @@ async function handlePrompt(
         case "tool-result":
         case "tool-error": {
           const failed = part.type === "tool-error";
+          if (part.type === "tool-error") {
+            recordedResults.push({
+              toolCallId: part.toolCallId,
+              toolName: namesById.get(part.toolCallId) ?? "",
+              output: part.error,
+              failed: true,
+            });
+          } else {
+            recordedResults.push({
+              toolCallId: part.toolCallId,
+              toolName: namesById.get(part.toolCallId) ?? "",
+              output: part.output,
+              failed,
+            });
+          }
           await update({
             sessionUpdate: "tool_call_update",
             toolCallId: part.toolCallId,
@@ -128,11 +158,17 @@ async function handlePrompt(
       }
     }
 
-    // Anthropic rejects an assistant message with empty content, so skip
-    // persisting blank turns (tool-only rounds and cancellations both leave
-    // the buffer empty) to keep the next prompt's history valid.
-    if (assistantBuffer) {
-      session.messages.push({ role: "assistant", content: assistantBuffer });
+    // Keep the turn's tool calls and their results in the history, so a
+    // follow-up prompt builds on what this session read, ran and edited
+    // instead of re-exploring the repository. A provider rejects an
+    // assistant message with empty content, so a blank turn is skipped.
+    const assistant = assistantMessage(assistantBuffer, recordedCalls);
+    if (assistant) {
+      session.messages.push(assistant as unknown as ModelMessage);
+    }
+    const toolHistory = toolMessage(recordedResults);
+    if (toolHistory) {
+      session.messages.push(toolHistory as unknown as ModelMessage);
     }
 
     if (abortSignal.aborted) {
