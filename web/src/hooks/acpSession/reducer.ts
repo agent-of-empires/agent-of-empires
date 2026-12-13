@@ -84,7 +84,7 @@ export type Action =
     }
   | { kind: "dequeue_prompt"; id: string }
   | { kind: "edit_queued_prompt"; id: string; text: string }
-  | { kind: "clear_queue"; ids: ReadonlySet<string> }
+  | { kind: "clear_queue"; ids: ReadonlySet<string>; keepPending?: boolean }
   | { kind: "defer_queue_posts"; ids: ReadonlySet<string>; defer: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
   | { kind: "confirm_queued_prompt"; id: string }
@@ -393,7 +393,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "edit_queued_prompt":
       return mapQueued(state, action.id, (q) => ({ ...q, text: action.text }));
     case "clear_queue":
-      return { ...state, queuedPrompts: state.queuedPrompts.filter((q) => !action.ids.has(q.id)) };
+      return {
+        ...state,
+        queuedPrompts: state.queuedPrompts.filter((q) => !action.ids.has(q.id) || (action.keepPending && q.pending)),
+      };
     case "defer_queue_posts":
       return {
         ...state,

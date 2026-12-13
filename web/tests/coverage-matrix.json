@@ -6079,7 +6079,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts", "src/hooks/acpSession/stateCache.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/stateCache.ts"],
-      "notes": "Clear reconciles overlapping lists and late enqueue replies with the Daemon, including a committed enqueue whose response is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
+      "notes": "Clear orders both admission paths per Session and re-lists after a deadline or manual recovery (#6602). A queue read can confirm an enqueue whose reply is stalled. Clear resumes deferred prompts after a refusal or if browser storage cannot save their pause before DELETE. An unconfirmed Clear retries the same IDs. Its pause prevents replay after reload even if a stale tab's edit extends the draft's lifetime. A same-page reopen can use an already saved or restored pause if storage reads fail. A refused Clear releases its own pause, and a successful read reflects that release in other tabs."
     },
     {
       "id": "acp.story.queue-clear-visible-rows",
@@ -6088,6 +6088,22 @@
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
       "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/hooks/useAcpSession.ts", "web/src/lib/api.ts"],
       "notes": "The phone queue offers Clear all when expanded and Clear shown when collapsed. Clear shown sends only the visible row ID. A delayed Clear and its replay preserve the hidden row, a follow-up submitted after reopening, and the follow-up's attachment bytes."
+    },
+    {
+      "id": "acp.story.queue-clear-order",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/queue.spec.ts"],
+      "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/StructuredView.tsx"],
+      "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened (#6602)."
+    },
+    {
+      "id": "acp.story.queue-clear-composer",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/acp-queue-clear.spec.ts"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
+      "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",

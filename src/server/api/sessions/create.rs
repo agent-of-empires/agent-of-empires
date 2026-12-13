@@ -611,14 +611,14 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolIdentity {
+pub(crate) enum ToolIdentity {
     Configured,
     Bundled,
 }
 
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
 /// same name, since the agent list offers only the configured row then.
-pub(super) fn session_tool_identity(
+pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
