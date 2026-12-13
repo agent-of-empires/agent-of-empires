@@ -38,6 +38,16 @@ use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
 use crate::acp::control_protocol::PromptOutcome;
 
+/// Keyed, so repeated refusals replace the same notice.
+fn subagent_limit_notice() -> Event {
+    Event::SessionNotice {
+        severity: "warning".into(),
+        title: "Subagent limit reached".into(),
+        description: Some("New subagents are not tracked until a running one finishes.".into()),
+        key: Some("subagent-route-limit".into()),
+    }
+}
+
 pub(super) fn now_ms() -> i64 {
     crate::time::Timestamp::now().as_millis()
 }
@@ -358,6 +368,9 @@ impl Shared {
             let _gate = self.aoe.lifecycle_gate.lock().await;
             let ingested = self.aoe.skip_frames(skipped, now_ms());
             self.handle_ingested(ingested).await;
+        }
+        if self.ingress.take_route_limit_hit() {
+            self.emit(subagent_limit_notice()).await;
         }
     }
 

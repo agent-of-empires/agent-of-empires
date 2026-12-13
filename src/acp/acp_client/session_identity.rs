@@ -186,6 +186,8 @@ struct IdentityState {
     /// Adapter frames dropped for another session id. They still hold a
     /// position in the proxy's connection-wide numbering.
     discarded_adapter_frames: u64,
+    /// A new subagent was refused at the route cap since the last drain.
+    route_limit_hit: bool,
 }
 
 fn is_adapter_frame(notification: &SessionNotification) -> bool {
@@ -212,25 +214,25 @@ pub(super) enum RequestPolicy {
 
 /// An admitted session's `subagent_update` admits the child it names, so a
 /// child cannot be routable before its parent announced it, and an announcement
-/// cannot re-parent or loop the tree.
+/// cannot re-parent or loop the tree. Returns true when the cap refused a new child.
 fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
     root: Option<&SessionId>,
     notification: &SessionNotification,
-) {
+) -> bool {
     let SessionUpdate::SubagentUpdate(update) = &notification.update else {
-        return;
+        return false;
     };
     let parent = &notification.session_id;
     let child = &update.session_id;
     if Some(parent) != root && !children.contains_key(parent) {
-        return;
+        return false;
     }
     if child == parent || Some(child) == root {
-        return;
+        return false;
     }
     match children.get(child) {
-        Some(existing) if existing.parent != *parent => return,
+        Some(existing) if existing.parent != *parent => return false,
         None if children.len() >= MAX_CHILDREN => {
             // Evict an idle route so finished subagents do not starve new ones.
             let idle = children
@@ -244,7 +246,7 @@ fn register_child(
                     limit = MAX_CHILDREN,
                     "subagent route limit reached; ignoring announcement"
                 );
-                return;
+                return true;
             };
             children.remove(&idle);
         }
@@ -261,6 +263,7 @@ fn register_child(
         MaybeUndefined::Null => false,
         MaybeUndefined::Value(state) => matches!(state, StateUpdate::Idle(_)),
     };
+    false
 }
 
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
@@ -372,17 +375,20 @@ impl SessionIngress {
         // Wire order: an announcement admits the child frames after it.
         let mut updates = Vec::with_capacity(pending.len());
         let mut discarded = 0;
+        // A refusal from the session being replaced is not this session's.
+        let mut limit_hit = state.current == id && state.route_limit_hit;
         for notification in pending {
             if Some(&notification.session_id) == id.as_ref()
                 || children.contains_key(&notification.session_id)
             {
-                register_child(&mut children, id.as_ref(), &notification);
+                limit_hit |= register_child(&mut children, id.as_ref(), &notification);
                 updates.push(notification);
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
             }
         }
         state.discarded_adapter_frames = state.discarded_adapter_frames.saturating_add(discarded);
+        state.route_limit_hit = limit_hit;
         state.current = id;
         state.children = children;
         drop(state);
@@ -454,9 +460,12 @@ impl SessionIngress {
         // Registered under the state lock so the next child frame cannot
         // reach the fence before its route exists.
         let IdentityState {
-            current, children, ..
+            current,
+            children,
+            route_limit_hit,
+            ..
         } = &mut *state;
-        register_child(children, current.as_ref(), &notification);
+        *route_limit_hit |= register_child(children, current.as_ref(), &notification);
         Ok(Some(notification))
     }
 
@@ -470,6 +479,11 @@ impl SessionIngress {
     /// The adapter frames dropped since the last call.
     pub(super) fn take_discarded_adapter_frames(&self) -> u64 {
         std::mem::take(&mut self.state.lock().unwrap().discarded_adapter_frames)
+    }
+
+    /// Whether the route cap refused a new subagent since the last call.
+    pub(super) fn take_route_limit_hit(&self) -> bool {
+        std::mem::take(&mut self.state.lock().unwrap().route_limit_hit)
     }
 
     /// Route of a subagent session, valid while the caller holds the fence.
@@ -903,7 +917,10 @@ mod tests {
             let state = serde_json::json!({ "state": "running" });
             admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
         }
+        assert!(!ingress.take_route_limit_hit());
         admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.take_route_limit_hit());
+        assert!(!ingress.take_route_limit_hit(), "drained");
         assert!(!admitted(&ingress, notif("new")).await);
         assert!(admitted(&ingress, notif("c0")).await);
         assert!(admitted(&ingress, notif(&format!("c{}", MAX_CHILDREN - 1))).await);
