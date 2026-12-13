@@ -638,7 +638,6 @@ fn new_session_agents(view: &mut HomeView) -> Vec<String> {
         agents.push(dialog.selected_tool().to_string());
     }
     view.new_dialog = None;
-    agents.sort();
     agents
 }
 
@@ -675,7 +674,6 @@ fn project_form_agents(view: &mut HomeView) -> Vec<String> {
         agents.push(agent);
     }
     view.projects_dialog = None;
-    agents.sort();
     agents
 }
 
