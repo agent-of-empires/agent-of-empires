@@ -1639,9 +1639,10 @@ impl SessionService {
                         receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
                     },
                 );
-            self.flush_prompt_outcome(id)
-                .await
-                .map_err(|_| SendTurnError::PromptReceipt { published: true })?;
+            // A confirmed handoff stands while the reconciler retries the receipt write.
+            if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
+                return Err(SendTurnError::PromptReceipt { published: true });
+            }
         }
         match outcome {
             Ok(()) => Ok(published.seq),
@@ -2689,18 +2690,39 @@ impl SessionService {
             .is_some_and(has_unconfirmed_queued_prompt)
     }
 
-    /// Retry a known outcome under the caller's submission guard.
-    pub(crate) async fn flush_prompt_outcome(
+    /// A lost reply can be retried while the confirmed handoff still awaits its write.
+    /// Keep new submissions behind that write under the submission guard.
+    pub(crate) async fn check_prompt_retry(
         self: &Arc<Self>,
         id: &str,
-    ) -> Result<(), QueuePersistFailed> {
-        let outcome = self
-            .pending_prompt_outcomes
+        prompt_id: Option<&str>,
+    ) -> Result<Option<PromptAdmission>, QueuePersistFailed> {
+        let flush = self.flush_prompt_outcome(id).await;
+        let Some(prompt_id) = prompt_id else {
+            return flush.map(|()| None);
+        };
+        if let Err(error) = flush {
+            let receipt = self
+                .pending_prompt_outcome(id)
+                .filter(|pending| pending.ids.iter().any(|pid| pid == prompt_id))
+                .and_then(|pending| pending.receipt)
+                .ok_or(error)?;
+            return Ok(Some(PromptAdmission::Recorded(receipt)));
+        }
+        Ok(self.prompt_admission(id, prompt_id).await)
+    }
+
+    fn pending_prompt_outcome(&self, id: &str) -> Option<PendingPromptOutcome> {
+        self.pending_prompt_outcomes
             .lock()
             .expect("pending prompt outcomes mutex poisoned")
             .get(id)
-            .cloned();
-        if let Some(outcome) = outcome {
+            .cloned()
+    }
+
+    /// Retry a known outcome under the caller's submission guard.
+    async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
+        if let Some(outcome) = self.pending_prompt_outcome(id) {
             let retired = self
                 .persist_prompt_receipts(id, &outcome.ids, outcome.receipt)
                 .await?;

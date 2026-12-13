@@ -1677,8 +1677,12 @@ accepted IDs for the life of their Session, including after restart or transcrip
 pruning. A request refused before admission can retry with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
-If the Daemon returns `500` because the handoff outcome could not be saved,
-retry with the same ID.
+
+Once the worker accepts the prompt, the Daemon returns `202` even if saving
+the receipt fails. It retries the write in the background. A retry with the
+same ID can still report `delivered` while the write is pending. If the Daemon
+restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 

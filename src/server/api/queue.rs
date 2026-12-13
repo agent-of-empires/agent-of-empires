@@ -88,15 +88,14 @@ pub async fn queue_enqueue(
     else {
         return (StatusCode::NOT_FOUND, "session not found").into_response();
     };
-    if state
+    let Ok(admission) = state
         .session_service
-        .flush_prompt_outcome(&id)
+        .check_prompt_retry(&id, Some(&req.id))
         .await
-        .is_err()
-    {
+    else {
         return (StatusCode::INTERNAL_SERVER_ERROR, QUEUE_SAVE_FAILED).into_response();
-    }
-    if let Some(admission) = state.session_service.prompt_admission(&id, &req.id).await {
+    };
+    if let Some(admission) = admission {
         return match admission {
             PromptAdmission::Queued(row) => Json(row).into_response(),
             PromptAdmission::Recorded(receipt) => {

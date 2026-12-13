@@ -347,18 +347,16 @@ async fn submit_prompt_locked(
     req: PromptSubmission<'_>,
     submission: SubmissionHold,
 ) -> Result<PromptSubmitted, PromptSubmitError> {
-    state
+    if let Some(admission) = state
         .session_service
-        .flush_prompt_outcome(id)
+        .check_prompt_retry(id, req.prompt_id.as_deref())
         .await
-        .map_err(|_| PromptSubmitError::Turn(SendTurnError::PromptReceipt { published: false }))?;
-    if let Some(prompt_id) = &req.prompt_id {
-        if let Some(admission) = state.session_service.prompt_admission(id, prompt_id).await {
-            let promoting = req.queued_prompt_id.as_ref() == Some(prompt_id)
-                && matches!(admission, PromptAdmission::Queued(_));
-            if !promoting {
-                return Ok(PromptSubmitted::Replayed(admission));
-            }
+        .map_err(|_| PromptSubmitError::Turn(SendTurnError::PromptReceipt { published: false }))?
+    {
+        let promoting = req.queued_prompt_id == req.prompt_id
+            && matches!(admission, PromptAdmission::Queued(_));
+        if !promoting {
+            return Ok(PromptSubmitted::Replayed(admission));
         }
     }
     let queued_row = match &req.queued_prompt_id {

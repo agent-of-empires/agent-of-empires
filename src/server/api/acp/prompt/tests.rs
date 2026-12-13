@@ -127,7 +127,7 @@ async fn shutdown_finishes_a_send_now_after_its_http_client_disconnects() {
 
 #[tokio::test]
 async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
-    for after_publish in [false, true] {
+    for (after_publish, delivered) in [(false, false), (true, false), (true, true)] {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let id = "receipt-write-failure";
         let state = structured_state(id, true).await;
@@ -143,7 +143,7 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
         };
         state.instances.write().await[0].pending_initial_turn = Some(seeded);
         seed_native_row(&state).await;
-        state
+        let prompts = state
             .acp_supervisor
             .test_insert_worker_prompt_recording(id)
             .await;
@@ -159,30 +159,28 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
                 },
             );
         }
-        let handler = tokio::spawn({
-            let state = state.clone();
-            async move {
-                let Ok(Json(mut req)) = prompt_req("new prompt") else {
-                    unreachable!()
-                };
-                req.prompt_id = Some("new".into());
-                acp_prompt(
-                    State(state),
-                    Path(id.into()),
-                    dashboard_headers(),
-                    Ok(Json(req)),
-                )
-                .await
-                .into_response()
-            }
-        });
+        let submit = |state: Arc<AppState>, prompt_id: &'static str| async move {
+            let Ok(Json(mut req)) = prompt_req("new prompt") else {
+                unreachable!()
+            };
+            req.prompt_id = Some(prompt_id.into());
+            acp_prompt(
+                State(state),
+                Path(id.into()),
+                dashboard_headers(),
+                Ok(Json(req)),
+            )
+            .await
+            .into_response()
+        };
+        let handler = tokio::spawn(submit(state.clone(), "new"));
         tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
-        if after_publish {
+        if after_publish && !delivered {
             state.acp_supervisor.test_remove_worker(id).await;
         }
-        let _fail = crate::server::test_support::fail_session_writes_for_test("default");
+        let failure = crate::server::test_support::fail_session_writes_for_test("default");
         tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
@@ -194,7 +192,38 @@ async fn a_receipt_write_failure_preserves_the_prompt_publication_boundary() {
             }
         }
         let response = handler.await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        if delivered {
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+            assert_eq!(body["disposition"], "sent");
+
+            let replay = submit(state.clone(), "new").await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED);
+            let body: serde_json::Value = serde_json::from_str(&body_text(replay).await).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"disposition": "replayed", "outcome": "delivered"})
+            );
+            assert_eq!(
+                submit(state.clone(), "other").await.status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            drop(failure);
+            state.session_service.retry_prompt_outcomes().await;
+            assert!(matches!(
+                state.session_service.prompt_admission(id, "new").await,
+                Some(PromptAdmission::Recorded(
+                    crate::acp::dispatch::PromptReceipt::Delivered
+                ))
+            ));
+            state.acp_supervisor.test_flush_worker_commands(id).await;
+            assert_eq!(*prompts.lock().unwrap(), ["new prompt"]);
+        } else {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(prompts.lock().unwrap().is_empty());
+        }
         assert_eq!(
             state.instances.read().await[0]
                 .pending_initial_turn
