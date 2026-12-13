@@ -394,16 +394,19 @@ export function useSidebarModel({
     },
     [viewWritable, changeSidebarView],
   );
+  // None before the first read: a view write holds off reads older than it, so a restored pick's marker would hide the
+  // Daemon's grouping and sort until the next poll.
+  const viewRead = polledView !== null;
   const wantedMarker = useMemo(() => {
-    const label = pluginSortRef ? activePluginSort?.label : undefined;
+    const label = viewRead && pluginSortRef ? activePluginSort?.label : undefined;
     return label?.trim() ? [...label].slice(0, 64).join("") : null;
-  }, [pluginSortRef, activePluginSort]);
+  }, [viewRead, pluginSortRef, activePluginSort]);
   const shownMarker = view.web_plugin_sort;
   // Another page cleared the marker while this one still applies its plugin sort. Declared before the effect that
   // first sends it, so a new pick is not sent twice.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (shownMarker === undefined && wantedMarker !== null && markerSent.current === wantedMarker) {
+    if (shownMarker === undefined && markerSent.current === wantedMarker) {
       markerSent.current = null;
       sendMarker(wantedMarker);
     }
@@ -445,7 +448,7 @@ export function useSidebarModel({
     },
     [viewWritable, sendMarker],
   );
-  const loaded = polledView !== null && (pluginSortRef === null || pluginPages !== null);
+  const loaded = viewRead && (pluginSortRef === null || pluginPages !== null);
   const daemonMarker = polledView?.web_plugin_sort;
   useEffect(() => clearStaleMarker(loaded, daemonMarker), [loaded, daemonMarker, clearStaleMarker]);
 
