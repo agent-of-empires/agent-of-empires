@@ -67,6 +67,9 @@ pub struct AcpDeclaration {
     pub proxy: AcpProxy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AcpAdapter>,
+    /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_args: Vec<String>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]

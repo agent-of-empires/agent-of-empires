@@ -1342,6 +1342,7 @@ fn validate_agent_trust(
 
 const ACP_ID_MAX: usize = 64;
 const ACP_NAME_LIST_MAX: usize = 64;
+const ACP_ADAPTER_ARGS_MAX: usize = 32;
 
 fn acp_id_ok(id: &str) -> bool {
     (1..=ACP_ID_MAX).contains(&id.len())
@@ -1429,6 +1430,16 @@ fn validate_acp_declaration(
     check(
         acp.proxy.primitive_schema_version == ACP_PRIMITIVE_SCHEMA_VERSION,
         format!("{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_VERSION}"),
+    );
+    check(
+        acp.adapter_args.len() <= ACP_ADAPTER_ARGS_MAX
+            && acp
+                .adapter_args
+                .iter()
+                .all(|arg| !arg.is_empty() && declaration_value_ok(arg)),
+        format!(
+            "{at}.adapter_args must hold at most {ACP_ADAPTER_ARGS_MAX} nonempty printable arguments"
+        ),
     );
     if let Some(adapter) = &acp.adapter {
         check(
@@ -2224,6 +2235,10 @@ impl PluginManifest {
                 check(
                     self.api_version >= 37,
                     format!("agent_integrations[{i}].acp requires api_version >= 37"),
+                );
+                check(
+                    self.api_version >= 42 || acp.adapter_args.is_empty(),
+                    format!("agent_integrations[{i}].acp.adapter_args requires api_version >= 42"),
                 );
                 check(
                     self.capabilities

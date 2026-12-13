@@ -908,6 +908,16 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .join(", ")
         ));
     }
+    if !acp.adapter_args.is_empty() {
+        lines.push(format!(
+            "    ACP adapter arguments: {}",
+            acp.adapter_args
+                .iter()
+                .map(|arg| display_command(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
     if let Some(adapter) = &acp.adapter {
         lines.push(format!(
             "    ACP adapter: {}@{}",
@@ -3997,6 +4007,7 @@ command = "acme-omp-shim"
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
+                adapter_args: vec!["--stdio".into(), "a\u{1b}b".into()],
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
                     host_only: vec!["HELPER_HOME".into()],
@@ -4021,6 +4032,7 @@ command = "acme-omp-shim"
         for expected in [
             "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
             "ACP aliases: helper-cli",
+            "ACP adapter arguments: --stdio a\\u{1b}b",
             "ACP adapter: @acme/helper-acp@2.1.0",
             "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
             "ACP env defaults: HELPER_REGION=eu",
@@ -4201,6 +4213,7 @@ command = "acme-omp-shim"
                             digests,
                         }),
                     }),
+                    adapter_args: Vec::new(),
                     env: Default::default(),
                     compat: None,
                     profile: Default::default(),
@@ -4242,6 +4255,7 @@ command = "acme-omp-shim"
                     primitive_schema_version: 3,
                 },
                 adapter: None,
+                adapter_args: Vec::new(),
                 env: Default::default(),
                 compat: None,
                 profile: Default::default(),

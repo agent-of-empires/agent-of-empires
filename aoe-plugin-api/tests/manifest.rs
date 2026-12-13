@@ -1978,3 +1978,33 @@ fn acp_declaration_rejects_bad_fields() {
         );
     }
 }
+
+#[test]
+fn acp_adapter_args_are_gated_and_validated() {
+    let with = |args: &str| {
+        acp_body(&ACP.replace(
+            "failure_policy",
+            &format!("adapter_args = {args}\nfailure_policy"),
+        ))
+    };
+    let parsed = parse(42, &with(r#"["agent", "stdio"]"#));
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.adapter_args, ["agent", "stdio"]);
+    let round = PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap()).unwrap();
+    assert_eq!(round.agent_integrations[0], parsed.agent_integrations[0]);
+
+    let errors = invalid(41, &with(r#"["agent"]"#));
+    let want = "agent_integrations[0].acp.adapter_args requires api_version >= 42";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let too_many = format!("[{}]", vec![r#""a""#; 33].join(", "));
+    for bad in [r#"[""]"#, r#"["a\u0000b"]"#, too_many.as_str()] {
+        let errors = invalid(42, &with(bad));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("acp.adapter_args must hold")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
