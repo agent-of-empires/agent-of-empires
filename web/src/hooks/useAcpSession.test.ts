@@ -58,6 +58,42 @@ afterEach(() => {
   clearAcpCache();
 });
 
+/** Exclusive locks shared by every tab in a test; `releaseHeld` stands for the holding tab closing. */
+function installFakeLocks() {
+  const queues = new Map<string, Array<() => void>>();
+  const held = new Map<string, () => void>();
+  const release = (name: string) => {
+    held.delete(name);
+    queues.get(name)?.shift()?.();
+  };
+  type Callback = (lock: { name: string } | null) => unknown;
+  const request = async (name: string, options: { ifAvailable?: boolean } | Callback, callback?: Callback) => {
+    const run = callback ?? (options as Callback);
+    if (held.has(name)) {
+      if (callback && (options as { ifAvailable?: boolean }).ifAvailable) return run(null);
+      await new Promise<void>((resolve) => queues.set(name, [...(queues.get(name) ?? []), resolve]));
+    }
+    let current = true;
+    const end = () => {
+      if (!current) return;
+      current = false;
+      release(name);
+    };
+    held.set(name, end);
+    try {
+      await Promise.resolve();
+      return await run({ name });
+    } finally {
+      end();
+    }
+  };
+  Object.defineProperty(navigator, "locks", { value: { request }, configurable: true });
+  return {
+    releaseHeld: () => [...held.values()].forEach((end) => end()),
+    uninstall: () => delete (navigator as { locks?: unknown }).locks,
+  };
+}
+
 function render(...args: HookArgs) {
   return renderHook(() => useAcpSession(...args), { wrapper: profileWrapper });
 }
@@ -2475,6 +2511,98 @@ describe("server queue", () => {
       closeReloaded();
       await finish();
     }
+  });
+
+  describe("with a second tab on the session", () => {
+    let tabLocks: ReturnType<typeof installFakeLocks>;
+    beforeEach(() => (tabLocks = installFakeLocks()));
+    afterEach(() => tabLocks.uninstall());
+
+    async function openSecondTab(id: string) {
+      vi.resetModules();
+      const page = await import("./useAcpSession");
+      const tab = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+      await flushAsync();
+      expect(tab.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
+      const listed = vi.mocked(listServerQueue).mock.calls.length;
+      lastSocket().open();
+      await waitFor(() => expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed));
+      await flushAsync();
+      return tab;
+    }
+
+    it("leaves a waiting prompt to the tab that holds it and drops its row there once sent", async () => {
+      const id = "sess-tabs-held";
+      const hook = await openSession(id);
+      const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      const tab = await openSecondTab(id);
+      try {
+        expect(posts("/queue")).toEqual([]);
+        await answerFirst();
+        await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
+        await waitFor(() => expect(tab.result.current.state.queuedPrompts).toEqual([]));
+        expect(posts("/queue")).toEqual([]);
+      } finally {
+        tab.unmount();
+        await finish();
+      }
+    });
+
+    it("sends a waiting prompt's latest text from the second tab once the tab that held it is gone", async () => {
+      serverBusy = true;
+      const id = "sess-tabs-closed";
+      const hook = await openSession(id);
+      const { finish } = await holdFirstWhileSecondWaits(hook);
+      const tab = await openSecondTab(id);
+      try {
+        const rowId = tab.result.current.state.queuedPrompts[0]!.id;
+        act(() => hook.result.current.editQueuedPrompt(rowId, "second edited"));
+        expect(posts("/queue")).toEqual([]);
+        hook.unmount();
+        await act(async () => tabLocks.releaseHeld());
+        await waitFor(() => expect(textsOnServer()).toEqual(["second edited"]));
+        expect(posts("/queue")).toHaveLength(1);
+      } finally {
+        tab.unmount();
+        await finish();
+      }
+    });
+
+    it("never sends a waiting prompt that the second tab removed", async () => {
+      const id = "sess-tabs-removed";
+      const hook = await openSession(id);
+      const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      const tab = await openSecondTab(id);
+      try {
+        act(() => tab.result.current.removeQueuedPrompt(tab.result.current.state.queuedPrompts[0]!.id));
+        await answerFirst();
+        await waitFor(() => expect(hook.result.current.state.queuedPrompts).toEqual([]));
+      } finally {
+        tab.unmount();
+        await finish();
+      }
+      expect(timesPosted("second")).toBe(0);
+    });
+
+    it("drops a row another tab finished before this one connected, instead of re-sending it", async () => {
+      const id = "sess-tabs-late-open";
+      const hook = await openSession(id);
+      const { finish } = await holdFirstWhileSecondWaits(hook);
+      vi.resetModules();
+      const page = await import("./useAcpSession");
+      const tab = renderHook(() => page.useAcpSession(id), { wrapper: profileWrapper });
+      await flushAsync();
+      const socket = lastSocket();
+      try {
+        await finish();
+        expect(promptTexts()).toEqual(["first", "second"]);
+        socket.open();
+        await waitFor(() => expect(tab.result.current.state.queuedPrompts).toEqual([]));
+        expect(posts("/queue")).toEqual([]);
+      } finally {
+        tab.unmount();
+      }
+    });
   });
 
   it("never re-sends a waiting prompt to /queue when the socket opens behind another row's slow re-send", async () => {
