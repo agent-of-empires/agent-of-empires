@@ -4819,13 +4819,19 @@
       "specs": [
         "src/hooks/useAcpSession.test.ts",
         "src/components/acp/SystemNotices.test.tsx",
-        "tests/acp-reconnect-hung-dial.spec.ts"
+        "tests/acp-reconnect-hung-dial.spec.ts",
+        "tests/acp-lost-queued-response.spec.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/lib/acpTypes.reducer.test.ts"
       ],
       "components": [
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts",
-        "web/src/components/acp/SystemNotices.tsx"
-      ]
+        "web/src/components/acp/SystemNotices.tsx",
+        "web/src/hooks/acpSession/reducer.ts",
+        "web/src/lib/acpTypes.ts"
+      ],
+      "notes": "The Daemon sends a heartbeat every 10 seconds. A silent open socket reconnects after 25 to 30 seconds. Reconnect is available after a two-second interruption and when retries run out. Live events and replay remove pending queue entries by confirmed prompt ID, including merged IDs. Unrelated entries stay queued."
     },
     {
       "id": "acp.args",

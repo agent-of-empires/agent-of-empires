@@ -30,10 +30,10 @@ export function acpRetryDelayMs(attempt: number): number {
   return Math.min(ACP_RETRY_CAP_MS, ACP_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1));
 }
 
-// The server sends a heartbeat every 30s. A proxy RST can leave a socket OPEN but dead, so a
-// socket silent past this window is redialed. It stays under the daemon's 90s pong reaper.
-const ACP_WS_WATCHDOG_INTERVAL_MS = 15000;
-export const ACP_WS_STALE_MS = 75000;
+// The server sends a heartbeat every 10s. A proxy RST can leave a socket OPEN but dead, so a
+// socket silent past this window is redialed within 25-30s. The daemon's pong reaper stays at 90s.
+const ACP_WS_WATCHDOG_INTERVAL_MS = 5000;
+export const ACP_WS_STALE_MS = 25000;
 
 // Each dial phase (replay catch-up, then socket handshake) gets this long. Mobile networks can leave
 // a request or handshake hanging for minutes after a resume, which would stall the whole retry loop.

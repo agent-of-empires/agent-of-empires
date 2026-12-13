@@ -162,6 +162,50 @@ describe("in-flight prompt settlement", () => {
     expect(drained.inflightPromptIds).toEqual(["other"]);
     expect(drained.optimisticRows.map((r) => r.id)).toEqual(["p1", "other"]);
   });
+
+  it("a history reset keeps only unconfirmed queue rows", () => {
+    const before = run(
+      empty(),
+      { kind: "user_prompt", id: "p1", text: "hi" },
+      { kind: "enqueue_prompt", id: "q-1", text: "pending" },
+      { kind: "enqueue_prompt", id: "q-2", text: "confirmed" },
+      { kind: "confirm_queued_prompt", id: "q-2" },
+    );
+    const reset = reducer(before, { kind: "reset" });
+    expect(reset.optimisticRows).toEqual([]);
+    expect(reset.inflightPromptIds).toEqual([]);
+    expect(reset.turnActive).toBe(false);
+    expect(reset.queuedPrompts.map((q) => q.id)).toEqual(["q-1"]);
+  });
+
+  const echo = (prompt_id: string, merged_prompt_ids?: string[]): AcpFrame => ({
+    session_id: "s-1",
+    seq: 9,
+    event: { UserPromptSent: { text: "same", prompt_id, ...(merged_prompt_ids ? { merged_prompt_ids } : {}) } },
+  });
+  const serverRow = (id: string, mergedPromptIds?: string[]): ActivityRow => ({
+    id,
+    kind: "user_prompt",
+    text: "same",
+    at: "2026-01-01T00:00:00Z",
+    ...(mergedPromptIds ? { mergedPromptIds } : {}),
+  });
+  it.each<[string, Action]>([
+    ["a transcript snapshot", { kind: "transcript_snapshot", rows: [serverRow("q-1")] }],
+    ["a snapshot with merged ids", { kind: "transcript_snapshot", rows: [serverRow("x", ["q-1"])] }],
+    ["a replayed rows page", { kind: "frames", frames: [], rows: [serverRow("q-1")] }],
+    ["a frames-only replay", { kind: "frames", frames: [echo("q-1")] }],
+    ["a live merged echo", { kind: "frame", frame: echo("x", ["q-1"]) }],
+  ])("%s retires a pending queue row by id, never by text", (_label, action) => {
+    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "BYTES", name: "a.png" };
+    const before = run(
+      empty(),
+      { kind: "enqueue_prompt", id: "q-1", text: "same" },
+      { kind: "enqueue_prompt", id: "q-2", text: "same", attachments: [image] },
+    );
+    const after = run(before, action, { kind: "confirm_queued_prompt", id: "q-1" });
+    expect(after.queuedPrompts).toMatchObject([{ id: "q-2", pending: true, attachments: [image] }]);
+  });
 });
 
 describe("prompt queue", () => {

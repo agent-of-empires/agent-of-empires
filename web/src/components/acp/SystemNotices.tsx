@@ -53,35 +53,40 @@ export function SystemNotices({
 
   const exhausted = connectionRetriesExhausted({ status, reconnecting, retryCount, maxRetries });
   let connection: string | null = null;
+  let lostReconnecting = false;
   if (down && !daemonDown && !exhausted && !(newSessionStarting && !hasEverOpened)) {
     if (!hasEverOpened) connection = "Starting structured view…";
-    else if (slow)
+    else if (slow) {
+      lostReconnecting = true;
       connection = replayedWhileDown
         ? "Reconnecting… showing history fetched meanwhile; new messages wait until it is back."
         : "Reconnecting… new messages wait until it is back.";
+    }
   }
   const lines = [
-    connection,
+    lostReconnecting ? null : connection,
     lagged ? "Some events were missed during reconnect." : null,
     rateLimitRetriesExhausted
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
   const showStopped = exhausted && !daemonDown;
-  if (lines.length === 0 && !showStopped) return null;
+  let actionText = lostReconnecting ? connection : null;
+  if (showStopped) actionText = hasEverOpened ? "Connection lost." : "Could not connect.";
+  if (lines.length === 0 && actionText === null) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
-      {lines.map((text) => (
-        <div key={text}>{text}</div>
-      ))}
-      {showStopped && (
+      {actionText !== null && (
         <div className="flex items-center justify-between gap-3">
-          <span>{hasEverOpened ? "Connection lost." : "Could not connect."}</span>
-          <button type="button" onClick={manualReconnect} className={ACTION_BUTTON}>
+          <span>{actionText}</span>
+          <button type="button" onClick={manualReconnect} className={ACTION_BUTTON} data-testid="acp-reconnect">
             Reconnect
           </button>
         </div>
       )}
+      {lines.map((text) => (
+        <div key={text}>{text}</div>
+      ))}
     </div>
   );
 }

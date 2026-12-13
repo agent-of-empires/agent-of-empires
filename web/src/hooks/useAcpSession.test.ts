@@ -357,18 +357,22 @@ describe("reconnect (#1130)", () => {
 describe("liveness watchdog (#2287)", () => {
   beforeEach(() => vi.useFakeTimers());
 
-  it("redials a stale OPEN socket", async () => {
+  it("redials a silent OPEN socket 25 to 30 seconds after its last message", async () => {
     await openSession("sess-zombie");
-    await act(() => vi.advanceTimersByTimeAsync(ACP_WS_STALE_MS + 15000));
+    await act(() => vi.advanceTimersByTimeAsync(ACP_WS_STALE_MS - 1000));
+    await flushAsync();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.readyState).toBe(FakeWebSocket.OPEN);
+    await act(() => vi.advanceTimersByTimeAsync(30000 - ACP_WS_STALE_MS + 1000));
     await flushAsync();
     expect(sockets[0]!.readyState).toBe(FakeWebSocket.CLOSED);
     expect(sockets.length).toBeGreaterThanOrEqual(2);
   });
 
-  it("leaves a socket alone while heartbeats arrive", async () => {
+  it("leaves a socket alone while 10s heartbeats arrive", async () => {
     await openSession("sess-alive");
-    for (let i = 0; i < 4; i++) {
-      await act(() => vi.advanceTimersByTimeAsync(30000));
+    for (let i = 0; i < 9; i++) {
+      await act(() => vi.advanceTimersByTimeAsync(10000));
       sockets[0]!.message({ kind: "heartbeat" });
     }
     await flushAsync();
@@ -2351,8 +2355,10 @@ describe("server queue", () => {
     await flushAsync();
     lastSocket().open();
     await flushAsync();
+    // The Daemon heartbeats every 10s; without it the stale watchdog would redial mid-test.
+    const socket = lastSocket();
+    const heartbeat = setInterval(() => socket.message({ kind: "heartbeat" }), 10_000);
     expect(lists()).toBe(1);
-    // The server recovers while the poll keeps reporting the same count.
     await act(() => vi.advanceTimersByTimeAsync(1999));
     expect(lists()).toBe(1);
     await act(() => vi.advanceTimersByTimeAsync(1));
@@ -2381,6 +2387,7 @@ describe("server queue", () => {
     hook.rerender({ polled: 3 });
     await flushAsync();
     expect(lists()).toBe(8);
+    clearInterval(heartbeat);
     hook.unmount();
     await act(() => vi.advanceTimersByTimeAsync(60_000));
     expect(lists()).toBe(8);
