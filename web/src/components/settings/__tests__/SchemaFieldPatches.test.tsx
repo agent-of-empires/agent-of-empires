@@ -91,6 +91,8 @@ const SCHEMA = [
 ];
 
 vi.mock("../../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),
@@ -144,7 +146,7 @@ describe("schema-driven settings field PATCH payloads", () => {
   });
 
   it("saves Sidebar Position for the selected profile and reloads the saved value after a failed edit", async () => {
-    const { container } = renderTab("session");
+    const { container } = renderTab("defaults");
     await screen.findByText("Sidebar Position");
     const select = selectByLabel(container, "Sidebar Position");
     await waitFor(() => expect(select.value).toBe("left"));
@@ -187,7 +189,7 @@ describe("schema-driven settings field PATCH payloads", () => {
   });
 
   it("edits paired terminal sizing in the Terminal UI group with sparse numeric patches", async () => {
-    const { container } = renderTab("session");
+    const { container } = renderTab("defaults");
     await screen.findByText("Snooze Duration (minutes)");
     const fold = screen.getByRole("button", { name: /Terminal UI/ });
     expect(screen.queryByText("Paired terminal share of the split (%)")).toBeNull();
@@ -210,7 +212,7 @@ describe("schema-driven settings field PATCH payloads", () => {
 
   it("session poller-thread ceiling is an advanced, global-only number that emits { session: { session_id_poller_max_threads } }", async () => {
     const LABEL = "Session-id poller threads";
-    const { container } = renderTab("session");
+    const { container } = renderTab("defaults");
     await screen.findByText("Snooze Duration (minutes)");
 
     expect(screen.queryByText(LABEL)).toBeNull();
@@ -237,7 +239,7 @@ describe("schema-driven settings field PATCH payloads", () => {
   });
 
   it("sound Enabled toggle emits { sound: { enabled: true } }", async () => {
-    const { container } = renderTab("sound");
+    const { container } = renderTab("notifications");
     await screen.findByText("Enabled");
 
     clickToggle(container, "Enabled");
@@ -254,7 +256,7 @@ describe("schema-driven settings field PATCH payloads", () => {
       session: {},
       sound: { browser_idle_enabled: true },
     } as never);
-    const { container } = renderTab("sound");
+    const { container } = renderTab("notifications");
     await screen.findByText("Browser scope");
 
     fireEvent.change(selectByLabel(container, "Browser scope"), { target: { value: "hidden_tab" } });

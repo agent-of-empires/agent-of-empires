@@ -139,6 +139,11 @@ impl NativeSessionStore {
         })
     }
 
+    /// Publish the runtime-only explanation of a status the commit just persisted.
+    pub(crate) fn adopt_last_error(&self, instance: &Instance, error: String) -> Result<()> {
+        self.update_runtime_fields(instance, |row| row.last_error.set(error))
+    }
+
     /// The caller retains title/lifecycle exclusion through observation and adoption.
     pub(crate) fn adopt_auxiliary_observations(
         &self,

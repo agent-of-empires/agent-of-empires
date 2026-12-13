@@ -72,6 +72,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe project`↴](#aoe-project)
 * [`aoe project list`↴](#aoe-project-list)
 * [`aoe project add`↴](#aoe-project-add)
+* [`aoe project edit`↴](#aoe-project-edit)
 * [`aoe project remove`↴](#aoe-project-remove)
 * [`aoe sandbox`↴](#aoe-sandbox)
 * [`aoe sandbox reclaim`↴](#aoe-sandbox-reclaim)
@@ -1228,6 +1229,7 @@ Manage the project registry used by multi-repo session pickers
 
 * `list` — List registered projects
 * `add` — Add a project to the registry
+* `edit` — Change a registered project's default tool
 * `remove` — Remove a project from the registry
 
 
@@ -1269,6 +1271,28 @@ Add a project to the registry
 
 * `--allow-override` — Allow the same canonical path in the global and selected profile scopes. The profile entry shadows the global entry in merged views
 * `--base-branch <BASE_BRANCH>` — Default base branch for new worktree branches created against this project, whether it is the launch repo or an extra repo in a multi-repo workspace. An explicit session base wins; when omitted, falls back to the global/profile `worktree.default_base_branch`, then the repo's detected default branch
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
+
+
+
+## `aoe project edit`
+
+Change a registered project's default tool
+
+**Usage:** `aoe project edit [OPTIONS] <--default-tool <DEFAULT_TOOL>|--clear-default-tool> <NAME_OR_PATH>`
+
+###### **Arguments:**
+
+* `<NAME_OR_PATH>` — Project name or path to edit. A name wins over a relative path; pass `./<dir>` or an absolute path to select by path
+
+###### **Options:**
+
+* `--scope <SCOPE>` — Registry scope the project is in. When omitted: defaults to GLOBAL, unless `-p <profile>` was passed at the top level, in which case it defaults to PROFILE
+
+  Possible values: `global`, `profile`
+
+* `--default-tool <DEFAULT_TOOL>` — Agent that new sessions at this project's exact path start with when `aoe add` gets no `--tool`, `--cmd` or `--fork-from`, in place of the profile's default tool
+* `--clear-default-tool` — Remove the project's default tool, so the profile's default tool applies
 
 
 
@@ -2000,7 +2024,7 @@ Start the aoe daemon: REST/WebSocket API, plus the web dashboard in builds that 
 * `--status` — Print the local daemon's PID, mode, URLs, and log path. With `AOE_DAEMON_URL` set, report the remote daemon's reachability and token state instead. Exits non-zero when no daemon is running. Useful for shell scripts that want to know whether a daemon is up without parsing `ps`.
 
    `--status` is read-only and incompatible with every flag that would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or the bind config of a fresh daemon (`--no-auth`, `--auth`, `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`, `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`, `--allowed-host`, `--allowed-origin`). Clap reports the misuse instead of silently ignoring the extras.
-* `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable
+* `--passphrase <PASSPHRASE>` — Require a passphrase for login (second-factor auth). Can also be set via AOE_SERVE_PASSPHRASE environment variable. --remote needs at least 8 characters. Single-quote a value with shell characters such as $, & or |: --passphrase '$X%G&TEST.demo'
 * `--passphrase-stdin` — Read the passphrase from one line of piped stdin; a terminal is refused. Recommended over --passphrase, which is visible in shell history and process listings
 * `--no-open` — Do not open the dashboard in the default browser at startup. It never opens in a build with no dashboard bundle, under --daemon, --remote or --tailnet, or when no browser the user could see is reachable: over SSH without a forwarded display, or on Linux/BSD with no display server. `BROWSER` overrides that check on platforms whose launcher reads it, which excludes macOS
 * `--restart` — Restart the running managed daemon with its recorded policy. Missing credentials are rejected before stopping it
