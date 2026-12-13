@@ -527,7 +527,11 @@ describe("plugin sorts", () => {
 
   it.each<[string, boolean, number]>([
     ["applies the pick and sets its marker once its entry arrives, never clearing it", true, 0],
-    ["clears the marker once the first plugin fetch lands without the entry", false, 1],
+    [
+      "clears the marker once the first plugin fetch lands without the entry, and applies the pick when it appears",
+      false,
+      1,
+    ],
   ])("on load with a stored pick, %s", async (_, entryArrives, clears) => {
     localStorage.setItem(PICK_KEY, JSON.stringify(cost));
     sessionStorage.setItem("aoe-web-plugin-sort-marker", "Cost");
@@ -549,6 +553,10 @@ describe("plugin sorts", () => {
     expect(daemon.sidebar_view.web_plugin_sort).toBe(entryArrives ? "Cost" : undefined);
     expect(result.current.model.pluginSortRef).toEqual(entryArrives ? cost : null);
     expect(rows(result)).toEqual(entryArrives ? costRows : sharedCustomRows);
+    pluginEntries = entries;
+    rerender();
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
+    expect(rows(result)).toEqual(costRows);
   });
 
   it("restores the picked plugin sort on mount and forgets it once a built-in sort is picked", async () => {
