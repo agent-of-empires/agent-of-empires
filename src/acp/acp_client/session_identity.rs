@@ -406,6 +406,15 @@ impl SessionIngress {
                 discarded += 1;
             }
         }
+        // A child evicted later in the batch must not replay as root traffic.
+        updates.retain(|notification| {
+            let routed = Some(&notification.session_id) == id.as_ref()
+                || children.contains_key(&notification.session_id);
+            if !routed && is_adapter_frame(notification) {
+                discarded += 1;
+            }
+            routed
+        });
         state.discarded_adapter_frames = state.discarded_adapter_frames.saturating_add(discarded);
         state.route_limit_hit = limit_hit;
         state.current = id;
@@ -1056,6 +1065,29 @@ mod tests {
         ingress.begin();
         ingress.finish(Some(SessionId::from("fresh"))).unwrap();
         assert!(!admitted(&ingress, notif("c1")).await);
+    }
+
+    #[test]
+    fn finish_drops_frames_of_a_route_evicted_in_the_same_batch() {
+        let root = SessionId::from("root");
+        let ingress = SessionIngress::new(Some(root.clone()));
+        ingress.begin();
+        let idle = || serde_json::json!({ "state": "idle" });
+        let running = || serde_json::json!({ "state": "running" });
+        let mut batch = vec![announce_in_state("root", "c0", idle()), notif("c0")];
+        for i in 1..MAX_CHILDREN {
+            batch.push(announce_in_state("root", &format!("c{i}"), running()));
+        }
+        // Evicts c0, the only idle leaf.
+        batch.push(announce("root", "new"));
+        for n in batch {
+            ingress.route(n, None).unwrap();
+        }
+        let replay = ingress.finish(Some(root)).unwrap();
+        assert!(replay.iter().all(|n| n.session_id.0.as_ref() != "c0"));
+        assert_eq!(replay.len(), MAX_CHILDREN + 1);
+        assert!(ingress.child_route(&SessionId::from("c0")).is_none());
+        assert_eq!(ingress.take_discarded_adapter_frames(), 1);
     }
 
     #[tokio::test]
