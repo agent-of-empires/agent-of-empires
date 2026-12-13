@@ -497,10 +497,10 @@ describe("SessionWizard rows", () => {
   });
 
   it.each([
-    ["sandbox_enabled", "Sandbox unavailable: settl runs on the host only"],
-    ["worktree_enabled", "Worktree unavailable: settl runs on the host only"],
+    ["sandbox_enabled", "Sandbox unavailable: hostx runs on the host only"],
+    ["worktree_enabled", "Worktree unavailable: hostx runs on the host only"],
   ])("refuses a host-only agent with a seeded %s project override", async (field, message) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("settl", { host_only: true })]);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("hostx", { host_only: true })]);
     vi.mocked(fetchProjects).mockResolvedValueOnce([
       {
         name: "proj",
@@ -510,7 +510,7 @@ describe("SessionWizard rows", () => {
         overrides: { [field]: true },
       },
     ]);
-    renderWizard({ path: "/tmp/proj", tool: "settl" });
+    renderWizard({ path: "/tmp/proj", tool: "hostx" });
     await launch();
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
@@ -1004,7 +1004,7 @@ describe("SessionWizard rows", () => {
     ["off", { path: "/tmp/proj", tool: "claude", worktreeEnabled: false }, null, "run in the repo folder"],
     ["not a git repository", { path: "/tmp/plain" }, null, "not a git repository"],
     ["scratch", { scratch: true }, null, "not for scratch sessions"],
-    ["host-only", { path: "/tmp/proj", tool: "settl" }, [agent("settl", { host_only: true })], "runs on the host only"],
+    ["host-only", { path: "/tmp/proj", tool: "hostx" }, [agent("hostx", { host_only: true })], "runs on the host only"],
   ] as const)("explains worktrees from the row when it is %s", async (_state, prefill, agents, summary) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce([...agents]);
     const { onClose } = renderWizard({ ...prefill });
@@ -1024,12 +1024,12 @@ describe("SessionWizard rows", () => {
 
   // A blocked switch left on shows on, matching the create payload, and can be turned off.
   it.each([
-    [[agent("settl", { host_only: true })], "Run in a safe container", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Run in a safe container", "hostx runs on the host only"],
     [undefined, "Run in a safe container", "Docker is not running"],
-    [[agent("settl", { host_only: true })], "Create a worktree", "settl runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Create a worktree", "hostx runs on the host only"],
   ])("a blocked switch left on shows on and turns off: %#", async (agents, name, reason) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
-    const tool = agents ? "settl" : "claude";
+    const tool = agents ? "hostx" : "claude";
     renderWizard({ path: "/tmp/proj", tool, sandboxEnabled: true, worktreeEnabled: true });
     const toggle = () => screen.getByRole("switch", { name }) as HTMLButtonElement;
     await waitFor(() => expect(toggle().closest("div")!.textContent).toContain(reason));
