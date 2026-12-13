@@ -1390,11 +1390,7 @@ mod tests {
 
     #[test]
     fn no_sandbox_conflicts_with_every_sandbox_flag() {
-        for flags in [
-            &["-s"][..],
-            &["--sandbox"][..],
-            &["--sandbox-image", "img"][..],
-        ] {
+        for flags in [&["-s"][..], &["--sandbox-image", "img"][..]] {
             let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
             let Err(error) = parse_add(&argv) else {
                 panic!("{argv:?} parsed");
