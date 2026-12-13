@@ -230,6 +230,20 @@ pub(crate) enum QueueOutcome {
     Cleared,
 }
 
+enum QueueRemoval {
+    Single(String),
+    Bulk(HashSet<String>),
+}
+
+impl QueueRemoval {
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Single(target) => target == id,
+            Self::Bulk(ids) => ids.contains(id),
+        }
+    }
+}
+
 // Clearing a full queue must not evict the last delivery's retry protection.
 #[derive(Default)]
 struct RecentQueueIds {
@@ -2492,37 +2506,14 @@ impl SessionService {
         .unwrap_or(EditQueuedOutcome::NotFound)
     }
 
-    /// Remove a queued prompt by id. Returns `true` if a row was removed. Also
-    /// drops any attachment bytes buffered for that prompt so they don't leak.
-    ///
-    /// Takes the [`Self::prompt_submission`] guard the drain holds across its
-    /// whole snapshot -> send -> retire, so a removal cannot land in the middle
-    /// of a delivery. Without it the web's "Send now" (which removes the row, then
-    /// POSTs the same text itself) could tap inside the drain window: the drain
-    /// already holds its own copy of the batch, so both would deliver and the
-    /// agent would see the prompt twice. Serialized, the removal either beats
-    /// the drain's snapshot (the drain never sees the row) or follows its
-    /// retire (the removal reports `false`, and the caller sends nothing).
+    /// Cancel a single prompt. The return value reports whether the row existed.
     pub(crate) async fn remove_queued_prompt(
         self: &Arc<Self>,
         id: &str,
         prompt_id: String,
-    ) -> bool {
-        let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return false;
-        };
-        let removed = self
-            .take_queued_prompt(id, prompt_id.clone())
+    ) -> Result<bool, QueuePersistFailed> {
+        self.remove_queue_rows(id, QueueRemoval::Single(prompt_id))
             .await
-            .is_some();
-        tracing::debug!(
-            target: "acp.queue",
-            session = %id,
-            prompt_id = %prompt_id,
-            removed,
-            "queued prompt removed"
-        );
-        removed
     }
 
     /// Remove a queued prompt and its buffered attachments, returning the row. The caller
@@ -2556,19 +2547,38 @@ impl SessionService {
         if ids.is_empty() {
             return Ok(());
         }
+        self.remove_queue_rows(id, QueueRemoval::Bulk(ids.into_iter().collect()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn remove_queue_rows(
+        self: &Arc<Self>,
+        id: &str,
+        selection: QueueRemoval,
+    ) -> Result<bool, QueuePersistFailed> {
         let Some(submission) = self.prompt_submission_for_session(id).await else {
-            return Ok(());
+            return Ok(false);
         };
-        let ids: HashSet<_> = ids.into_iter().collect();
         let has_match = self
             .instances
             .read()
             .await
             .iter()
             .find(|inst| inst.id == id)
-            .is_some_and(|inst| inst.queued_prompts.iter().any(|row| ids.contains(&row.id)));
+            .is_some_and(|inst| {
+                inst.queued_prompts
+                    .iter()
+                    .any(|row| selection.contains(&row.id))
+            });
         if !has_match {
-            return Ok(());
+            // A single removal can beat a pending enqueue to the submission lock.
+            if let QueueRemoval::Single(prompt_id) = selection {
+                if self.recent_queue_outcome(id, &prompt_id).is_none() {
+                    self.record_queue_outcome(id, &[prompt_id], QueueOutcome::Cleared);
+                }
+            }
+            return Ok(false);
         }
 
         let service = Arc::clone(self);
@@ -2581,7 +2591,7 @@ impl SessionService {
                     let previous = inst.queued_prompts.clone();
                     let cleared_ids: Vec<_> = inst
                         .queued_prompts
-                        .extract_if(.., |row| ids.contains(&row.id))
+                        .extract_if(.., |row| selection.contains(&row.id))
                         .map(|row| row.id)
                         .collect();
                     let undo: Undo = Box::new(move |inst| inst.queued_prompts = previous);
@@ -2589,7 +2599,7 @@ impl SessionService {
                 })
                 .await
             else {
-                return Ok(());
+                return Ok(false);
             };
             persisted?;
             service.record_queue_outcome(&id, &cleared_ids, QueueOutcome::Cleared);
@@ -2604,7 +2614,7 @@ impl SessionService {
                 rows = cleared_ids.len(),
                 "queued prompts cleared"
             );
-            Ok(())
+            Ok(!cleared_ids.is_empty())
         })
         .await
         .unwrap_or(Err(QueuePersistFailed::Unconfirmed))
@@ -9648,8 +9658,14 @@ blocked_markers = ["reached the concurrent session limit"]
             Some("second edited"),
             "a refused edit must not have mutated the row"
         );
-        assert!(service.remove_queued_prompt("sess-q", "a".into()).await);
-        assert!(!service.remove_queued_prompt("sess-q", "a".into()).await);
+        assert!(service
+            .remove_queued_prompt("sess-q", "a".into())
+            .await
+            .unwrap());
+        assert!(!service
+            .remove_queued_prompt("sess-q", "a".into())
+            .await
+            .unwrap());
         let snap = service.queued_prompts_snapshot("sess-q").await;
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].text, "second edited");

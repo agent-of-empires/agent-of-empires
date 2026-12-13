@@ -3420,7 +3420,8 @@ async fn sandbox_login_queue_respects_the_queue_caps() {
     state
         .session_service
         .remove_queued_prompt(&id, "p-first".to_string())
-        .await;
+        .await
+        .unwrap();
     fill(Arc::clone(&state), id.clone()).await;
     for (text, prompt_id, status) in [
         ("one too many", "p-new", StatusCode::TOO_MANY_REQUESTS),
