@@ -276,15 +276,19 @@ fn register_child(
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
     match &update.state {
         MaybeUndefined::Undefined => {}
-        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
-            if route.idle_since.is_none() {
-                *idle_clock += 1;
-                route.idle_since = Some(*idle_clock);
-            }
-        }
+        MaybeUndefined::Value(StateUpdate::Idle(_)) => route.stamp_idle(idle_clock),
         MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
     }
     false
+}
+
+impl ChildRoute {
+    fn stamp_idle(&mut self, idle_clock: &mut u64) {
+        if self.idle_since.is_none() {
+            *idle_clock += 1;
+            self.idle_since = Some(*idle_clock);
+        }
+    }
 }
 
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
@@ -520,6 +524,19 @@ impl SessionIngress {
     pub(super) fn restore_cancel_capable(&self, id: &SessionId, capable: bool) {
         if let Some(route) = self.state.lock().unwrap().children.get_mut(id) {
             route.cancel_capable = capable;
+        }
+    }
+
+    /// Make a route evictable once its subagent is known to be finished.
+    pub(super) fn mark_idle(&self, id: &SessionId) {
+        let mut state = self.state.lock().unwrap();
+        let IdentityState {
+            children,
+            idle_clock,
+            ..
+        } = &mut *state;
+        if let Some(route) = children.get_mut(id) {
+            route.stamp_idle(idle_clock);
         }
     }
 
@@ -996,6 +1013,28 @@ mod tests {
         assert!(admitted(&ingress, notif("c1")).await);
         assert!(admitted(&ingress, notif("c2")).await);
         assert!(admitted(&ingress, notif("new")).await);
+    }
+
+    #[tokio::test]
+    async fn an_expired_route_becomes_evictable_oldest_first() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        let running = || serde_json::json!({ "state": "running" });
+        for i in 0..MAX_CHILDREN {
+            admitted(
+                &ingress,
+                announce_in_state("root", &format!("c{i}"), running()),
+            )
+            .await;
+        }
+        ingress.mark_idle(&SessionId::from("c5"));
+        ingress.mark_idle(&SessionId::from("c2"));
+        ingress.mark_idle(&SessionId::from("c5"));
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(!ingress.take_route_limit_hit());
+        assert!(ingress.child_route(&SessionId::from("c5")).is_none());
+        assert!(ingress.child_route(&SessionId::from("c2")).is_some());
+        admitted(&ingress, announce("root", "newer")).await;
+        assert!(ingress.child_route(&SessionId::from("c2")).is_none());
     }
 
     #[tokio::test]
