@@ -1612,6 +1612,71 @@ fn a_started_suggestion_opens_the_prefilled_dialog_and_leaves_the_pane() {
 
 #[test]
 #[serial]
+fn every_dialog_opens_when_the_only_agent_is_declared_in_another_profile() {
+    use crate::tui::home::bindings::ActionId;
+
+    type Open = fn(&mut HomeView);
+    type Opened = fn(&HomeView) -> bool;
+    let cases: [(&str, Open, Opened); 5] = [
+        (
+            "new session",
+            |view| view.open_new_session_dialog(),
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "new from selection",
+            |view| {
+                view.run_action(ActionId::NewFromSelection, None);
+            },
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "fork",
+            |view| view.open_fork_from_selection(),
+            |view| view.new_dialog.is_some(),
+        ),
+        (
+            "restart",
+            |view| {
+                view.run_action(ActionId::Restart, None);
+            },
+            |view| view.restart_dialog.is_some(),
+        ),
+        (
+            "suggestion",
+            |view| view.start_suggestion(start_for_test("/tmp")),
+            |view| view.new_dialog.is_some(),
+        ),
+    ];
+
+    for (case, open, opened) in cases {
+        let mut env = create_test_env_empty();
+        let elsewhere = crate::session::get_profile_dir("elsewhere").unwrap();
+        std::fs::write(
+            elsewhere.join("config.toml"),
+            "[session.custom_agents]\nacct-agent = \"acct-cmd\"\n",
+        )
+        .unwrap();
+        env.view
+            .set_available_tools(AvailableTools::with_tools(&[]));
+        let parent = observed_fork_parent("claude");
+        assert_eq!(parent.source_profile, "test");
+        let id = parent.id.clone();
+        env.view.add_instance(parent);
+        env.view.selected_session = Some(id);
+
+        open(&mut env.view);
+
+        assert!(
+            env.view.no_agents_dialog.is_none(),
+            "{case}: the no-agents message must not open"
+        );
+        assert!(opened(&env.view), "{case}: the dialog opens");
+    }
+}
+
+#[test]
+#[serial]
 fn a_blocked_suggestion_start_keeps_the_view_open_with_the_reason() {
     let mut env = create_test_env_empty();
     env.view.creating_stub_id = Some("pending".to_string());

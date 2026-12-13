@@ -7460,7 +7460,6 @@ impl HomeView {
         let current_extra_args = inst.extra_args.clone();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        let tools: Vec<String> = self.available_tools.available_list().to_vec();
         self.session_dialog_target = self.selected_dialog_target();
         self.restart_dialog = Some(RestartDialog::new(
             &current_title,
@@ -7469,7 +7468,7 @@ impl HomeView {
             &current_command,
             &current_extra_args,
             profiles,
-            tools,
+            self.available_tools.clone(),
         ));
     }
 

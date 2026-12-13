@@ -14,6 +14,7 @@ use tui_input::Input;
 
 use super::DialogResult;
 use crate::session::config::profile_config::resolve_config_or_warn;
+use crate::tmux::AvailableTools;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::{
     handle_tool_config_key, profile_cycler_spans, render_tool_config_overlay, tool_cycler_spans,
@@ -74,8 +75,9 @@ impl RestartDialog {
         current_command_override: &str,
         current_extra_args: &str,
         available_profiles: Vec<String>,
-        available_tools: Vec<String>,
+        available_tools: AvailableTools,
     ) -> Self {
+        let available_tools = available_tools.available_list().to_vec();
         let profile_index = available_profiles
             .iter()
             .position(|p| p == current_profile)
@@ -541,33 +543,73 @@ mod tests {
             .collect()
     }
 
-    fn tools() -> Vec<String> {
-        ["claude", "codex", "pi"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+    fn tools() -> AvailableTools {
+        AvailableTools::with_tools(&["claude", "codex", "pi"])
+    }
+
+    struct Home {
+        _guard: crate::session::test_support::HomeGuard,
+        _dir: tempfile::TempDir,
+    }
+
+    fn home() -> Home {
+        let dir = tempfile::tempdir().expect("temp home");
+        let guard = crate::session::test_support::isolate_home(dir.path());
+        Home {
+            _guard: guard,
+            _dir: dir,
+        }
+    }
+
+    struct Isolated {
+        dialog: RestartDialog,
+        _home: Home,
+    }
+
+    impl std::ops::Deref for Isolated {
+        type Target = RestartDialog;
+
+        fn deref(&self) -> &RestartDialog {
+            &self.dialog
+        }
+    }
+
+    impl std::ops::DerefMut for Isolated {
+        fn deref_mut(&mut self) -> &mut RestartDialog {
+            &mut self.dialog
+        }
+    }
+
+    fn isolated(build: impl FnOnce() -> RestartDialog) -> Isolated {
+        let home = home();
+        Isolated {
+            dialog: build(),
+            _home: home,
+        }
     }
 
     /// A dialog with no pre-existing command override or extra args.
-    fn dialog() -> RestartDialog {
-        RestartDialog::new("S", "default", "claude", "", "", profiles(), tools())
+    fn dialog() -> Isolated {
+        isolated(|| RestartDialog::new("S", "default", "claude", "", "", profiles(), tools()))
     }
 
     /// A dialog seeded with live overrides on its current tool.
-    fn configured() -> RestartDialog {
-        RestartDialog::new(
-            "S",
-            "default",
-            "claude",
-            "claude-wrapper",
-            "--foo",
-            profiles(),
-            tools(),
-        )
+    fn configured() -> Isolated {
+        isolated(|| {
+            RestartDialog::new(
+                "S",
+                "default",
+                "claude",
+                "claude-wrapper",
+                "--foo",
+                profiles(),
+                tools(),
+            )
+        })
     }
 
     /// Open the tool-config overlay, which only Ctrl+P on the tool field does.
-    fn with_overlay() -> RestartDialog {
+    fn with_overlay() -> Isolated {
         let mut d = dialog();
         d.focused_field = 1;
         d.handle_key(ctrl_key(KeyCode::Char('p')));
@@ -583,13 +625,18 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn new_seeds_from_the_current_session() {
-        let d = RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools());
+        let d = isolated(|| {
+            RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools())
+        });
         assert_eq!((d.profile_index, d.tool_index, d.focused_field), (1, 1, 0));
 
-        // A profile or tool that is no longer listed falls back to the first.
-        let d = RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools());
-        assert_eq!((d.profile_index, d.tool_index), (0, 0));
+        let d = isolated(|| {
+            RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools())
+        });
+        assert_eq!(d.profile_index, 0);
+        assert_eq!(d.selected_tool(), Some("ghost-tool"));
 
         let d = configured();
         assert_eq!(d.command_override.value(), "claude-wrapper");
@@ -598,6 +645,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn submits_only_what_changed() {
         let unchanged = submitted(dialog().handle_key(key(KeyCode::Enter)));
         assert_eq!(unchanged.profile, None);
@@ -628,7 +676,8 @@ mod tests {
 
         // A pathological empty profile list must not index-panic; the dialog
         // refuses to submit and leaves the decision to the caller.
-        let mut empty = RestartDialog::new("S", "default", "claude", "", "", vec![], tools());
+        let mut empty =
+            isolated(|| RestartDialog::new("S", "default", "claude", "", "", vec![], tools()));
         assert!(matches!(
             empty.handle_key(key(KeyCode::Enter)),
             DialogResult::Continue
@@ -636,6 +685,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tab_and_arrows_move_focus_and_cycle_the_profile() {
         let mut d = dialog();
         for expected in [1, 0] {
@@ -696,6 +746,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tool_config_overlay_opens_only_from_the_tool_field() {
         let mut d = dialog();
         d.handle_key(ctrl_key(KeyCode::Char('p')));
@@ -704,6 +755,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tool_config_edits_both_fields_and_submits_them() {
         let mut d = with_overlay();
         d.handle_key(key(KeyCode::Char('z')));
@@ -736,6 +788,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn clicks_in_the_overlay_focus_a_field_and_a_miss_changes_nothing() {
         let mut d = with_overlay();
         // Staged manually; the real rects come from render().
@@ -754,6 +807,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn hover_highlights_a_selector_without_moving_focus() {
         let mut d = dialog();
         d.profile_selector_area = Rect::new(2, 4, 50, 1);
@@ -766,6 +820,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn deprecated_tool_badge_survives_a_constrained_configured_row() {
         // Real geometry: 64 columns leaves a 60-column inner row. With three
         // tools, a command override and extra args, the lifecycle suffix has
@@ -773,18 +828,17 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
 
         for (tool, deprecated) in [("gemini", true), ("claude", false)] {
-            let mut dialog = RestartDialog::new(
-                "fix bug",
-                "default",
-                tool,
-                "custom-wrapper",
-                "--model long --verbose",
-                vec!["default".to_string()],
-                ["claude", "codex", "gemini"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-            );
+            let mut dialog = isolated(|| {
+                RestartDialog::new(
+                    "fix bug",
+                    "default",
+                    tool,
+                    "custom-wrapper",
+                    "--model long --verbose",
+                    vec!["default".to_string()],
+                    AvailableTools::with_tools(&["claude", "codex", "gemini"]),
+                )
+            });
             dialog.focused_field = 1;
             let mut terminal = Terminal::new(TestBackend::new(64, 14)).expect("terminal");
             let theme = crate::tui::styles::Theme::default();
@@ -809,5 +863,219 @@ mod tests {
                 assert!(content.contains("(configured) Ctrl+P"), "{content}");
             }
         }
+    }
+
+    fn write_profile(profile: &str, agents: &[&str], default_tool: Option<&str>) {
+        let default_tool = default_tool
+            .map(|tool| format!("default_tool = \"{tool}\"\n"))
+            .unwrap_or_default();
+        let entries: String = agents
+            .iter()
+            .map(|agent| format!("{agent} = \"{agent}-cmd\"\n"))
+            .collect();
+        let path = crate::session::get_profile_dir(profile)
+            .expect("profile dir")
+            .join("config.toml");
+        std::fs::write(
+            path,
+            format!("[session]\n{default_tool}\n[session.custom_agents]\n{entries}"),
+        )
+        .expect("profile config");
+    }
+
+    enum Act {
+        Open,
+        Press(KeyCode),
+        Click,
+    }
+
+    type Profile<'a> = (&'a str, &'a [&'a str], Option<&'a str>);
+    type Step<'a> = (Act, &'a [&'a str], &'a str);
+
+    struct Case<'a> {
+        name: &'a str,
+        session_profile: &'a str,
+        session_tool: &'a str,
+        profiles: &'a [Profile<'a>],
+        steps: &'a [Step<'a>],
+    }
+
+    const RIGHT: Act = Act::Press(KeyCode::Right);
+    const LEFT: Act = Act::Press(KeyCode::Left);
+    const CACHED: &[&str] = &["claude", "codex"];
+    const ALPHA_LIST: &[&str] = &["claude", "codex", "alpha-agent"];
+    const BETA_LIST: &[&str] = &["claude", "codex", "beta-agent"];
+    const ALPHA_AGENT: Profile = ("alpha", &["alpha-agent"], None);
+    const PLAIN_ALPHA: Profile = ("alpha", &[], None);
+    const PLAIN_BETA: Profile = ("beta", &[], None);
+
+    #[test]
+    #[serial_test::serial]
+    fn the_agent_list_and_selection_follow_the_selected_profile() {
+        let cases = [
+            Case {
+                name: "each profile lists its own custom agent",
+                session_profile: "alpha",
+                session_tool: "claude",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], None)],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "claude"),
+                    (RIGHT, BETA_LIST, "claude"),
+                    (LEFT, ALPHA_LIST, "claude"),
+                ],
+            },
+            Case {
+                name: "an uninstalled built-in stays listed and selected in its own profile",
+                session_profile: "alpha",
+                session_tool: "gemini",
+                profiles: &[PLAIN_ALPHA, PLAIN_BETA],
+                steps: &[
+                    (Act::Open, &["claude", "codex", "gemini"], "gemini"),
+                    (RIGHT, CACHED, "claude"),
+                    (LEFT, &["claude", "codex", "gemini"], "gemini"),
+                ],
+            },
+            Case {
+                name: "a removed custom agent stays listed and selected",
+                session_profile: "alpha",
+                session_tool: "removed-agent",
+                profiles: &[ALPHA_AGENT, PLAIN_BETA],
+                steps: &[(
+                    Act::Open,
+                    &["claude", "codex", "alpha-agent", "removed-agent"],
+                    "removed-agent",
+                )],
+            },
+            Case {
+                name: "the agent stays when the session's profile no longer exists",
+                session_profile: "gone",
+                session_tool: "removed-agent",
+                profiles: &[ALPHA_AGENT, PLAIN_BETA],
+                steps: &[(
+                    Act::Open,
+                    &["claude", "codex", "alpha-agent", "removed-agent"],
+                    "removed-agent",
+                )],
+            },
+            Case {
+                name: "a default agent declared in the profile is selected",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], Some("beta-agent"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, BETA_LIST, "beta-agent"),
+                ],
+            },
+            Case {
+                name: "no default selects the first agent",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, PLAIN_BETA],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, CACHED, "claude"),
+                ],
+            },
+            Case {
+                name: "an unlisted default selects the first agent",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &[], Some("ghost"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, CACHED, "claude"),
+                ],
+            },
+            Case {
+                name: "a listed agent stays selected when its position changes",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["aaa-extra", "alpha-agent"], None)],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (
+                        RIGHT,
+                        &["claude", "codex", "aaa-extra", "alpha-agent"],
+                        "alpha-agent",
+                    ),
+                ],
+            },
+            Case {
+                name: "away and back selects the session's agent, not the profile default",
+                session_profile: "alpha",
+                session_tool: "codex",
+                profiles: &[("alpha", &[], Some("claude")), PLAIN_BETA],
+                steps: &[
+                    (Act::Open, CACHED, "codex"),
+                    (RIGHT, CACHED, "codex"),
+                    (LEFT, CACHED, "codex"),
+                ],
+            },
+            Case {
+                name: "click on Profile lists the next profile's agents and selects its default",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], Some("codex"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (Act::Click, BETA_LIST, "codex"),
+                ],
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let _home = home();
+            for (profile, agents, default_tool) in case.profiles {
+                write_profile(profile, agents, *default_tool);
+            }
+            let mut d = RestartDialog::new(
+                "S",
+                case.session_profile,
+                case.session_tool,
+                "",
+                "",
+                case.profiles
+                    .iter()
+                    .map(|(profile, ..)| profile.to_string())
+                    .collect(),
+                AvailableTools::with_tools(CACHED),
+            );
+            d.profile_selector_area = Rect::new(2, 4, 50, 1);
+            for (index, (act, listed, selected)) in case.steps.iter().enumerate() {
+                match act {
+                    Act::Open => {}
+                    Act::Press(code) => {
+                        d.handle_key(key(*code));
+                    }
+                    Act::Click => {
+                        d.handle_click(4, 4);
+                    }
+                }
+                let kept = *selected == case.session_tool;
+                let submitted = submitted(d.handle_key(key(KeyCode::Enter)));
+                let observed = (
+                    d.available_tools.clone(),
+                    d.selected_tool().map(str::to_string),
+                    submitted.tool,
+                );
+                let expected = (
+                    listed
+                        .iter()
+                        .map(|tool| tool.to_string())
+                        .collect::<Vec<_>>(),
+                    Some(selected.to_string()),
+                    (!kept).then(|| selected.to_string()),
+                );
+                if observed != expected {
+                    mismatches.push(format!(
+                        "{} (step {index}): expected {expected:?}, got {observed:?}",
+                        case.name
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }
