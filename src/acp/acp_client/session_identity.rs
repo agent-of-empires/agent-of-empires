@@ -30,7 +30,7 @@ const MAX_PENDING_UPDATES: usize = MAX_CONTROL_QUEUE_FRAMES;
 const MAX_PENDING_BYTES: usize = MAX_CONTROL_QUEUE_BYTES;
 
 // Bounds the child routes one connection can admit.
-const MAX_CHILDREN: usize = 256;
+pub(super) const MAX_CHILDREN: usize = 256;
 
 // Only the daemon control reader writes this synthetic transport field.
 pub(super) const CONTROL_FRAME_BYTES_FIELD: &str = "__aoe_control_frame_bytes";
@@ -504,6 +504,13 @@ impl SessionIngress {
     /// Whether the route cap refused a new subagent since the last call.
     pub(super) fn take_route_limit_hit(&self) -> bool {
         std::mem::take(&mut self.state.lock().unwrap().route_limit_hit)
+    }
+
+    /// Re-apply a capability an evicted route lost; the roster remembers it.
+    pub(super) fn restore_cancel_capable(&self, id: &SessionId, capable: bool) {
+        if let Some(route) = self.state.lock().unwrap().children.get_mut(id) {
+            route.cancel_capable = capable;
+        }
     }
 
     /// Route of a subagent session, valid while the caller holds the fence.

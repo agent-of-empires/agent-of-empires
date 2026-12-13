@@ -187,6 +187,17 @@ impl Shared {
         {
             return;
         }
+        if matches!(update.capabilities, MaybeUndefined::Undefined) {
+            let known = self
+                .subagents
+                .lock()
+                .expect("subagents mutex poisoned")
+                .get(child.0.as_ref())
+                .map(|record| record.cancel_capable);
+            if let Some(known) = known {
+                self.ingress.restore_cancel_capable(&child, known);
+            }
+        }
         self.note_child_activity(&child, local_prompt_signals, epoch)
             .await;
         self.publish_subagent(&parent, &child, |record| {
@@ -479,7 +490,7 @@ mod tests {
     use super::*;
     use crate::acp::acp_client::lifecycle::LifecycleSignal;
     use crate::acp::acp_client::pre_assignment::PreAssignment;
-    use crate::acp::acp_client::session_identity::SessionIngress;
+    use crate::acp::acp_client::session_identity::{SessionIngress, MAX_CHILDREN};
     use crate::acp::acp_client::SessionState;
     use crate::acp::agent_profiles::CLAUDE;
     use agent_client_protocol::v1::schema::SessionNotification;
@@ -926,6 +937,70 @@ mod tests {
             }
         }
         assert_eq!(flags, [false, true]);
+    }
+
+    /// An evicted route is rebuilt without its capability; a state-only
+    /// re-announcement must not drop the Stop button.
+    #[tokio::test]
+    async fn cancel_capability_survives_route_eviction() {
+        let (ingress, shared, events) = harness();
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "idle")).unwrap(),
+        )
+        .await;
+        let announce_other = |id: String, state: &str| {
+            notification(serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": id,
+                    "state": { "state": state },
+                },
+            }))
+        };
+        for i in 0..MAX_CHILDREN - 1 {
+            ingress
+                .notification(announce_other(format!("r{i}"), "running"), None)
+                .await
+                .unwrap();
+        }
+        // The cap is full: this idle announcement evicts "child", then
+        // "child" itself evicts "other".
+        ingress
+            .notification(announce_other("other".into(), "idle"), None)
+            .await
+            .unwrap();
+        assert!(ingress.child_route(&"child".to_string().into()).is_none());
+        feed(
+            &ingress,
+            &shared,
+            serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": "child",
+                    "state": { "state": "running" },
+                },
+            }),
+        )
+        .await;
+        assert!(
+            ingress
+                .child_route(&"child".to_string().into())
+                .unwrap()
+                .cancel_capable
+        );
+        let published: Vec<_> = drain(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent.cancel_capable),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [true, true]);
     }
 
     /// A child silent past the floor stops holding the turn even while a
