@@ -2611,6 +2611,38 @@ describe("server queue", () => {
     expect([...serverQueue.values()].map((q) => q.text)).toEqual(["later"]);
   });
 
+  it("refuses a partial Clear when the queue read after a lost POST reply fails", async () => {
+    const id = "sess-clear-read-failed";
+    serverQueue.set("A", row("A", "stored"));
+    const hook = await openSession(id);
+    workerDown = true;
+    const reply = Promise.withResolvers<void>();
+    const committed = Promise.withResolvers<void>();
+    queuePostHeld = reply.promise;
+    queuePostStarted = committed.resolve;
+    await act(async () => {
+      const sent = hook.result.current.sendPrompt("lost reply");
+      await committed.promise;
+      reply.reject(new TypeError("reply lost"));
+      await sent;
+    });
+    const selected = hook.result.current.state.queuedPrompts.map((q) => q.id);
+    expect(selected).toEqual([...serverQueue.keys()]);
+
+    queueListFails = true;
+    act(() => hook.result.current.clearQueue(selected));
+    await waitFor(() => expect(hook.result.current.queueClearState).toBeNull());
+    expect(clearRequests(id)).toEqual([]);
+    expect(reportError).toHaveBeenCalledWith(expect.stringMatching(/try again/i));
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(selected);
+    expect(isQueuedReplayBlocked(id, selected[1]!)).toBe(false);
+
+    queueListFails = false;
+    act(() => hook.result.current.clearQueue(selected));
+    await waitFor(() => expect(serverQueue.size).toBe(0));
+    expect(clearRequests(id).map((c) => JSON.parse(c.body!))).toEqual([{ ids: selected }]);
+  });
+
   it("clears stored rows without resending or losing a selected offline row", async () => {
     const id = "sess-clear-offline";
     serverQueue.set("A", row("A", "stored"));

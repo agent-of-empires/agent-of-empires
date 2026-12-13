@@ -298,7 +298,8 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
     const scope = await beforeClearDeadline(
       Promise.all([admissions, clearableQueueIds(sessionId, ids)]).then(([, selected]) => selected),
     );
-    if (!scope) return refuse("Clear timed out waiting for earlier messages. Try again.");
+    if (scope === undefined) return refuse("Clear timed out waiting for earlier messages. Try again.");
+    if (scope === null) return refuse("Could not refresh the queue. Try again.");
     if (!scope.size) return refuse("Could not confirm the selected messages. Remove them individually.");
 
     const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
@@ -445,7 +446,7 @@ async function postQueuedRow(
   return "settled";
 }
 
-async function clearableQueueIds(sessionId: string, ids: ReadonlySet<string>): Promise<ReadonlySet<string>> {
+async function clearableQueueIds(sessionId: string, ids: ReadonlySet<string>): Promise<ReadonlySet<string> | null> {
   const entry = queuePosts.get(sessionId);
   if (!entry) return ids;
   const posting = entry.posting;
@@ -464,11 +465,12 @@ async function clearableQueueIds(sessionId: string, ids: ReadonlySet<string>): P
   }
   const unconfirmed = [...entry.unconfirmed].filter((id) => ids.has(id));
   if (!unconfirmed.length) return ids;
-  // A lost POST can still arrive after DELETE. Keep only those uncertain rows paused.
   const rows = await listServerQueue(sessionId);
+  if (rows === null) return null;
+  // A missing POST can still arrive after DELETE.
   const scope = new Set(ids);
   for (const id of unconfirmed) {
-    if (!rows?.some((row) => row.id === id)) scope.delete(id);
+    if (!rows.some((row) => row.id === id)) scope.delete(id);
   }
   return scope;
 }

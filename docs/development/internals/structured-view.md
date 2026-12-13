@@ -288,8 +288,9 @@ The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::de
 
 `DELETE /api/sessions/{id}/queue` requires a JSON body such as `{"ids":["prompt-id"]}`.
 Select IDs from the rows shown at the time of Clear. The dashboard excludes
-an unconfirmed POST if a queue read cannot verify its ID. An empty list is
-a no-op. Missing or malformed scopes return a client error. Duplicate and
+an unconfirmed POST only if a successful queue read omits its ID. If that
+read fails, the dashboard sends no DELETE. An empty list is a no-op.
+Missing or malformed scopes return a client error. Duplicate and
 absent IDs are ignored. A `204` confirms persisted removal of matching rows.
 Attachment cleanup is best-effort.
 
