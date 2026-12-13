@@ -145,7 +145,7 @@ impl ProjectsDialog {
     }
 
     pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
-        self.tools = tools.available_list().to_vec();
+        self.tools = tools.for_profile(&self.profile).available_list().to_vec();
         self
     }
 
