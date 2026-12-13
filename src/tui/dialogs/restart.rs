@@ -2,8 +2,9 @@
 //!
 //! Profile-on-restart means a heavy respawn that re-applies the new
 //! profile's env (CLAUDE_CONFIG_DIR, API keys, MCP servers). Picking a
-//! profile auto-populates the tool from `config.session.default_tool`,
-//! mirroring `NewSessionDialog::reload_config_defaults`. A manual tool
+//! profile lists that profile's agents and selects the session's agent in
+//! its own profile, else the profile's `default_tool`, mirroring
+//! `NewSessionDialog::reload_config_defaults`. A manual tool
 //! override does not snap the profile, so users can keep the profile
 //! and swap only the engine.
 
@@ -44,6 +45,7 @@ pub struct RestartDialog {
     current_command_override: String,
     current_extra_args: String,
     available_profiles: Vec<String>,
+    cached_tools: AvailableTools,
     available_tools: Vec<String>,
     profile_index: usize,
     tool_index: usize,
@@ -75,13 +77,19 @@ impl RestartDialog {
         current_command_override: &str,
         current_extra_args: &str,
         available_profiles: Vec<String>,
-        available_tools: AvailableTools,
+        cached_tools: AvailableTools,
     ) -> Self {
-        let available_tools = available_tools.available_list().to_vec();
         let profile_index = available_profiles
             .iter()
             .position(|p| p == current_profile)
             .unwrap_or(0);
+        let available_tools = match available_profiles.get(profile_index) {
+            Some(profile) => cached_tools.for_profile(profile),
+            None => cached_tools.clone(),
+        }
+        .with_tool(current_tool)
+        .available_list()
+        .to_vec();
         let tool_index = available_tools
             .iter()
             .position(|t| t == current_tool)
@@ -94,6 +102,7 @@ impl RestartDialog {
             current_command_override: current_command_override.to_string(),
             current_extra_args: current_extra_args.to_string(),
             available_profiles,
+            cached_tools,
             available_tools,
             profile_index,
             tool_index,
@@ -124,9 +133,7 @@ impl RestartDialog {
             self.focused_field = 0;
             if !self.available_profiles.is_empty() {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
-                // Mirror keyboard cycling: when the profile changes,
-                // re-resolve the tool default so the picker updates too.
-                self.sync_tool_from_profile();
+                self.reload_tools_for_profile();
             }
             return Some(DialogResult::Continue);
         }
@@ -159,22 +166,6 @@ impl RestartDialog {
         )
     }
 
-    /// Re-resolve the default tool for the currently selected profile
-    /// and snap `tool_index` accordingly, matching the keyboard's
-    /// "cycle profile -> auto-pick its default_tool" behavior.
-    fn sync_tool_from_profile(&mut self) {
-        let Some(profile) = self.selected_profile().map(String::from) else {
-            return;
-        };
-        let cfg = resolve_config_or_warn(&profile);
-        if let Some(default_tool) = cfg.session.default_tool.as_ref() {
-            if let Some(idx) = self.available_tools.iter().position(|t| t == default_tool) {
-                self.tool_index = idx;
-            }
-        }
-        self.reload_tool_config();
-    }
-
     /// Returns the selected profile, or `None` if no profiles are
     /// available. The dialog refuses to submit in the `None` case; the
     /// no-profile state is only reachable via a bad config, but the
@@ -191,21 +182,28 @@ impl RestartDialog {
             .map(String::as_str)
     }
 
-    /// Profile change snaps tool to the profile's `default_tool` if that tool
-    /// exists in `available_tools`; otherwise leaves tool_index where it was.
-    /// Mirrors NewSessionDialog::reload_config_defaults so the behavior of
-    /// "picking a profile pre-populates the AI engine" matches across the
-    /// New / Rename / Restart modals.
-    fn reload_tool_from_profile(&mut self) {
+    /// Relist the agents for the selected profile and pick one: the session's
+    /// agent in its own profile, else the profile's `default_tool`, else the
+    /// agent selected before, else the first.
+    fn reload_tools_for_profile(&mut self) {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
+        let previous = self.selected_tool().map(str::to_string);
         let config = resolve_config_or_warn(&profile);
-        if let Some(ref default_tool) = config.session.default_tool {
-            if let Some(idx) = self.available_tools.iter().position(|t| t == default_tool) {
-                self.tool_index = idx;
-            }
+        let mut tools = self.cached_tools.for_session(&config.session);
+        let own_profile = profile == self.current_profile;
+        if own_profile {
+            tools = tools.with_tool(&self.current_tool);
         }
+        self.available_tools = tools.available_list().to_vec();
+        let position = |tool: &str| self.available_tools.iter().position(|t| t == tool);
+        self.tool_index = own_profile
+            .then(|| position(&self.current_tool))
+            .flatten()
+            .or_else(|| config.session.default_tool.as_deref().and_then(position))
+            .or_else(|| previous.as_deref().and_then(position))
+            .unwrap_or(0);
         self.reload_tool_config();
     }
 
@@ -345,7 +343,7 @@ impl RestartDialog {
                 } else {
                     self.profile_index - 1
                 };
-                self.reload_tool_from_profile();
+                self.reload_tools_for_profile();
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char(' ') if self.is_profile_field() => {
@@ -353,7 +351,7 @@ impl RestartDialog {
                     return DialogResult::Continue;
                 }
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
-                self.reload_tool_from_profile();
+                self.reload_tools_for_profile();
                 DialogResult::Continue
             }
             KeyCode::Left if self.is_tool_field() => {

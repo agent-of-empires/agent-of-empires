@@ -7434,7 +7434,7 @@ impl HomeView {
     fn open_restart_dialog(&mut self) {
         // Match the new-session paths: bail with the no-agents modal when no tool is
         // installed, rather than opening a picker with an empty tool list.
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
