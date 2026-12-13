@@ -143,17 +143,16 @@ export function Composer(props: Props) {
     cancelPendingSend();
     void attachments.addFiles(files);
   };
+  // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
+  const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
   const canSend =
-    !props.blockedReason &&
-    !clearUnconfirmed &&
-    !(clearing && recall.recallInfo) &&
-    (composerText.trim().length > 0 || attachments.supported.length > 0);
+    !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
   // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
   // message needs no line: the strip above the field says Enter saves.
   // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
   const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
-  const sendReason = saves ? "Save queued message" : props.sendReason;
-  const line = saves ? null : props.sendReason;
+  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
+  const line = offForClear || saves ? null : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   const sendTitle = props.blockedReason ?? (canSend ? sendReason : null);
   const sendLabel = props.blockedReason ?? sendReason ?? null;

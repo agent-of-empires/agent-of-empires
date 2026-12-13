@@ -561,15 +561,24 @@ describe("queue recall", () => {
     expect(editQueuedPrompt).not.toHaveBeenCalled();
   });
 
-  it("names Send by its reason, not a save, while a Clear settles over a recalled message", async () => {
-    const reason = "Claude Code is stopped: Send starts it, then sends.";
-    const { enter, rerender } = mountRecall({ isRunning: false, sendReason: reason });
-    await enter();
-    expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
-    rerender(<Harness isRunning={false} queuedPrompts={QUEUE} sendReason={reason} queueClearState="pending" />);
-    expect(screen.getByRole("button", { name: reason })).toBeTruthy();
-    expect(screen.getByTestId("composer-reason").textContent).toBe(reason);
-  });
+  it.each(["settles over a recalled message", "stays unconfirmed"] as const)(
+    "drops the reason from Send and the line while a Clear %s, as Send is off",
+    async (clear) => {
+      const reason = "Claude Code is stopped: Send starts it, then sends.";
+      const { textarea, enter, rerender } = mountRecall({ isRunning: false, sendReason: reason });
+      if (clear === "settles over a recalled message") {
+        await enter();
+        expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
+      } else {
+        fireEvent.change(textarea(), { target: { value: "a new message" } });
+        expect(screen.getByRole("button", { name: reason })).toBeTruthy();
+      }
+      const state = clear === "stays unconfirmed" ? "unconfirmed" : "pending";
+      rerender(<Harness isRunning={false} queuedPrompts={QUEUE} sendReason={reason} queueClearState={state} />);
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send message" }).disabled).toBe(true);
+      expect(screen.queryByTestId("composer-reason")).toBeNull();
+    },
+  );
 
   it("exits recall, keeping the text, when the browsed entry drains", async () => {
     const { textarea, enter, banner, rerender } = mountRecall();
