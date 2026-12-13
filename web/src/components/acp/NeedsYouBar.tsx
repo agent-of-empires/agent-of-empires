@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AcpContext } from "./AcpRuntime";
 import { BUTTON_PRIMARY } from "../../lib/surfaces";
 import { needsYouItems } from "./needsYou";
@@ -25,13 +25,22 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
   const [open, setOpen] = useState(false);
   // The request shown, by nonce, and where it was, to fall back to that place once it goes.
   const [selected, setSelected] = useState<{ nonce: string; index: number } | null>(null);
-  // Counts the user's own moves (opening, folding, stepping, any click or key in the sheet), so a Keep planning that settles
-  // late still acts after the queue moves on by itself, but not after the user did.
+  // Counts the user's own moves (opening, folding, stepping, a click in the sheet, a key while it's open), so a Keep
+  // planning that settles late still acts after the queue moves on by itself, but not after the user did.
   const moves = useRef(0);
   const moved = () => {
     moves.current += 1;
   };
   const answerRef = useRef<HTMLButtonElement>(null);
+  // On window, in capture: the sheet's focus trap stops a wrapping Tab at the document, before React's handlers.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = () => {
+      moves.current += 1;
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open]);
 
   // With nothing left the sheet resets, so the next request lands folded.
   if (items.length === 0 && (open || selected)) {
@@ -88,7 +97,7 @@ export function NeedsYouBar({ ctx, onKeepPlanning, onEmptied }: Props) {
           Answer
         </button>
       </div>
-      <div data-needs-you-sheet onClickCapture={moved} onKeyDownCapture={moved}>
+      <div data-needs-you-sheet onClickCapture={moved}>
         <NeedsYouSheet
           items={items}
           index={current}

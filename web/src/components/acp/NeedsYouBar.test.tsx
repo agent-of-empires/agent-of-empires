@@ -311,6 +311,17 @@ describe("NeedsYouBar", () => {
         },
         0,
       ],
+      [
+        "the plan goes first, then the user Shift+Tabs round the sheet",
+        2,
+        (planGoes) => {
+          planGoes();
+          sheet().focus();
+          // The sheet's focus trap wraps this Tab and stops it at the document.
+          fireEvent.keyDown(sheet(), { key: "Tab", shiftKey: true });
+        },
+        0,
+      ],
     ];
     const seen: [string, number, number][] = [];
     for (const [name, plans, move] of cases) {
