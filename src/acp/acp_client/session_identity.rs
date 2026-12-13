@@ -215,11 +215,11 @@ pub(super) enum RequestPolicy {
 }
 
 /// An admitted session's `subagent_update` admits the child it names, so a
-/// child cannot be routable before its parent announced it, and an announcement
-/// cannot re-parent or loop the tree. At the cap only the longest-idle leaf
-/// route is evicted: a route with descendants stays, so no running descendant
-/// is orphaned and an evicted id cannot be re-announced under its own
-/// descendant. Returns true when the cap refused a new child.
+/// child cannot be routable before its parent announced it, and a live route
+/// cannot be re-parented. At the cap, when `evict` is set, the longest-idle
+/// leaf route is removed; only leaves go, so no live descendant is orphaned
+/// and no loop can form. An evicted id may be re-announced under any admitted
+/// parent. Returns true when the cap refused a new child.
 fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
     idle_clock: &mut u64,
@@ -540,7 +540,7 @@ impl SessionIngress {
         }
     }
 
-    /// Route of a subagent session, valid while the caller holds the fence.
+    /// Route of a subagent session as of now; a later live frame may evict it.
     pub(super) fn child_route(&self, id: &SessionId) -> Option<ChildRoute> {
         self.state.lock().unwrap().children.get(id).cloned()
     }

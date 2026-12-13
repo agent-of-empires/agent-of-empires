@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settle_discarded_emits_the_subagent_limit_notice_once_per_refusal() {
+    async fn settle_discarded_emits_the_subagent_limit_notice_once_per_drain() {
         let announce = |child: String| -> SessionNotification {
             serde_json::from_value(serde_json::json!({
                 "sessionId": "native",
