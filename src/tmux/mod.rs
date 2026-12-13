@@ -3332,6 +3332,9 @@ fn agent_available_direct(
                 None
             }
         }
+        DetectionMethod::WhichOrLinkedAlias { binary, alias } => {
+            crate::agents::linked_alias_found(binary, alias).map(|_| true)
+        }
     }
 }
 
@@ -3350,6 +3353,11 @@ fn login_shell_probe_script(agents: &[&crate::agents::AgentDef<'_>]) -> String {
                 }
                 DetectionMethod::RunWithArg(binary, arg) => {
                     format!("{} {}", shell_words::quote(binary), shell_words::quote(arg))
+                }
+                // Following the alias's link needs shell syntax fish lacks, so a login shell
+                // checks only the binary.
+                DetectionMethod::WhichOrLinkedAlias { binary, .. } => {
+                    format!("which {}", shell_words::quote(binary))
                 }
             };
             format!(
@@ -3569,16 +3577,16 @@ pub(crate) fn agent_availability_snapshot(
             }
         }
     }
-    found.extend(
-        uncached
-            .into_iter()
-            .filter_map(|agent| match agent.detection {
-                crate::agents::DetectionMethod::Which(binary) if which::which(binary).is_ok() => {
-                    Some(agent.name.to_string())
-                }
-                _ => None,
-            }),
-    );
+    found.extend(uncached.into_iter().filter_map(|agent| {
+        let found = match agent.detection {
+            crate::agents::DetectionMethod::Which(binary) => which::which(binary).is_ok(),
+            crate::agents::DetectionMethod::WhichOrLinkedAlias { binary, alias } => {
+                crate::agents::linked_alias_found(binary, alias).is_some()
+            }
+            crate::agents::DetectionMethod::RunWithArg(..) => false,
+        };
+        found.then(|| agent.name.to_string())
+    }));
     found
 }
 
