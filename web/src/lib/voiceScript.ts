@@ -35,19 +35,29 @@ function quoteDepth(line: string): number {
   return (line.match(/^[ \t]*(?:>[ \t]?)*/)?.[0].match(/>/g) ?? []).length;
 }
 
+/** Drops up to `limit` leading spaces or tabs. */
+function stripIndent(line: string, limit: number): string {
+  let i = 0;
+  while (i < limit && (line[i] === " " || line[i] === "\t")) i += 1;
+  return line.slice(i);
+}
+
 /** Fenced code becomes one cue, whether it is at the top level or inside a container. */
 function omitFences(text: string): string {
   const kept: string[] = [];
-  // `quote` is how deep the opener sat, so the fence ends with its blockquote.
-  let open: { char: string; length: number; quote: number } | null = null;
+  // `quote` is how deep the opener sat, so the fence ends with its blockquote;
+  // `indent` is the container that put the opener in (a list marker), which indents
+  // its content and its closer alike.
+  let open: { char: string; length: number; quote: number; indent: number } | null = null;
   for (const line of text.split("\n")) {
     // Prose outside the blockquote that opened the fence is not code.
     if (open && quoteDepth(line) < open.quote && line.trim()) open = null;
     let body: string;
     if (!open) body = stripContainer(line);
     else if (open.quote > 0) body = stripQuote(line);
-    // A top-level fence keeps a `>` marker: `> ``` ` is content, not a closer.
-    else body = line.replace(/^[ \t]{0,3}/, "");
+    // A top-level fence keeps a `>` marker: `> ``` ` is content, not a closer. Its
+    // closer sits at the opener's container indentation, plus up to three spaces.
+    else body = stripIndent(line, open.indent + 3);
     body = body.trimEnd();
     const run = /^(`{3,}|~{3,})/.exec(body)?.[1];
     if (open) {
@@ -56,7 +66,12 @@ function omitFences(text: string): string {
       continue;
     }
     if (run) {
-      open = { char: run[0] ?? "`", length: run.length, quote: quoteDepth(line) };
+      open = {
+        char: run[0] ?? "`",
+        length: run.length,
+        quote: quoteDepth(line),
+        indent: line.length - stripContainer(line).length,
+      };
       kept.push(CODE_CUE);
       continue;
     }

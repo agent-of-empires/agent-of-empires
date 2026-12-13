@@ -35,6 +35,16 @@ describe("speakableText", () => {
     ["literal markers inside a top-level fence", "```text\n> ```\ncargo build\n```\nAfter.", "Code omitted. After."],
     ["a fence inside a list item", "Steps:\n- ```sh\n  cargo build\n  ```\nDone.", "Steps: Code omitted. Done."],
     [
+      "a fence inside a nested list item",
+      "- Step\n  - Run:\n    ```sh\n    cargo build\n    ```\nDone.",
+      "Step Run: Code omitted. Done.",
+    ],
+    [
+      "a fence under a multi-digit list marker",
+      "10. ```sh\n    cargo build\n    ```\n\nImportant answer.",
+      "Code omitted.\n\nImportant answer.",
+    ],
+    [
       "a closing fence longer than its opener",
       "Before.\n```js\ncode\n````\nImportant answer.",
       "Before. Code omitted. Important answer.",

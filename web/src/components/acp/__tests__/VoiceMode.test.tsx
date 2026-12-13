@@ -204,6 +204,23 @@ describe("VoiceMode", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
+  it("ends the loop on a failure that repeats the message the panel opened with", () => {
+    const props = { activity: [] as ActivityRow[], turnActive: false, onSend: vi.fn(), onClose: () => {} };
+    // The banner still shows the previous turn's error when the panel opens.
+    const { rerender } = render(<VoiceMode {...props} sessionError="Rate limited." />);
+    speakResult("run the tests", true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    // The new turn clears the banner, then fails with the same words.
+    const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
+    rerender(<VoiceMode {...props} activity={landing} turnActive sessionError={null} />);
+    rerender(<VoiceMode {...props} activity={landing} turnActive={false} sessionError="Rate limited." />);
+
+    expect(screen.getByText("Rate limited.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.queryByText("Listening. Say what you need.")).toBeNull();
+  });
+
   it("does not settle a covering session's phrase on a hidden then shown page", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
     const onSend = vi.fn();

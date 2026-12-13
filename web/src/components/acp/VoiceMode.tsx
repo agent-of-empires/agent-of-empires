@@ -387,6 +387,9 @@ export function VoiceMode({
       }
       promptIndexRef.current = landed;
       promptIndex = landed;
+      // The prompt landed, so the error the panel opened with is not this turn's:
+      // a failure repeating its text still has to end the loop.
+      sentErrorRef.current = null;
     }
     if (turnActive) {
       sawTurnRef.current = true;
