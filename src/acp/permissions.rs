@@ -106,6 +106,9 @@ mod tests {
             ("Write /etc/hosts", "edit", r#"{"file_path":"/etc/hosts","content":"x"}"#, true),
             ("Edit /etc/hosts", "edit", r#"{"file_path":"/etc/hosts","old_string":"a","new_string":"b"}"#, true),
             ("Write run.sh", "edit", r##"{"file_path":"/home/me/run.sh","content":"#!/usr/bin/env bash"}"##, false),
+            ("Write /usr/bin/tool", "edit", r#"{"file_path":"/usr/bin/tool","content":"x"}"#, true),
+            ("Write /System/hosts", "edit", r#"{"file_path":"/System/hosts","content":"x"}"#, true),
+            ("Write $HOME/.ssh/config", "edit", r#"{"file_path":"$HOME/.ssh/config","content":"x"}"#, true),
             // Codex
             ("rm -rf ~/work", "execute", r#"{"command":"rm -rf ~/work","cwd":"/home/me"}"#, true),
             ("Edit files", "edit", "", false),
@@ -114,7 +117,10 @@ mod tests {
             ("Writing to /etc/hosts", "edit", "", true),
             // tool name alone
             ("Bash", "other", r#"{"command":"rm -rf ~/work"}"#, true),
+            ("Terminal", "other", r#"{"command":"rm -rf ~/work"}"#, true),
+            ("Bash", "other", r#"{"command":"ls -la"}"#, false),
             ("Write", "other", r#"{"path":"/etc/hosts"}"#, true),
+            ("Edit", "other", r#"{"path":"/etc/hosts"}"#, true),
             ("Read", "read", r#"{"path":"/etc/hosts"}"#, false),
             // only the second line of the command is dangerous
             ("Run a command", "execute", r#"{"command":"cd ~\nrm -rf work"}"#, true),
