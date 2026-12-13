@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
 import {
   fetchPluginUiState,
   fetchPluginSessions,
@@ -27,8 +28,8 @@ import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { usePersistedFlag } from "../usePersistedFlag";
-import { BUTTON_SECONDARY } from "../../lib/surfaces";
-import { BUTTON_GHOST_SM } from "../../lib/surfaces";
+import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
 interface Props {
   pluginId: string;
@@ -46,6 +47,8 @@ interface Props {
   renderSession: () => { title: string; view: ReactNode } | null;
   /** The host session menu for `session.contextMenu`. */
   renderSessionMenu: (request: SessionMenuRequest) => ReactNode;
+  /** The app's banners on a phone, under the page's header. */
+  banner?: ReactNode;
 }
 
 type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
@@ -62,6 +65,8 @@ const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
 const SPLIT_STEP = 0.05;
+// A frame still loading after this is shown as failed rather than left blank.
+const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
 const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
 
@@ -155,6 +160,7 @@ export function PluginPageView({
   onSelectSession,
   renderSession,
   renderSessionMenu,
+  banner,
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
@@ -165,6 +171,11 @@ export function PluginPageView({
   const pageUrl = page?.url;
   const [minted, setMinted] = useState<{ url: string; attempt: number; ok: boolean; nonce: string } | null>(null);
   const [lost, setLost] = useState(false);
+  // Each keyed by attempt, so a retry starts hidden and unexpired.
+  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
+  const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
+  const loaded = loadedAttempt === attempt;
+  const stalled = stalledAttempt === attempt;
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -181,7 +192,8 @@ export function PluginPageView({
   const splitOn = wide && splitPref;
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !(pages !== null && !page) && ticket?.ok !== false;
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
+  const framing = framed && !!ticket?.ok;
   const split = splitOn && framed;
   const shown = split ? selectedSessionId : null;
   // Keyed by session, so a pane closed while maximized opens the next session in the split.
@@ -257,6 +269,12 @@ export function PluginPageView({
     };
   }, [pageUrl, attempt]);
 
+  useEffect(() => {
+    if (!framing || loaded) return;
+    const timer = setTimeout(() => setStalledAttempt(attempt), FRAME_LOAD_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [framing, loaded, attempt]);
+
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
     if (!page) return;
@@ -317,6 +335,7 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
+    if (loads.current === 1) setLoadedAttempt(attempt);
     if (loads.current > 1) {
       closePort(port);
       menuResolve.current?.(null);
@@ -335,6 +354,14 @@ export function PluginPageView({
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
   } else if (page && ticket?.ok === false) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
+  } else if (stalled) {
+    body = (
+      <Empty title="This page did not load" detail="It took too long to answer.">
+        <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
+          Retry
+        </button>
+      </Empty>
+    );
   } else if (lost) {
     body = (
       <Empty title="This page reloaded itself" detail="Its connection to the dashboard was closed.">
@@ -358,8 +385,9 @@ export function PluginPageView({
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}
-            // The frame would swallow the divider's mousemove events mid-drag.
-            className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${dragging ? "pointer-events-none" : ""}`}
+            // Invisible until loaded: WebKit paints a loading frame white over any background.
+            // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
+            className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
             data-testid="plugin-page-frame"
           />
         )}
@@ -382,29 +410,62 @@ export function PluginPageView({
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
-      <div className="bg-surface-850 border-b border-surface-700 shrink-0 flex items-center gap-3 px-4 h-12">
-        <button onClick={onBack} className={`${BUTTON_GHOST_SM} shrink-0`}>
-          &larr; Back
-        </button>
-        <span className="flex-1 text-xs font-mono text-text-bright truncate">{page?.title ?? pageId}</span>
-        {wide && (
-          <button
-            onClick={toggleSplit}
-            className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
-              splitOn
-                ? "text-text-primary bg-surface-700/60"
-                : "text-text-muted hover:text-text-secondary hover:bg-surface-700/50"
-            }`}
-            aria-label="Split view"
-            aria-pressed={splitOn}
-            title="Split view"
-          >
-            <PanelBottom size={16} strokeWidth={1.5} aria-hidden="true" />
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title={page?.title ?? pageId}
+        onBack={onBack}
+        split={wide ? { on: splitOn, toggle: toggleSplit } : null}
+      />
+      {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
+    </div>
+  );
+}
+
+/**
+ * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title with the
+ * split toggle in its middle; a phone gets a round back button beside a large title.
+ */
+function PageHeader({
+  title,
+  onBack,
+  split,
+}: {
+  title: string;
+  onBack: () => void;
+  split: { on: boolean; toggle: () => void } | null;
+}) {
+  const slot = useHeaderPageSlot();
+  if (slot) {
+    return split
+      ? createPortal(
+          <button
+            type="button"
+            onClick={split.toggle}
+            className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
+              split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
+            }`}
+            aria-label="Split view"
+            aria-pressed={split.on}
+            title="Split view"
+          >
+            <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
+          </button>,
+          slot,
+        )
+      : null;
+  }
+  return (
+    <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
+      <button
+        type="button"
+        onClick={onBack}
+        aria-label="Back"
+        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+      >
+        <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
+      </button>
+      <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>
     </div>
   );
 }
@@ -519,7 +580,7 @@ function Empty({ title, detail, children }: { title: string; detail: string; chi
   return (
     <div className="px-4 py-10 text-center" data-testid="plugin-page-empty">
       <p className="text-sm font-medium text-text-secondary">{title}</p>
-      <p className="mt-1 text-[13px] text-text-muted">{detail}</p>
+      <p className="mt-1 text-[13px] md:text-body text-text-muted">{detail}</p>
       {children}
     </div>
   );
@@ -547,7 +608,7 @@ function SessionPane({
     <>
       <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
         <span
-          className="flex-1 min-w-0 truncate text-xs font-mono text-text-bright"
+          className="flex-1 min-w-0 truncate text-xs md:text-meta font-mono text-text-bright"
           data-testid="plugin-page-split-title"
         >
           {session?.title}

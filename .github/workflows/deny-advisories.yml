@@ -26,6 +26,6 @@ jobs:
           # Empty means the default ref (schedule, dispatch).
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2.1.3
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
         with:
           command: check advisories

@@ -1379,7 +1379,6 @@ enum HelpAnswer {
 
 #[derive(Default)]
 struct ProgramHelpCache {
-    retry_timeout_escalated: bool,
     contexts: Vec<CachedHelp>,
 }
 
@@ -1417,12 +1416,7 @@ impl ProgramHelpCache {
                 HelpAnswer::Available(_) => {}
             }
         }
-        let timeout = if self.retry_timeout_escalated {
-            HELP_RETRY_TIMEOUT
-        } else {
-            HELP_PROBE_TIMEOUT
-        };
-        let help = probe(timeout).filter(|help| !help.trim().is_empty());
+        let help = probe(HELP_PROBE_TIMEOUT).filter(|help| !help.trim().is_empty());
         if !cache_success {
             if let Some(help) = &help {
                 if let Some(index) = index {
@@ -1434,8 +1428,7 @@ impl ProgramHelpCache {
         let answer = match help {
             Some(help) => HelpAnswer::Available(help),
             None => {
-                self.retry_timeout_escalated = true;
-                tracing::warn!(target: "session.create", timeout_secs = timeout.as_secs(),
+                tracing::warn!(target: "session.create", timeout_secs = HELP_PROBE_TIMEOUT.as_secs(),
                     "agent --help did not answer; this launch context cools down before retrying");
                 HelpAnswer::RetryAt(clock() + HELP_RETRY_COOLDOWN)
             }
@@ -1519,8 +1512,7 @@ pub(crate) fn pi_supports_pinned_fork() -> bool {
     pi_help_advertises("--fork") && pi_supports_session_id_flag()
 }
 
-const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const HELP_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const HELP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Every native definition, whether or not a plugin has taken it over. Bundled
@@ -1665,7 +1657,10 @@ pub fn effective_status_map(
     }
 
     if map.is_empty() {
-        anyhow::bail!("agent '{}' does not declare status hooks", agent.name);
+        anyhow::bail!(
+            "agent '{}' does not declare status-reporting agent hooks",
+            agent.name
+        );
     }
     Ok(map)
 }
@@ -1693,8 +1688,8 @@ fn append_configured_status_events(
     }
 }
 
-pub(crate) fn hook_install_required(agent: &AgentDef, status_hooks_enabled: bool) -> bool {
-    (status_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
+pub(crate) fn hook_install_required(agent: &AgentDef, agent_hooks_enabled: bool) -> bool {
+    (agent_hooks_enabled && (agent.hook_config.is_some() || agent.sidecar_hooks.is_some()))
         || agent.hook_config.as_ref().is_some_and(|hooks| {
             hooks
                 .events
@@ -1832,6 +1827,13 @@ pub(crate) fn resolve_builtin_tool_name(cmd: &str) -> Option<&'static str> {
     best.map(|(_, name)| name)
 }
 
+pub(crate) fn canonical_agent_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    native_agents()
+        .find(|agent| agent.name == lower || agent.aliases.contains(&lower.as_str()))
+        .map(|agent| agent.name)
+}
+
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     let lower = cmd.to_lowercase();
     if lower.is_empty() {
@@ -1899,6 +1901,23 @@ mod tests {
         assert!(!matches(
             " \u{276f} No, exit\n   Yes, I trust this folder\n Enter to confirm \u{b7} Esc to cancel"
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn canonical_agent_name_matches_whole_names_and_aliases_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        for (input, expected) in [
+            ("claude", Some("claude")),
+            ("open-code", Some("opencode")),
+            ("Claude", Some("claude")),
+            ("claude-code", None),
+            ("", None),
+        ] {
+            assert_eq!(canonical_agent_name(input), expected, "{input:?}");
+        }
     }
 
     /// A structured session on the host OMP adapter can return to its terminal
@@ -2478,12 +2497,13 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
     }
 
     #[test]
-    fn help_cooldown_starts_after_the_answer_and_retries_with_the_longer_timeout() {
+    fn help_cooldown_starts_after_the_answer() {
         let help = "--fork fork session";
         let now = std::cell::Cell::new(std::time::Instant::now());
         let mut cache = ProgramHelpCache::default();
-        let mut timeouts = Vec::new();
         let cwd = std::env::temp_dir();
+        let mut slow = std::process::Command::new("opencode");
+        slow.env_clear().env("MODE", "slow").current_dir(&cwd);
         let mut failed = std::process::Command::new("opencode");
         failed.env_clear().env("MODE", "failed").current_dir(&cwd);
         let mut healthy = std::process::Command::new("opencode");
@@ -2503,9 +2523,15 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
                 )
             };
         }
+        let slow_answer_time = std::time::Duration::from_secs(6);
+        assert_eq!(
+            answer!(&slow, true, |timeout| (timeout >= slow_answer_time)
+                .then(|| help.to_owned())),
+            help,
+            "the first probe gave up before a slow binary answered"
+        );
         assert_eq!(
             answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
                 now.set(now.get() + timeout);
                 None
             }),
@@ -2513,25 +2539,28 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
         let failed_at = now.get();
         now.set(failed_at + HELP_RETRY_COOLDOWN - std::time::Duration::from_millis(1));
-        assert_eq!(
-            answer!(&healthy, false, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
-            }),
-            help
-        );
+        assert_eq!(answer!(&healthy, false, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("same-context cooldown")),
             ""
         );
         now.set(failed_at + HELP_RETRY_COOLDOWN);
+        let reprobes = std::cell::Cell::new(0);
         assert_eq!(
-            answer!(&failed, true, |timeout| {
-                timeouts.push(timeout);
-                Some(help.into())
+            answer!(&failed, true, |_| {
+                reprobes.set(reprobes.get() + 1);
+                None
             }),
-            help
+            ""
         );
+        assert_eq!(reprobes.get(), 1, "the cooldown ended without a new probe");
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2 - std::time::Duration::from_millis(1));
+        assert_eq!(
+            answer!(&failed, true, |_| unreachable!("renewed cooldown")),
+            ""
+        );
+        now.set(failed_at + HELP_RETRY_COOLDOWN * 2);
+        assert_eq!(answer!(&failed, true, |_| Some(help.into())), help);
         assert_eq!(
             answer!(&failed, true, |_| unreachable!("positive flag cache")),
             help
@@ -2545,10 +2574,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         assert_eq!(
             answer!(&failed, false, |_| Some("--auto approvals".into())),
             "--auto approvals"
-        );
-        assert_eq!(
-            timeouts,
-            [HELP_PROBE_TIMEOUT, HELP_RETRY_TIMEOUT, HELP_RETRY_TIMEOUT]
         );
     }
 
@@ -2697,7 +2722,7 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         );
 
         // Identity hooks are mandatory for a resume-capable agent, so turning
-        // status hooks off must not stop the install.
+        // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
     }
 

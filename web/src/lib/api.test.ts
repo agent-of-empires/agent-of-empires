@@ -307,7 +307,11 @@ const requestCases: RequestCase[] = [
     { body: { text: "edited" }, result: true },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  ["DELETE /api/sessions/s1/queue", () => api.clearServerQueue("s1"), { result: true }],
+  [
+    "DELETE /api/sessions/s1/queue",
+    () => api.clearServerQueue("s1"),
+    { respond: new Response(null, { status: 204 }), result: "cleared" },
+  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1671,6 +1675,24 @@ describe("createSession errors", () => {
     expect(url).toBe("/api/suggestions/presets?provider_id=acme.sugg&criterion=assigned");
     expect(init?.method).toBe("DELETE");
     expect(init?.body).toBeUndefined();
+  });
+
+  it("sends both auto start limits on the switch", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2)).toEqual({
+      ok: true,
+      data: undefined,
+    });
+    const [url, init] = fetchSpy.mock.calls.at(-1)!;
+    expect(url).toBe("/api/suggestions/auto-start");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(init?.body as string)).toEqual({
+      provider_id: "acme.sugg",
+      criterion: "assigned",
+      enabled: true,
+      cap: 5,
+      in_flight: 2,
+    });
   });
 
   describe("startSuggestions", () => {

@@ -15,8 +15,8 @@ use super::mcp::mcp_toggle::McpToggles;
 use super::{get_app_dir_path, get_profile_dir_path};
 
 /// Distinct failure modes for registry mutations. The web layer maps these to
-/// HTTP status codes (Conflict → 409, NotFound → 404, Other → 500); CLI/TUI
-/// callers convert via `Into<anyhow::Error>` and surface the message verbatim.
+/// HTTP status codes (Conflict → 409, NotFound → 404, Invalid → 400, Other → 500);
+/// CLI/TUI callers convert via `Into<anyhow::Error>` and surface the message verbatim.
 #[derive(Debug, Error)]
 pub enum RegistryError {
     /// A project with the same name or canonical path already exists in the
@@ -32,6 +32,9 @@ pub enum RegistryError {
     /// A guard refused the write under the registry locks.
     #[error("{0}")]
     Forbidden(String),
+
+    #[error("{0}")]
+    Invalid(String),
 
     /// Any other failure (I/O, JSON parse, missing app dir).
     #[error(transparent)]
@@ -554,21 +557,42 @@ pub fn update(
     name_or_path: &str,
     patch: ProjectPatch,
 ) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
-    let canonical_target = canonical_key(name_or_path);
+    update_guarded(profile, scope, name_or_path, None, patch, |_, _| Ok(()))
+}
+
+/// `guard` runs under the registry locks before the patch applies, and may rewrite the patch.
+pub fn update_guarded(
+    profile: &str,
+    scope: ProjectScope,
+    name_or_path: &str,
+    anchored_path: Option<&str>,
+    mut patch: ProjectPatch,
+    guard: impl FnOnce(&Project, &mut ProjectPatch) -> std::result::Result<(), RegistryError>,
+) -> std::result::Result<ProjectCommit<usize>, RegistryError> {
+    let segment_path = Path::new(name_or_path)
+        .is_absolute()
+        .then(|| canonical_key(name_or_path));
+    let anchored_path = anchored_path.map(canonical_key);
     let changes_plugin_settings = !patch.plugin_settings.is_empty();
     locked_update_scope(
         profile,
         scope,
         changes_plugin_settings,
         |existing, other, shared| {
-            let idx = existing
-                .iter()
-                .position(|project| canonical_key(&project.path) == canonical_target)
+            let at_path = |target: &str| {
+                existing
+                    .iter()
+                    .position(|project| canonical_key(&project.path) == target)
+            };
+            let idx = segment_path
+                .as_deref()
+                .and_then(at_path)
                 .or_else(|| {
                     existing
                         .iter()
                         .position(|project| project.name.eq_ignore_ascii_case(name_or_path))
                 })
+                .or_else(|| anchored_path.as_deref().and_then(at_path))
                 .ok_or_else(|| {
                     RegistryError::NotFound(format!(
                         "No project '{}' in {} scope",
@@ -576,6 +600,7 @@ pub fn update(
                         scope.as_str()
                     ))
                 })?;
+            guard(&existing[idx], &mut patch)?;
             let values = |target: &[Project], other: &[Project], path: &str| match scope {
                 ProjectScope::Global => effective_in(scope, shared, target, other, path),
                 ProjectScope::Profile => effective_in(scope, shared, other, target, path),
@@ -1348,6 +1373,122 @@ mod tests {
             kept.projects[kept.result].overrides.default_tool.as_deref(),
             Some("opencode")
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_matches_a_name_before_the_anchored_path_and_applies_the_guard_under_the_lock(
+    ) -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let first_path = first.path().to_string_lossy().to_string();
+        let second_path = second.path().to_string_lossy().to_string();
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("second", &second_path, ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("first", &first_path, ProjectScope::Global),
+            false,
+        )
+        .unwrap();
+        let tool_patch = |tool: &str| ProjectPatch {
+            default_tool: Some(Some(tool.to_owned())),
+            ..Default::default()
+        };
+        let tools = || -> Result<Vec<Option<String>>> {
+            Ok(load_global()?
+                .into_iter()
+                .map(|project| project.overrides.default_tool)
+                .collect())
+        };
+
+        update_guarded(
+            "default",
+            ProjectScope::Global,
+            "first",
+            Some(&second_path),
+            tool_patch("codex"),
+            |_, _| Ok(()),
+        )?;
+        assert_eq!(tools()?, [None, Some("codex".to_owned())]);
+
+        let before = fs::read_to_string(global_path()?).unwrap();
+        let refused = update_guarded(
+            "default",
+            ProjectScope::Global,
+            "second",
+            None,
+            tool_patch("claude"),
+            |_, _| Err(RegistryError::Invalid("no".into())),
+        );
+        assert!(matches!(refused, Err(RegistryError::Invalid(message)) if message == "no"));
+        assert_eq!(fs::read_to_string(global_path()?).unwrap(), before);
+
+        update_guarded(
+            "default",
+            ProjectScope::Global,
+            "second",
+            None,
+            tool_patch("claude"),
+            |entry, patch| {
+                assert_eq!(entry.name, "second");
+                patch.default_tool = Some(Some("opencode".to_owned()));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            tools()?,
+            [Some("opencode".to_owned()), Some("codex".to_owned())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn update_reads_a_relative_selector_as_a_name_and_then_the_anchored_path() -> Result<()> {
+        let _guard = crate::session::test_support::isolate_app_dir();
+        let client_dir = tempdir().unwrap();
+        let client_path = client_dir.path().to_string_lossy().to_string();
+        let daemon_relative = std::env::current_dir()?.join("src");
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new(
+                "daemon-side",
+                daemon_relative.to_string_lossy(),
+                ProjectScope::Global,
+            ),
+            false,
+        )?;
+        add(
+            "default",
+            ProjectScope::Global,
+            Project::new("client-side", &client_path, ProjectScope::Global),
+            false,
+        )?;
+
+        update_guarded(
+            "default",
+            ProjectScope::Global,
+            "src",
+            Some(&client_path),
+            ProjectPatch {
+                default_tool: Some(Some("codex".to_owned())),
+                ..Default::default()
+            },
+            |entry, _| {
+                assert_eq!(entry.name, "client-side");
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 

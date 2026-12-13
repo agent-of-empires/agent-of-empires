@@ -35,6 +35,7 @@ import {
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { SettingsRedirect } from "./components/settings/SettingsRedirect";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
@@ -72,6 +73,7 @@ import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
+import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
@@ -359,6 +361,7 @@ function findAppMenuTrigger(): HTMLElement | null {
 
 export default function App() {
   useMobileViewportLock();
+  useAppFont();
   // Apply the user-selected theme as CSS custom properties on the root
   // element. Runs once on mount + on settings-driven theme changes.
   // The pre-React /theme-bootstrap.js (referenced from index.html)
@@ -1695,7 +1698,6 @@ function AppContent({
         yoloMode: latest?.yolo_mode,
         sandboxEnabled: latest?.is_sandboxed,
         profile,
-        group: latest?.group_path || undefined,
         worktreeEnabled: registered?.overrides?.worktree_enabled,
       });
       setShowSessionWizard(true);
@@ -1703,7 +1705,7 @@ function AppContent({
     [sessions, projects, requireProjectProfile],
   );
 
-  // A Session like `session` in its Project: same Agent and Group in Structured view, other fields from the defaults.
+  // A Session like `session` in its Project: same Agent in Structured view, other fields from the defaults.
   const newSessionLike = useCallback(
     (session: SessionResponse): NewSessionLike | undefined => {
       if (caps.readOnly) return undefined;
@@ -1721,7 +1723,6 @@ function AppContent({
             path: repoPath,
             tool: session.tool,
             profile,
-            group: session.group_path || undefined,
             worktreeEnabled: registered?.overrides?.worktree_enabled,
             useStructuredView: true,
           });
@@ -2749,6 +2750,7 @@ function AppContent({
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
+          banner={singlePane ? bannerStack : undefined}
         />
       );
     }
@@ -2786,50 +2788,52 @@ function AppContent({
     }
     if (showSettings) {
       return (
-        <SettingsView
-          banner={singlePane ? bannerStack : undefined}
-          tab={settingsTab}
-          onClose={handleCloseSettings}
-          onSelectTab={(t) => {
-            const p = searchParams.get("profile");
-            // Marks a tab opened from the mobile section list, so its Back pops to it.
-            navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
-              state: { fromSettingsList: settingsTab === null },
-            });
-          }}
-          onShowList={() => {
-            if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
-              navigate(-1);
-              return;
+        <SettingsRedirect tab={settingsTab} cityhall={caps.cityhall}>
+          <SettingsView
+            banner={singlePane ? bannerStack : undefined}
+            tab={settingsTab}
+            onClose={handleCloseSettings}
+            onSelectTab={(t) => {
+              const p = searchParams.get("profile");
+              // Marks a tab opened from the mobile section list, so its Back pops to it.
+              navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
+                state: { fromSettingsList: settingsTab === null },
+              });
+            }}
+            onShowList={() => {
+              if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
+                navigate(-1);
+                return;
+              }
+              const p = searchParams.get("profile");
+              navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
+            }}
+            onServerAboutRefresh={async () => {
+              await refreshServerAbout();
+              await refreshProjects();
+            }}
+            profile={searchParams.get("profile")}
+            historyKey={location.key}
+            onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
+            presetFocus={
+              searchParams.get("preset_provider") && searchParams.get("preset_criterion")
+                ? {
+                    providerId: searchParams.get("preset_provider")!,
+                    criterion: searchParams.get("preset_criterion")!,
+                    returnToSuggestions: searchParams.get("from") === "suggestions",
+                  }
+                : undefined
             }
-            const p = searchParams.get("profile");
-            navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
-          }}
-          onServerAboutRefresh={async () => {
-            await refreshServerAbout();
-            await refreshProjects();
-          }}
-          profile={searchParams.get("profile")}
-          historyKey={location.key}
-          onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
-          presetFocus={
-            searchParams.get("preset_provider") && searchParams.get("preset_criterion")
-              ? {
-                  providerId: searchParams.get("preset_provider")!,
-                  criterion: searchParams.get("preset_criterion")!,
-                  returnToSuggestions: searchParams.get("from") === "suggestions",
-                }
-              : undefined
-          }
-          field={searchParams.get("field")}
-          onSelectProfile={(p) => {
-            const next = new URLSearchParams(searchParams);
-            next.set("profile", p);
-            setSearchParams(next, { replace: true });
-          }}
-          readOnly={caps.readOnly}
-          cityhall={caps.cityhall}
-        />
+            field={searchParams.get("field")}
+            onSelectProfile={(p) => {
+              const next = new URLSearchParams(searchParams);
+              next.set("profile", p);
+              setSearchParams(next, { replace: true });
+            }}
+            readOnly={caps.readOnly}
+            cityhall={caps.cityhall}
+          />
+        </SettingsRedirect>
       );
     }
 
@@ -3082,7 +3086,7 @@ function AppContent({
   const phoneDrawer = singlePane && !fullPageView && !focusMode;
   const phoneHome = phoneDrawer && !activeSession;
   const drawerPushed = phoneDrawer && sidebarOpen;
-  const phonePagesHostBanners = phoneDrawer || (singlePane && showSettings);
+  const phonePagesHostBanners = phoneDrawer || (singlePane && (showSettings || pluginPageMatch !== null));
 
   const bannerStack = (
     <BannerStack
@@ -3091,6 +3095,15 @@ function AppContent({
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
     />
   );
+  const pluginPageTitle =
+    pluginPageMatch &&
+    (pluginPages?.find((p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId)
+      ?.title ??
+      pluginPageMatch.params.pageId ??
+      "");
+  let headerPage: { title: string; onBack: () => void } | undefined;
+  if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
+  else if (isMdUp && pluginPageTitle !== null) headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
@@ -3099,7 +3112,7 @@ function AppContent({
       onOpenPalette={() => setShowPalette(true)}
       terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
       phoneFloating={singlePane && !fullPageView && !focusMode}
-      page={showSettings && isMdUp ? { title: "Settings", onBack: handleCloseSettings } : undefined}
+      page={headerPage}
       sessionItems={phoneSessionItems}
       onOpenSessionMenu={
         singlePane && activeSession
@@ -3181,8 +3194,8 @@ function AppContent({
                 />
               )}
               {!phoneDrawer && (
-                // A phone's Settings heads its own page; a wide one puts Back and its search in this header.
-                <div className={showSettings ? "max-md:hidden" : undefined}>{topBar}</div>
+                // A phone's Settings and plugin pages head themselves; a wide one puts Back and its title in this header.
+                <div className={showSettings || pluginPageMatch ? "max-md:hidden" : undefined}>{topBar}</div>
               )}
               {/* A phone's pages host the banners under their own top controls. */}
               {!phonePagesHostBanners && bannerStack}
@@ -3227,7 +3240,9 @@ function AppContent({
                     onToggleRepo={sidebar.toggleRepoCollapsed}
                     onToggleGroup={sidebar.toggleGroupCollapsed}
                     onNew={(prefill) => {
-                      setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
+                      setWizardPrefill(
+                        prefill?.scratch ? { scratch: true } : prefill?.group ? { group: prefill.group } : undefined,
+                      );
                       setShowSessionWizard(true);
                     }}
                     onGroupCreated={refreshSessions}
@@ -3576,8 +3591,8 @@ function AppContent({
 
 function LazyFallback({ label }: { label: string }) {
   return (
-    <div className="flex h-full items-center justify-center bg-surface-900 text-text-dim">
-      <div className="text-xs font-mono uppercase tracking-wide">{label}</div>
+    <div className="flex h-full items-center justify-center bg-surface-900 text-text-secondary">
+      <div className="text-meta uppercase tracking-wide">{label}</div>
     </div>
   );
 }

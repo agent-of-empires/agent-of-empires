@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { useReportFeatureOnce } from "../hooks/useReportFeatureOnce";
 import { liveSession } from "../lib/suggestionPlan";
@@ -34,6 +34,8 @@ interface Props {
   sessions?: SessionResponse[];
   /** The setup sheet just finished and removed the control that had focus; the heading takes it. */
   focusHeading?: boolean;
+  /** Told whether the section shows at least one suggestion; null until the first load answers. */
+  onShowsItems?: (showsItems: boolean | null) => void;
 }
 
 const focusOnMount = (el: HTMLElement | null) => el?.focus();
@@ -48,13 +50,15 @@ export function DashboardSuggestions({
   onOpenSession,
   sessions,
   focusHeading = false,
+  onShowsItems,
 }: Props) {
   const wide = useIsWideViewport();
   const [shown, setShown] = useState(false);
   // Nothing to show: no provider installed, or the homepage section is off, so a
   // hidden dashboard tab has no reason to keep re-reading the snapshot.
   const ctrl = useSuggestions(onPrepare, onOpenSession, (s) => s.providers.length === 0 || !s.prefs.homepage);
-  const { snapshot, loadFailed, busy, refreshing, notice, refreshFailed, failures, offline, act, refresh } = ctrl;
+  const { snapshot, loading, loadFailed, busy, refreshing, notice, refreshFailed, failures, offline, act, refresh } =
+    ctrl;
   const agentName = useAgentNames();
   const presetOf = useSuggestionPresets();
   const { undo, dismiss, dismissForever, stop } = useDismissUndo(act);
@@ -73,11 +77,17 @@ export function DashboardSuggestions({
   // emptied list never pulls focus out from under View all or Refresh.
   const qualifies = loadError || (listed && (snapshot.items.length > 0 || focusHeading || failing));
   if (qualifies && !shown) setShown(true);
+  // A listed snapshot with an item always qualifies, so the section is rendering it.
+  const showsItems = loading ? null : listed && snapshot.items.some((item) => !item.dismissed);
+  useLayoutEffect(() => {
+    onShowsItems?.(showsItems);
+    return () => onShowsItems?.(false);
+  }, [onShowsItems, showsItems]);
 
   if (loadError) {
     return (
       <section className="mb-4 mt-3 w-full max-w-2xl" aria-label="Suggested sessions">
-        <p role="alert" className="px-1 text-xs text-status-error">
+        <p role="alert" className="px-1 text-xs md:text-meta text-status-error">
           Could not load suggestions.{" "}
           <button type="button" onClick={() => void ctrl.load()} className={BUTTON_INLINE}>
             Try again
@@ -108,7 +118,7 @@ export function DashboardSuggestions({
           id="suggested-sessions-heading"
           tabIndex={-1}
           ref={focusHeading ? focusOnMount : undefined}
-          className="text-[11px] font-mono uppercase tracking-[0.16em] text-text-muted outline-none"
+          className="text-[11px] md:text-meta font-mono uppercase tracking-[0.16em] text-text-muted outline-none"
         >
           Suggested sessions
         </h2>
@@ -204,7 +214,7 @@ export function DashboardSuggestions({
         <SuggestionStatusNotes readOnly={readOnly} offline={offline} cityhall={cityhall} homepage />
       </ul>
       {alert && (
-        <p role="alert" className="mt-2 px-1 text-xs text-status-error">
+        <p role="alert" className="mt-2 px-1 text-xs md:text-meta text-status-error">
           {alert}
           {(loadFailed || refreshFailed) && !readOnly && !offline && (
             <>

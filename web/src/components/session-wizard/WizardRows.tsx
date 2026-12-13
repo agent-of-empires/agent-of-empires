@@ -114,7 +114,7 @@ export function SwitchRow({
   /** Sits after the label, such as an info popover's icon. */
   info?: ReactNode;
 }) {
-  const summaryText = <span className="flex-1 min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>;
+  const summaryText = <span className="flex-1 min-w-0 truncate text-meta text-text-secondary">{summary}</span>;
   return (
     <div className={`${ROW} ${highlightClass(highlight)}`} data-testid={testId}>
       <Label info={info}>{label}</Label>
@@ -196,7 +196,7 @@ export function SegmentedRow<T extends string>({
       <span
         id={summaryId}
         title={typeof summary === "string" ? summary : undefined}
-        className="order-last basis-full text-[13px] md:text-xs text-text-dim md:order-none md:basis-auto md:flex-1 md:min-w-0 md:truncate"
+        className="order-last basis-full text-meta text-text-secondary md:order-none md:basis-auto md:flex-1 md:min-w-0 md:leading-snug"
       >
         {summary}
       </span>
@@ -243,7 +243,7 @@ export function SegmentedRow<T extends string>({
         })}
       </div>
       {note && (
-        <div id={noteId} className="order-last basis-full text-[13px] md:text-xs text-text-secondary">
+        <div id={noteId} className="order-last basis-full text-meta text-text-secondary">
           {note}
         </div>
       )}
@@ -298,5 +298,5 @@ export const LISTBOX = `${MENU} overflow-y-auto`;
 
 /** One suggestion; LISTBOX_OPTION_ACTIVE is the keyboard or hover highlight. */
 export const LISTBOX_OPTION =
-  "flex items-center justify-between gap-2 px-3 py-1.5 max-md:py-3 text-[13px] max-md:text-[15px] font-mono cursor-pointer text-text-secondary hover:bg-surface-700/60 hover:text-text-primary";
+  "flex items-center justify-between gap-2 px-3 py-1.5 max-md:py-3 md:text-body max-md:text-[15px] font-mono cursor-pointer text-text-secondary hover:bg-surface-700/60 hover:text-text-primary";
 export const LISTBOX_OPTION_ACTIVE = `${LISTBOX_OPTION} bg-surface-700/60 text-text-primary`;

@@ -611,14 +611,14 @@ async fn request_structured_fork_capable(profile: &str, body: &CreateSessionBody
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolIdentity {
+pub(crate) enum ToolIdentity {
     Configured,
     Bundled,
 }
 
 /// What `tool` names for a create. A configured agent wins over the bundled one of the
 /// same name, since the agent list offers only the configured row then.
-pub(super) fn session_tool_identity(
+pub(crate) fn session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
@@ -632,7 +632,7 @@ pub(super) fn session_tool_identity(
     }
 }
 
-pub(super) fn validate_session_tool_identity(
+pub(crate) fn validate_session_tool_identity(
     tool: &str,
     profile: &str,
     project_path: &std::path::Path,
@@ -1248,6 +1248,7 @@ pub(super) async fn claim_suggestion_link(
     origin: Option<&crate::session::SuggestionOrigin>,
     session_id: &str,
     via: crate::plugin::suggestions::StartedVia,
+    auto_start: Option<&crate::plugin::suggestions::AutoOrigin>,
 ) -> Result<Option<SuggestionLink>, axum::response::Response> {
     use crate::plugin::suggestions::Claim;
     let (Some(origin), Some(host)) = (origin, state.plugin_host.clone()) else {
@@ -1260,6 +1261,7 @@ pub(super) async fn claim_suggestion_link(
     let cityhall = state.cityhall_mode;
     let starting = crate::plugin::suggestions::mark_starting(session_id);
     let (item, claim_id) = (origin.clone(), session_id.to_owned());
+    let auto_start = auto_start.cloned();
     let claimed = tokio::task::spawn_blocking(move || {
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
@@ -1270,8 +1272,11 @@ pub(super) async fn claim_suggestion_link(
                 &profile,
                 &item.provider_id,
                 &item.id,
-                &claim_id,
-                via,
+                crate::plugin::suggestions::Start {
+                    session_id: &claim_id,
+                    via,
+                    auto_start: auto_start.as_ref(),
+                },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
             )
         })?;
@@ -1438,11 +1443,14 @@ pub async fn create_session(
 /// Where a create comes from: what attributes its first prompt and how a suggestion
 /// link it claims is recorded.
 pub(crate) struct CreateOrigin {
-    /// A structured session's first prompt and its origin, delivered once its worker runs.
-    pub(crate) initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// A structured session's first prompt, delivered once its worker runs.
+    pub(crate) initial_turn: Option<crate::server::session_spawn::InitialTurn>,
     /// Attributes the body's own `initial_prompt` when no `initial_turn` is given.
     pub(crate) prompt_origin: crate::daemon::PromptOrigin,
     pub(crate) via: crate::plugin::suggestions::StartedVia,
+    /// Set when auto start asked for this create, recorded against the Session
+    /// so the kind's in-flight limit counts it.
+    pub(crate) auto_start: Option<crate::plugin::suggestions::AutoOrigin>,
     /// Whether the caller may set a session's `mcp_access`; a fresh create that sets one without
     /// it is refused, after any replay of the same key has been answered.
     pub(crate) level_elevated: bool,
@@ -1466,6 +1474,7 @@ impl CreateOrigin {
             initial_turn: None,
             prompt_origin,
             via: crate::plugin::suggestions::StartedVia::Wizard,
+            auto_start: None,
             level_elevated: true,
             level_check: None,
         }
@@ -1487,6 +1496,7 @@ pub(crate) async fn create_session_with(
         initial_turn,
         prompt_origin: body_prompt_origin,
         via,
+        auto_start,
         level_elevated,
         level_check,
     } = origin;
@@ -2221,7 +2231,7 @@ pub(crate) async fn create_session_with(
     let initial_turn = initial_turn.or(body
         .initial_prompt
         .take()
-        .map(|text| (text, body_prompt_origin)));
+        .map(|text| crate::server::session_spawn::InitialTurn::new(text, body_prompt_origin)));
     let profile = body.profile.unwrap_or(default_profile);
     // `body.profile` is the caller's authority when it names one; otherwise
     // the served profile resolved above, which is also what the validation
@@ -2269,7 +2279,7 @@ pub(crate) async fn create_session_with(
         created_by_plugin: None,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
-        pending_initial_turn: None,
+        pending_initial_turn: initial_turn,
         parent_session_id: body.parent_session_id,
         mcp_access: body.mcp_access,
         cli: body.cli,
@@ -2297,6 +2307,7 @@ pub(crate) async fn create_session_with(
         spec.suggestion.as_ref(),
         spec.session_id.as_deref().unwrap_or_default(),
         via,
+        auto_start.as_ref(),
     )
     .await
     {
@@ -2322,14 +2333,7 @@ pub(crate) async fn create_session_with(
                 panic_hook::fire(key.as_deref()).await;
                 task_state
                     .session_service
-                    .create_structured_session(
-                        spec,
-                        None,
-                        None,
-                        initial_turn
-                            .as_ref()
-                            .map(|(text, origin)| (text.as_str(), *origin)),
-                    )
+                    .create_structured_session(spec, None, None)
                     .await
             },
             &task_state.create_progress,

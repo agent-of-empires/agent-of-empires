@@ -23,7 +23,7 @@ export function VolumeIgnoresGlobDialog({ globs, onConfirm, onCancel }: Props) {
       onConfirm={() => onConfirm(dontShowAgain)}
       onCancel={onCancel}
     >
-      <p className="text-[13px] text-text-secondary">
+      <p className="text-[13px] md:text-body text-text-secondary">
         This session's <span className="font-mono text-text-primary">volume_ignores</span> include glob patterns. They
         are expanded against the workspace now, matching <span className="text-text-primary">{matchCount}</span>{" "}
         director
@@ -32,14 +32,17 @@ export function VolumeIgnoresGlobDialog({ globs, onConfirm, onCancel }: Props) {
 
       <ul className="space-y-1 max-h-40 overflow-y-auto" data-testid="volume-ignores-glob-list">
         {globs.map((g) => (
-          <li key={g.pattern} className="text-[13px] text-text-secondary flex items-baseline justify-between gap-3">
+          <li
+            key={g.pattern}
+            className="text-[13px] md:text-body text-text-secondary flex items-baseline justify-between gap-3"
+          >
             <span className="font-mono text-text-primary truncate">{g.pattern}</span>
             <span className="text-text-dim whitespace-nowrap">{g.matched_paths.length} matched</span>
           </li>
         ))}
       </ul>
 
-      <p className="text-[12px] text-text-dim">
+      <p className="text-meta text-text-secondary">
         This is a point-in-time snapshot. Directories a build creates later inside the container are not hidden;
         re-create the session to pick up new matches.
       </p>
@@ -68,7 +71,9 @@ export function VolumeIgnoresGlobDialog({ globs, onConfirm, onCancel }: Props) {
             </svg>
           )}
         </span>
-        <span className="text-[13px] text-text-secondary group-hover:text-text-primary transition-colors">{label}</span>
+        <span className="text-[13px] md:text-body text-text-secondary group-hover:text-text-primary transition-colors">
+          {label}
+        </span>
       </label>
     </ConfirmCreateDialog>
   );

@@ -354,7 +354,7 @@ function AcpChrome({
                     onClick={requestEarlierHistory}
                     disabled={ctx.loadingEarlierHistory}
                     data-testid="acp-load-earlier"
-                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
+                    className="h-8 rounded-md border border-surface-700 bg-surface-800 px-3 text-xs md:text-meta text-text-secondary hover:bg-surface-700 hover:text-text-primary transition-colors cursor-pointer disabled:cursor-default disabled:opacity-60"
                   >
                     {ctx.loadingEarlierHistory ? "Loading…" : "Load earlier messages"}
                   </button>
@@ -618,6 +618,8 @@ function ComposerDock({
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
           turnActive={state.turnActive}
           enqueuePrompt={ctx.sendPrompt}
+          queueClearState={ctx.queueClearState}
+          resumeAfterClear={ctx.resumeAfterClear}
           promptCapabilities={state.promptCapabilities}
           pendingAttachments={ctx.pendingAttachments}
           setPendingAttachments={ctx.setPendingAttachments}
@@ -647,7 +649,7 @@ function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<
             key={p}
             type="button"
             onClick={() => void onPick(p)}
-            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
+            className="rounded-full border border-surface-700 bg-surface-800/60 px-3 py-1 text-xs md:text-meta text-text-secondary hover:border-brand-600/60 hover:bg-surface-800 hover:text-text-primary"
           >
             {p}
           </button>
@@ -681,7 +683,7 @@ function ClearedTurnsBanner({
       <span className="flex-1 text-left">
         {expanded ? "Hide" : "Show"} {hiddenCount} earlier turn
         {hiddenCount === 1 ? "" : "s"}
-        <span className="text-text-dim"> (cleared, not in the model's memory)</span>
+        <span className="text-meta text-text-secondary"> (cleared, not in the model's memory)</span>
       </span>
     </button>
   );

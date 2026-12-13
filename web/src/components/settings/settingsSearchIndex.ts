@@ -1,36 +1,7 @@
 import type { SettingsFieldDescriptor } from "../../lib/types";
+import { tabOf, type TabId } from "./settingsRoutes";
 import { groupSidebar, type SidebarItem } from "./settingsSidebar";
 import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRows";
-import { isTabId, type TabId } from "./settingsTabs";
-
-// Section to settings tab; sections without a web tab are not searchable.
-export const SECTION_TO_TAB: Record<string, TabId> = {
-  session: "session",
-  sandbox: "sandbox",
-  worktree: "worktree",
-  theme: "theme",
-  sound: "sound",
-  tmux: "tmux",
-  systemd: "systemd",
-  updates: "updates",
-  serve: "updates",
-  logging: "logging",
-  web: "notifications",
-  acp: "structured-view",
-  mcp: "mcp",
-};
-
-/** The tab that renders a field: its `web_tab` when the dashboard knows it, else its section's.
- *  Virtual `plugin:<id>` sections render on the plugins tab. */
-export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "web_tab">): TabId | undefined {
-  if (isTabId(d.web_tab)) return d.web_tab;
-  return d.section.startsWith("plugin:") ? "plugins" : SECTION_TO_TAB[d.section];
-}
-
-/** Names of `section` fields rendered on `tab`. */
-export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, tab: TabId): string[] {
-  return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);
-}
 
 interface HitBase {
   /** Unique among hits; a setting's is its `section.field` key. */

@@ -44,6 +44,13 @@ impl Instance {
         self.capture_poller = prior.capture_poller;
         self.retroactive_capture_excludes = prior.retroactive_capture_excludes;
         self.force_fresh_next_launch = prior.force_fresh_next_launch;
+        // Launch-scoped: the launch sets these after its merge, and a launch that ran clears
+        // them on the row it adopts, so only the launch that still owes a prompt carries them.
+        self.extra_args_delivered_turns = prior.extra_args_delivered_turns;
+        self.replaced_extra_args = prior.replaced_extra_args;
+        self.command_delivered_turns = prior.command_delivered_turns;
+        self.replaced_command = prior.replaced_command;
+        self.launch_created_pane = prior.launch_created_pane;
         self.recovered_fork_child = prior.recovered_fork_child;
         self.pending_host_env = prior.pending_host_env;
         self.launch_admission = prior.launch_admission;
@@ -650,6 +657,7 @@ mod tests {
             error_code: error.map(|_| "code".to_string()),
             id: id.into(),
             origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
         };
         for (prior_id, fresh_id, fresh_text, generation, kept) in [
             ("a", "a", "same", 0, true),

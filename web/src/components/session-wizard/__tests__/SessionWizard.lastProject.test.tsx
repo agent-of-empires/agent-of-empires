@@ -4,9 +4,10 @@
 // the same per-browser way it remembers the last tool and instruction.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
-import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { keepFolded, renderUnfolded as render, unfoldOnRender } from "./renderUnfolded";
 import { fetchCreateProgress, fetchVolumeIgnoresPreview } from "../../../lib/api";
 
 /** Launch is gated until the wizard's profile defaults have settled, the
@@ -83,6 +84,7 @@ describe("SessionWizard last-project memory", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({});
     fetchProfiles.mockResolvedValue([]);
@@ -113,7 +115,7 @@ describe("SessionWizard last-project memory", () => {
   });
 
   it("drops the only project of a profile switched away from while it was looked up", async () => {
-    localStorage.setItem(MORE_OPTIONS_KEY, "1");
+    unfoldOnRender();
     fetchProfiles.mockResolvedValue([
       { name: "default", is_default: true },
       { name: "work", is_default: false },
@@ -298,14 +300,7 @@ describe("SessionWizard last-project memory", () => {
       ["a remembered project, Terminal only", remember, undefined, false, [], projectRow],
       ["a remembered project, Structured", remember, undefined, false, structured, labelled("First message")],
       ["no project, Structured", () => {}, undefined, false, structured, projectRow],
-      [
-        "More options open",
-        () => localStorage.setItem("aoe-new-session-more-options", "1"),
-        undefined,
-        false,
-        [],
-        projectRow,
-      ],
+      ["More options open", unfoldOnRender, undefined, false, [], projectRow],
       [
         "a suggestion's prompt",
         () => {},
@@ -391,7 +386,8 @@ describe("SessionWizard last-project memory", () => {
       const { getByText } = renderWizard();
       await ready();
       expect(message().value).toBe("fix the flaky test");
-      expect(yolo().getAttribute("aria-checked")).toBe("true");
+      // Folded again, with the restored Yolo mode named beside the toggle.
+      expect(screen.getByTestId("wizard-more-options").textContent).toContain("yolo");
       await clickLaunch(getByText);
       await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
       expect(createSession.mock.calls[0][0]).toMatchObject({

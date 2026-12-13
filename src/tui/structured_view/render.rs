@@ -1169,29 +1169,11 @@ fn render_transcript(
             state.scroll_offset.set(first);
         }
     }
-    // The topmost row with content is the one to find again: a blank separator
-    // says nothing about which row the reader is on.
-    let top_row = text
-        .lines
-        .iter()
-        .enumerate()
-        .skip(first as usize)
-        .take(text_area.height as usize)
-        .find_map(|(index, line)| {
-            let content = line_text(line);
-            if content.trim().is_empty() {
-                return None;
-            }
-            let group = groups.get(index)?.as_ref()?;
-            let (start, _) = group_bounds(&groups, group)?;
-            Some(ScrollAnchor {
-                group: group.clone(),
-                row: (index - start).min(u16::MAX as usize) as u16,
-                pane_row: (index - first as usize).min(u16::MAX as usize) as u16,
-                text: content,
-            })
-        });
-    state.note_top_row(top_row);
+    let height = text_area.height as usize;
+    state.note_top_row(
+        pane_top_row(&text.lines, &groups, first as usize, height),
+        pane_top_row(&text.lines, &groups, 0, height),
+    );
     let para = Paragraph::new(text).scroll((first, 0));
     frame.render_widget(para, text_area);
     TranscriptGeometry {
@@ -1199,6 +1181,35 @@ fn render_transcript(
         first_line: first as usize,
         total_lines: total as usize,
     }
+}
+
+/// The topmost row with content in a pane starting at `first`: a blank separator
+/// says nothing about which row the reader is on.
+fn pane_top_row(
+    lines: &[Line<'static>],
+    groups: &[Option<String>],
+    first: usize,
+    height: usize,
+) -> Option<ScrollAnchor> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .find_map(|(index, line)| {
+            let content = line_text(line);
+            if content.trim().is_empty() {
+                return None;
+            }
+            let group = groups.get(index)?.as_ref()?;
+            let (start, _) = group_bounds(groups, group)?;
+            Some(ScrollAnchor {
+                group: group.clone(),
+                row: (index - start).min(u16::MAX as usize) as u16,
+                pane_row: (index - first).min(u16::MAX as usize) as u16,
+                text: content,
+            })
+        })
 }
 
 /// The plain content of one rendered row.
@@ -1981,12 +1992,6 @@ fn render_status(
             Style::default().fg(theme.error),
         ));
     }
-    if state.transcript.lagged {
-        spans.push(Span::styled(
-            " broadcast lagged; refetching ",
-            Style::default().fg(theme.error),
-        ));
-    }
     if compaction_reminder_due(state) {
         spans.push(Span::styled(
             " context filling; /compact ",
@@ -2408,7 +2413,7 @@ fn transcript_lines(
             TranscriptRowKind::ToolComplete
             | TranscriptRowKind::ToolError
             | TranscriptRowKind::ToolStopped => {
-                // Rendered with their `tool_start`, which the server always provides.
+                // Rendered with their `tool_start`, which the server or the row merge provides.
             }
             TranscriptRowKind::ElicitationAnswered => {
                 if row.elicitation_answers.is_empty() {

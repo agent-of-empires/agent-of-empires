@@ -349,7 +349,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -761,10 +761,20 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
     }).then((s) => {
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -1770,6 +1780,9 @@ export interface ServerAbout {
   };
   /** This daemon run's id; a create's retries send it back as `retry_origin`. */
   create_boot_id?: string;
+  /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
+   *  Optional so a mocked payload can leave it out. */
+  platform?: string;
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
@@ -2309,8 +2322,15 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
 }
 
 /** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
+  try {
+    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
+    if (res.status === 204) return "cleared";
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
+  } catch {
+    // The request may have reached the daemon.
+  }
+  return "uncertain";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---
@@ -4152,9 +4172,21 @@ export const restoreSuggestion = (providerId: string, id: string) =>
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
 
-/** Turns auto start on for a kind (at most `cap` items per refresh) or off. */
-export const putSuggestionAutoStart = (providerId: string, criterion: string, enabled: boolean, cap?: number) =>
-  suggestionMutation("/api/suggestions/auto-start", "PUT", { provider_id: providerId, criterion, enabled, cap });
+/** Turns auto start on for a kind (at most `cap` items per refresh, `inFlight` running per Project) or off. */
+export const putSuggestionAutoStart = (
+  providerId: string,
+  criterion: string,
+  enabled: boolean,
+  cap?: number,
+  inFlight?: number,
+) =>
+  suggestionMutation("/api/suggestions/auto-start", "PUT", {
+    provider_id: providerId,
+    criterion,
+    enabled,
+    cap,
+    in_flight: inFlight,
+  });
 
 /** Resolves the wizard prefill. Creates nothing. */
 export const prepareSuggestion = (providerId: string, id: string) =>

@@ -33,7 +33,7 @@ export function PushHealthBanner({ hidden = false }: { hidden?: boolean }) {
     <div
       role="alert"
       aria-label="Notifications stopped"
-      className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-xs font-mono text-text-primary animate-fade-in"
+      className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-primary animate-fade-in"
     >
       <span className="w-1.5 h-1.5 rounded-full bg-status-waiting shrink-0" />
       {health === "permission-denied" ? (

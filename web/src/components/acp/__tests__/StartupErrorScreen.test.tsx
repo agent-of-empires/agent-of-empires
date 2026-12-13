@@ -85,7 +85,7 @@ const spawnCall = () =>
 /** Renders once install-info has answered. */
 /** Text sits only on colours the theme contrast test holds to AA on this card. */
 function expectValidatedText(screen: HTMLElement) {
-  expect(screen.querySelectorAll(".text-text-secondary, .text-text-dim, .text-status-error")).toHaveLength(0);
+  expect(screen.querySelectorAll(".text-text-dim, .text-status-error")).toHaveLength(0);
   // Status green is no text colour; it only tints the decorative step indicator.
   expect(screen.querySelectorAll(".text-status-running:not([aria-hidden])")).toHaveLength(0);
 }
@@ -876,7 +876,7 @@ describe("StartupErrorScreen", () => {
     fireEvent.click(getByTestId("startup-error-details"));
     const screen = getByTestId("startup-error-screen");
     expectValidatedText(screen);
-    expect(screen.querySelectorAll(".text-text-subtle").length).toBeGreaterThan(0);
+    expect(screen.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
   });
 });
 

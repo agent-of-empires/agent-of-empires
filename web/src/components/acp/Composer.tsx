@@ -2,9 +2,9 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { MENU } from "../../lib/surfaces";
+import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
 import { AtSign, Paperclip, Pencil, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
@@ -64,6 +64,7 @@ import {
 import { useDictationBurstGuard } from "./useDictationBurstGuard";
 import { useProviderSwitch } from "./useProviderSwitch";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
+import type { AcpContext } from "./AcpRuntime";
 
 interface Props {
   /** False for a hidden or covered retained view: it takes no focus requests. */
@@ -98,6 +99,8 @@ interface Props {
   turnActive: boolean;
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
   enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  queueClearState: AcpContext["queueClearState"];
+  resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
@@ -124,13 +127,31 @@ export function Composer(props: Props) {
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
-  const recall = useQueueRecall(queuedPrompts, client, loadText);
-  const canSend = !props.blockedReason && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const clearing = props.queueClearState !== null;
+  const clearUnconfirmed = clearing && props.queueClearState !== "pending";
+  const canResumeAfterClear = props.queueClearState === "resumable";
+  const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
+  const { recallRef } = recall;
+  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
+  const cancelPendingSend = useCallback(() => {
+    pendingSend.current = null;
+  }, []);
+  const addFiles = (files: FileList | File[]) => {
+    cancelPendingSend();
+    void attachments.addFiles(files);
+  };
+  const canSend =
+    !props.blockedReason &&
+    !clearUnconfirmed &&
+    !(clearing && recall.recallInfo) &&
+    (composerText.trim().length > 0 || attachments.supported.length > 0);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
+    if (props.blockedReason || clearUnconfirmed) return;
     const cur = recall.recallRef.current;
     if (cur) {
+      if (clearing) return;
       recall.applyRecall(null);
       const text = client.getState().text.trim();
       // Submitting while browsing edits in place; if the entry drained, send normally so nothing is lost.
@@ -141,14 +162,46 @@ export function Composer(props: Props) {
         return;
       }
     }
+    if (clearing) {
+      const text = client.getState().text;
+      const files = attachments.supported;
+      if (text.trim() || files.length) pendingSend.current = { text, files };
+      return;
+    }
+    pendingSend.current = null;
     sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
       props.setPendingAttachments([]),
     );
-  }, [client, props, sessionId, attachments.supported, queuedPrompts, recall]);
+  }, [client, props, sessionId, attachments.supported, queuedPrompts, recall, clearing, clearUnconfirmed]);
+
+  const completePendingSend = useEffectEvent(() => {
+    if (props.active === false || clearUnconfirmed || props.blockedReason) {
+      pendingSend.current = null;
+      return;
+    }
+    if (clearing) return;
+    const pending = pendingSend.current;
+    pendingSend.current = null;
+    if (
+      pending &&
+      pending.text === client.getState().text &&
+      pending.files.length === attachments.supported.length &&
+      pending.files.every((file, index) => file === attachments.supported[index])
+    ) {
+      submitComposer();
+    }
+  });
+  useEffect(() => {
+    completePendingSend();
+  }, [props.active, props.blockedReason, props.queueClearState]);
 
   usePluginDraftOperations(sessionId, client, taRef);
   usePrimerPrefill(props.primerPrefill, loadText);
-  useDraftPersistence(sessionId, client, composerText, draftTextRef, taRef);
+  const readDraftText = useCallback(
+    () => recallRef.current?.stashedDraft ?? draftTextRef.current,
+    [draftTextRef, recallRef],
+  );
+  useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend);
   useEffect(() => {
     const consume = () => {
       const text = consumeComposerPrefill(sessionId);
@@ -194,13 +247,14 @@ export function Composer(props: Props) {
       browsing: recall.recallRef.current != null,
       queueLen: queuedPrompts.length,
     });
-    if (recallAction !== "default") {
+    if (!clearing && recallAction !== "default") {
       e.preventDefault();
       e.stopPropagation();
       recall.recall(recallAction);
       return;
     }
-    if (decideEnterAction(keys, { isMobile, turnActive }) === "default") return;
+    const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
+    if (decideEnterAction(keys, { isMobile, turnActive, attachmentOnly }) === "default") return;
     e.preventDefault();
     e.stopPropagation();
     submitComposer();
@@ -219,11 +273,16 @@ export function Composer(props: Props) {
           const dropped = e.dataTransfer?.files;
           if (!dropped || dropped.length === 0) return;
           e.preventDefault();
-          if (attachments.enabled) void attachments.addFiles(dropped);
+          if (attachments.enabled) addFiles(dropped);
         }}
       >
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
+            onSubmit={(e) => {
+              if (!clearing && !recall.recallRef.current) return;
+              e.preventDefault();
+              submitComposer();
+            }}
             className={[
               "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
               "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
@@ -231,12 +290,16 @@ export function Composer(props: Props) {
             ].join(" ")}
           >
             {recall.recallInfo && (
-              <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs text-text-secondary">
+              <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs md:text-meta text-text-secondary">
                 <span className="flex items-center gap-1.5 font-medium text-text-primary">
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
                 </span>
-                <span className="text-text-dim">Enter saves · Esc restores draft · ↑ ↓ to browse</span>
+                <span className="text-text-dim">
+                  {clearing
+                    ? "Waiting for Clear all… · Esc restores draft"
+                    : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
+                </span>
               </div>
             )}
 
@@ -291,6 +354,7 @@ export function Composer(props: Props) {
                 dictationGuard.observeInputType(ne.inputType, Date.now());
               }}
               onChange={(e) => {
+                cancelPendingSend();
                 // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
                 if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
               }}
@@ -305,7 +369,7 @@ export function Composer(props: Props) {
                   .filter((f): f is File => f != null);
                 if (files.length === 0) return;
                 e.preventDefault();
-                void attachments.addFiles(files);
+                addFiles(files);
               }}
               autoFocus={!isMobile}
               className={[
@@ -317,14 +381,35 @@ export function Composer(props: Props) {
               <textarea />
             </ComposerPrimitive.Input>
 
-            <AttachmentChips attachments={attachments.supported} onRemove={attachments.remove} />
+            <AttachmentChips
+              attachments={attachments.supported}
+              onRemove={(index) => {
+                cancelPendingSend();
+                attachments.remove(index);
+              }}
+            />
+            {clearing && (
+              <div className="flex flex-wrap items-center gap-2 px-4 text-xs text-text-muted">
+                <p role="status">
+                  {clearUnconfirmed
+                    ? "Clear all is unconfirmed. Sending is paused and your draft is kept."
+                    : "Waiting for Clear all…"}
+                  {canResumeAfterClear && " A late Clear may still remove new queued messages."}
+                </p>
+                {canResumeAfterClear && (
+                  <button type="button" className={BUTTON_INLINE} onClick={props.resumeAfterClear}>
+                    Resume sending
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex items-end gap-2 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
             >
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
+              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
@@ -357,7 +442,7 @@ export function Composer(props: Props) {
                   className="hidden"
                   onChange={(e) => {
                     const picked = e.target.files;
-                    if (picked && picked.length > 0) void attachments.addFiles(picked);
+                    if (picked && picked.length > 0) addFiles(picked);
                     // Reset so re-picking the same file fires onChange.
                     e.target.value = "";
                   }}
@@ -393,7 +478,7 @@ export function Composer(props: Props) {
                 </div>
               </div>
 
-              <div data-testid="composer-actions" className="flex shrink-0 items-center gap-2">
+              <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
                 <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
                 {turnActive ? (
                   <>

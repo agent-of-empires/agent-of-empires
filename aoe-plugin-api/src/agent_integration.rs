@@ -35,7 +35,7 @@ pub struct AgentIntegrationContribution {
     /// Requires API 22 and a host that implements the capture protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<AgentSessionIdDeclaration>,
-    /// Requires API 28: where and which status hooks the host installs for the agent.
+    /// Requires API 28: where and which agent hooks the host installs for the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<AgentHooksDeclaration>,
     /// Requires API 28: the folder-trust record the host writes before launch.
@@ -261,7 +261,7 @@ pub struct AgentSpecialTitlesDeclaration {
     pub workflow_names: Vec<String>,
 }
 
-/// Status hooks installed into the agent's JSON settings file.
+/// Agent hooks installed into the agent's JSON settings file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentHooksDeclaration {

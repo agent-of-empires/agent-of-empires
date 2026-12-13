@@ -84,6 +84,13 @@ pub(super) enum DragKind {
     SettingsScrollbar,
 }
 
+/// What the serve probe read: whether a web Daemon runs, and the URL a local browser opens.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ServeProbe {
+    pub(super) running: bool,
+    pub(super) url: Option<String>,
+}
+
 pub(super) struct GroupRenameContext {
     pub(super) old_path: String,
     pub(super) old_profile: String,
@@ -436,6 +443,9 @@ pub struct HomeView {
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,
     pub(super) tips_badge_rect: Option<ratatui::layout::Rect>,
     pub(super) tips_badge_hovered: bool,
+    /// The sidebar header's web dashboard link, when drawn.
+    pub(super) web_link_rect: Option<Rect>,
+    pub(super) web_link_hover: crate::tui::components::hover::HoverState,
     pub(super) send_message_dialog: Option<super::dialogs::SendMessageDialog>,
     pub(super) permission_response_dialog: Option<super::dialogs::PermissionResponseDialog>,
     pub(super) agent_question_dialog: Option<super::dialogs::AgentQuestionDialog>,
@@ -488,6 +498,8 @@ pub struct HomeView {
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,
     pub(super) pending_image_pull: Option<String>,
+    /// A running sandbox image pull whose line Ctrl+X hid; the key line keeps its progress.
+    pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
     pub(super) pending_switch_view_session: Option<String>,
@@ -597,6 +609,8 @@ pub struct HomeView {
 
     pub(super) terminal_modes: HashMap<String, TerminalMode>,
     pub(super) default_terminal_mode: TerminalMode,
+    /// `sandbox.enabled_by_default`: with it on, new sessions use a sandbox.
+    pub(in crate::tui) sandbox_by_default: bool,
 
     pub(super) idle_decay_window: std::time::Duration,
 
@@ -608,7 +622,9 @@ pub struct HomeView {
 
     pub(super) active_tui_count: usize,
     pub(super) serve_running: bool,
-    pub(super) serve_probe: crate::tui::worker::Worker<(), bool>,
+    /// The running dashboard's local browser URL, from the same probe as `serve_running`.
+    pub(super) serve_url: Option<String>,
+    pub(super) serve_probe: crate::tui::worker::Worker<(), ServeProbe>,
     pub(super) serve_probe_in_flight: bool,
 
     pub(super) settings_view: Option<SettingsView>,

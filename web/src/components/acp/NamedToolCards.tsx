@@ -56,7 +56,7 @@ import { ToolErrorBody } from "./ToolErrorBody";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 const ICON = "h-3.5 w-3.5";
-const TABULAR_META = "hidden md:inline text-[11px] text-text-dim tabular-nums";
+const TABULAR_META = "hidden md:inline text-[11px] md:text-meta text-text-dim tabular-nums";
 
 const hasUserArgs = (args: Record<string, unknown> | null) =>
   Boolean(args && Object.keys(args).filter((k) => !isAcpBookkeepingKey(k)).length > 0);
@@ -216,10 +216,12 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={callStatus} errorText={result?.text}>
           {run?.summary && (
-            <p className="border-t border-surface-800 px-3 py-2 text-xs text-text-secondary">{run.summary}</p>
+            <p className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta text-text-secondary">
+              {run.summary}
+            </p>
           )}
           {agents.length > 0 && (
-            <div className="border-t border-surface-800 px-3 py-2 text-xs">
+            <div className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta">
               {workflowPhases(agents).map(({ phase, agents: phaseAgents }) => {
                 const active = phaseAgents.filter(isActiveAgent).length;
                 return (
@@ -287,11 +289,11 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
       }
       meta={
         showDiff && status !== "err" ? (
-          <span className="hidden md:inline text-[11px]">
+          <span className="hidden md:inline text-[11px] md:text-meta">
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         ) : (
-          parsed?.type && <span className="hidden md:inline text-[11px] text-text-dim">{parsed.type}</span>
+          parsed?.type && <span className="hidden md:inline md:text-meta text-text-secondary">{parsed.type}</span>
         )
       }
       expanded={open}
@@ -305,7 +307,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
           ) : hasBody && parsed && status !== "err" ? (
             <div className="border-t border-surface-800 bg-surface-950">
               {(parsed.name || parsed.description || parsed.type) && (
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px]">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px] md:text-meta">
                   {FRONTMATTER_FIELDS.map(
                     (field) => parsed[field] && <FrontmatterRow key={field} field={field} value={parsed[field]} />,
                   )}
@@ -323,7 +325,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
 function FrontmatterRow({ field, value }: { field: string; value: string }) {
   return (
     <>
-      <dt className="text-text-dim">{field}</dt>
+      <dt className="text-text-secondary">{field}</dt>
       <dd className="text-text-secondary">{value}</dd>
     </>
   );
@@ -369,14 +371,17 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
               {isSynthesize ? (
                 <div
                   data-testid="memory-recall-synthesized"
-                  className="acp-markdown break-words text-[11px] text-text-secondary"
+                  className="acp-markdown break-words text-[11px] md:text-meta text-text-secondary"
                 >
                   <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
                     {synthesized}
                   </ReactMarkdown>
                 </div>
               ) : (
-                <ul data-testid="memory-recall-paths" className="space-y-0.5 text-[11px] text-text-secondary">
+                <ul
+                  data-testid="memory-recall-paths"
+                  className="space-y-0.5 text-[11px] md:text-meta text-text-secondary"
+                >
                   {paths.map((p) => (
                     <li key={p} className="break-all font-mono">
                       {p}

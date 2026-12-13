@@ -249,13 +249,42 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
       setVisibility("visible");
       vi.advanceTimersByTime(400);
     });
-    act(() => screen.getByRole("button", { name: "Hide keyboard" }).click());
     act(() => screen.getByRole("button", { name: TYPE }).click());
     act(() => {
       vi.advanceTimersByTime(1000);
     });
 
     expect(document.activeElement).toBe(input);
+  });
+
+  it("offers Type in one tap when iOS drops the keyboard but keeps App's proxy focused", async () => {
+    const vv = stubViewport();
+    const proxy = document.createElement("textarea");
+    proxy.setAttribute("data-keyboard-proxy", "");
+    document.body.append(proxy);
+    try {
+      const input = await openTerminal();
+      act(() => {
+        proxy.focus();
+        terminal.onProxyFocusChange(true);
+        vv.height = KEYBOARD_UP_HEIGHT;
+        vv.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(1000);
+      });
+
+      act(() => {
+        setVisibility("hidden");
+        vv.height = FULL_HEIGHT;
+        setVisibility("visible");
+        vi.advanceTimersByTime(1000);
+      });
+
+      expect(document.activeElement).toBe(proxy);
+      act(() => screen.getByRole("button", { name: TYPE }).click());
+      expect(document.activeElement).toBe(input);
+    } finally {
+      proxy.remove();
+    }
   });
 
   // A hardware keyboard never occludes the viewport, so absence of occlusion says nothing about it.
