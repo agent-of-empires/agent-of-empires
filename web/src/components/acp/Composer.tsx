@@ -156,11 +156,12 @@ export function Composer(props: Props) {
   const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
   const line = offForClear || saves ? null : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
-  // Send's own fallbacks promise a send on resume or reconnect, which an unreachable Daemon can't keep.
+  // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
+  // holds Send off can keep.
   const sendTitle =
     props.blockedReason ??
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
-  const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown ? "Send message" : null);
+  const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {

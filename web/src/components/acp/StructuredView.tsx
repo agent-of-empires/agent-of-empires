@@ -237,6 +237,7 @@ function AcpChrome({
   const exhaustedWithoutLimit = state.rateLimitRetriesExhausted && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
+  const serverDown = useServerDown();
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const {
     viewportRef,
@@ -312,7 +313,7 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
-          canSend={!view.serverReadOnly}
+          canSend={!view.serverReadOnly && !serverDown}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
           recreateContainer={view.recreateContainer}
