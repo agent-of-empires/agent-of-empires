@@ -3585,6 +3585,7 @@ pub(crate) fn agent_availability_snapshot(
 #[derive(Debug, Clone)]
 pub struct AvailableTools {
     available: Vec<String>,
+    global_custom: Vec<String>,
 }
 
 impl AvailableTools {
@@ -3648,17 +3649,8 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let mut custom: Vec<_> = custom_agents
-            .iter()
-            .filter(|(name, command)| {
-                !name.is_empty()
-                    && !command.trim().is_empty()
-                    && !available.iter().any(|available| available == *name)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        custom.sort();
-        available.extend(custom);
+        let custom = unlisted_custom_names(custom_agents, &available);
+        available.extend(custom.iter().cloned());
 
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
@@ -3684,23 +3676,55 @@ impl AvailableTools {
                 .filter(|agent| found_plugins.contains(agent.tool))
                 .map(|agent| agent.tool.to_string()),
         );
-        Self { available }
+        Self {
+            available,
+            global_custom: custom,
+        }
     }
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
     }
 
-    pub(crate) fn for_session(&self, _session: &crate::session::config::SessionConfig) -> Self {
-        self.clone()
+    pub(crate) fn for_session(&self, session: &crate::session::config::SessionConfig) -> Self {
+        let has_command = |name: &String| {
+            session
+                .custom_agents
+                .get(name)
+                .is_some_and(|command| !command.trim().is_empty())
+        };
+        let global_custom: Vec<String> = self
+            .global_custom
+            .iter()
+            .filter(|name| has_command(name))
+            .cloned()
+            .collect();
+        let mut available: Vec<String> = self
+            .available
+            .iter()
+            .filter(|name| !self.global_custom.contains(name) || has_command(name))
+            .cloned()
+            .collect();
+        available.extend(unlisted_custom_names(&session.custom_agents, &available));
+        Self {
+            available,
+            global_custom,
+        }
     }
 
-    pub(crate) fn for_profile(&self, _profile: &str) -> Self {
-        self.clone()
+    pub(crate) fn for_profile(&self, profile: &str) -> Self {
+        self.for_session(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
+        )
     }
 
     pub(crate) fn any_in_profiles(&self) -> bool {
         self.any_available()
+            || crate::session::list_profiles().is_ok_and(|profiles| {
+                profiles
+                    .iter()
+                    .any(|profile| self.for_profile(profile).any_available())
+            })
     }
 
     /// This set plus `tool`, for a surface that has another way to start a
@@ -3710,19 +3734,40 @@ impl AvailableTools {
         if !available.iter().any(|name| name == tool) {
             available.push(tool.to_string());
         }
-        Self { available }
+        Self {
+            available,
+            global_custom: self.global_custom.clone(),
+        }
     }
 
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
             available: tools.iter().map(|s| s.to_string()).collect(),
+            global_custom: Vec::new(),
         }
     }
 
     pub fn available_list(&self) -> &[String] {
         &self.available
     }
+}
+
+fn unlisted_custom_names(
+    custom_agents: &std::collections::HashMap<String, String>,
+    available: &[String],
+) -> Vec<String> {
+    let mut names: Vec<_> = custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.is_empty()
+                && !command.trim().is_empty()
+                && !available.iter().any(|available| available == *name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load the effective session config once and surface its misconfiguration
