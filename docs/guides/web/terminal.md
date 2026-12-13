@@ -42,9 +42,15 @@ On a writable server, opening or reconnecting either paired shell is refused whi
 
 For a sandboxed session, a **Host** / **Container** control on the dock's tab strip (or the bar above the shell on a phone) switches the shown tab between the two shells, and the tab is marked `host` or `ctr`. **Container** launches the container user's preferred shell, resolved inside the container (passwd entry, then `$SHELL`, then bash, sh). Candidates must be regular executable files and either have a recognized shell name or be listed exactly in `/etc/shells`. Known-compatible shells run in login mode; other authorized shells run plain. Minimal images without `getent` read `/etc/passwd` directly.
 
-Typing goes straight to the shell. To write a command first, use **Compose**. On desktop it is a button in the paired shell's footer. On a phone it is the typing bar's existing button. It keeps the same per-terminal draft as the agent's Compose. The button is disabled while the shell is disconnected or at a password prompt, and absent on a read-only server. If a password prompt appears or the server turns read-only while the sheet is open, the sheet closes and keeps your draft.
+Typing goes straight to the shell. To write a command before sending it, use **Compose**. On desktop it is a button in the paired shell's footer. On a phone it is the typing bar's existing button. Each terminal keeps its own draft. The desktop button is disabled while the shell is disconnected or at a password prompt. A read-only server shows no button. If a password prompt appears or the server turns read-only while the sheet is open, the sheet closes and keeps your draft.
 
-In a paired shell's Compose, **Tab** or **Completion** suggests from a short local list of common commands and git subcommands (`git stat` becomes `git status`), plus indexed file paths from the Session's project root. Suggestions do not follow the shell's current directory and do not include aliases. Only paths made of letters, digits and `._@%+=:,-/` are offered, so nothing needs quoting. One match completes the word before the caret. Several matches show a list to tap, or to pick with the arrow keys and Enter. Escape closes the list before the sheet. Nothing, Tab included, reaches the shell until you Send.
+In a paired shell's Compose, **Tab** or **Completion** completes the word before the caret. Suggestions come from a short list of common commands and git subcommands, plus indexed file paths under the Session's project root. They ignore the shell's current directory and aliases. Only paths made of letters, digits and `._@%+=:,-/` are offered, so nothing needs quoting.
+
+One match completes the word, so `cat src/ma` can become `cat src/main.rs`. Several matches open a list. For example, `git s` lists `show`, `stash`, `status` and `switch`. Tap a choice or move with the arrow keys, and press Tab again to cycle. Enter inserts the selected choice. Escape closes the list and keeps the sheet open. With no match, focus stays in the draft and the sheet says there are no suggestions. Shift+Tab moves focus out of the draft.
+
+**Clear** empties the draft and keeps the sheet open. The bin discards the draft, closes the sheet and offers Undo.
+
+Nothing reaches the shell until you Send, not even Tab.
 
 ## Reconnect
 

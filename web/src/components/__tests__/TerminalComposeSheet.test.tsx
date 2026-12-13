@@ -368,14 +368,96 @@ describe("TerminalComposeSheet shell completion", () => {
 
     sheet.type("git stat");
     expect(fireEvent.keyDown(sheet.text, { key: "Tab", keyCode: 229 }), "IME composing").toBe(true);
-    expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true }), "Shift+Tab navigates").toBe(true);
-    sheet.type("");
-    expect(fireEvent.keyDown(sheet.text, { key: "Tab" }), "nothing to complete navigates").toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Completion" }));
-    expect(
-      screen.getByText("No suggestions. Tab completes commands, git and files. Nothing runs until Send."),
-    ).toBeTruthy();
+    for (const mod of ["shiftKey", "altKey", "ctrlKey", "metaKey"]) {
+      expect(fireEvent.keyDown(sheet.text, { key: "Tab", [mod]: true }), `${mod}+Tab left alone`).toBe(true);
+    }
+    expect(sheet.text.value, "no modified Tab completed").toBe("git stat");
+  });
+
+  it("runs the Completion action on every plain Tab, keeping focus and saying when nothing matches", () => {
+    const sheet = renderSheet("tab-no-match", true, FILES);
+    const NO_MATCH = /^No suggestions\./;
+    for (const draft of ["", "zzzq"]) {
+      sheet.type(draft);
+      expect(screen.queryByText(NO_MATCH), "an edit clears the notice").toBeNull();
+      expect(fireEvent.keyDown(sheet.text, { key: "Tab" }), `Tab taken with ${JSON.stringify(draft)}`).toBe(false);
+      expect(document.activeElement).toBe(sheet.text);
+      expect(screen.getByText(NO_MATCH)).toBeTruthy();
+      expect(sheet.text.value).toBe(draft);
+    }
+
+    sheet.type("git stat");
+    sheet.text.setSelectionRange(0, 3);
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab" }), "selected text").toBe(false);
+    expect(document.activeElement).toBe(sheet.text);
+    expect(screen.getByText(NO_MATCH)).toBeTruthy();
+    expect(sheet.text.value).toBe("git stat");
+
+    sheet.text.setSelectionRange(8, 8);
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    expect(sheet.text.value, "the same Tab completes once it can").toBe("git status ");
+    expect(screen.queryByText(NO_MATCH)).toBeNull();
+    expect(sheet.onSubmit).not.toHaveBeenCalled();
+    expect(sheet.onClose).not.toHaveBeenCalled();
+  });
+
+  it("cycles open choices on repeated Tab like ArrowDown, then Enter inserts", () => {
+    const sheet = renderSheet("tab-cycle", true, FILES);
+    sheet.type("git s");
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    const selected = () => options().find(([, s]) => s === "true")?.[0];
+    const seen = [selected()];
+    for (let i = 0; i < 4; i++) {
+      expect(fireEvent.keyDown(sheet.text, { key: "Tab" })).toBe(false);
+      seen.push(selected());
+    }
+    expect(seen).toEqual(["show", "stash", "status", "switch", "show"]);
+    expect(document.activeElement).toBe(sheet.text);
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    fireEvent.keyDown(sheet.text, { key: "Enter" });
+    expect(sheet.text.value).toBe("git stash ");
+  });
+
+  it("Clear empties the draft in place, keeps the sheet open and focused, and sends nothing", () => {
+    const sheet = renderSheet("clear", false, FILES);
+    const clear = screen.getByRole("button", { name: "Clear" });
+    expect(clear).toHaveProperty("disabled", true);
+    sheet.type("git s");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    expect(options()).toHaveLength(4);
+
+    expect(fireEvent.mouseDown(clear), "keeps focus mid-tap").toBe(false);
+    fireEvent.click(clear);
     expect(sheet.text.value).toBe("");
+    expect(getComposeDraft("clear")).toBe("");
+    expect(document.activeElement).toBe(sheet.text);
+    expect(options()).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(clear).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Discard draft" }), "Discard stays").toBeTruthy();
+    expect(sheet.onClose).not.toHaveBeenCalled();
+    expect(sheet.onSubmit, "only the refused Send").toHaveBeenCalledTimes(1);
+
+    sheet.type("zzzq");
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    expect(screen.getByText(/^No suggestions/)).toBeTruthy();
+    fireEvent.click(clear);
+    expect(screen.queryByText(/^No suggestions/)).toBeNull();
+    sheet.unmount();
+    expect(renderSheet("clear", true, FILES).text.value, "cleared draft persists").toBe("");
+  });
+
+  it("Clear keeps a newer draft another tab saved", () => {
+    setComposeDraft("clear-two-tabs", "older");
+    const sheet = renderSheet("clear-two-tabs", true, FILES);
+    window.localStorage.setItem("clear-two-tabs", "newer");
+    window.dispatchEvent(new StorageEvent("storage", { key: "clear-two-tabs", newValue: "newer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(sheet.text.value).toBe("");
+    expect(getComposeDraft("clear-two-tabs")).toBe("newer");
+    expect(sheet.onClose).not.toHaveBeenCalled();
   });
 
   it("is absent without completion files, as for an agent", () => {

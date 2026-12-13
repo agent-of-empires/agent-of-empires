@@ -43,7 +43,7 @@ interface Props {
   /** Whether a Send would reach the pane now; once it would, a refusal shown earlier no longer holds. */
   canSend: boolean;
   onClose: (refocusTerminal: boolean) => void;
-  /** Workspace paths for a shell's Tab completion; absent leaves Tab to focus navigation. */
+  /** Workspace paths for a shell's Tab completion and Clear; absent leaves Tab to focus navigation. */
   completionFiles?: string[];
 }
 
@@ -56,7 +56,7 @@ export function ShellComposeSheet({ sessionId, ...props }: Omit<Props, "completi
 /**
  * A native textarea for writing a prompt with autocorrect, dictation, and long-press paste, delivered as one paste.
  * Return adds a line; Send, or Ctrl or Cmd+Enter, sends. Minimizing keeps the draft, a delivered Send clears it, and
- * the bin discards it with Undo. It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
+ * the bin discards it with Undo. A paired shell's Clear empties it in place. It is uncontrolled so a React re-render never rewrites text iOS dictation is still inserting.
  */
 export function TerminalComposeSheet({
   draftKey,
@@ -144,6 +144,12 @@ export function TerminalComposeSheet({
     setChoices((c) => (c && (selectionStart !== c.caret || selectionEnd !== c.caret) ? null : c));
   };
 
+  /** The Completion button's action, which a plain Tab also runs. */
+  const runCompletion = () => {
+    setNoMatch(!complete());
+    textRef.current?.focus();
+  };
+
   const onTextKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (!completionFiles || e.nativeEvent.isComposing || e.keyCode === 229) return;
     const plain = !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey;
@@ -151,9 +157,9 @@ export function TerminalComposeSheet({
       const count = choices.candidates.length;
       // The sheet's handler closes the list on Escape, so let it through.
       if (e.key === "Escape") return;
-      if (plain && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      if (plain && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Tab")) {
         e.preventDefault();
-        const step = e.key === "ArrowDown" ? 1 : count - 1;
+        const step = e.key === "ArrowUp" ? count - 1 : 1;
         setActiveChoice((i) => (i + step) % count);
       } else if (plain && e.key === "Enter") {
         e.preventDefault();
@@ -162,8 +168,11 @@ export function TerminalComposeSheet({
       }
       return;
     }
-    // Tab with nothing to complete stays focus navigation.
-    if (plain && e.key === "Tab" && complete()) e.preventDefault();
+    // Plain Tab always completes, so focus stays put; Shift+Tab is left for keyboard navigation.
+    if (plain && e.key === "Tab") {
+      e.preventDefault();
+      runCompletion();
+    }
   };
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
@@ -204,6 +213,21 @@ export function TerminalComposeSheet({
       toastBus.handler?.infoAction("Draft discarded", "Undo", undo),
     );
     dismiss();
+  };
+
+  /** Empties the draft in place; a newer draft another tab saved stays in storage. */
+  const clear = () => {
+    const ta = textRef.current;
+    if (!ta) return;
+    clearComposeDraftIfHeld(draftKey, ta.value);
+    ta.value = "";
+    setStored(readComposeDraft(draftKey).stored);
+    setEmpty(true);
+    setRefused(null);
+    setChoices(null);
+    setNoMatch(false);
+    grow();
+    ta.focus();
   };
 
   const activeRef = useRef<HTMLLIElement>(null);
@@ -255,6 +279,16 @@ export function TerminalComposeSheet({
               <span className="text-sm font-semibold text-text-primary">Compose</span>
               <span className="max-w-full truncate text-meta text-text-secondary">to {title}</span>
             </div>
+            {completionFiles && (
+              <button
+                type="button"
+                disabled={empty}
+                className="min-h-11 shrink-0 px-3 rounded-[10px] text-sm text-text-secondary hover:bg-surface-700/50 hover:text-text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+                onClick={clear}
+              >
+                Clear
+              </button>
+            )}
             <button
               type="button"
               aria-label="Discard draft"
@@ -319,7 +353,8 @@ export function TerminalComposeSheet({
         )}
         {completionFiles && (
           <p id={scopeId} className="shrink-0 text-meta text-text-secondary">
-            {noMatch ? "No suggestions. " : ""}Tab completes commands, git and files. Nothing runs until Send.
+            {noMatch ? "No suggestions. " : ""}Tab completes commands, git and files. Shift+Tab moves focus. Nothing
+            runs until Send.
           </p>
         )}
         {refused !== null && (
@@ -337,11 +372,7 @@ export function TerminalComposeSheet({
             <button
               type="button"
               className="min-h-11 shrink-0 px-3 rounded-[10px] border border-surface-700 text-sm text-text-primary hover:bg-surface-700/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
-              onClick={() => {
-                const done = complete();
-                setNoMatch(!done);
-                textRef.current?.focus();
-              }}
+              onClick={runCompletion}
             >
               Completion
             </button>

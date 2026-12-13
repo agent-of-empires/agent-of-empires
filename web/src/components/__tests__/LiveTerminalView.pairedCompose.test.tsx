@@ -83,7 +83,7 @@ describe("LiveTerminalView desktop paired Compose", () => {
     });
     const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
     fireEvent.input(text, { target: { value: "cat src/m" } });
-    expect(screen.getByText("Tab completes commands, git and files. Nothing runs until Send.")).toBeTruthy();
+    expect(screen.getByText(/Nothing runs until Send/)).toBeTruthy();
     expect(fireEvent.keyDown(text, { key: "Tab" }), "Tab taken").toBe(false);
     expect(text.value).toBe("cat src/main.rs ");
     expect(live.submitPaste).not.toHaveBeenCalled();
