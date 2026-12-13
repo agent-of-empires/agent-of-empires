@@ -19649,9 +19649,6 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
         // A login-bound target makes the sandbox admission resolve the hook for it.
         c.session
-            .agent_execution_as
-            .insert("hostplug".into(), "claude".into());
-        c.session
             .agent_detect_as
             .insert("hostplug".into(), "claude".into());
     })
