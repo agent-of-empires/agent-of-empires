@@ -140,6 +140,15 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
   return rows.sort((a, b) => a.queuedAt.localeCompare(b.queuedAt));
 }
 
+/** True once any tab confirmed, sent or removed this pending row. */
+export function isPendingRowFinished(sessionId: string, id: string): boolean {
+  return hasStored(donePrefix(sessionId) + id);
+}
+
+export function storedPendingText(sessionId: string, id: string): string | undefined {
+  return readPendingRows(sessionId).find((q) => q.id === id)?.text;
+}
+
 // Rows with attachments are never persisted: their bytes would blow the quota.
 function pendingRowsOf(state: AcpState): QueuedPrompt[] {
   return state.queuedPrompts.filter((q) => q.pending && !q.attachments?.length);
@@ -209,7 +218,7 @@ function withStoredPendingRows(sessionId: string, state: AcpState): AcpState {
 
 // Rows an older bundle left only in the transcript get their own entry; one another tab already finished is dropped.
 function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
-  const finished = (q: QueuedPrompt) => q.pending === true && hasStored(donePrefix(sessionId) + q.id);
+  const finished = (q: QueuedPrompt) => q.pending === true && isPendingRowFinished(sessionId, q.id);
   const live = state.queuedPrompts.some(finished)
     ? { ...state, queuedPrompts: state.queuedPrompts.filter((q) => !finished(q)) }
     : state;
