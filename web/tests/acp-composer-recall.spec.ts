@@ -31,6 +31,7 @@ async function setup(page: Page, includeSibling = false) {
               status: "Running",
               view: "structured",
               acp_worker_state: "running",
+              acp_session_id: "acp-mock",
               claude_fullscreen: false,
             }),
             sessionResponse({
