@@ -4,7 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
+import type { PluginPage, PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
 import * as api from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
@@ -16,9 +16,11 @@ import { useWorkspaces } from "../useWorkspaces";
 import { session } from "./fixtures";
 
 let pluginEntries: PluginUiEntry[] = [];
+let pluginPages: PluginPage[] | null = [];
 vi.mock("../../lib/pluginUiContext", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/pluginUiContext")>()),
   usePluginUiEntries: () => pluginEntries,
+  usePluginPages: () => pluginPages,
 }));
 
 /** What the Daemon serves; each write bumps the revision like a published snapshot. */
@@ -189,6 +191,7 @@ beforeEach(() => {
   toastBus.handler = toastApi;
   writes.length = 0;
   pluginEntries = [];
+  pluginPages = [];
   vi.mocked(reportFeatureUse).mockClear();
   const sessions = [
     row("b2", "/r/beta", "zulu", "2025-01-02T00:00:00Z"),
@@ -442,11 +445,30 @@ describe("another Client's view change", () => {
   });
 });
 
+const PICK_KEY = "aoe-web-plugin-sort";
+const cost = { pluginId: "p", entryId: "cost" };
+const storedPick = () => JSON.parse(localStorage.getItem(PICK_KEY) ?? "null");
+const costEntries = () =>
+  [
+    { plugin_id: "p", slot: "sort-key", id: "cost", payload: { label: "Cost", column: "cost" } },
+    ...[
+      ["b1", 1],
+      ["b2", 2],
+      ["a1", 3],
+    ].map(([session_id, sort_value]) => ({
+      plugin_id: "p",
+      slot: "row-column",
+      id: "cost",
+      session_id,
+      payload: { text: String(sort_value), sort_value },
+    })),
+  ] as PluginUiEntry[];
+const sharedCustomRows = ["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"];
+const costRows = ["/r/beta::b1", "/r/beta::b2", "/r/Alpha::a1"];
+
 describe("plugin sorts", () => {
   beforeEach(() => {
-    pluginEntries = [
-      { plugin_id: "p", slot: "sort-key", id: "cost", payload: { label: "Cost", column: "cost" } },
-    ] as PluginUiEntry[];
+    pluginEntries = costEntries();
   });
 
   it("marks a plugin sort on the Daemon and clears it when a built-in sort is picked", async () => {
@@ -500,6 +522,112 @@ describe("plugin sorts", () => {
     await pollAt(result, 2);
     expect(writes.map((w) => w.body)).toEqual(cleared ? [{ web_plugin_sort: null }] : []);
     expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
+  });
+
+  it.each<[string, boolean, number]>([
+    ["sets the marker again once the restored pick's entry arrives, never clearing it", true, 0],
+    ["clears the marker once the first plugin fetch lands without the entry", false, 1],
+  ])("on load with a stored pick, %s", async (_, entryArrives, clears) => {
+    localStorage.setItem(PICK_KEY, JSON.stringify(cost));
+    sessionStorage.setItem("aoe-web-plugin-sort-marker", "Cost");
+    daemon.sidebar_view = { ...daemon.sidebar_view, web_plugin_sort: "Cost" };
+    const entries = pluginEntries;
+    pluginEntries = [];
+    pluginPages = null;
+    const { result, rerender } = mount();
+    await waitFor(() => expect(rows(result)).toHaveLength(3));
+    await pollAt(result, daemon.revision + 1);
+    expect(writes).toEqual([]);
+    pluginEntries = entryArrives ? entries : [];
+    pluginPages = [];
+    rerender();
+    await pollAt(result, daemon.revision + 1);
+    const cleared = writes.filter((w) => (w.body as { web_plugin_sort?: unknown }).web_plugin_sort === null);
+    expect(cleared).toHaveLength(clears);
+    expect(daemon.sidebar_view.web_plugin_sort).toBe(entryArrives ? "Cost" : undefined);
+    expect(result.current.model.pluginSortRef).toEqual(entryArrives ? cost : null);
+  });
+
+  it("restores the picked plugin sort on mount and forgets it once a built-in sort is picked", async () => {
+    const first = mount();
+    await waitFor(() => expect(rows(first.result)).toHaveLength(3));
+    act(() => first.result.current.model.selectPluginSort(cost));
+    expect(storedPick()).toEqual(cost);
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
+    first.unmount();
+
+    const second = mount();
+    await waitFor(() => expect(second.result.current.model.pluginSortRef).toEqual(cost));
+    expect(rows(second.result)).toEqual(costRows);
+    act(() => second.result.current.model.selectSort("custom"));
+    expect(storedPick()).toBeNull();
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBeUndefined());
+    second.unmount();
+
+    const third = mount();
+    await waitFor(() => expect(rows(third.result)).toEqual(sharedCustomRows));
+    expect(third.result.current.model.pluginSortRef).toBeNull();
+    act(() => third.result.current.model.selectPluginSort(cost));
+    expect(storedPick()).toEqual(cost);
+    act(() => third.result.current.model.selectSort("name"));
+    expect(storedPick()).toBeNull();
+    await waitFor(() => expect(daemon.sidebar_view.sort).toBe("name"));
+  });
+
+  it("applies a stored pick only once its entry appears", async () => {
+    localStorage.setItem(PICK_KEY, JSON.stringify(cost));
+    const entries = pluginEntries;
+    pluginEntries = [];
+    const { result, rerender } = mount();
+    await waitFor(() => expect(rows(result)).toEqual(sharedCustomRows));
+    expect(result.current.model.pluginSortRef).toBeNull();
+    pluginEntries = entries;
+    rerender();
+    await waitFor(() => expect(result.current.model.pluginSortRef).toEqual(cost));
+    expect(rows(result)).toEqual(costRows);
+  });
+
+  it.each([
+    ["not JSON", "{"],
+    ["null", "null"],
+    ["a string", '"p"'],
+    ["an array", '["p","cost"]'],
+    ["no pluginId", '{"entryId":"cost"}'],
+    ["no entryId", '{"pluginId":"p"}'],
+    ["a numeric pluginId", '{"pluginId":1,"entryId":"cost"}'],
+    ["a null entryId", '{"pluginId":"p","entryId":null}'],
+  ])("ignores a stored pick that is %s and replaces it on the next pick", async (_, stored) => {
+    localStorage.setItem(PICK_KEY, stored);
+    const { result } = mount();
+    await waitFor(() => expect(rows(result)).toEqual(sharedCustomRows));
+    expect(result.current.model.pluginSortRef).toBeNull();
+    act(() => result.current.model.selectPluginSort(cost));
+    expect(storedPick()).toEqual(cost);
+  });
+
+  it("restores the pick in a normal window but not in a focus window, which sets no marker", async () => {
+    localStorage.setItem(PICK_KEY, JSON.stringify(cost));
+    const url = window.location.href;
+    const normal = mount();
+    await waitFor(() => expect(normal.result.current.model.pluginSortRef).toEqual(cost));
+    await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
+    normal.unmount();
+    sessionStorage.clear();
+    delete daemon.sidebar_view.web_plugin_sort;
+    writes.length = 0;
+
+    window.history.replaceState(null, "", "/session/x?focus=1");
+    try {
+      const focus = mount();
+      await waitFor(() => expect(rows(focus.result)).toHaveLength(3));
+      await pollAt(focus.result, daemon.revision + 1);
+      expect(focus.result.current.model.pluginSortRef).toBeNull();
+      expect(rows(focus.result)).toEqual(sharedCustomRows);
+      expect(writes).toEqual([]);
+      expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
+    } finally {
+      window.history.replaceState(null, "", url);
+    }
   });
 
   it("retries a marker write that failed on the next read", async () => {
