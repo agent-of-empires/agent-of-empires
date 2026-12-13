@@ -1243,11 +1243,18 @@ enum CustomOwnership {
 /// that cannot be read may hide such an entry, so it counts as one.
 pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     config_for_profile(profile).map_or(true, |config| {
-        config
-            .session
-            .custom_agents
-            .get(tool)
-            .is_some_and(|command| !command.trim().is_empty())
+        // Launch resolves an override before a custom agent, so both name a
+        // different program from the declaration.
+        [
+            &config.session.agent_command_override,
+            &config.session.custom_agents,
+        ]
+        .into_iter()
+        .any(|commands| {
+            commands
+                .get(tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        })
     })
 }
 
@@ -2216,7 +2223,7 @@ contains = "working"
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
         std::fs::write(
             crate::session::config::config_path().unwrap(),
-            "[session]\ncustom_agents = { helper = \"my-helper\" }\n",
+            "[session]\nagent_command_override = { helper = \"my-helper\" }\n",
         )
         .unwrap();
         let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
