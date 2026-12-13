@@ -169,21 +169,86 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("reads a draft stored before ids until this page stores the draft, which removes the old key", () => {
-    const [a, b, c] = ["a", "b", "c"].map((id) => composeDraftKey(id, "agent", 0));
+  it("reads a draft stored before ids until this page stores the draft it read, which removes the old key", () => {
+    const [a, b] = ["read-a", "read-b"].map((id) => composeDraftKey(id, "agent", 0));
     const old = (id: string) => `terminal:compose-draft:${id}:agent:0`;
-    window.localStorage.setItem(old("a"), "typed in v1.28.0");
-    window.localStorage.setItem(old("b"), "older");
-    window.localStorage.setItem(old("c"), "cleared later");
-    setComposeDraft(b, "newer");
-    expect([a, b, c].map(getComposeDraft)).toEqual(["typed in v1.28.0", "newer", "cleared later"]);
+    window.localStorage.setItem(old("read-a"), "typed in v1.28.0");
+    window.localStorage.setItem(old("read-b"), "cleared later");
+    expect([a, b].map(getComposeDraft)).toEqual(["typed in v1.28.0", "cleared later"]);
     setComposeDraft(a, "edited");
-    setComposeDraft(c, "");
-    expect([a, b, c].map(getComposeDraft)).toEqual(["edited", "newer", ""]);
+    setComposeDraft(b, "");
+    expect([a, b].map(getComposeDraft)).toEqual(["edited", ""]);
     expect(
-      ["a", "b", "c"].map((id) => window.localStorage.getItem(old(id))),
+      ["read-a", "read-b"].map((id) => window.localStorage.getItem(old(id))),
       "old keys",
-    ).toEqual([null, null, null]);
+    ).toEqual([null, null]);
+  });
+
+  // A v1.28.0 tab writes the old key while this page's draft is stored; this page never shows that text.
+  it.each<[string, string, (key: string) => void]>([
+    ["sent", "mixed-sent", (key) => expect(clearComposeDraftIfHeld(key, "A")).toBe(true)],
+    ["discarded", "mixed-discarded", (key) => discardComposeDraft(key, "A", () => undefined)],
+    [
+      "cleared while storage refuses writes, so the clear removes the key",
+      "mixed-full",
+      (key) => {
+        const spy = refuseWrites();
+        expect(clearComposeDraftIfHeld(key, "A")).toBe(true);
+        spy.mockRestore();
+      },
+    ],
+  ])("keeps an older tab's later draft when this page's draft is %s, and shows it", (_, id, clear) => {
+    const key = composeDraftKey(id, "agent", 0);
+    const old = `terminal:compose-draft:${id}:agent:0`;
+    expect(getComposeDraft(key)).toBe("");
+    setComposeDraft(key, "A");
+    window.localStorage.setItem(old, "B");
+    expect(getComposeDraft(key), "this page's draft wins while it has one").toBe("A");
+    clear(key);
+    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
+  });
+
+  it("keeps an older tab's later draft when this page clears a draft storage refused", () => {
+    const key = composeDraftKey("mixed-unstored", "agent", 0);
+    const old = "terminal:compose-draft:mixed-unstored:agent:0";
+    let spy = refuseWrites();
+    expect(setComposeDraft(key, "A")).toBe(false);
+    spy.mockRestore();
+    window.localStorage.setItem(old, "B");
+    spy = refuseWrites();
+    expect(getComposeDraft(key), "the refused draft stays in this page").toBe("A");
+    expect(clearComposeDraftIfHeld(key, "A")).toBe(true);
+    spy.mockRestore();
+    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["B", "B"]);
+  });
+
+  it("keeps an older tab's edit made after this page read the old key, and shows it once this page's draft is cleared", () => {
+    const key = composeDraftKey("mixed-edit", "agent", 0);
+    const old = "terminal:compose-draft:mixed-edit:agent:0";
+    window.localStorage.setItem(old, "L");
+    expect(getComposeDraft(key)).toBe("L");
+    window.localStorage.setItem(old, "M");
+    setComposeDraft(key, "Y");
+    expect([window.localStorage.getItem(old), getComposeDraft(key)]).toEqual(["M", "Y"]);
+    setComposeDraft(key, "");
+    expect(getComposeDraft(key)).toBe("M");
+  });
+
+  it("hides old text this page replaced but storage wouldn't remove, until a reload", async () => {
+    const key = composeDraftKey("mixed-stuck", "agent", 0);
+    const old = "terminal:compose-draft:mixed-stuck:agent:0";
+    window.localStorage.setItem(old, "L");
+    expect(getComposeDraft(key)).toBe("L");
+    const spy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    setComposeDraft(key, "Y");
+    spy.mockRestore();
+    setComposeDraft(key, "");
+    expect(getComposeDraft(key), "this page").toBe("");
+    vi.resetModules();
+    const fresh = await import("../terminalComposeDrafts");
+    expect(fresh.getComposeDraft(key), "after a reload, the known limit").toBe("L");
   });
 
   it("shows a draft stored before ids while storage refuses every write, and keeps it for a later load", async () => {

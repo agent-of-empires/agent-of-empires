@@ -5,12 +5,25 @@ import { useSyncExternalStore } from "react";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 
 const PREFIX = "terminal:compose-draft-v2:";
-// Drafts stored as plain text before ids (v1.28.0). Read until this page stores the draft under PREFIX, which removes
-// the old key. Never copied: a copy can't tell whether another tab has since stored a newer draft under PREFIX.
+// Drafts stored as plain text before ids (v1.28.0), read while no draft is stored under PREFIX. Never copied: a copy
+// can't tell whether another tab has since stored a newer draft under PREFIX.
 const OLD_PREFIX = "terminal:compose-draft:";
 
 function oldKey(key: string): string {
   return OLD_PREFIX + key.slice(PREFIX.length);
+}
+
+// The old key's text this page read. A store removes the old key only while it still holds that text, so a draft a
+// v1.28.0 tab writes there later is kept, and shows once this page's draft is empty.
+const shownOld = new Map<string, string>();
+// Old text this page replaced but storage wouldn't remove, hidden for the page's life. Known limit: a reload shows it.
+const replacedOld = new Map<string, string>();
+
+function dropShownOld(key: string): void {
+  const old = safeGetItem(oldKey(key));
+  if (old === null || old !== shownOld.get(key)) return;
+  shownOld.delete(key);
+  if (!safeRemoveItem(oldKey(key))) replacedOld.set(key, old);
 }
 
 export function composeDraftKey(sessionId: string, surface: string, terminalIndex: number): string {
@@ -68,9 +81,12 @@ export function getComposeDraft(key: string): string {
   const refused = unstored.get(key);
   if (refused) return refused.text;
   const stored = safeGetItem(key);
-  if (stored !== null) return stored.slice(stored.indexOf(SEP) + 1);
+  const text = stored === null ? "" : stored.slice(stored.indexOf(SEP) + 1);
+  if (text) return text;
   const old = safeGetItem(oldKey(key));
-  return old?.trim() ? old : "";
+  if (!old?.trim() || old === replacedOld.get(key)) return "";
+  shownOld.set(key, old);
+  return old;
 }
 
 /** Kept exactly as typed; text that is only whitespace removes the draft. Whether storage took the change. */
@@ -79,10 +95,10 @@ export function setComposeDraft(key: string, text: string): boolean {
   const kept = text.trim() ? text : "";
   // A full storage can refuse even an empty record where removing the key would succeed. A clear refused both ways
   // leaves the old text there, so an empty entry here hides it until a reload.
-  const stored = safeSetItem(key, record(kept)) || (!kept && safeRemoveItem(key) && safeRemoveItem(oldKey(key)));
+  const stored = safeSetItem(key, record(kept)) || (!kept && safeRemoveItem(key));
   if (stored) {
     unstored.delete(key);
-    safeRemoveItem(oldKey(key));
+    dropShownOld(key);
   } else unstored.set(key, { text: kept, over: safeGetItem(key) });
   for (const cb of listeners) cb();
   return stored;
