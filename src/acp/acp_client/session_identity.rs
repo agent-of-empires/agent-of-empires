@@ -1050,4 +1050,30 @@ mod tests {
         ingress.finish(Some(SessionId::from("fresh"))).unwrap();
         assert!(!admitted(&ingress, notif("c1")).await);
     }
+
+    #[tokio::test]
+    async fn finish_carries_a_refusal_from_replay_and_drops_a_replaced_sessions() {
+        let root = SessionId::from("root");
+        let running = || serde_json::json!({ "state": "running" });
+        let ingress = SessionIngress::new(Some(root.clone()));
+        ingress.begin();
+        for i in 0..=MAX_CHILDREN {
+            let n = announce_in_state("root", &format!("c{i}"), running());
+            ingress.route(n, None).unwrap();
+        }
+        ingress.finish(Some(root.clone())).unwrap();
+        assert!(ingress.take_route_limit_hit(), "refused during replay");
+
+        let ingress = SessionIngress::new(Some(root.clone()));
+        for i in 0..=MAX_CHILDREN {
+            admitted(
+                &ingress,
+                announce_in_state("root", &format!("c{i}"), running()),
+            )
+            .await;
+        }
+        ingress.begin();
+        ingress.finish(Some(SessionId::from("fresh"))).unwrap();
+        assert!(!ingress.take_route_limit_hit(), "replaced session's flag");
+    }
 }

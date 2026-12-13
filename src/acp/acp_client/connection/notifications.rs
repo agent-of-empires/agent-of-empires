@@ -797,4 +797,37 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn settle_discarded_emits_the_subagent_limit_notice_once_per_refusal() {
+        let announce = |child: String| -> SessionNotification {
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "native",
+                "update": {
+                    "sessionUpdate": "subagent_update",
+                    "sessionId": child,
+                    "state": { "state": "running" },
+                },
+            }))
+            .expect("subagent_update")
+        };
+        let (shared, mut event_rx) = echo_shared(false);
+        shared.settle_discarded().await;
+        assert!(event_rx.try_recv().is_err(), "no refusal, no notice");
+
+        for i in 0..=256 {
+            shared
+                .ingress
+                .notification(announce(format!("c{i}")), None)
+                .await
+                .unwrap();
+        }
+        shared.settle_discarded().await;
+        shared.settle_discarded().await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(Event::SessionNotice { key: Some(key), .. }) if key == "subagent-route-limit"
+        ));
+        assert!(event_rx.try_recv().is_err(), "drained after one notice");
+    }
 }
