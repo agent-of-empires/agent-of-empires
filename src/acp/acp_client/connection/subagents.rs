@@ -910,6 +910,26 @@ mod tests {
         assert_eq!(states, [SubagentState::Idle, SubagentState::Running]);
     }
 
+    /// A running announcement admitted but held by the ordering gate pins the
+    /// route of a child whose delivered state is idle, so the cap cannot evict it.
+    #[tokio::test]
+    async fn a_held_running_announcement_keeps_its_route_un_evictable() {
+        let (ingress, shared, events) = harness();
+        route_only(&ingress, subagent_state("child", "idle")).await;
+        let mut held = subagent_state("child", "running");
+        held["update"]["_meta"] =
+            serde_json::json!({ "aoe": { "v": 3, "key": "held", "after_adapter_sequence": HELD } });
+        feed(&ingress, &shared, held).await;
+        for i in 0..MAX_CHILDREN - 1 {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        route_only(&ingress, subagent_state("new", "running")).await;
+        assert!(ingress.child_route(&"child".to_string().into()).is_some());
+        assert!(ingress.child_route(&"new".to_string().into()).is_none());
+        drop(events);
+        drop(shared);
+    }
+
     /// A held child frame is still child traffic once its route and its
     /// tombstone are gone, so its prose never reaches the root transcript.
     #[tokio::test]

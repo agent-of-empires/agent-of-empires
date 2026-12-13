@@ -345,6 +345,14 @@ fn register_child(
         }),
     };
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
+    // Only delivery stamps idle, but any admitted non-idle state pins the route
+    // now, even if the ordering gate holds that frame.
+    if !matches!(
+        update.state,
+        MaybeUndefined::Undefined | MaybeUndefined::Value(StateUpdate::Idle(_))
+    ) {
+        route.idle_since = None;
+    }
     false
 }
 
@@ -567,8 +575,8 @@ impl SessionIngress {
         )))
     }
 
-    /// Apply a delivered announcement's state to its route. Admission does
-    /// not, so a held or duplicate announcement cannot make a route evictable.
+    /// Stamp a delivered idle announcement's route evictable. Admission never
+    /// does, so a held or duplicate announcement cannot make a route evictable.
     pub(super) fn mark_delivered(&self, parent: &SessionId, update: &SubagentUpdate) {
         let mut state = self.state.lock().unwrap();
         let IdentityState {
