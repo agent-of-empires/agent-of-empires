@@ -236,9 +236,9 @@ describe("SwitchToolDialog", () => {
     expect(screen.getByTestId("switch-tool-container-warning").textContent).toContain("anything installed");
   });
 
-  it("reports a refusal by toast when closed before the restart hostpluges", async () => {
-    let hostpluge!: (r: Response) => void;
-    const pending = new Promise<Response>((r) => (hostpluge = r));
+  it("reports a refusal by toast when closed before the restart settles", async () => {
+    let settle!: (r: Response) => void;
+    const pending = new Promise<Response>((r) => (settle = r));
     const spy = vi.fn<typeof fetch>(async (url) =>
       String(url).startsWith("/api/agents") ? jsonResponse([agent("claude", true), agent("codex", true)]) : pending,
     );
@@ -264,7 +264,7 @@ describe("SwitchToolDialog", () => {
     fireEvent.click(screen.getByText("Cancel"));
     expect(onClose).toHaveBeenCalledOnce();
     unmount();
-    hostpluge(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
+    settle(jsonResponse({ error: "start_failed", message: "codex is not installed" }, 500));
     await vi.waitFor(() =>
       expect(error).toHaveBeenCalledWith(
         expect.stringContaining("codex is not installed. The switch may already have applied."),
@@ -306,13 +306,13 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostplug", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude", has_worktree: true })]));
     fireEvent.click(screen.getByTestId("sidebar-context-menu-switch-agent"));
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-    expect(screen.queryByTestId("switch-tool-option-hostplug")).toBeNull();
+    expect(screen.queryByTestId("switch-tool-option-hostx")).toBeNull();
   });
 
   it("returns focus to the row after the row menu's dialog closes", async () => {
@@ -329,7 +329,7 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostplug", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     for (const [isSandboxed, listed] of [
@@ -348,7 +348,7 @@ describe("SwitchToolDialog", () => {
         />,
       );
       expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-      expect(!!screen.queryByTestId("switch-tool-option-hostplug")).toBe(listed);
+      expect(!!screen.queryByTestId("switch-tool-option-hostx")).toBe(listed);
       cleanup();
     }
   });
@@ -382,7 +382,7 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostplug", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     render(
@@ -397,6 +397,6 @@ describe("SwitchToolDialog", () => {
       />,
     );
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-    expect(screen.queryByTestId("switch-tool-option-hostplug")).toBeNull();
+    expect(screen.queryByTestId("switch-tool-option-hostx")).toBeNull();
   });
 });

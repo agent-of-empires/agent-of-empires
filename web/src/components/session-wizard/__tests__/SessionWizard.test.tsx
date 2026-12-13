@@ -153,7 +153,7 @@ function renderWizard(
   return { onCreated, onClose, onCreatedInBackground };
 }
 
-// Launch stays disabled until the profile defaults hostpluge, as for a real click.
+// Launch stays disabled until the profile defaults settle, as for a real click.
 const launch = async () => {
   const button = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
   await waitFor(() => expect(button.disabled).toBe(false));
@@ -185,7 +185,7 @@ describe("SessionWizard dialog semantics", () => {
 
 describe("SessionWizard native import late defaults", () => {
   it.each([true, false])(
-    "keeps a native import on the host after the original registry hostpluges (success %s)",
+    "keeps a native import on the host after the original registry settles (success %s)",
     async (success) => {
       let resolveProjects!: (projects: Awaited<ReturnType<typeof fetchProjects>>) => void;
       let resolveSettings!: (settings: Awaited<ReturnType<typeof fetchSettings>>) => void;
@@ -497,10 +497,10 @@ describe("SessionWizard rows", () => {
   });
 
   it.each([
-    ["sandbox_enabled", "Sandbox unavailable: hostplug runs on the host only"],
-    ["worktree_enabled", "Worktree unavailable: hostplug runs on the host only"],
+    ["sandbox_enabled", "Sandbox unavailable: hostx runs on the host only"],
+    ["worktree_enabled", "Worktree unavailable: hostx runs on the host only"],
   ])("refuses a host-only agent with a seeded %s project override", async (field, message) => {
-    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("hostplug", { host_only: true })]);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("hostx", { host_only: true })]);
     vi.mocked(fetchProjects).mockResolvedValueOnce([
       {
         name: "proj",
@@ -510,7 +510,7 @@ describe("SessionWizard rows", () => {
         overrides: { [field]: true },
       },
     ]);
-    renderWizard({ path: "/tmp/proj", tool: "hostplug" });
+    renderWizard({ path: "/tmp/proj", tool: "hostx" });
     await launch();
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
@@ -651,34 +651,34 @@ describe("SessionWizard rows", () => {
   const unpinned = (name: string, display_name: string) =>
     agent(name, { display_name, acp_create_ready: false, acp_installable: true });
   const holdInstall = () => {
-    let hostpluge!: (v: InstallAdapterFailure | null) => void;
-    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (hostpluge = r)));
-    return (v: InstallAdapterFailure | null) => act(async () => hostpluge(v));
+    let settle!: (v: InstallAdapterFailure | null) => void;
+    vi.mocked(installAgentAdapter).mockReturnValueOnce(new Promise((r) => (settle = r)));
+    return (v: InstallAdapterFailure | null) => act(async () => settle(v));
   };
   const moreToggle = () => screen.getByTestId("wizard-more-options");
 
   it("Install it's progress and failure outlive folding More options", async () => {
-    const hostpluge = holdInstall();
+    const settle = holdInstall();
     vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code")]);
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
     fireEvent.click(moreToggle());
     fireEvent.click(moreToggle());
     expect(screen.getByRole("button", { name: "Installing…" }).getAttribute("aria-disabled")).toBe("true");
-    await hostpluge({ message: "Couldn't download Node.", retry: false });
+    await settle({ message: "Couldn't download Node.", retry: false });
     expect(screen.getByRole("alert").textContent).toBe("Couldn't download Node.");
     expect(installAgentAdapter).toHaveBeenCalledOnce();
   });
 
   it("a finished install unfolds More options and holds Launch until the agents reload", async () => {
-    const hostpluge = holdInstall();
+    const settle = holdInstall();
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
     let reloaded!: (agents: AgentInfo[]) => void;
     vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (reloaded = r)));
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
     fireEvent.click(moreToggle());
-    await hostpluge(null);
+    await settle(null);
     expect(moreToggle().getAttribute("aria-expanded")).toBe("true");
     const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
     expect(launchButton.disabled).toBe(true);
@@ -688,14 +688,14 @@ describe("SessionWizard rows", () => {
   });
 
   it("a failed reload after an install holds Launch until a fresh list arrives", async () => {
-    const hostpluge = holdInstall();
+    const settle = holdInstall();
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce([unpinned("claude", "Claude Code")]);
     let failed!: (answer: null) => void;
     vi.mocked(fetchProfileAgents).mockReturnValueOnce(new Promise((r) => (failed = r)));
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce([agent("claude", { display_name: "Claude Code" })]);
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    await hostpluge(null);
+    await settle(null);
     const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
     await act(async () => failed(null));
     expect(launchButton.disabled).toBe(true);
@@ -705,7 +705,7 @@ describe("SessionWizard rows", () => {
   });
 
   it("a second Agent's install keeps the Terminal view picked during the first", async () => {
-    const hostplugeClaude = holdInstall();
+    const settleClaude = holdInstall();
     holdInstall();
     vi.mocked(fetchProfileAgents).mockResolvedValue([unpinned("claude", "Claude Code"), unpinned("codex", "Codex")]);
     renderWizard({ path: "/tmp/proj", tool: "claude" }, "default", true);
@@ -719,17 +719,17 @@ describe("SessionWizard rows", () => {
       agent("claude", { display_name: "Claude Code" }),
       unpinned("codex", "Codex"),
     ]);
-    await hostplugeClaude(null);
+    await settleClaude(null);
     await waitFor(() => expect(viewSwitch().disabled).toBe(false));
     expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
   });
 
   it("an agents answer already in flight when an install finishes doesn't release Launch", async () => {
-    let hostplugeClaude!: (v: InstallAdapterFailure | null) => void;
-    let hostplugeCodex!: (v: InstallAdapterFailure | null) => void;
+    let settleClaude!: (v: InstallAdapterFailure | null) => void;
+    let settleCodex!: (v: InstallAdapterFailure | null) => void;
     vi.mocked(installAgentAdapter)
-      .mockReturnValueOnce(new Promise((r) => (hostplugeClaude = r)))
-      .mockReturnValueOnce(new Promise((r) => (hostplugeCodex = r)));
+      .mockReturnValueOnce(new Promise((r) => (settleClaude = r)))
+      .mockReturnValueOnce(new Promise((r) => (settleCodex = r)));
     const before = [unpinned("claude", "Claude Code"), unpinned("codex", "Codex")];
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce(before);
     let inFlight!: (agents: AgentInfo[]) => void;
@@ -739,10 +739,10 @@ describe("SessionWizard rows", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
     pickAgent(/^codex/i);
     fireEvent.click(await screen.findByRole("button", { name: "Install it" }));
-    await act(async () => hostplugeClaude(null));
+    await act(async () => settleClaude(null));
     // The Codex install finishes first, so the answer to Claude's reload predates it.
     await act(async () => {
-      hostplugeCodex(null);
+      settleCodex(null);
       inFlight([agent("claude", { display_name: "Claude Code" }), unpinned("codex", "Codex")]);
     });
     const launchButton = screen.getByText(/Launch session/).closest("button") as HTMLButtonElement;
@@ -756,7 +756,7 @@ describe("SessionWizard rows", () => {
         .mockResolvedValue({} as never);
       vi.mocked(fetchProfiles).mockReset().mockResolvedValue([]);
     });
-    const hostpluge = holdInstall();
+    const settle = holdInstall();
     vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "terminal" } } as never);
     vi.mocked(fetchProfiles).mockResolvedValue([
       { name: "alpha", is_default: true },
@@ -768,7 +768,7 @@ describe("SessionWizard rows", () => {
     fireEvent.click(await screen.findByText("Profile"));
     fireEvent.click(screen.getByRole("radio", { name: /beta/ }));
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude", { display_name: "Claude Code" })]);
-    await hostpluge(null);
+    await settle(null);
     await waitFor(() => expect(viewSwitch().disabled).toBe(false));
     expect(viewSwitch().getAttribute("aria-checked")).toBe("false");
   });
@@ -1004,12 +1004,7 @@ describe("SessionWizard rows", () => {
     ["off", { path: "/tmp/proj", tool: "claude", worktreeEnabled: false }, null, "run in the repo folder"],
     ["not a git repository", { path: "/tmp/plain" }, null, "not a git repository"],
     ["scratch", { scratch: true }, null, "not for scratch sessions"],
-    [
-      "host-only",
-      { path: "/tmp/proj", tool: "hostplug" },
-      [agent("hostplug", { host_only: true })],
-      "runs on the host only",
-    ],
+    ["host-only", { path: "/tmp/proj", tool: "hostx" }, [agent("hostx", { host_only: true })], "runs on the host only"],
   ] as const)("explains worktrees from the row when it is %s", async (_state, prefill, agents, summary) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce([...agents]);
     const { onClose } = renderWizard({ ...prefill });
@@ -1029,12 +1024,12 @@ describe("SessionWizard rows", () => {
 
   // A blocked switch left on shows on, matching the create payload, and can be turned off.
   it.each([
-    [[agent("hostplug", { host_only: true })], "Run in a safe container", "hostplug runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Run in a safe container", "hostx runs on the host only"],
     [undefined, "Run in a safe container", "Docker is not running"],
-    [[agent("hostplug", { host_only: true })], "Create a worktree", "hostplug runs on the host only"],
+    [[agent("hostx", { host_only: true })], "Create a worktree", "hostx runs on the host only"],
   ])("a blocked switch left on shows on and turns off: %#", async (agents, name, reason) => {
     if (agents) vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
-    const tool = agents ? "hostplug" : "claude";
+    const tool = agents ? "hostx" : "claude";
     renderWizard({ path: "/tmp/proj", tool, sandboxEnabled: true, worktreeEnabled: true });
     const toggle = () => screen.getByRole("switch", { name }) as HTMLButtonElement;
     await waitFor(() => expect(toggle().closest("div")!.textContent).toContain(reason));
@@ -1282,7 +1277,7 @@ describe("SessionWizard create progress", () => {
     await sessionOpens();
   });
 
-  it("a naming answer that lands after the create hostpluged opens nothing", async () => {
+  it("a naming answer that lands after the create settled opens nothing", async () => {
     const created = deferred();
     const named = deferred();
     createSession.mockReturnValueOnce(created.promise);
@@ -2103,7 +2098,7 @@ describe("SessionWizard Yolo mode", () => {
     } as never);
     renderWizard({ path: "/tmp/proj", tool: "pi" });
     await waitFor(() => expect(fetchSettings).toHaveBeenCalled());
-    // Let the profile defaults hostpluge, which alone used to enable Launch.
+    // Let the profile defaults settle, which alone used to enable Launch.
     await act(async () => {});
     expect(yoloRow()).toContain("checking the agent…");
     expect(yoloRow()).not.toContain("asks before running commands");
@@ -2406,12 +2401,12 @@ describe("SessionWizard Pull latest image first", () => {
 
     it("says a resend pulls on its own once the download it would have joined has ended", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
-      // The last create stays out until the test ends, then hostpluges so its poller and Creating entry go.
-      let hostplugeLast: (result: object) => void = () => {};
+      // The last create stays out until the test ends, then settles so its poller and Creating entry go.
+      let settleLast: (result: object) => void = () => {};
       onTestFinished(async () => {
         vi.useRealTimers();
         vi.mocked(fetchCreateProgress).mockResolvedValue(null);
-        hostplugeLast({ ok: false, error: "test over" });
+        settleLast({ ok: false, error: "test over" });
         await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
       });
       let current: object = RUNNING;
@@ -2432,7 +2427,7 @@ describe("SessionWizard Pull latest image first", () => {
       // The download ends before the user resends.
       current = { ...UPDATE, state: "current", pull: { state: "done" } };
       await vi.advanceTimersByTimeAsync(RUNNING_RECHECK_MS * 2);
-      createSession.mockReturnValue(new Promise((resolve) => (hostplugeLast = resolve)));
+      createSession.mockReturnValue(new Promise((resolve) => (settleLast = resolve)));
       vi.mocked(fetchCreateProgress).mockResolvedValue({
         stage: "pulling_image",
         hook: null,
@@ -2448,12 +2443,12 @@ describe("SessionWizard Pull latest image first", () => {
 
     it("says a network retry pulls on its own once the download it would have joined has ended", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
-      // The last create stays out until the test ends, then hostpluges so its poller and Creating entry go.
-      let hostplugeLast: (result: object) => void = () => {};
+      // The last create stays out until the test ends, then settles so its poller and Creating entry go.
+      let settleLast: (result: object) => void = () => {};
       onTestFinished(async () => {
         vi.useRealTimers();
         vi.mocked(fetchCreateProgress).mockResolvedValue(null);
-        hostplugeLast({ ok: false, error: "test over" });
+        settleLast({ ok: false, error: "test over" });
         await waitFor(() => expect(creatingSession("s1")).toBeUndefined());
       });
       let current: object = RUNNING;
@@ -2464,7 +2459,7 @@ describe("SessionWizard Pull latest image first", () => {
       await choice("Wait for the update");
       let loseFirst: (result: object) => void = () => {};
       createSession.mockImplementationOnce(() => new Promise((resolve) => (loseFirst = resolve)));
-      createSession.mockReturnValue(new Promise((resolve) => (hostplugeLast = resolve)));
+      createSession.mockReturnValue(new Promise((resolve) => (settleLast = resolve)));
       vi.mocked(fetchCreateProgress).mockResolvedValue({
         stage: "pulling_image",
         hook: null,
@@ -3274,9 +3269,9 @@ describe("SessionWizard create failures", () => {
       await finish(result);
       if (outcome === "succeeds") await waitFor(() => expect(onCreatedInBackground).toHaveBeenCalled());
       else await waitFor(() => expect(toastAction).toHaveBeenCalledOnce());
-      const hostpluged = polls();
+      const settled = polls();
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(polls()).toBe(hostpluged);
+      expect(polls()).toBe(settled);
     });
 
     it("polls through a missed read, and hands the create to the Session's view after a run of misses", async () => {
