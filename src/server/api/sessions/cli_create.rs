@@ -277,12 +277,6 @@ fn resolve_host_creation(
         !options.generated_name || options.workspace != Some(true),
         "--generated-name does not apply to a workspace"
     );
-    let unknown_tool = |description: &str| {
-        unknown_agent_message(
-            description,
-            config.session.custom_agents.keys().map(String::as_str),
-        )
-    };
     let configured_custom_agents: Vec<&str> = config
         .session
         .custom_agents
@@ -291,6 +285,19 @@ fn resolve_host_creation(
         .map(|(name, _)| name.as_str())
         .collect();
     let plugin_registry = crate::plugin::registry();
+    let unknown_tool = |description: &str, name: &str| {
+        match crate::plugin::agent_integration::resolve_remote_held_tool(
+            &plugin_registry,
+            name,
+            configured_custom_agents.iter().copied(),
+        ) {
+            Some(agent) => crate::plugin::agent_integration::remote_held_reason(&agent),
+            None => unknown_agent_message(
+                description,
+                config.session.custom_agents.keys().map(String::as_str),
+            ),
+        }
+    };
     let plugin_tool = |command: &str| {
         crate::plugin::agent_integration::resolve_declared_tool(
             &plugin_registry,
@@ -328,7 +335,9 @@ fn resolve_host_creation(
     if let Some(command) = options.command.as_deref() {
         body.tool = normalize_tool(command)
             .or_else(|| plugin_tool(command))
-            .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
+            .with_context(|| {
+                unknown_tool(&format!("Unknown tool in command: {command}"), command)
+            })?;
         if command.trim().contains(' ')
             && body.command_override.is_empty()
             && config.session.resolve_tool_command(&body.tool).is_empty()
@@ -368,7 +377,7 @@ fn resolve_host_creation(
                 !config.session.custom_agents.contains_key(name),
                 "custom agent '{name}' has an empty command"
             );
-            anyhow::bail!("{}", unknown_tool(&format!("Unknown tool: {name}")));
+            anyhow::bail!("{}", unknown_tool(&format!("Unknown tool: {name}"), name));
         }
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
@@ -652,6 +661,42 @@ provider_versions = ["^18"]
         };
         assert_eq!(created(&repo), "project-agent");
         assert_eq!(created(home.path()), "profile-agent");
+    }
+
+    /// A dev plugin's agent, which `aoe serve --remote` keeps inactive, is refused with that
+    /// cause rather than as an unknown tool, and resolves once the exposure ends.
+    #[test]
+    #[serial_test::serial]
+    fn a_dev_plugin_agent_held_by_remote_exposure_names_the_cause() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "agent-of-empires.zzgrok",
+            "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
+             api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok\"\ncommand = \"zzgrok\"\n",
+        );
+        let create = || {
+            let body: CreateSessionBody =
+                serde_json::from_value(serde_json::json!({ "path": repo, "tool": "zzgrok" }))
+                    .unwrap();
+            resolve_host_creation(body, Default::default(), None, "default")
+        };
+        {
+            let _remote = crate::plugin::RemoteExposureGuard::new();
+            let refused = match create() {
+                Ok(_) => panic!("a held dev plugin agent is refused"),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(
+                refused.contains("zzgrok comes from dev plugin agent-of-empires.zzgrok")
+                    && !refused.contains("Unknown tool"),
+                "{refused}"
+            );
+        }
+        assert_eq!(create().expect("a local Daemon runs it").0.tool, "zzgrok");
     }
 
     /// A project default of the bundled agent stays that agent, not the agent

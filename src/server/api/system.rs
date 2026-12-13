@@ -148,6 +148,46 @@ pub struct AgentInfo {
     pub acp_installable: bool,
 }
 
+/// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
+/// installed, with the reason as the hint.
+fn remote_held_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    custom_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    crate::plugin::agent_integration::remote_held_catalog(
+        registry,
+        crate::agents::builtin_tool_names(),
+        custom_names,
+    )
+    .iter()
+    .map(|agent| AgentInfo {
+        kind: "plugin".to_string(),
+        name: agent.tool.to_string(),
+        display_name: agent.display_name.to_string(),
+        icon: agent.icon.map(str::to_owned),
+        binary: aoe_plugin_api::agent_integration::launch_prefix(agent.command)
+            .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
+            .unwrap_or_else(|| agent.tool.to_owned()),
+        host_only: false,
+        always_yolo: false,
+        acp_always_yolo: false,
+        installed: false,
+        install_hint: crate::plugin::agent_integration::remote_held_reason(agent),
+        oneshot_capable: false,
+        acp_capable: false,
+        acp_installed: false,
+        acp_create_ready: false,
+        acp_allowed: false,
+        acp_command: None,
+        acp_args: Vec::new(),
+        lifecycle: crate::agents::AgentLifecycle::Active,
+        acp_install_command: None,
+        structured_only: false,
+        acp_installable: false,
+    })
+    .collect()
+}
+
 /// The bundled `aoe-agent` row, when the New Session form offers it.
 fn bundled_agent_info(
     config: &crate::session::config::Config,
@@ -527,6 +567,14 @@ pub async fn list_agents(
                 &hooks_apply,
             );
         }
+        // After the adapter checks, so a held agent stays unready for a structured create too.
+        agents.extend(remote_held_agent_infos(
+            &registry,
+            custom_agents
+                .iter()
+                .filter(|(_, command)| !command.trim().is_empty())
+                .map(|(name, _)| name.as_str()),
+        ));
         agents.extend(bundled_agent_info(
             &config,
             &policy,
@@ -4228,6 +4276,41 @@ mod tests {
         assert!(oc_sp.acp_capable, "agent with a valid acp cmd is capable");
         let plain = entries.iter().find(|e| e.name == "plain").unwrap();
         assert!(!plain.acp_capable, "agent with no acp cmd is tmux-only");
+    }
+
+    /// A dev plugin's agent that `aoe serve --remote` keeps inactive is listed as not
+    /// installed, with the cause as its hint; a local Daemon lists none.
+    #[test]
+    #[serial_test::serial]
+    fn a_dev_plugin_agent_held_by_remote_exposure_is_listed_with_the_cause() {
+        let manifest = "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
+             api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok\"\ncommand = \"zzgrok\"\n";
+        let registry =
+            crate::plugin::PluginRegistry::from_test_plugins(vec![crate::plugin::LoadedPlugin {
+                manifest: toml::from_str(manifest).unwrap(),
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Dev,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            }]);
+        assert!(remote_held_agent_infos(&registry, []).is_empty());
+
+        let _remote = crate::plugin::RemoteExposureGuard::new();
+        let rows = remote_held_agent_infos(&registry, []);
+        let [row] = rows.as_slice() else {
+            panic!("one held row: {}", rows.len());
+        };
+        assert_eq!((row.name.as_str(), row.installed), ("zzgrok", false));
+        assert!(
+            row.install_hint
+                .contains("dev plugin agent-of-empires.zzgrok"),
+            "{}",
+            row.install_hint
+        );
+        assert!(remote_held_agent_infos(&registry, ["zzgrok"]).is_empty());
     }
 
     #[test]

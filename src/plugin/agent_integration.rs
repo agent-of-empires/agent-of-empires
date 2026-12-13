@@ -272,7 +272,39 @@ pub fn catalog<'a, 'b, 'c>(
     builtin_names: impl IntoIterator<Item = &'b str>,
     custom_names: impl IntoIterator<Item = &'c str>,
 ) -> Vec<PluginAgent<'a>> {
-    let candidates = registry.active().flat_map(|plugin| {
+    unique_candidates(
+        plugin_agents(registry.active()),
+        builtin_names,
+        custom_names,
+    )
+}
+
+/// [`catalog`] for the plugins [`super::LoadedPlugin::held_by_remote`] keeps inactive.
+pub fn remote_held_catalog<'a, 'b, 'c>(
+    registry: &'a super::PluginRegistry,
+    builtin_names: impl IntoIterator<Item = &'b str>,
+    custom_names: impl IntoIterator<Item = &'c str>,
+) -> Vec<PluginAgent<'a>> {
+    let held = registry
+        .all()
+        .iter()
+        .filter(|plugin| plugin.held_by_remote());
+    unique_candidates(plugin_agents(held), builtin_names, custom_names)
+}
+
+/// Why `agent` cannot run here, for a create that names it and for the agent list.
+pub fn remote_held_reason(agent: &PluginAgent<'_>) -> String {
+    format!(
+        "{} comes from dev plugin {}, which stays inactive while this Daemon is exposed with \
+         `aoe serve --remote`. Restart the Daemon without --remote, or install the plugin without --dev.",
+        agent.tool, agent.plugin
+    )
+}
+
+fn plugin_agents<'a>(
+    plugins: impl Iterator<Item = &'a super::LoadedPlugin>,
+) -> impl Iterator<Item = PluginAgent<'a>> {
+    plugins.flat_map(|plugin| {
         plugin
             .manifest
             .agent_integrations
@@ -287,8 +319,7 @@ pub fn catalog<'a, 'b, 'c>(
                     icon: entry.icon.as_deref(),
                 })
             })
-    });
-    unique_candidates(candidates, builtin_names, custom_names)
+    })
 }
 
 pub(crate) fn resolve_declared_tool<'a>(
@@ -296,6 +327,26 @@ pub(crate) fn resolve_declared_tool<'a>(
     command: &str,
     custom_names: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
+    let candidates = catalog(registry, crate::agents::builtin_tool_names(), custom_names);
+    resolve_among(registry, candidates, command).map(|agent| agent.tool.to_owned())
+}
+
+/// The agent `command` names among those [`remote_held_catalog`] lists.
+pub(crate) fn resolve_remote_held_tool<'r, 'a>(
+    registry: &'r super::PluginRegistry,
+    command: &str,
+    custom_names: impl IntoIterator<Item = &'a str>,
+) -> Option<PluginAgent<'r>> {
+    let candidates =
+        remote_held_catalog(registry, crate::agents::builtin_tool_names(), custom_names);
+    resolve_among(registry, candidates, command)
+}
+
+fn resolve_among<'r>(
+    registry: &'r super::PluginRegistry,
+    candidates: Vec<PluginAgent<'r>>,
+    command: &str,
+) -> Option<PluginAgent<'r>> {
     let words = shell_words::split(command).ok()?;
     let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
     let executable = prefix
@@ -303,9 +354,9 @@ pub(crate) fn resolve_declared_tool<'a>(
         .and_then(|(words, _)| words.last().copied())
         .or_else(|| words.first().map(String::as_str))?;
     let basename = std::path::Path::new(executable).file_name()?.to_str()?;
-    let mut best: Option<(&str, usize)> = None;
+    let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
-    for candidate in catalog(registry, crate::agents::builtin_tool_names(), custom_names) {
+    for candidate in candidates {
         let plugin = registry.get(candidate.plugin)?;
         let entry = plugin
             .manifest
@@ -330,14 +381,14 @@ pub(crate) fn resolve_declared_tool<'a>(
             }
             match best {
                 None => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
                 Some((_, length)) if token.len() > length => {
-                    best = Some((candidate.tool, token.len()));
+                    best = Some((candidate, token.len()));
                     ambiguous = false;
                 }
-                Some((name, length)) if token.len() == length && name != candidate.tool => {
+                Some((agent, length)) if token.len() == length && agent.tool != candidate.tool => {
                     ambiguous = true
                 }
                 _ => {}
@@ -347,7 +398,7 @@ pub(crate) fn resolve_declared_tool<'a>(
     if ambiguous {
         None
     } else {
-        best.map(|(tool, _)| tool.to_owned())
+        best.map(|(agent, _)| agent)
     }
 }
 
