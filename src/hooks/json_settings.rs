@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use crate::agents::{HookIdentityField, HookStatus};
     use crate::hooks::command::is_aoe_hook_command;
-    use crate::hooks::test_support::{agent_events, read_json};
+    use crate::hooks::test_support::{agent_events, assert_not_rewritten, read_json};
     use tempfile::TempDir;
 
     fn commands(group: &Value) -> Vec<&str> {
@@ -579,6 +579,43 @@ mod tests {
         std::fs::write(&torn, "{not json").unwrap();
         install_hooks(&torn, &events, HookInstallTarget::Host).unwrap();
         assert!(read_json(&torn)["hooks"].is_object());
+    }
+
+    #[test]
+    fn install_refuses_a_non_array_event_it_would_write() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        let events = agent_events("claude", &[]);
+
+        for (mode, strict) in [("built-in", false), ("declared", true)] {
+            let install = || install_hooks_with(&path, &events, HookInstallTarget::Host, strict);
+            for value in [r#""text""#, r#"{"matcher":"Bash"}"#, "7", "true", "null"] {
+                std::fs::write(&path, format!(r#"{{"hooks":{{"PreToolUse":{value}}}}}"#)).unwrap();
+                assert_not_rewritten(&path, || {
+                    let Err(error) = install() else {
+                        panic!("{mode} install accepted PreToolUse = {value}");
+                    };
+                    let error = error.to_string();
+                    assert!(error.contains(path.to_str().unwrap()), "{error}");
+                    assert!(error.contains("PreToolUse"), "{error}");
+                });
+            }
+
+            std::fs::write(&path, r#"{"hooks":{"enabled":true}}"#).unwrap();
+            install().unwrap();
+            let hooks = &read_json(&path)["hooks"];
+            assert_eq!(hooks["enabled"], true, "{mode}");
+            assert!(hooks["PreToolUse"].is_array(), "{mode}");
+        }
+
+        let mut settings = read_json(&path);
+        settings["hooks"]["PreToolUse"] = Value::from("text");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        install_hooks(&path, [], HookInstallTarget::Host).unwrap();
+        assert_eq!(
+            read_json(&path)["hooks"],
+            serde_json::json!({"enabled": true, "PreToolUse": "text"})
+        );
     }
 
     #[cfg(unix)]
