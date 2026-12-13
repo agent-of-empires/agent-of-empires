@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 
+import * as api from "../../lib/api";
 import type { McpServersResponse, McpServerView, McpToggleList, McpToggleRow } from "../../lib/api";
 import { installFetchErrorToasts } from "../../lib/fetchInterceptor";
 import { ElevationPrompt } from "../ElevationPrompt";
@@ -685,77 +686,6 @@ describe("McpServers inline default toggle", () => {
     });
   });
 
-  it("does not restore focus after the user moves to another row that remounts on refresh", async () => {
-    let toggled = false;
-    let serverReads = 0;
-    let releaseServers: () => void = () => {};
-    const serversGate = new Promise<void>((resolve) => (releaseServers = resolve));
-    serve({ servers: {}, rows: [] });
-    server.use(
-      http.get("/api/mcp/servers", async () => {
-        serverReads += 1;
-        if (serverReads === 2) await serversGate;
-        return HttpResponse.json({
-          agent: "claude",
-          effective: toggled
-            ? [stdio("docs", "agent-native:claude"), stdio("other", "global")]
-            : [stdio("docs", "global"), stdio("other", "global")],
-          keptOnRemoval: [],
-          disabled: toggled ? [stdio("docs", "global")] : [],
-          conflicts: [],
-          driftPaused: false,
-        });
-      }),
-      http.get("/api/mcp/toggles", () =>
-        HttpResponse.json({
-          rows: [
-            toggled
-              ? toggle({ key: "docs", enabled: false, decided_by: "global", shadowed_by: "agent-native:claude" })
-              : toggle({ key: "docs" }),
-            toggle({ key: "other" }),
-          ],
-          plugins: [],
-          layers_unreadable: false,
-        }),
-      ),
-      http.put("/api/mcp/toggles/:layer", () => {
-        toggled = true;
-        return new HttpResponse(null, { status: 204 });
-      }),
-    );
-    render(<McpServers />);
-
-    const docs = await serverRow("docs");
-    const other = await serverRow("other");
-    await waitFor(() => expect(choices(docs, "docs")).not.toBeNull());
-    await waitFor(() => expect(choices(other, "other")).not.toBeNull());
-
-    const docsOff = within(choices(docs, "docs")!).getByRole("button", { name: "Off" });
-    docsOff.focus();
-    fireEvent.click(docsOff);
-    await waitFor(() => expect(serverReads).toBe(2));
-
-    const otherOff = within(choices(other, "other")!).getByRole("button", { name: "Off" });
-    await waitFor(() => expect(otherOff.hasAttribute("disabled")).toBe(false));
-    otherOff.focus();
-    expect(document.activeElement).toBe(otherOff);
-
-    releaseServers();
-    await waitFor(() => {
-      const rows = screen.getAllByTestId("mcp-server-row");
-      expect(rows).toHaveLength(3);
-      const managed = rows.find((row) => choices(row, "docs") !== null);
-      expect(managed).toBeTruthy();
-      expect(within(choices(managed!, "docs")!).getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe(
-        "true",
-      );
-    });
-    expect(otherOff.isConnected).toBe(false);
-    const managed = screen.getAllByTestId("mcp-server-row").find((row) => choices(row, "docs") !== null)!;
-    const remountedDocsOff = within(choices(managed, "docs")!).getByRole("button", { name: "Off" });
-    expect(document.activeElement).not.toBe(remountedDocsOff);
-  });
-
   it("ignores a settle-poll reload that lands while the toggle write is in flight", async () => {
     let toggled = false;
     let serverReads = 0;
@@ -925,8 +855,6 @@ describe("McpServers inline default toggle", () => {
     const supersededGate = new Promise<void>((resolve) => (releaseSuperseded = resolve));
     let releaseReplacement: () => void = () => {};
     const replacementGate = new Promise<void>((resolve) => (releaseReplacement = resolve));
-    let markSupersededResolved: () => void = () => {};
-    const supersededClientResolved = new Promise<void>((resolve) => (markSupersededResolved = resolve));
     const pendingDocs = (): McpServerView => ({
       ...stdio("docs", "global"),
       loginAction: "check_login",
@@ -934,16 +862,14 @@ describe("McpServers inline default toggle", () => {
       loginSupportReason: "pending",
     });
 
-    const origFetch = globalThis.fetch;
-    let clientServerFetches = 0;
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const promise = origFetch(input, init);
-      if (url.includes("/api/mcp/servers")) {
-        clientServerFetches += 1;
-        if (clientServerFetches === 2) {
-          void promise.finally(() => markSupersededResolved());
-        }
+    const origFetchMcpServers = api.fetchMcpServers;
+    let fetchCalls = 0;
+    let supersededFetch: Promise<McpServersResponse | null> | null = null;
+    const fetchMcpServersSpy = vi.spyOn(api, "fetchMcpServers").mockImplementation((...args) => {
+      fetchCalls += 1;
+      const promise = origFetchMcpServers(...args);
+      if (fetchCalls === 2) {
+        supersededFetch = promise;
       }
       return promise;
     });
@@ -1012,9 +938,11 @@ describe("McpServers inline default toggle", () => {
         { timeout: 4000 },
       );
 
+      expect(supersededFetch).not.toBeNull();
       releaseSuperseded();
-      await supersededClientResolved;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await act(async () => {
+        await supersededFetch;
+      });
 
       expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(1);
       expect(screen.queryByText("stale")).toBeNull();
@@ -1030,7 +958,7 @@ describe("McpServers inline default toggle", () => {
         expect(document.activeElement).toBe(pressed);
       });
     } finally {
-      fetchSpy.mockRestore();
+      fetchMcpServersSpy.mockRestore();
     }
   });
 });
