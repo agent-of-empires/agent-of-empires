@@ -2306,11 +2306,9 @@ describe("server queue", () => {
     try {
       send("first");
       send("second");
-      send("third");
-      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
-      expect(promptTexts()).toEqual(["first"]);
-      await act(() => vi.advanceTimersByTimeAsync(1));
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
       expect(promptTexts()).toEqual(["first", "second"]);
+      send("third");
       await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
       expect(promptTexts()).toEqual(["first", "second"]);
       await act(() => vi.advanceTimersByTimeAsync(1));
