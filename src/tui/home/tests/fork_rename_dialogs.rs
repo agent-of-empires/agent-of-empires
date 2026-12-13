@@ -225,6 +225,34 @@ fn fork_from_selection_preselects_parent_tool() {
     );
 }
 
+#[test]
+#[serial]
+fn fork_from_selection_preselects_a_parent_agent_declared_only_in_its_profile() {
+    let mut env = create_test_env_empty();
+    let profile_config = crate::session::get_profile_dir("test")
+        .unwrap()
+        .join("config.toml");
+    std::fs::write(
+        profile_config,
+        "[session.custom_agents]\nacct-fork = \"claude\"\n",
+    )
+    .unwrap();
+    let mut inst = observed_fork_parent("claude");
+    inst.tool = "acct-fork".into();
+    let id = inst.id.clone();
+    env.view.add_instance(inst);
+    env.view.selected_session = Some(id);
+
+    env.view.open_fork_from_selection();
+
+    let dialog = env
+        .view
+        .new_dialog
+        .as_ref()
+        .expect("fork opens the new-session dialog");
+    assert_eq!(dialog.selected_tool(), "acct-fork");
+}
+
 /// A structured (ACP) parent forks via the ACP `session/fork` handshake, so the
 /// seed must be `Structured` carrying the parent's captured ACP session id, not
 /// a terminal resume-with-fork-flag seed.
