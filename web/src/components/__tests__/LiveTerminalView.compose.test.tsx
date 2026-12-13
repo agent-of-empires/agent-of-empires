@@ -13,7 +13,7 @@ const live = vi.hoisted(() => ({
     connected: true,
     reconnecting: false,
     retryCount: 0,
-    frame: null,
+    frame: null as object | null,
     reading: false,
     isOwner: true,
     ownerKnown: true,
@@ -28,13 +28,14 @@ const live = vi.hoisted(() => ({
 vi.mock("../../hooks/useLiveTerminal", () => ({
   useLiveTerminal: () => ({ ...live, maxRetries: 5, manualReconnect: vi.fn(), claim: vi.fn() }),
 }));
-vi.mock("../../hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => true }));
+const pointer = vi.hoisted(() => ({ coarse: true }));
+vi.mock("../../hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => pointer.coarse }));
 vi.mock("../../hooks/useMobileKeyboard", () => ({
   useMobileKeyboard: () => ({ keyboardHeight: 0, keyboardOpen: false }),
 }));
 vi.mock("../../lib/api", () => ({
   ensureSession: async () => ({ ok: true, message: null }),
-  ensureTerminal: async () => true,
+  ensureTerminal: async () => ({ ok: true, message: null }),
   pasteImage: vi.fn(),
 }));
 vi.mock("../MobileLiveTerminal", () => ({
@@ -50,6 +51,8 @@ afterEach(() => {
   live.state.isOwner = true;
   live.state.ownerKnown = true;
   live.state.connected = true;
+  live.state.frame = null;
+  pointer.coarse = true;
 });
 
 async function openCompose(sessionId: string, delivered: boolean) {
@@ -164,5 +167,41 @@ describe("LiveTerminalView compose", () => {
     const sheet = screen.getByRole("dialog", { name: /^Compose a message/ });
     expect(within(sheet).getByRole("alert").textContent).toBe("Not sent: still connecting.");
     expect(text.value).toBe("ship it");
+  });
+
+  it("closes desktop paired Compose at a password prompt or read-only, keeping the draft and not reopening", async () => {
+    pointer.coarse = false;
+    live.submitPaste.mockReset();
+    const prompt = (row: string) => {
+      const lines = ["$ ssh build-01", row];
+      live.state.frame = {
+        content: lines.join("\n") + "\n",
+        lines,
+        rows: 2,
+        cursor: { x: row.length, y: 1 },
+        wrapped: [],
+      };
+    };
+    const view = (readOnly: boolean) => (
+      <LiveTerminalView readOnly={readOnly} surface="paired-host" session={makeSession({ id: "compose-paired" })} />
+    );
+    const dialog = () => screen.queryByRole("dialog", { name: /^Compose a message/ });
+    const { rerender } = render(view(false));
+    fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
+    fireEvent.input(screen.getByLabelText("Message"), { target: { value: "draft" } });
+
+    prompt("[sudo] password for kate:");
+    rerender(view(false));
+    expect(dialog(), "at the prompt").toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Compose, draft saved" }).disabled).toBe(true);
+    prompt("$ ");
+    rerender(view(false));
+    expect(dialog(), "after the prompt").toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Compose, draft saved" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("draft");
+    rerender(view(true));
+    expect(dialog(), "read-only").toBeNull();
+    expect(live.submitPaste).not.toHaveBeenCalled();
   });
 });

@@ -5,7 +5,7 @@ import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
-import { TerminalComposeSheet } from "./TerminalComposeSheet";
+import { ShellComposeSheet, TerminalComposeSheet } from "./TerminalComposeSheet";
 import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
 import { MobileLiveTerminal } from "./MobileLiveTerminal";
 import { TerminalTypingBar } from "./TerminalTypingBar";
@@ -231,6 +231,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
   const [composeOpen, setComposeOpen] = useState(false);
+  // On a paired shell, a password prompt or read-only Daemon closes Compose; its draft is already stored.
+  if (composeOpen && surface !== "agent" && (secretPrompt || readOnly)) setComposeOpen(false);
 
   const viewOnly = !readOnly && live.state.connected && notOwner;
   // Take control hides the strip first, so the claim resizes the pane once, to the grid without it.
@@ -605,6 +607,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
   // Keyboard-open lift only.
   const rootStyle = keyboardHeight > 0 ? { paddingBottom: keyboardHeight } : undefined;
+  const canSendCompose = !readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner;
 
   return (
     <div
@@ -754,7 +757,24 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
         />
       )}
 
-      {composeOpen && (
+      {/* Touch devices reach Compose from the typing bar. A desktop shell gets this footer, which keeps its height
+         in every state so the grid never resizes. Direct typing stays the default. */}
+      {!readOnly && !coarse && surface !== "agent" && (
+        <div className="flex h-7 shrink-0 items-center justify-end gap-2 border-t border-surface-700/40 bg-surface-950 px-2">
+          {hasDraft && <span className="text-meta text-text-dim">Draft saved</span>}
+          <button
+            type="button"
+            aria-label={hasDraft ? "Compose, draft saved" : "Compose"}
+            onClick={openCompose}
+            disabled={!live.state.connected || !active || secretPrompt || composeOpen}
+            className="h-5 px-2 rounded text-meta text-text-secondary hover:text-text-primary disabled:opacity-40 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+          >
+            Compose
+          </button>
+        </div>
+      )}
+
+      {composeOpen && surface === "agent" && (
         <TerminalComposeSheet
           draftKey={draftKey}
           title={session.title}
@@ -762,8 +782,21 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           readOnly={readOnly}
           onSubmit={submitCompose}
           notSentReason={blockedReason}
-          canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}
+          canSend={canSendCompose}
           onClose={closeCompose}
+        />
+      )}
+      {composeOpen && surface !== "agent" && (
+        <ShellComposeSheet
+          draftKey={draftKey}
+          title={session.title}
+          bottomInset={keyboardHeight}
+          readOnly={readOnly}
+          onSubmit={submitCompose}
+          notSentReason={blockedReason}
+          canSend={canSendCompose}
+          onClose={closeCompose}
+          sessionId={session.id}
         />
       )}
     </div>

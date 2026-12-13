@@ -17,7 +17,7 @@ afterEach(() => {
 
 const MINIMIZE = "Minimize. Your draft is kept";
 
-function renderSheet(draftKey: string, delivered = true) {
+function renderSheet(draftKey: string, delivered = true, completionFiles?: string[]) {
   const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const utils = render(
@@ -30,6 +30,7 @@ function renderSheet(draftKey: string, delivered = true) {
       notSentReason="Not sent: terminal not connected."
       canSend={false}
       onClose={onClose}
+      completionFiles={completionFiles}
     />,
   );
   const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
@@ -288,5 +289,98 @@ describe("TerminalComposeSheet", () => {
     expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false]]);
     sheet.unmount();
     expect(renderSheet("escape-all").text.value).toBe("keep me");
+  });
+});
+
+describe("TerminalComposeSheet shell completion", () => {
+  const FILES = ["src/main.rs", "src/lib.rs"];
+  const options = () =>
+    screen.queryAllByRole("option").map((o) => [o.firstChild?.textContent, o.getAttribute("aria-selected")]);
+
+  it("completes a single candidate in place on Tab or Complete, keeping the suffix and sending nothing", () => {
+    const sheet = renderSheet("complete-one", true, FILES);
+    sheet.type("git stat");
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab" }), "Tab taken").toBe(false);
+    expect(sheet.text.value).toBe("git status ");
+    expect(getComposeDraft("complete-one")).toBe("git status ");
+
+    sheet.type("cat src/m --x");
+    sheet.text.setSelectionRange("cat src/m".length, "cat src/m".length);
+    fireEvent.click(screen.getByRole("button", { name: "Completion" }));
+    expect(sheet.text.value).toBe("cat src/main.rs --x");
+    expect(document.activeElement).toBe(sheet.text);
+    expect(sheet.onSubmit).not.toHaveBeenCalled();
+    expect(sheet.onClose).not.toHaveBeenCalled();
+  });
+
+  it("lists several candidates for arrows and Enter, and the first Escape closes only the list", () => {
+    const sheet = renderSheet("complete-many", true, FILES);
+    sheet.type("git s");
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    expect(options()).toEqual([
+      ["show", "true"],
+      ["stash", "false"],
+      ["status", "false"],
+      ["switch", "false"],
+    ]);
+    fireEvent.keyDown(sheet.text, { key: "ArrowUp" });
+    expect(options().at(-1)).toEqual(["switch", "true"]);
+    fireEvent.keyDown(sheet.text, { key: "Escape" });
+    expect(options()).toEqual([]);
+    expect(sheet.onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    fireEvent.keyDown(sheet.text, { key: "ArrowDown" });
+    expect(fireEvent.keyDown(sheet.text, { key: "Enter" }), "Enter inserts, no newline").toBe(false);
+    expect(sheet.text.value).toBe("git stash ");
+
+    sheet.type("git s");
+    fireEvent.click(screen.getByRole("button", { name: "Completion" }));
+    fireEvent.click(screen.getByRole("option", { name: /status/ }));
+    expect(sheet.text.value).toBe("git status ");
+    expect(sheet.onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("drops a list made stale by an edit or caret move, and leaves composing keys and plain Tab alone", () => {
+    const sheet = renderSheet("complete-stale", true, FILES);
+    sheet.type("git s");
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    sheet.type("git sw");
+    expect(options(), "an edit closes it").toEqual([]);
+
+    sheet.type("git s");
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    expect(options(), "listed before the caret moves").toHaveLength(4);
+    // React 19 derives onSelect from selectionchange and keyup on the focused element, not the native select event.
+    expect(document.activeElement).toBe(sheet.text);
+    sheet.text.setSelectionRange(1, 1);
+    fireEvent(document, new Event("selectionchange"));
+    fireEvent.keyUp(sheet.text, { key: "ArrowLeft" });
+    expect(options(), "a caret move closes it").toEqual([]);
+
+    sheet.text.setSelectionRange(5, 5);
+    fireEvent.keyDown(sheet.text, { key: "Tab" });
+    // A change no event reported, such as a mid-tap dictation insert, still blocks the stale choice.
+    sheet.text.value = "git sx";
+    sheet.text.setSelectionRange(5, 5);
+    fireEvent.click(screen.getByRole("option", { name: /status/ }));
+    expect(sheet.text.value).toBe("git sx");
+
+    sheet.type("git stat");
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab", keyCode: 229 }), "IME composing").toBe(true);
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab", shiftKey: true }), "Shift+Tab navigates").toBe(true);
+    sheet.type("");
+    expect(fireEvent.keyDown(sheet.text, { key: "Tab" }), "nothing to complete navigates").toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Completion" }));
+    expect(
+      screen.getByText("No suggestions. Tab completes commands, git and files. Nothing runs until Send."),
+    ).toBeTruthy();
+    expect(sheet.text.value).toBe("");
+  });
+
+  it("is absent without completion files, as for an agent", () => {
+    renderSheet("complete-agent");
+    expect(screen.queryByRole("button", { name: "Completion" })).toBeNull();
+    expect(screen.queryByText(/Tab completes/)).toBeNull();
   });
 });
