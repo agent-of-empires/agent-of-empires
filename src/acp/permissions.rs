@@ -9,7 +9,7 @@ use super::state::ToolCall;
 
 /// Build a fresh `Approval` for an incoming permission request.
 pub fn build_approval(tool_call: ToolCall, options: Vec<ApprovalOption>) -> Approval {
-    let destructive = is_destructive(&tool_call.name, &tool_call.args_preview);
+    let destructive = is_destructive(&tool_call.name, &tool_call.kind, &tool_call.args_preview);
     Approval {
         nonce: Nonce::new(),
         tool_call,

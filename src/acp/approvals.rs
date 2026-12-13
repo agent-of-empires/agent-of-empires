@@ -113,25 +113,31 @@ pub struct ResolvedApproval {
 
 /// Heuristic for "this tool call is destructive enough that mobile UI
 /// should require long-press confirmation."
-pub fn is_destructive(tool_name: &str, args_preview: &str) -> bool {
-    let lower_args = args_preview.to_lowercase();
-    match tool_name {
-        "Bash" | "Terminal" => {
-            lower_args.contains("rm -rf")
-                || lower_args.contains("rm -fr")
-                || lower_args.contains("git push --force")
-                || lower_args.contains("git push -f ")
-                || lower_args.contains("drop table")
-                || lower_args.contains("truncate ")
-                || lower_args.contains("> /dev/sda")
+pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
+    let title_and_args = format!("{tool_name}\n{args_preview}").to_lowercase();
+    match (tool_name, kind) {
+        ("Bash" | "Terminal", _) | (_, "execute") => {
+            title_and_args.contains("rm -rf")
+                || title_and_args.contains("rm -fr")
+                || title_and_args.contains("git push --force")
+                || title_and_args.contains("git push -f ")
+                || title_and_args.contains("drop table")
+                || title_and_args.contains("truncate ")
+                || title_and_args.contains("> /dev/sda")
         }
-        "Write" | "Edit" => {
-            // Writes outside the worktree get treated as destructive at the
-            // approval layer; the actual sandbox check is in fs_handler.
-            lower_args.contains("/etc/")
-                || lower_args.contains("/usr/")
-                || lower_args.contains("/system/")
-                || lower_args.contains("$home/.ssh")
+        ("Write" | "Edit", _) | (_, "edit") => {
+            // The arguments also hold the file's text, where `#!/usr/bin/env`
+            // would match, so they only count when no path can be read.
+            let path = summarize_target("edit", args_preview).to_lowercase();
+            let target = if path.is_empty() {
+                title_and_args
+            } else {
+                path
+            };
+            target.contains("/etc/")
+                || target.contains("/usr/")
+                || target.contains("/system/")
+                || target.contains("$home/.ssh")
         }
         _ => false,
     }
