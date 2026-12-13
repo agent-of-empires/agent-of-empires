@@ -270,6 +270,7 @@ fn register_child(
     if child == parent || Some(child) == root {
         return false;
     }
+    let mut retained = None;
     match children.get(child) {
         Some(existing) if existing.parent != *parent => return false,
         None if children.len() >= MAX_CHILDREN => {
@@ -290,6 +291,8 @@ fn register_child(
                 );
                 return true;
             };
+            // Taken before the victim's tombstone can push it out of the bounded set.
+            retained = evicted.take(child);
             tracing::debug!(
                 target: "acp.protocol",
                 evicted = %idle.0,
@@ -306,7 +309,7 @@ fn register_child(
         Entry::Occupied(route) => route.into_mut(),
         Entry::Vacant(slot) => slot.insert(ChildRoute {
             parent: parent.clone(),
-            cancel_capable: evicted.take(child).unwrap_or(false),
+            cancel_capable: retained.or_else(|| evicted.take(child)).unwrap_or(false),
             idle_since: None,
         }),
     };
@@ -1065,6 +1068,28 @@ mod tests {
                 "{name}: tombstone consumed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn readmission_keeps_its_capability_when_the_tombstone_set_is_full() {
+        let ingress = full_with_capable_first().await;
+        for i in 0..MAX_CHILDREN {
+            let state = serde_json::json!({ "state": "idle" });
+            admitted(&ingress, announce_in_state("root", &format!("n{i}"), state)).await;
+        }
+        let c0 = SessionId::from("c0");
+        assert_eq!(
+            ingress.state.lock().unwrap().evicted.capable.len(),
+            MAX_CHILDREN
+        );
+        let running = serde_json::json!({ "state": "running" });
+        admitted(&ingress, announce_in_state("root", "c0", running)).await;
+        assert!(
+            ingress
+                .child_route(&c0)
+                .expect("re-admitted")
+                .cancel_capable
+        );
     }
 
     #[test]
