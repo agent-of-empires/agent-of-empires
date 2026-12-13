@@ -1406,7 +1406,7 @@ fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
         }
         assert_eq!(dialog.selected_profile(), "bare");
         dialog.set_path(repo_path.clone());
-        screen_of(&mut dialog, 100, 40);
+        assert!(screen_of(&mut dialog, 100, 40).contains("Agent: (none)"));
 
         let result = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(result, DialogResult::Continue));
@@ -1414,6 +1414,10 @@ fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
             dialog.error_message.as_deref(),
             Some("No agent is available in profile \"bare\".")
         );
+
+        dialog.handle_key(key(KeyCode::Left));
+        assert_eq!(dialog.selected_tool(), "staffed-agent");
+        assert_eq!(dialog.error_message, None);
     }
 }
 

@@ -1533,6 +1533,7 @@ impl NewSessionDialog {
     /// typed (title, path, group, worktree).
     fn reload_config_defaults(&mut self) {
         let before = self.field_indices();
+        self.error_message = None;
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
