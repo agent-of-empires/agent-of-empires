@@ -144,6 +144,20 @@ test("installed app, window short of the screen by the status bar: the key row s
   await expect.poll(async () => (await layout(page)).rowBottom).toBeCloseTo(short - keyboard, 0);
 });
 
+test("installed app with the translucent status bar's band: the app says to re-add it", async ({ page }) => {
+  // iOS keeps `screen` at the phone's size, where Chromium's follows the viewport, and reports the bar's inset,
+  // where Chromium reports none.
+  await page.addInitScript(() => {
+    Object.defineProperty(Screen.prototype, "width", { get: () => 390 });
+    Object.defineProperty(Screen.prototype, "height", { get: () => 844 });
+  });
+  await markStandalone(page);
+  await page.setViewportSize({ width: 390, height: 844 - STATUS_BAR });
+  await page.goto("/");
+  await page.addStyleTag({ content: `div[style*="safe-area-inset-top"] { height: ${STATUS_BAR}px !important; }` });
+  await expect(page.getByText("add it again from Safari")).toBeVisible();
+});
+
 test("installed app, keyboard up: the key row sits on the keyboard", async ({ page }) => {
   await markStandalone(page);
   await openTerminal(page);
