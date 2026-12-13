@@ -420,6 +420,7 @@ impl Shared {
             mut notification,
             from_child,
             announced,
+            delegation,
         } = admitted;
         // Before the replay drop below, so a loaded child can still be evicted.
         if let (SessionUpdate::SubagentUpdate(update), true) = (&notification.update, announced) {
@@ -461,6 +462,7 @@ impl Shared {
                     .handle_session_message(
                         notification.session_id,
                         message,
+                        delegation,
                         local_prompt_signals,
                         epoch,
                     )
@@ -752,6 +754,7 @@ mod tests {
                     ),
                     from_child: false,
                     announced: false,
+                    delegation: None,
                 },
                 local_prompt_signals,
             )

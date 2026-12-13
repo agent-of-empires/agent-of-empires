@@ -305,6 +305,7 @@ mod tests {
             notification: SessionNotification::new("s", SessionUpdate::ToolCall(tc)),
             from_child: false,
             announced: false,
+            delegation: None,
         }
     }
 

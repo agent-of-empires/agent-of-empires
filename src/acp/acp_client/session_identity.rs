@@ -235,6 +235,15 @@ pub(super) struct Admitted {
     pub(super) from_child: bool,
     /// A `subagent_update` whose child is routed under this frame's session.
     pub(super) announced: bool,
+    pub(super) delegation: Option<Delegation>,
+}
+
+/// The routed child on one side of a `session_message` between a session and
+/// its child.
+#[derive(Debug, PartialEq)]
+pub(super) enum Delegation {
+    ToChild(SessionId),
+    FromChild(SessionId),
 }
 
 impl Admitted {
@@ -250,9 +259,33 @@ impl Admitted {
                 .is_some_and(|route| route.parent == notification.session_id),
             _ => false,
         };
+        let session = &notification.session_id;
+        let child_of_session = |id: &SessionId| {
+            children
+                .get(id)
+                .is_some_and(|route| route.parent == *session)
+        };
+        let delegation = match &notification.update {
+            SessionUpdate::SessionMessage(message) => {
+                match (&message.sender_session_id, &message.recipient_session_id) {
+                    (MaybeUndefined::Value(sender), MaybeUndefined::Value(recipient)) => {
+                        if sender == session && child_of_session(recipient) {
+                            Some(Delegation::ToChild(recipient.clone()))
+                        } else if recipient == session && child_of_session(sender) {
+                            Some(Delegation::FromChild(sender.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Self {
-            from_child: root != Some(&notification.session_id),
+            from_child: root != Some(session),
             announced,
+            delegation,
             notification,
         }
     }

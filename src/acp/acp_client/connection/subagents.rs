@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema::{
 use super::notifications::Shared;
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
+use crate::acp::acp_client::session_identity::Delegation;
 use crate::acp::acp_client::tool_context::update_tool_context_cache;
 use crate::acp::acp_client::tool_output::preview_args;
 use crate::acp::acp_client::update_events::map_update_to_events;
@@ -233,18 +234,12 @@ impl Shared {
         &self,
         session: SessionId,
         message: SessionMessage,
+        delegation: Option<Delegation>,
         local_prompt_signals: bool,
         epoch: u64,
     ) {
-        let (MaybeUndefined::Value(sender), MaybeUndefined::Value(recipient)) =
-            (&message.sender_session_id, &message.recipient_session_id)
-        else {
+        let Some(delegation) = delegation else {
             return;
-        };
-        let child_of_session = |id: &SessionId| {
-            self.ingress
-                .child_route(id)
-                .is_some_and(|route| route.parent == session)
         };
         let text: String = match &message.content {
             MaybeUndefined::Value(blocks) => blocks
@@ -256,16 +251,24 @@ impl Shared {
                 .collect(),
             _ => String::new(),
         };
-        if *sender == session && child_of_session(recipient) {
-            self.note_child_activity(recipient, local_prompt_signals, epoch)
+        match delegation {
+            Delegation::ToChild(child) => {
+                self.note_child_activity(&child, local_prompt_signals, epoch)
+                    .await;
+                self.start_delegation_card(
+                    &session,
+                    &child,
+                    message.message_id.0.to_string(),
+                    text,
+                )
                 .await;
-            self.start_delegation_card(&session, recipient, message.message_id.0.to_string(), text)
-                .await;
-        } else if *recipient == session && child_of_session(sender) {
-            self.note_child_activity(sender, local_prompt_signals, epoch)
-                .await;
-            self.complete_delegation_card(sender, &message.message_id.0, text)
-                .await;
+            }
+            Delegation::FromChild(child) => {
+                self.note_child_activity(&child, local_prompt_signals, epoch)
+                    .await;
+                self.complete_delegation_card(&child, &message.message_id.0, text)
+                    .await;
+            }
         }
     }
 
@@ -928,6 +931,48 @@ mod tests {
         assert!(ingress.child_route(&"new".to_string().into()).is_none());
         drop(events);
         drop(shared);
+    }
+
+    /// A held session message is decided at admission, so evicting the child's
+    /// route before delivery still starts and completes the delegation card.
+    #[tokio::test]
+    async fn a_held_session_message_keeps_its_child_after_the_route_is_evicted() {
+        let (ingress, shared, events) = harness();
+        feed(
+            &ingress,
+            &shared,
+            serde_json::to_value(announce("root", "running")).unwrap(),
+        )
+        .await;
+        route_only(&ingress, subagent_state("child", "idle")).await;
+        for (key, mut frame) in [
+            ("start", delegation("tool-1", "child", "dig")),
+            ("done", to_parent("handback-1", "child", "the report")),
+        ] {
+            frame["update"]["_meta"] = serde_json::json!({ "aoe": { "v": 3, "key": key, "after_adapter_sequence": HELD } });
+            feed(&ingress, &shared, frame).await;
+        }
+        for i in 0..MAX_CHILDREN {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        assert!(ingress.child_route(&"child".to_string().into()).is_none());
+        ingress.skip_adapter_frames(HELD);
+        shared.settle_discarded().await;
+        let events = drain(shared, events).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolCallStarted { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ToolCallCompleted { tool_call_id, content, .. }
+                    if tool_call_id == "tool-1" && content == "the report"
+            )),
+            "{events:?}"
+        );
     }
 
     /// A held child frame is still child traffic once its route and its
