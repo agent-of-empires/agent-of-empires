@@ -2218,20 +2218,27 @@ mod tests {
 
     #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
+        use crate::acp::event_store::EventStore;
+
         let _home = crate::session::test_support::isolate_app_dir();
-        {
-            let state = crate::server::test_support::build_test_app_state(Vec::new());
-            state
-                .acp_event_store
-                .record("s-1", 1, &Event::ThinkingStarted)
-                .unwrap();
-            let (mut socket, server) = connect_test_socket_query(state.clone(), "frames=0").await;
+        for cap in [0, 1] {
+            let store = EventStore::temporary_for_test(cap).unwrap();
+            let start = Event::TurnStarted {
+                generation: 7,
+                ordinal: 1,
+            };
+            store.record("s-1", 1, &start).unwrap();
+            store.record("s-1", 2, &Event::ThinkingStarted).unwrap();
+            let state = state_with_store(store);
+            let (mut socket, server) = connect_test_socket(state.clone()).await;
             let initial = receive_kind(&mut socket, "reduced_state").await;
             assert_eq!(initial["state"]["turn_active"], true);
+            assert_eq!(initial["state"]["turn_seq"], 1);
+            assert_eq!(initial["state"]["turn_identity"]["generation"], 7);
             receive_kind(&mut socket, "transcript_snapshot").await;
             // No await in this burst: the current-thread receiver cannot drain its eight slots.
-            for seq in 2..=17 {
-                let event = if seq == 2 {
+            for seq in 3..=18 {
+                let event = if seq == 3 {
                     Event::Stopped {
                         reason: "done".into(),
                     }
@@ -2253,10 +2260,21 @@ mod tests {
             let gap = receive_kind(&mut socket, "lagged").await;
             assert_eq!(gap["skipped"], 8);
             let rebuilt = receive_kind(&mut socket, "reduced_state").await;
-            assert_eq!(rebuilt["seq"], 17);
-            assert_eq!(
-                rebuilt["state"]["turn_active"], false,
-                "missed Stop must be recovered from durable history"
+            assert_eq!(rebuilt["seq"], 18);
+            if cap == 1 {
+                assert!(matches!(
+                    state.acp_event_store.replay_from("s-1", 0).as_slice(),
+                    [(1, Event::TurnStarted { .. }), (18, Event::ThinkingEnded)]
+                ));
+            }
+            assert_eq!(rebuilt["state"]["turn_active"], false);
+            assert!(
+                rebuilt["state"]["turn_seq"].is_null(),
+                "cap {cap}: {rebuilt}"
+            );
+            assert!(
+                rebuilt["state"]["turn_identity"].is_null(),
+                "cap {cap}: {rebuilt}"
             );
             state.shutdown.cancel();
             drop(socket);

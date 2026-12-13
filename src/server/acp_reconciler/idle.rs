@@ -72,7 +72,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
         }
         let probe = query_store(&state.acp_event_store, &id, "terminal-repair", |s, id| {
             (
-                s.terminal_repair_probe_with_turn(id),
+                s.terminal_repair_probe(id),
                 s.has_in_flight_turn(id),
                 s.has_open_tool_call_in_epoch(id),
                 !s.unresolved_approval_nonces(id).is_empty()
@@ -80,7 +80,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             )
         })
         .await;
-        let Some((Some((latest, owner)), in_flight, open_tool, awaiting_user)) = probe else {
+        let Some((Some(latest), in_flight, open_tool, awaiting_user)) = probe else {
             continue;
         };
         // Same condition as `acp_client`'s `LifecycleSignal::TerminalUsage`.
@@ -118,7 +118,7 @@ pub(super) async fn repair_missing_terminal(state: &Arc<AppState>) {
             "inferred_prompt_complete",
             latest.latest_seq,
         ) {
-            if let Some(owner) = owner {
+            if let Some(owner) = latest.owner {
                 state.acp_supervisor.end_tracked_turn(&id, owner).await;
             }
             tracing::info!(

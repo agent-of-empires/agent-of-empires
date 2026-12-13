@@ -24,6 +24,8 @@ pub struct TerminalRepairProbe {
     pub substantive: Event,
     /// `created_at` of `substantive`, in ms since epoch.
     pub substantive_at_ms: i64,
+    /// Identity from the last `TurnStarted` before the substantive event.
+    pub owner: Option<TurnIdentity>,
 }
 
 /// A turn that ended cleanly. See [`EventStore::last_completed_turn`].
@@ -849,14 +851,6 @@ impl EventStore {
 
     /// Read the inputs the terminal-repair pass decides on.
     pub fn terminal_repair_probe(&self, session_id: &str) -> Option<TerminalRepairProbe> {
-        self.terminal_repair_probe_with_turn(session_id)
-            .map(|(probe, _)| probe)
-    }
-
-    pub(crate) fn terminal_repair_probe_with_turn(
-        &self,
-        session_id: &str,
-    ) -> Option<(TerminalRepairProbe, Option<TurnIdentity>)> {
         let conn = self.conn();
         let latest_seq = logged(
             conn.query_row(
@@ -908,14 +902,12 @@ impl EventStore {
             }),
             _ => None,
         };
-        Some((
-            TerminalRepairProbe {
-                latest_seq: latest_seq as u64,
-                substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
-                substantive_at_ms,
-            },
+        Some(TerminalRepairProbe {
+            latest_seq: latest_seq as u64,
+            substantive: decode_logged(&json, session_id, "terminal_repair_probe")?,
+            substantive_at_ms,
             owner,
-        ))
+        })
     }
 
     /// True when the current turn epoch has a `ToolCallStarted` with no
