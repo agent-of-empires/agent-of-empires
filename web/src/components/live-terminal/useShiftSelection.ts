@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 
 /** The selected terminal text without the trailing blanks that pad each row to the grid. */
@@ -42,14 +42,14 @@ function caretAt(x: number, y: number): { node: Node; offset: number } | null {
 
 /**
  * Shift+drag selects rendered text from the press point and copies it on release, in both the normal screen and a
- * mouse app's. The browser's own Shift+press would extend whatever selection already exists instead.
+ * mouse app's. The browser's own Shift+press would extend whatever selection already exists instead. `pressing` is
+ * true from the press until the release, a cancel, a release outside the terminal or the window losing focus; the
+ * caller holds the frame meanwhile, so output never moves the pressed text.
  */
 export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
   // The mouse pointer that started the selection; another pointer can't move or end it.
   const pointerRef = useRef<number | null>(null);
-  // Where the press put the selection's anchor. A repaint of the pressed row while the selection is still collapsed
-  // moves the anchor to the row's start, since the hold skips a collapsed selection; rows that merely shift keep it.
-  const pressRef = useRef<{ x: number; y: number; node: Node; offset: number } | null>(null);
+  const [pressing, setPressing] = useState(false);
   const caretInContent = useCallback(
     (x: number, y: number) => {
       const content = scrollerRef.current?.querySelector("[data-live-content]");
@@ -58,6 +58,28 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
     },
     [scrollerRef],
   );
+
+  const end = useCallback((copy: boolean) => {
+    if (pointerRef.current === null) return false;
+    pointerRef.current = null;
+    setPressing(false);
+    const text = selectedTerminalText(document.getSelection());
+    if (copy && text.trim()) copySelected(text);
+    return true;
+  }, []);
+
+  // A release the terminal never sees (capture refused, or the pointer left the window) still ends the press.
+  useEffect(() => {
+    if (!pressing) return;
+    const released = () => end(true);
+    const blurred = () => end(false);
+    document.addEventListener("mouseup", released);
+    window.addEventListener("blur", blurred);
+    return () => {
+      document.removeEventListener("mouseup", released);
+      window.removeEventListener("blur", blurred);
+    };
+  }, [pressing, end]);
 
   /** True when the press starts a Shift selection, so the caller skips its own handling. */
   const onPointerDown = useCallback(
@@ -71,7 +93,7 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
       e.preventDefault();
       selection.collapse(caret.node, caret.offset);
       pointerRef.current = e.pointerId;
-      pressRef.current = { x: e.clientX, y: e.clientY, node: caret.node, offset: caret.offset };
+      setPressing(true);
       try {
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
@@ -89,33 +111,27 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
       e.preventDefault();
       const caret = caretInContent(e.clientX, e.clientY);
       const selection = document.getSelection();
-      if (!caret || !selection) return true;
-      const press = pressRef.current;
-      const moved = press && (selection.anchorNode !== press.node || selection.anchorOffset !== press.offset);
-      const start = moved ? caretInContent(press.x, press.y) : null;
-      if (press && start) {
-        selection.setBaseAndExtent(start.node, start.offset, caret.node, caret.offset);
-        pressRef.current = { ...press, node: start.node, offset: start.offset };
-      } else selection.extend(caret.node, caret.offset);
+      if (caret && selection) selection.extend(caret.node, caret.offset);
       return true;
     },
     [caretInContent],
   );
 
-  const onPointerUp = useCallback((e: React.PointerEvent) => {
-    if (pointerRef.current === null) return false;
-    if (e.pointerId !== pointerRef.current) return true;
-    pointerRef.current = null;
-    pressRef.current = null;
-    try {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // Capture may never have been taken.
-    }
-    const text = selectedTerminalText(document.getSelection());
-    if (text.trim()) copySelected(text);
-    return true;
-  }, []);
+  const release = useCallback(
+    (e: React.PointerEvent, copy: boolean) => {
+      if (pointerRef.current === null) return false;
+      if (e.pointerId !== pointerRef.current) return true;
+      try {
+        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+      } catch {
+        // Capture may never have been taken.
+      }
+      return end(copy);
+    },
+    [end],
+  );
+  const onPointerUp = useCallback((e: React.PointerEvent) => release(e, true), [release]);
+  const onPointerCancel = useCallback((e: React.PointerEvent) => release(e, false), [release]);
 
-  return { onPointerDown, onPointerMove, onPointerUp };
+  return { onPointerDown, onPointerMove, onPointerUp, onPointerCancel, pressing };
 }

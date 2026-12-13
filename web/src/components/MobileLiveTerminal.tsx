@@ -195,7 +195,14 @@ export function MobileLiveTerminal({
     },
     [reading],
   );
-  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+  const shiftSelect = useShiftSelection(scrollerRef);
+  // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
+  const { value: frame, held: selectionHeld } = useSelectionHold(
+    streamFrame,
+    scrollerRef,
+    absorbExposedHistory,
+    shiftSelect.pressing,
+  );
 
   const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
   // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
@@ -458,7 +465,6 @@ export function MobileLiveTerminal({
     armAgentClipboard,
   });
   const { wheelAccumRef, enqueueTouchWheelDelta, cancelTouchWheelQueue, startMomentum, stopMomentum } = forward;
-  const shiftSelect = useShiftSelection(scrollerRef);
   const pageNotches = useCallback(
     () => forwardPageNotches(frame?.pane0?.rows ?? rowsRef.current),
     [frame?.pane0?.rows],
@@ -775,7 +781,7 @@ export function MobileLiveTerminal({
         onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
         onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
         onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
-        onPointerCancel={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
+        onPointerCancel={(e) => shiftSelect.onPointerCancel(e) || forward.endPointerForward(e)}
         onContextMenu={(e) => {
           if (forwardModeRef.current) e.preventDefault();
         }}
