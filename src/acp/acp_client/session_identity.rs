@@ -8,7 +8,7 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
     Agent, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, UntypedMessage,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StateMutex;
@@ -188,6 +188,8 @@ struct IdentityState {
     discarded_adapter_frames: u64,
     /// A new subagent was refused at the route cap since the last drain.
     route_limit_hit: bool,
+    /// Monotonic stamp source for `ChildRoute::idle_since`.
+    idle_clock: u64,
 }
 
 fn is_adapter_frame(notification: &SessionNotification) -> bool {
@@ -199,8 +201,8 @@ fn is_adapter_frame(notification: &SessionNotification) -> bool {
 pub(super) struct ChildRoute {
     pub(super) parent: SessionId,
     pub(super) cancel_capable: bool,
-    /// Last announced state was idle; only idle routes may be evicted at the cap.
-    idle: bool,
+    /// Stamp of when the route went idle; only idle leaves may be evicted at the cap.
+    idle_since: Option<u64>,
 }
 
 /// Which sessions a request handler may act for.
@@ -214,9 +216,13 @@ pub(super) enum RequestPolicy {
 
 /// An admitted session's `subagent_update` admits the child it names, so a
 /// child cannot be routable before its parent announced it, and an announcement
-/// cannot re-parent or loop the tree. Returns true when the cap refused a new child.
+/// cannot re-parent or loop the tree. At the cap only the longest-idle leaf
+/// route is evicted: a route with descendants stays, so no running descendant
+/// is orphaned and an evicted id cannot be re-announced under its own
+/// descendant. Returns true when the cap refused a new child.
 fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
+    idle_clock: &mut u64,
     root: Option<&SessionId>,
     notification: &SessionNotification,
 ) -> bool {
@@ -234,11 +240,14 @@ fn register_child(
     match children.get(child) {
         Some(existing) if existing.parent != *parent => return false,
         None if children.len() >= MAX_CHILDREN => {
-            // Evict an idle route so finished subagents do not starve new ones.
+            // Evict an idle leaf so finished subagents do not starve new ones.
+            let parents: HashSet<&SessionId> = children.values().map(|r| &r.parent).collect();
             let idle = children
                 .iter()
-                .find(|(id, route)| route.idle && *id != parent)
-                .map(|(id, _)| id.clone());
+                .filter(|(id, _)| *id != parent && !parents.contains(id))
+                .filter_map(|(id, route)| Some((route.idle_since?, id)))
+                .min_by_key(|(since, _)| *since)
+                .map(|(_, id)| id.clone());
             let Some(idle) = idle else {
                 tracing::warn!(
                     target: "acp.protocol",
@@ -255,14 +264,19 @@ fn register_child(
     let route = children.entry(child.clone()).or_insert_with(|| ChildRoute {
         parent: parent.clone(),
         cancel_capable: false,
-        idle: false,
+        idle_since: None,
     });
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
-    route.idle = match &update.state {
-        MaybeUndefined::Undefined => route.idle,
-        MaybeUndefined::Null => false,
-        MaybeUndefined::Value(state) => matches!(state, StateUpdate::Idle(_)),
-    };
+    match &update.state {
+        MaybeUndefined::Undefined => {}
+        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
+            if route.idle_since.is_none() {
+                *idle_clock += 1;
+                route.idle_since = Some(*idle_clock);
+            }
+        }
+        MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
+    }
     false
 }
 
@@ -381,7 +395,12 @@ impl SessionIngress {
             if Some(&notification.session_id) == id.as_ref()
                 || children.contains_key(&notification.session_id)
             {
-                limit_hit |= register_child(&mut children, id.as_ref(), &notification);
+                limit_hit |= register_child(
+                    &mut children,
+                    &mut state.idle_clock,
+                    id.as_ref(),
+                    &notification,
+                );
                 updates.push(notification);
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
@@ -463,9 +482,10 @@ impl SessionIngress {
             current,
             children,
             route_limit_hit,
+            idle_clock,
             ..
         } = &mut *state;
-        *route_limit_hit |= register_child(children, current.as_ref(), &notification);
+        *route_limit_hit |= register_child(children, idle_clock, current.as_ref(), &notification);
         Ok(Some(notification))
     }
 
@@ -908,6 +928,57 @@ mod tests {
         assert!(admitted(&ingress, announce("root", "new")).await);
         assert!(admitted(&ingress, notif("new")).await);
         assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
+    }
+
+    #[tokio::test]
+    async fn a_route_with_a_descendant_is_not_evicted_at_the_cap() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        let idle = serde_json::json!({ "state": "idle" });
+        let running = serde_json::json!({ "state": "running" });
+        admitted(&ingress, announce_in_state("root", "A", idle)).await;
+        admitted(&ingress, announce_in_state("A", "B", running.clone())).await;
+        for i in 0..MAX_CHILDREN - 2 {
+            admitted(
+                &ingress,
+                announce_in_state("root", &format!("r{i}"), running.clone()),
+            )
+            .await;
+        }
+        assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.take_route_limit_hit());
+        assert!(admitted(&ingress, notif("A")).await);
+        assert!(admitted(&ingress, notif("B")).await);
+        assert!(!admitted(&ingress, notif("new")).await);
+    }
+
+    #[tokio::test]
+    async fn the_longest_idle_leaf_is_evicted_first() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        let idle = || serde_json::json!({ "state": "idle" });
+        for i in 0..MAX_CHILDREN {
+            admitted(
+                &ingress,
+                announce_in_state("root", &format!("c{i}"), idle()),
+            )
+            .await;
+        }
+        // Re-announcing idle keeps c0's stamp; going running then idle renews c1's.
+        admitted(&ingress, announce_in_state("root", "c0", idle())).await;
+        admitted(
+            &ingress,
+            announce_in_state("root", "c1", serde_json::json!({ "state": "running" })),
+        )
+        .await;
+        admitted(&ingress, announce_in_state("root", "c1", idle())).await;
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(
+            !admitted(&ingress, notif("c0")).await,
+            "oldest idle evicted"
+        );
+        assert!(admitted(&ingress, notif("c1")).await);
+        assert!(admitted(&ingress, notif("c2")).await);
+        assert!(admitted(&ingress, notif("new")).await);
     }
 
     #[tokio::test]
