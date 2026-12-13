@@ -634,7 +634,8 @@ receives it as `sidebar_view` in the runtime snapshot and shows it. Refused unde
   `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
   keeps it in memory only, so a restart clears it; the browser that set it
   clears it when its page unloads, or on its next load if that clear was lost.
-  With several browsers the marker is the last one set, and any of them can clear it.
+  With several browsers the marker is the last one set, and any of them can clear it;
+  a dashboard still applying its plugin sort sets it again on its next read.
 
 The value as published:
 

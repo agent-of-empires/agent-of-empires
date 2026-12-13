@@ -398,6 +398,16 @@ export function useSidebarModel({
     const label = pluginSortRef ? activePluginSort?.label : undefined;
     return label?.trim() ? [...label].slice(0, 64).join("") : null;
   }, [pluginSortRef, activePluginSort]);
+  const shownMarker = view.web_plugin_sort;
+  // Another page cleared the marker while this one still applies its plugin sort. Declared before the effect that
+  // first sends it, so a new pick is not sent twice.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (shownMarker === undefined && wantedMarker !== null && markerSent.current === wantedMarker) {
+      markerSent.current = null;
+      sendMarker(wantedMarker);
+    }
+  }, [shownMarker, wantedMarker, sendMarker]);
   useEffect(() => {
     wantedRef.current = wantedMarker;
     sendMarker(wantedMarker);
