@@ -295,12 +295,11 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
     resumeDeferredPosts(sessionId, deferred);
   };
   const run = async () => {
-    const settled = await beforeClearDeadline(
-      Promise.all([admissions, selectedEnqueuesSettled(sessionId, ids)]).then(([, confirmed]) => confirmed),
+    const scope = await beforeClearDeadline(
+      Promise.all([admissions, clearableQueueIds(sessionId, ids)]).then(([, selected]) => selected),
     );
-    if (settled === undefined) return refuse("Clear timed out waiting for earlier messages. Try again.");
-    if (!settled)
-      return refuse("Could not clear queued messages. Wait for the selected prompt to reach the Daemon and try again.");
+    if (!scope) return refuse("Clear timed out waiting for earlier messages. Try again.");
+    if (!scope.size) return refuse("Could not confirm the selected messages. Remove them individually.");
 
     const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
     const storedIds = pending.filter((q) => !q.attachments?.length).map((q) => q.id);
@@ -317,8 +316,8 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
       if (outcome === "unconfirmed") {
         pause("resumable");
       } else if (outcome === "accepted") {
-        markQueuedRemoved(sessionId, ids);
-        flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
+        markQueuedRemoved(sessionId, scope);
+        flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids: scope }));
         finish();
       } else {
         releasePause?.();
@@ -330,7 +329,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
         );
       }
     };
-    const deletion = clearServerQueue(sessionId, [...ids]);
+    const deletion = clearServerQueue(sessionId, [...scope]);
     const result = await beforeClearDeadline(deletion);
     if (result !== undefined) return settle(result);
     pause("unconfirmed");
@@ -416,7 +415,10 @@ async function postQueuedRow(
   let sent = entry.edited.get(row.id) ?? row.text;
   let confirm!: () => void;
   const observed = new Promise<"accepted">((resolve) => (confirm = () => resolve("accepted")));
-  const response = Promise.race([enqueueServerPrompt(sessionId, { ...row, text: sent }), observed]);
+  // A stalled replay blocks the first queue list. Allow 1 Mbit/s for the base64 upload.
+  const bytes = row.attachments?.reduce((n, a) => n + a.dataB64.length, 0) ?? 0;
+  const signal = fresh ? undefined : AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS + Math.ceil(bytes / 125));
+  const response = Promise.race([enqueueServerPrompt(sessionId, { ...row, text: sent }, signal), observed]);
   entry.posting = { id: row.id, fresh, response, confirm };
   const outcome = await response;
   entry.posting = undefined;
@@ -443,9 +445,9 @@ async function postQueuedRow(
   return "settled";
 }
 
-async function selectedEnqueuesSettled(sessionId: string, ids: ReadonlySet<string>): Promise<boolean> {
+async function clearableQueueIds(sessionId: string, ids: ReadonlySet<string>): Promise<ReadonlySet<string>> {
   const entry = queuePosts.get(sessionId);
-  if (!entry) return true;
+  if (!entry) return ids;
   const posting = entry.posting;
   if (posting && ids.has(posting.id)) {
     if (posting.fresh) {
@@ -461,9 +463,14 @@ async function selectedEnqueuesSettled(sessionId: string, ids: ReadonlySet<strin
     }
   }
   const unconfirmed = [...entry.unconfirmed].filter((id) => ids.has(id));
-  if (!unconfirmed.length) return true;
+  if (!unconfirmed.length) return ids;
+  // A lost POST can still arrive after DELETE. Keep only those uncertain rows paused.
   const rows = await listServerQueue(sessionId);
-  return unconfirmed.every((id) => rows?.some((row) => row.id === id));
+  const scope = new Set(ids);
+  for (const id of unconfirmed) {
+    if (!rows?.some((row) => row.id === id)) scope.delete(id);
+  }
+  return scope;
 }
 
 function migrateQueue(sessionId: string, rows: QueuedPrompt[]): Promise<void> {

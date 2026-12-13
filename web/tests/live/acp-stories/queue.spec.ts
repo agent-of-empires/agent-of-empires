@@ -88,7 +88,7 @@ test.describe("collapsed phone queue", () => {
     await expect(row("visible before Clear")).toBeVisible();
     await expect(page.getByRole("button", { name: "Show 1 more", exact: true })).toBeVisible();
     await expect(row("hidden before Clear")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Clear shown", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear 1 shown", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Show 1 more", exact: true }).click();
     await expect(row("hidden before Clear")).toBeVisible();
     await expect(page.getByRole("button", { name: "Clear all", exact: true })).toBeVisible();
@@ -108,7 +108,7 @@ test.describe("collapsed phone queue", () => {
       }
       await route.continue();
     });
-    await page.getByRole("button", { name: "Clear shown", exact: true }).click();
+    await page.getByRole("button", { name: "Clear 1 shown", exact: true }).click();
     const original = await intercepted.promise;
     await expect(row(visible!.text)).toHaveCount(0);
     await expect(row(hidden!.text)).toBeVisible();

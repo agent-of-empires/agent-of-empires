@@ -2611,6 +2611,85 @@ describe("server queue", () => {
     expect([...serverQueue.values()].map((q) => q.text)).toEqual(["later"]);
   });
 
+  it("clears stored rows without resending or losing a selected offline row", async () => {
+    const id = "sess-clear-offline";
+    serverQueue.set("A", row("A", "stored"));
+    cacheSet(id, {
+      ...emptyAcpState(),
+      queuedPrompts: [{ id: "C", text: "offline", queuedAt: "2026-01-01T00:00:00.000Z", pending: true }],
+    });
+    const post = Promise.withResolvers<void>();
+    queuePostUncommitted = post.promise;
+    const hook = await openSession(id);
+    await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+    post.reject(new TypeError("offline"));
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(2));
+    queuePostUncommitted = null;
+
+    act(() => hook.result.current.clearQueue(hook.result.current.state.queuedPrompts.map((q) => q.id)));
+    await waitFor(() => expect(hook.result.current.queueClearState).toBeNull());
+    expect(clearRequests(id).map((c) => JSON.parse(c.body!))).toEqual([{ ids: ["A"] }]);
+    expect(textsOnServer()).toEqual([]);
+    expect(hook.result.current.state.queuedPrompts).toMatchObject([{ id: "C", clearPending: true }]);
+    hook.unmount();
+    const reopened = await openSession(id);
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(1));
+    expect(posts("/queue")).toHaveLength(1);
+    act(() => reopened.result.current.removeQueuedPrompt("C"));
+    expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "refreshes other devices' rows when replay after a refused Clear stalls (upload: %s)",
+    async (upload) => {
+      const id = `sess-clear-replay-timeout-${upload}`;
+      const queuedPrompts = ["A", "B"].map((id) => ({
+        id,
+        text: id,
+        attachments:
+          id === "B" && upload
+            ? [{ kind: "resource" as const, mimeType: "text/plain", dataB64: "A".repeat(125_000) }]
+            : undefined,
+        queuedAt: "2026-01-01T00:00:00.000Z",
+        pending: true,
+      }));
+      cacheSet(id, { ...emptyAcpState(), queuedPrompts });
+      const first = Promise.withResolvers<void>();
+      queuePostUncommitted = first.promise;
+      const hook = await openSession(id);
+      await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+      clearReply = 403;
+      const inner = fetch;
+      const replay = Promise.withResolvers<AbortSignal | null | undefined>();
+      vi.stubGlobal("fetch", (url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "POST" || !String(url).endsWith("/queue")) return inner(url, init);
+        replay.resolve(init.signal);
+        return new Promise<Response>((_, reject) =>
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+        );
+      });
+      vi.useFakeTimers();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), ms);
+        return controller.signal;
+      });
+      try {
+        act(() => hook.result.current.clearQueue(["A", "B"]));
+        serverQueue.set("other", row("other", "from another device"));
+        await act(async () => first.resolve());
+        const signal = await replay.promise;
+        await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+        expect(signal?.aborted).toBe(!upload);
+        if (upload) await act(() => vi.advanceTimersByTimeAsync(1000));
+        expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toContain("other");
+        expect(hook.result.current.state.queuedPrompts.find((q) => q.id === "B")?.pending).toBe(true);
+      } finally {
+        timeout.mockRestore();
+      }
+    },
+  );
+
   it("clears a re-sent row once a queue list confirms it despite a lost POST reply", async () => {
     const id = "sess-clear-replay-receipt";
     cacheSet(id, {
@@ -2679,9 +2758,7 @@ describe("server queue", () => {
     act(() => hook.result.current.clearQueue([id]));
     response.reject(new TypeError("response timed out"));
 
-    await waitFor(() =>
-      expect(reportError).toHaveBeenCalledWith(expect.stringMatching(/wait for the selected prompt/i)),
-    );
+    await waitFor(() => expect(reportError).toHaveBeenCalledWith(expect.stringMatching(/remove them individually/i)));
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(0);
     expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual([id]);
 
@@ -2905,7 +2982,7 @@ describe("server queue", () => {
 
   it.each([
     ["single removal", "remove", ["A", "C"]],
-    ["Clear shown", "clear", ["C"]],
+    ["Clear 2 shown", "clear", ["C"]],
     ["Clear all", "all", []],
     ["refused Clear all", "refuse", ["A", "B", "C"]],
   ] as const)("skips pending rows targeted by %s while an earlier re-send POST is held", async (_, action, kept) => {

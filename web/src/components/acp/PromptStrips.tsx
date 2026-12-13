@@ -322,7 +322,7 @@ export function QueuedPromptsStrip({
           multiline
           text={
             paused
-              ? "This browser won't resend paused messages. Clear or remove them from the queue."
+              ? "This browser won't resend paused messages. You can remove them individually."
               : queued.some((q) => q.pending)
                 ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
                 : `Sends when ${agent} is free, even if you close this tab.`
@@ -351,7 +351,7 @@ export function QueuedPromptsStrip({
             onClick={() => onClear(visible.map((q) => q.id))}
             className="shrink-0 uppercase tracking-wider text-text-subtle hover:text-text-secondary transition-colors"
           >
-            {layout.collapsed ? "Clear shown" : "Clear all"}
+            {layout.collapsed ? `Clear ${visible.length} shown` : "Clear all"}
           </button>
         )}
       </div>
@@ -508,7 +508,7 @@ function QueuedPromptRow({
             </button>
           )}
           {prompt.clearPending && (
-            <p className="text-meta text-text-secondary">Paused. Clear or remove this message.</p>
+            <p className="text-meta text-text-secondary">Paused. Use × to remove this message.</p>
           )}
           {prompt.attachments && prompt.attachments.length > 0 && (
             <div className="mt-1 flex flex-wrap gap-1.5" data-testid="queued-attachments">

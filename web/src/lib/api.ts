@@ -2298,26 +2298,25 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
+  signal?: AbortSignal,
 ): Promise<QueueWriteOutcome> {
-  return queueWrite(
-    sessionId,
-    jsonInit(
-      "POST",
-      {
-        id: prompt.id,
-        text: prompt.text,
-        origin_device: prompt.originDevice,
-        attachments: (prompt.attachments ?? []).map((a) => ({
-          kind: a.kind,
-          mime_type: a.mimeType,
-          data: a.dataB64,
-          name: a.name,
-        })),
-      },
-      { "X-Aoe-Prompt-Origin": "dashboard" },
-    ),
-    200,
+  const request = jsonInit(
+    "POST",
+    {
+      id: prompt.id,
+      text: prompt.text,
+      origin_device: prompt.originDevice,
+      attachments: (prompt.attachments ?? []).map((a) => ({
+        kind: a.kind,
+        mime_type: a.mimeType,
+        data: a.dataB64,
+        name: a.name,
+      })),
+    },
+    { "X-Aoe-Prompt-Origin": "dashboard" },
   );
+  request.signal = signal;
+  return queueWrite(sessionId, request, 200);
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or

@@ -127,9 +127,9 @@ describe("QueuedPromptsStrip", () => {
     renderWithProfile("codex", [mk("a", "hello"), { ...mk("b", "later"), pending: true, clearPending: true }]);
     const header = screen.getByTestId("queued-strip-header");
     act(() => header.focus());
-    expect(screen.getByRole("tooltip").textContent).toMatch(/clear or remove/i);
+    expect(screen.getByRole("tooltip").textContent).toMatch(/remove them individually/i);
     const paused = screen.getByRole("button", { name: "later" }).closest("li")!;
-    expect(paused.textContent).toMatch(/paused/i);
+    expect(paused.textContent).toMatch(/paused.*remove/i);
     expect(paused.querySelector('[data-testid="queued-send-now"]')).toBeNull();
     expect(screen.getAllByTestId("queued-send-now")).toHaveLength(1);
   });
@@ -199,14 +199,15 @@ describe("QueuedPromptsStrip", () => {
   });
 
   it.each([
-    [["only"], false],
-    [["first", "second"], true],
-  ])("Clear all for %o: %s", (texts, shown) => {
+    [["only"], null],
+    [["first", "second"], "Clear all"],
+    [["first", "second", "third"], "Clear 2 shown"],
+  ] as const)("shows the clear scope for %o", (texts, label) => {
     const { queryByRole } = renderWithProfile(
       "claude",
       texts.map((t, i) => mk(String(i), t)),
     );
-    expect(queryByRole("button", { name: /clear all/i }) !== null).toBe(shown);
+    expect(queryByRole("button", { name: /^clear /i })?.textContent ?? null).toBe(label);
   });
 
   // A message row and a solo command row side by side, as the Daemon would queue them.
