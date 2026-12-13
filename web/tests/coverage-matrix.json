@@ -7113,10 +7113,10 @@
       "specs": [
         "tests/standalone-app-height.spec.ts",
         "src/lib/editingFocus.test.ts",
-        "src/lib/iosViewportRemeasure.test.ts"
+        "src/lib/staleIosInstall.test.ts"
       ],
-      "components": ["web/src/lib/editingFocus.ts", "web/src/lib/iosViewportRemeasure.ts"],
-      "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window iOS leaves short after the keyboard keeps the key row inside it, and on iPhone the document collapses for two frames in case that makes WebKit measure the window again, which only a device can confirm. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
+      "components": ["web/src/lib/editingFocus.ts", "web/src/lib/staleIosInstall.ts"],
+      "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window short of the screen by the status bar, as iOS gives an iPhone app added while the page asked for a translucent bar, keeps the key row inside it, and the app tells the user to re-add it from Safari, since iOS reads the status bar style only when an app is added. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
     },
     {
       "id": "settings.search-empty-state",
