@@ -128,6 +128,11 @@ own. A host launch whose profile has a `before_session` hook gets no Otari model
 not, since the hook may supply the key: it runs on the adapter's Anthropic default, so set a
 model for `aoe-agent` yourself when the hook supplies an Otari key.
 
+One user turn may take up to 64 model steps by default. Set `AOE_AGENT_MAX_STEPS` to a
+positive integer to change that limit. An invalid value falls back to 64. When the limit
+ends a turn before the model replies, the adapter reports `max_turn_requests` instead of a
+normal end, so the turn does not look finished.
+
 ## Requirements
 
 - Node.js 22.6 or newer for `aoe-agent`, which runs from TypeScript sources with

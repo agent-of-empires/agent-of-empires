@@ -16,7 +16,14 @@
 
 import * as acp from "@agentclientprotocol/sdk";
 import { Readable, Writable } from "node:stream";
-import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
+import {
+  streamText,
+  tool,
+  stepCountIs,
+  type ModelMessage,
+  type FinishReason,
+  type StoppedBy,
+} from "ai";
 import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
@@ -24,6 +31,7 @@ import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
+import { budgetExhausted, maxSteps } from "./stepBudget.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -61,14 +69,15 @@ async function handlePrompt(
 
   try {
     const model = pickModel(session.modelId);
+    const stepBudget = maxSteps();
     const result = streamText({
       model,
       messages: session.messages,
       tools,
-      // Allow up to ~16 tool-call rounds in a single user turn so the
-      // agent can compose multiple Read/Write/Bash steps before
-      // returning to the user.
-      stopWhen: stepCountIs(16),
+      // Model steps allowed in one user turn, so the agent can compose
+      // many Read/Write/Bash rounds before returning. Set with
+      // AOE_AGENT_MAX_STEPS; see stepBudget.ts.
+      stopWhen: stepCountIs(stepBudget),
       abortSignal,
     });
 
@@ -76,6 +85,8 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
+    let finishReason: FinishReason | undefined;
+    let stoppedBy: StoppedBy | undefined;
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
       switch (part.type) {
@@ -118,6 +129,11 @@ async function handlePrompt(
           });
           break;
         }
+        case "finish": {
+          finishReason = part.finishReason;
+          stoppedBy = part.stoppedBy;
+          break;
+        }
         case "error": {
           const err = (part as { error: unknown }).error;
           throw err instanceof Error ? err : new Error(String(err));
@@ -157,6 +173,19 @@ async function handlePrompt(
     }
 
     session.pendingPrompt = null;
+    // The step budget cut the turn off mid-work, after a tool result and
+    // with no reply yet. Say so instead of reporting a normal end, so the
+    // client can tell the user the turn was cut off (#6772).
+    if (budgetExhausted(finishReason, stoppedBy) && !assistantBuffer) {
+      await update({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: `\n[aoe-agent] stopped after ${stepBudget} steps; the turn was cut off before a reply. Set ${"AOE_AGENT_MAX_STEPS"} to a larger value to allow more steps.\n`,
+        },
+      }).catch(() => undefined);
+      return { stopReason: "max_turn_requests" };
+    }
     return { stopReason: "end_turn" };
   } catch (err) {
     session.pendingPrompt = null;
