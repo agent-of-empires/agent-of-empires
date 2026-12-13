@@ -2,7 +2,7 @@
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    RequestId, SessionId, SessionNotification, SessionUpdate, SubagentUpdate,
+    RequestId, SessionId, SessionNotification, SessionUpdate, StateUpdate, SubagentUpdate,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
@@ -197,6 +197,8 @@ fn is_adapter_frame(notification: &SessionNotification) -> bool {
 pub(super) struct ChildRoute {
     pub(super) parent: SessionId,
     pub(super) cancel_capable: bool,
+    /// Last announced state was idle; only idle routes may be evicted at the cap.
+    idle: bool,
 }
 
 /// Which sessions a request handler may act for.
@@ -230,21 +232,35 @@ fn register_child(
     match children.get(child) {
         Some(existing) if existing.parent != *parent => return,
         None if children.len() >= MAX_CHILDREN => {
-            tracing::warn!(
-                target: "acp.protocol",
-                child = %child.0,
-                limit = MAX_CHILDREN,
-                "subagent route limit reached; ignoring announcement"
-            );
-            return;
+            // Evict an idle route so finished subagents do not starve new ones.
+            let idle = children
+                .iter()
+                .find(|(id, route)| route.idle && *id != parent)
+                .map(|(id, _)| id.clone());
+            let Some(idle) = idle else {
+                tracing::warn!(
+                    target: "acp.protocol",
+                    child = %child.0,
+                    limit = MAX_CHILDREN,
+                    "subagent route limit reached; ignoring announcement"
+                );
+                return;
+            };
+            children.remove(&idle);
         }
         _ => {}
     }
     let route = children.entry(child.clone()).or_insert_with(|| ChildRoute {
         parent: parent.clone(),
         cancel_capable: false,
+        idle: false,
     });
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
+    route.idle = match &update.state {
+        MaybeUndefined::Undefined => route.idle,
+        MaybeUndefined::Null => false,
+        MaybeUndefined::Value(state) => matches!(state, StateUpdate::Idle(_)),
+    };
 }
 
 fn cancel_capable(update: &SubagentUpdate, current: bool) -> bool {
@@ -822,11 +838,21 @@ mod tests {
     }
 
     fn announce(parent: &str, child: &str) -> SessionNotification {
-        serde_json::from_value(serde_json::json!({
-            "sessionId": parent,
-            "update": { "sessionUpdate": "subagent_update", "sessionId": child },
-        }))
-        .expect("subagent_update")
+        announce_in_state(parent, child, serde_json::Value::Null)
+    }
+
+    fn announce_in_state(
+        parent: &str,
+        child: &str,
+        state: serde_json::Value,
+    ) -> SessionNotification {
+        let mut update =
+            serde_json::json!({ "sessionUpdate": "subagent_update", "sessionId": child });
+        if !state.is_null() {
+            update["state"] = state;
+        }
+        serde_json::from_value(serde_json::json!({ "sessionId": parent, "update": update }))
+            .expect("subagent_update")
     }
 
     async fn admitted(ingress: &SessionIngress, n: SessionNotification) -> bool {
@@ -856,6 +882,31 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_child_is_evicted_at_the_cap_for_a_new_one() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        for i in 0..MAX_CHILDREN {
+            let state = serde_json::json!({ "state": "idle" });
+            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
+        }
+        assert!(admitted(&ingress, announce("root", "new")).await);
+        assert!(admitted(&ingress, notif("new")).await);
+        assert_eq!(ingress.state.lock().unwrap().children.len(), MAX_CHILDREN);
+    }
+
+    #[tokio::test]
+    async fn running_children_are_kept_and_a_new_one_is_refused_at_the_cap() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        for i in 0..MAX_CHILDREN {
+            let state = serde_json::json!({ "state": "running" });
+            admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
+        }
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(!admitted(&ingress, notif("new")).await);
+        assert!(admitted(&ingress, notif("c0")).await);
+        assert!(admitted(&ingress, notif(&format!("c{}", MAX_CHILDREN - 1))).await);
     }
 
     #[tokio::test]
