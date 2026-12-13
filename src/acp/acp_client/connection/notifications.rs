@@ -419,9 +419,10 @@ impl Shared {
         let Admitted {
             mut notification,
             from_child,
+            announced,
         } = admitted;
         // Before the replay drop below, so a loaded child can still be evicted.
-        if let SessionUpdate::SubagentUpdate(update) = &notification.update {
+        if let (SessionUpdate::SubagentUpdate(update), true) = (&notification.update, announced) {
             self.ingress
                 .mark_delivered(&notification.session_id, update);
         }
@@ -444,6 +445,7 @@ impl Shared {
             return;
         }
         match notification.update {
+            SessionUpdate::SubagentUpdate(_) if !announced => return,
             SessionUpdate::SubagentUpdate(update) => {
                 return self
                     .handle_subagent_update(
@@ -749,6 +751,7 @@ mod tests {
                         SessionUpdate::UserMessageChunk(chunk),
                     ),
                     from_child: false,
+                    announced: false,
                 },
                 local_prompt_signals,
             )

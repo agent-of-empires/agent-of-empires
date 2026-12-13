@@ -226,13 +226,36 @@ impl Tombstones {
     }
 }
 
-/// A frame admitted for the current session or one of its subagents. Whether
-/// it is subagent traffic is decided here: the ordering gate may hold it past
-/// its route's eviction.
+/// A frame admitted for the current session or one of its subagents. Its
+/// child identity is decided here: the ordering gate may hold it past its
+/// route's eviction.
 #[derive(Debug)]
 pub(super) struct Admitted {
     pub(super) notification: SessionNotification,
     pub(super) from_child: bool,
+    /// A `subagent_update` whose child is routed under this frame's session.
+    pub(super) announced: bool,
+}
+
+impl Admitted {
+    /// Call right after `register_child` saw `notification`.
+    fn new(
+        notification: SessionNotification,
+        root: Option<&SessionId>,
+        children: &HashMap<SessionId, ChildRoute>,
+    ) -> Self {
+        let announced = match &notification.update {
+            SessionUpdate::SubagentUpdate(update) => children
+                .get(&update.session_id)
+                .is_some_and(|route| route.parent == notification.session_id),
+            _ => false,
+        };
+        Self {
+            from_child: root != Some(&notification.session_id),
+            announced,
+            notification,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -450,10 +473,7 @@ impl SessionIngress {
                     &notification,
                     false,
                 );
-                updates.push(Admitted {
-                    from_child: Some(&notification.session_id) != id.as_ref(),
-                    notification,
-                });
+                updates.push(Admitted::new(notification, id.as_ref(), &children));
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
             }
@@ -540,10 +560,11 @@ impl SessionIngress {
         } = &mut *state;
         *route_limit_hit |=
             register_child(children, evicted, current.as_ref(), &notification, true);
-        Ok(Some(Admitted {
-            from_child: current.as_ref() != Some(&notification.session_id),
+        Ok(Some(Admitted::new(
             notification,
-        }))
+            current.as_ref(),
+            children,
+        )))
     }
 
     /// Apply a delivered announcement's state to its route. Admission does
@@ -1078,16 +1099,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_records_whether_a_frame_is_subagent_traffic() {
+    async fn admission_records_a_frames_child_identity() {
         let ingress = SessionIngress::new(Some(SessionId::from("root")));
         admitted(&ingress, announce("root", "c1")).await;
-        for (id, from_child) in [("root", false), ("c1", true)] {
-            let (frame, _guard) = ingress
-                .notification(notif(id), None)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(frame.from_child, from_child, "{id}");
+        // (frame, from_child, announced)
+        for (n, from_child, announced) in [
+            (notif("root"), false, false),
+            (notif("c1"), true, false),
+            (announce("c1", "c2"), true, true),
+            (announce("root", "c2"), false, false),
+        ] {
+            let name = format!("{n:?}");
+            let (frame, _guard) = ingress.notification(n, None).await.unwrap().unwrap();
+            assert_eq!(frame.from_child, from_child, "{name}");
+            assert_eq!(frame.announced, announced, "{name}");
         }
         ingress.begin();
         ingress.route(notif("c1"), None).unwrap();

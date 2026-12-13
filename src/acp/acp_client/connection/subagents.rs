@@ -169,7 +169,8 @@ impl Shared {
         .await;
     }
 
-    /// `parent` is the session the announcement arrived on.
+    /// `parent` is the session the announcement arrived on, which admission
+    /// found to be the child's parent.
     pub(super) async fn handle_subagent_update(
         &self,
         parent: SessionId,
@@ -178,15 +179,6 @@ impl Shared {
         epoch: u64,
     ) {
         let child = update.session_id.clone();
-        // Ingress registers only announcements that name a valid child of the
-        // session they arrived on; anything else is dropped here.
-        if self
-            .ingress
-            .child_route(&child)
-            .is_none_or(|route| route.parent != parent)
-        {
-            return;
-        }
         self.note_child_activity(&child, local_prompt_signals, epoch)
             .await;
         self.publish_subagent(&parent, &child, |record| {
@@ -388,10 +380,6 @@ impl Shared {
         self.note_child_activity(&child, local_prompt_signals, epoch)
             .await;
         match update {
-            SessionUpdate::SubagentUpdate(nested) => {
-                self.handle_subagent_update(child, nested, local_prompt_signals, epoch)
-                    .await;
-            }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 let ContentBlock::Text(text) = chunk.content else {
                     return;
@@ -952,47 +940,67 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
-    /// A held terminal announcement keeps its route until it is delivered,
-    /// so a new child at the cap is refused and the background card completes.
+    /// A held terminal announcement completes its background card at the cap.
+    /// Undelivered, it keeps its route and the new child is refused; after a
+    /// delivered idle without a reason, the new child evicts the route and
+    /// the announcement still applies, as admitted.
     #[tokio::test]
     async fn a_held_terminal_announcement_completes_its_child_at_the_cap() {
-        let (ingress, shared, events) = harness();
         let notice = "Async agent launched successfully. (internal metadata) agentId: a1";
-        for frame in [
-            serde_json::to_value(announce("root", "running")).unwrap(),
-            delegation("tool-1", "child", "dig"),
-            to_parent("tool-1:reply", "child", notice),
-            serde_json::json!({
-                "sessionId": "child",
-                "update": { "sessionUpdate": "agent_message_chunk", "messageId": "m1",
-                            "content": { "type": "text", "text": "The answer." } },
-            }),
-            serde_json::json!({
-                "sessionId": "root",
-                "update": { "sessionUpdate": "subagent_update", "sessionId": "child",
-                            "state": { "state": "idle", "stopReason": "end_turn" },
-                            "_meta": { "aoe": { "v": 3, "key": "done",
-                                                "after_adapter_sequence": HELD } } },
-            }),
+        let idle = |extra: serde_json::Value| {
+            let mut value = subagent_state("child", "idle");
+            if let serde_json::Value::Object(fields) = extra {
+                value["update"].as_object_mut().unwrap().extend(fields);
+            }
+            value
+        };
+        // (name, deliver a plain idle first, new child admitted)
+        for (name, plain_idle, admitted) in [
+            ("undelivered", false, false),
+            ("after a delivered idle", true, true),
         ] {
-            feed(&ingress, &shared, frame).await;
+            let (ingress, shared, events) = harness();
+            let mut frames = vec![
+                serde_json::to_value(announce("root", "running")).unwrap(),
+                delegation("tool-1", "child", "dig"),
+                to_parent("tool-1:reply", "child", notice),
+                serde_json::json!({
+                    "sessionId": "child",
+                    "update": { "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                                "content": { "type": "text", "text": "The answer." } },
+                }),
+            ];
+            if plain_idle {
+                frames.push(idle(serde_json::json!({})));
+            }
+            frames.push(idle(serde_json::json!({
+                "state": { "state": "idle", "stopReason": "end_turn" },
+                "_meta": { "aoe": { "v": 3, "key": "done", "after_adapter_sequence": HELD } },
+            })));
+            for frame in frames {
+                feed(&ingress, &shared, frame).await;
+            }
+            for i in 0..MAX_CHILDREN - 1 {
+                route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+            }
+            route_only(&ingress, subagent_state("new", "running")).await;
+            assert_eq!(
+                ingress.child_route(&"new".to_string().into()).is_some(),
+                admitted,
+                "{name}"
+            );
+            ingress.skip_adapter_frames(HELD);
+            shared.settle_discarded().await;
+            let events = drain(shared, events).await;
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    Event::ToolCallCompleted { tool_call_id, content, .. }
+                        if tool_call_id == "tool-1" && content == "The answer."
+                )),
+                "{name}: {events:?}"
+            );
         }
-        for i in 0..MAX_CHILDREN - 1 {
-            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
-        }
-        route_only(&ingress, subagent_state("new", "running")).await;
-        assert!(ingress.child_route(&"new".to_string().into()).is_none());
-        ingress.skip_adapter_frames(HELD);
-        shared.settle_discarded().await;
-        let events = drain(shared, events).await;
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                Event::ToolCallCompleted { tool_call_id, content, .. }
-                    if tool_call_id == "tool-1" && content == "The answer."
-            )),
-            "{events:?}"
-        );
     }
 
     async fn feed(ingress: &SessionIngress, shared: &Shared, value: serde_json::Value) {
