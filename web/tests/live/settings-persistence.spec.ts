@@ -125,7 +125,7 @@ test("MCP switch persists globally and changes route availability only after res
         },
       }),
     });
-  await page.goto(`${serve.baseUrl}/settings/mcp`);
+  await page.goto(`${serve.baseUrl}/settings/mcp-servers`);
   const toggle = page.locator('[data-settings-field="mcp.enabled"]').getByRole("switch");
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   expect([404, 405]).toContain((await mcpList()).status);
@@ -326,9 +326,12 @@ test("global settings migrate from profiles and reject stale profile writes", as
   expect(runtimeLog.ok).toBe(true);
   const { current: temporaryFilter } = await runtimeLog.json();
 
-  await page.goto(`${serve.baseUrl}/settings/session`);
-  // Sidebar position is TUI-only, so it sits in the Terminal UI fold.
-  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await page.goto(`${serve.baseUrl}/settings/defaults`);
+  // Sidebar position is TUI-only, so it sits in the session section's Terminal UI fold, Defaults' first.
+  await page
+    .getByRole("button", { name: /Terminal UI/ })
+    .first()
+    .click();
   const position = labelledSelect(page, "Sidebar position");
   await expect(position).toHaveValue("left");
   const [saveResponse] = await Promise.all([
@@ -369,6 +372,9 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   const shortcutBar = toggle("show_shortcut_bar");
   const structuredBadge = toggle("show_structured_badge");
   const strictStaging = toggle("plugin_staging_sandbox");
+  // Defaults has an Advanced fold per schema section; these rows are in the session section's.
+  const openSessionFold = (name: RegExp) =>
+    page.locator('[data-settings-section="session"]').getByRole("button", { name }).click();
   const saveToggle = async (locator: Locator) => {
     const [saved] = await Promise.all([
       page.waitForResponse(
@@ -379,8 +385,8 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
     expect(saved.ok()).toBe(true);
   };
 
-  await page.goto(`${serve.baseUrl}/settings/session`);
-  await page.getByRole("button", { name: /Advanced/ }).click();
+  await page.goto(`${serve.baseUrl}/settings/defaults`);
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).not.toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(true);
@@ -422,12 +428,12 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
 
   await serve.restart();
   await page.reload();
-  await page.getByRole("button", { name: /Advanced/ }).click();
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(false);
   await page.reload();
-  await page.getByRole("button", { name: /Advanced/ }).click();
+  await openSessionFold(/Advanced/);
   await expect(strictStaging).not.toBeChecked();
   await page.getByRole("button", { name: /Terminal UI/ }).click();
   await expect(shortcutBar).not.toBeChecked();
@@ -439,7 +445,7 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
 });
 
 test("runtime logging overrides persist and clearing one preserves the other", async ({ serve, page }) => {
-  await page.goto(`${serve.baseUrl}/settings/logging`);
+  await page.goto(`${serve.baseUrl}/settings/logs`);
   const runtime = shellSelect(page, /^runtime\.ws$/);
   const ws = shellSelect(page, /^server\.lifecycle$/);
   const migration = shellSelect(page, /^migrations\.v043$/);
@@ -482,7 +488,7 @@ test("systemd settings save machine-wide and refuse an invalid slice", async ({ 
   const enabled = toggle("Run Sessions in systemd scopes");
   const survive = toggle("Keep Sessions running when the Daemon restarts");
 
-  await page.goto(`${serve.baseUrl}/settings/systemd`);
+  await page.goto(`${serve.baseUrl}/settings/idle-and-sleep`);
   await expect(enabled).not.toBeChecked();
   await expect(slice).toHaveValue("background-aoe-{profile}-{session}.slice");
   await slice.fill("aoe-{profile}-{session}.slice");

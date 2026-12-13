@@ -13,6 +13,7 @@ import {
   type AcpEvent,
   type AcpState,
   type BackgroundAgent,
+  type BackgroundAgentWire,
   type ConfigOptionDescriptor,
   type ReducedState,
   type SubagentRecord,
@@ -1264,5 +1265,112 @@ describe("a refused launch answered after a recovery event", () => {
   it("keeps the guidance for a prompt sent after the recovery", () => {
     const recovered = apply(emptyAcpState(), assigned);
     expect(refused(sent(recovered)).startupCause).toEqual({ kind: "sandbox_login_required" });
+  });
+});
+
+describe("background agents from reduced_state (#6787)", () => {
+  const wire = (agent_id: string, over: Partial<BackgroundAgentWire> = {}): BackgroundAgentWire => ({
+    agent_id,
+    tool_call_id: `tool-${agent_id}`,
+    description: "inspect",
+    prompt: "p",
+    model: "m",
+    status: "running",
+    started_at: "2026-01-01T00:00:00Z",
+    ...over,
+  });
+  const snapshot = (background_agents?: BackgroundAgentWire[], subagents?: SubagentRecord[]) =>
+    ({
+      agent: "claude",
+      model: null,
+      mode: "default",
+      current_plan: null,
+      in_flight_tool: null,
+      pending_approvals: [],
+      pending_elicitations: [],
+      thinking: null,
+      rate_limit: null,
+      available_commands: [],
+      available_modes: [],
+      current_mode_id: null,
+      turn_active: false,
+      cancelling: false,
+      compacting: false,
+      background_agents,
+      subagents,
+    }) as unknown as ReducedState;
+  const launched = (id: string): AcpEvent => ({
+    BackgroundAgentLaunched: {
+      agent_id: id,
+      tool_call_id: `tool-${id}`,
+      description: "inspect",
+      prompt: "p",
+      model: "m",
+      started_at: "2026-01-01T00:00:00Z",
+    },
+  });
+
+  it("adopts the daemon list as the authority, dropping records it capped away", () => {
+    const held = fold(emptyAcpState(), launched("old"), launched("kept"));
+    const next = applyReducedState(
+      held,
+      snapshot([wire("kept", { status: "completed", ended_at: "t", tool_count: 2 })]),
+    );
+    expect(next.backgroundAgents).toEqual([
+      expect.objectContaining({
+        agentId: "kept",
+        status: "completed",
+        endedAt: "t",
+        toolCount: 2,
+        tools: [],
+        lastTool: null,
+        result: null,
+        warning: null,
+        workflow: null,
+      }),
+    ]);
+  });
+
+  it("holds the local list when the field is listed as unchanged", () => {
+    const held = fold(emptyAcpState(), launched("a"));
+    expect(applyReducedState(held, snapshot(undefined), ["background_agents"]).backgroundAgents).toBe(
+      held.backgroundAgents,
+    );
+  });
+
+  it("fills the web-only error from the matching subagent, else from the held record", () => {
+    const child = {
+      session_id: "c",
+      parent_session_id: "s-1",
+      parent_tool_call_id: "tool-a",
+      state: "idle",
+      stop_reason: "error",
+      error: "boom",
+      cancel_capable: false,
+    } as SubagentRecord;
+    const adopted = applyReducedState(emptyAcpState(), snapshot([wire("a"), wire("b")], [child]));
+    expect(adopted.backgroundAgents.map((a) => a.error)).toEqual(["boom", null]);
+    const held = { ...adopted, backgroundAgents: adopted.backgroundAgents.map((a) => ({ ...a, error: "kept" })) };
+    expect(applyReducedState(held, snapshot([wire("b")])).backgroundAgents[0]!.error).toBe("kept");
+  });
+
+  it("keeps held records and only adds unknown ones when the snapshot predates the frames folded", () => {
+    const held = { ...fold(emptyAcpState(), launched("a")), lastSeq: 9 };
+    const next = applyReducedState(held, snapshot([wire("a", { status: "stopped" }), wire("b")]), [], 5);
+    expect(next.backgroundAgents.map((a) => [a.agentId, a.status])).toEqual([
+      ["a", "running"],
+      ["b", "running"],
+    ]);
+  });
+
+  it("stays idempotent when live events repeat what the snapshot already holds", () => {
+    const adopted = {
+      ...applyReducedState(emptyAcpState(), snapshot([wire("a", { status: "completed", ended_at: "t" })])),
+      lastSeq: 5,
+    };
+    // A replayed launch at or below the folded seq is ignored; a completion past it lands on the same record.
+    expect(ev({ ...adopted, lastSeq: 5 }, 3, launched("a")).backgroundAgents).toEqual(adopted.backgroundAgents);
+    const done = ev(adopted, 6, { BackgroundAgentCompleted: { agent_id: "a", status: "completed", ended_at: "t" } });
+    expect(done.backgroundAgents).toEqual(adopted.backgroundAgents);
   });
 });

@@ -212,8 +212,34 @@ pub(super) fn find_in_path_env(binary: &str) -> Option<std::path::PathBuf> {
     which::which(binary).ok()
 }
 
+/// Escape hatch for a test that pins `PATH` to prove a bare command is installed nowhere: the
+/// scan below also reads fixed directories `PATH` cannot hide.
+#[cfg(test)]
+static SKIP_FIXED_SEARCH_DIRS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Hides the fixed directories for the guard's lifetime; see [`SKIP_FIXED_SEARCH_DIRS`].
+#[cfg(test)]
+pub(crate) struct SkipFixedSearchDirs(bool);
+
+#[cfg(test)]
+impl Drop for SkipFixedSearchDirs {
+    fn drop(&mut self) {
+        SKIP_FIXED_SEARCH_DIRS.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn skip_fixed_search_dirs() -> SkipFixedSearchDirs {
+    SkipFixedSearchDirs(SKIP_FIXED_SEARCH_DIRS.swap(true, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Node bin dirs the adapter is likely installed into. First hit wins.
 pub(super) fn node_search_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    if SKIP_FIXED_SEARCH_DIRS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(home) = dirs::home_dir() {
         // nvm: `~/.nvm/versions/node/v<ver>/bin/<binary>`
