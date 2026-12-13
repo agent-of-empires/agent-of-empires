@@ -47,8 +47,9 @@ function caretAt(x: number, y: number): { node: Node; offset: number } | null {
 export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
   // The mouse pointer that started the selection; another pointer can't move or end it.
   const pointerRef = useRef<number | null>(null);
-  // A repaint before the first move can collapse the selection to the row's start, and the hold skips a collapsed one.
-  const pressRef = useRef<{ x: number; y: number } | null>(null);
+  // Where the press put the selection's anchor. A repaint of the pressed row while the selection is still collapsed
+  // moves the anchor to the row's start, since the hold skips a collapsed selection; rows that merely shift keep it.
+  const pressRef = useRef<{ x: number; y: number; node: Node; offset: number } | null>(null);
   const caretInContent = useCallback(
     (x: number, y: number) => {
       const content = scrollerRef.current?.querySelector("[data-live-content]");
@@ -70,7 +71,7 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
       e.preventDefault();
       selection.collapse(caret.node, caret.offset);
       pointerRef.current = e.pointerId;
-      pressRef.current = { x: e.clientX, y: e.clientY };
+      pressRef.current = { x: e.clientX, y: e.clientY, node: caret.node, offset: caret.offset };
       try {
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
@@ -90,10 +91,12 @@ export function useShiftSelection(scrollerRef: RefObject<HTMLElement | null>) {
       const selection = document.getSelection();
       if (!caret || !selection) return true;
       const press = pressRef.current;
-      const start = press && caretInContent(press.x, press.y);
-      pressRef.current = null;
-      if (start) selection.setBaseAndExtent(start.node, start.offset, caret.node, caret.offset);
-      else selection.extend(caret.node, caret.offset);
+      const moved = press && (selection.anchorNode !== press.node || selection.anchorOffset !== press.offset);
+      const start = moved ? caretInContent(press.x, press.y) : null;
+      if (press && start) {
+        selection.setBaseAndExtent(start.node, start.offset, caret.node, caret.offset);
+        pressRef.current = { ...press, node: start.node, offset: start.offset };
+      } else selection.extend(caret.node, caret.offset);
       return true;
     },
     [caretInContent],

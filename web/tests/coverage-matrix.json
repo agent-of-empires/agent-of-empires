@@ -709,7 +709,7 @@
         "web/src/components/live-terminal/useShiftSelection.ts",
         "web/src/components/live-terminal/useTerminalInput.ts"
       ],
-      "notes": "On the desktop live terminal, Shift+drag selects rendered text from the press point, replacing an earlier selection, on the normal screen and on a mouse app's screen; it sends the app no mouse report and copies the selection on release with each row's trailing blanks trimmed, also without the async clipboard write, keeping the selection and the input's focus. The selection starts at the press even when the pressed row repaints before the first move. A copy event on the focused hidden input takes that selection, and one reaching outside the terminal is left to the browser; the spec dispatches the event, since it can't press a native Cmd+C."
+      "notes": "On the desktop live terminal, Shift+drag selects rendered text from the press point, replacing an earlier selection, on the normal screen and on a mouse app's screen; it sends the app no mouse report and copies the selection on release with each row's trailing blanks trimmed, also without the async clipboard write, keeping the selection and the input's focus. The selection starts at the pressed text when the pressed row repaints before the drag moves on, also after a first move to the press point, and when output shifts the pressed row up a line. A copy event on the focused hidden input takes that selection, and one reaching outside the terminal is left to the browser; the spec dispatches the event, since it can't press a native Cmd+C."
     },
     {
       "id": "terminal.mobile-ime-word-commit",
