@@ -420,6 +420,11 @@ impl Shared {
             mut notification,
             from_child,
         } = admitted;
+        // Before the replay drop below, so a loaded child can still be evicted.
+        if let SessionUpdate::SubagentUpdate(update) = &notification.update {
+            self.ingress
+                .mark_delivered(&notification.session_id, update);
+        }
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
         // Replayed children died with the old adapter; ingress already routed them.
         if suppressing

@@ -668,6 +668,12 @@ mod tests {
         assert!(lifecycle.try_recv().is_err());
         let events = drain_all(shared, events).await;
         assert!(events.is_empty(), "{events:?}");
+        // The replayed idle state still frees the route at the cap.
+        for i in 0..MAX_CHILDREN - 1 {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        route_only(&ingress, subagent_state("new", "running")).await;
+        assert!(ingress.child_route(&"child".to_string().into()).is_none());
     }
 
     /// A background launch's acknowledgement is not the child's answer: the
@@ -869,17 +875,52 @@ mod tests {
         })
     }
 
-    /// Admits `value` and publishes nothing: fills the cap without
-    /// overflowing the event channel.
+    /// Admits `value` and applies it to the routes as delivered, publishing
+    /// nothing: fills the cap without overflowing the event channel.
     async fn route_only(ingress: &SessionIngress, value: serde_json::Value) {
-        ingress
+        let admitted = ingress
             .notification(notification(value), None)
             .await
             .unwrap();
+        if let Some((admitted, _guard)) = admitted {
+            if let SessionUpdate::SubagentUpdate(update) = &admitted.notification.update {
+                ingress.mark_delivered(&admitted.notification.session_id, update);
+            }
+        }
     }
 
     /// Anchored past any adapter frame a test sends, so the gate holds it.
     const HELD: u64 = 1_000_000;
+
+    /// The ordering gate drops a replayed duplicate of an older idle
+    /// announcement, so it cannot make the now running child evictable.
+    #[tokio::test]
+    async fn a_duplicate_idle_announcement_does_not_make_a_running_child_evictable() {
+        let (ingress, shared, events) = harness();
+        let keyed = |state: &str, key: &str| {
+            let mut value = subagent_state("child", state);
+            value["update"]["_meta"] = serde_json::json!({ "aoe": { "v": 3, "key": key } });
+            value
+        };
+        feed(&ingress, &shared, keyed("idle", "k1")).await;
+        feed(&ingress, &shared, keyed("running", "k2")).await;
+        for i in 0..MAX_CHILDREN - 1 {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        feed(&ingress, &shared, keyed("idle", "k1")).await;
+        route_only(&ingress, subagent_state("new", "running")).await;
+        assert!(ingress.child_route(&"new".to_string().into()).is_none());
+        assert!(ingress.child_route(&"child".to_string().into()).is_some());
+        let states: Vec<_> = drain(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some(subagent.state),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(states, [SubagentState::Idle, SubagentState::Running]);
+    }
 
     /// A held child frame is still child traffic once its route and its
     /// tombstone are gone, so its prose never reaches the root transcript.
@@ -909,6 +950,49 @@ mod tests {
         shared.settle_discarded().await;
         let events = drain(shared, events).await;
         assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// A held terminal announcement keeps its route until it is delivered,
+    /// so a new child at the cap is refused and the background card completes.
+    #[tokio::test]
+    async fn a_held_terminal_announcement_completes_its_child_at_the_cap() {
+        let (ingress, shared, events) = harness();
+        let notice = "Async agent launched successfully. (internal metadata) agentId: a1";
+        for frame in [
+            serde_json::to_value(announce("root", "running")).unwrap(),
+            delegation("tool-1", "child", "dig"),
+            to_parent("tool-1:reply", "child", notice),
+            serde_json::json!({
+                "sessionId": "child",
+                "update": { "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                            "content": { "type": "text", "text": "The answer." } },
+            }),
+            serde_json::json!({
+                "sessionId": "root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "child",
+                            "state": { "state": "idle", "stopReason": "end_turn" },
+                            "_meta": { "aoe": { "v": 3, "key": "done",
+                                                "after_adapter_sequence": HELD } } },
+            }),
+        ] {
+            feed(&ingress, &shared, frame).await;
+        }
+        for i in 0..MAX_CHILDREN - 1 {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "running")).await;
+        }
+        route_only(&ingress, subagent_state("new", "running")).await;
+        assert!(ingress.child_route(&"new".to_string().into()).is_none());
+        ingress.skip_adapter_frames(HELD);
+        shared.settle_discarded().await;
+        let events = drain(shared, events).await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ToolCallCompleted { tool_call_id, content, .. }
+                    if tool_call_id == "tool-1" && content == "The answer."
+            )),
+            "{events:?}"
+        );
     }
 
     async fn feed(ingress: &SessionIngress, shared: &Shared, value: serde_json::Value) {
@@ -1011,10 +1095,7 @@ mod tests {
         }
         // The cap is full: this idle announcement evicts "child", then
         // "child" itself evicts "other".
-        ingress
-            .notification(announce_other("other".into(), "idle"), None)
-            .await
-            .unwrap();
+        route_only(&ingress, subagent_state("other", "idle")).await;
         assert!(ingress.child_route(&"child".to_string().into()).is_none());
         feed(
             &ingress,

@@ -239,7 +239,8 @@ pub(super) struct Admitted {
 pub(super) struct ChildRoute {
     pub(super) parent: SessionId,
     pub(super) cancel_capable: bool,
-    /// Stamp of when the route went idle; only idle leaves may be evicted at the cap.
+    /// Stamp of when its delivered state went idle; only idle leaves may be
+    /// evicted at the cap.
     idle_since: Option<u64>,
 }
 
@@ -262,7 +263,6 @@ pub(super) enum RequestPolicy {
 fn register_child(
     children: &mut HashMap<SessionId, ChildRoute>,
     evicted: &mut Tombstones,
-    idle_clock: &mut u64,
     root: Option<&SessionId>,
     notification: &SessionNotification,
     evict: bool,
@@ -322,16 +322,6 @@ fn register_child(
         }),
     };
     route.cancel_capable = cancel_capable(update, route.cancel_capable);
-    match &update.state {
-        MaybeUndefined::Undefined => {}
-        MaybeUndefined::Value(StateUpdate::Idle(_)) => {
-            if route.idle_since.is_none() {
-                *idle_clock += 1;
-                route.idle_since = Some(*idle_clock);
-            }
-        }
-        MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
-    }
     false
 }
 
@@ -456,7 +446,6 @@ impl SessionIngress {
                 limit_hit |= register_child(
                     &mut children,
                     &mut evicted,
-                    &mut state.idle_clock,
                     id.as_ref(),
                     &notification,
                     false,
@@ -547,21 +536,41 @@ impl SessionIngress {
             children,
             evicted,
             route_limit_hit,
-            idle_clock,
             ..
         } = &mut *state;
-        *route_limit_hit |= register_child(
-            children,
-            evicted,
-            idle_clock,
-            current.as_ref(),
-            &notification,
-            true,
-        );
+        *route_limit_hit |=
+            register_child(children, evicted, current.as_ref(), &notification, true);
         Ok(Some(Admitted {
             from_child: current.as_ref() != Some(&notification.session_id),
             notification,
         }))
+    }
+
+    /// Apply a delivered announcement's state to its route. Admission does
+    /// not, so a held or duplicate announcement cannot make a route evictable.
+    pub(super) fn mark_delivered(&self, parent: &SessionId, update: &SubagentUpdate) {
+        let mut state = self.state.lock().unwrap();
+        let IdentityState {
+            children,
+            idle_clock,
+            ..
+        } = &mut *state;
+        let Some(route) = children
+            .get_mut(&update.session_id)
+            .filter(|route| route.parent == *parent)
+        else {
+            return;
+        };
+        match &update.state {
+            MaybeUndefined::Undefined => {}
+            MaybeUndefined::Value(StateUpdate::Idle(_)) => {
+                if route.idle_since.is_none() {
+                    *idle_clock += 1;
+                    route.idle_since = Some(*idle_clock);
+                }
+            }
+            MaybeUndefined::Null | MaybeUndefined::Value(_) => route.idle_since = None,
+        }
     }
 
     /// Frames the runner numbered before this connection received any: they
@@ -964,8 +973,16 @@ mod tests {
             .expect("subagent_update")
     }
 
+    /// Admits `n` and delivers it at once, as the ordering gate does an
+    /// unordered frame.
     async fn admitted(ingress: &SessionIngress, n: SessionNotification) -> bool {
-        ingress.notification(n, None).await.unwrap().is_some()
+        let Some((admitted, _guard)) = ingress.notification(n, None).await.unwrap() else {
+            return false;
+        };
+        if let SessionUpdate::SubagentUpdate(update) = &admitted.notification.update {
+            ingress.mark_delivered(&admitted.notification.session_id, update);
+        }
+        true
     }
 
     #[tokio::test]
@@ -1030,6 +1047,34 @@ mod tests {
             admitted(&ingress, announce_in_state("root", &format!("c{i}"), state)).await;
         }
         ingress
+    }
+
+    #[tokio::test]
+    async fn only_a_delivered_idle_state_makes_a_route_evictable() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        let running = || serde_json::json!({ "state": "running" });
+        for i in 0..MAX_CHILDREN {
+            admitted(
+                &ingress,
+                announce_in_state("root", &format!("c{i}"), running()),
+            )
+            .await;
+        }
+        // Admitted but still held by the ordering gate.
+        let idle = announce_in_state("root", "c0", serde_json::json!({ "state": "idle" }));
+        let (held, guard) = ingress.notification(idle, None).await.unwrap().unwrap();
+        drop(guard);
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.take_route_limit_hit());
+        assert!(ingress.child_route(&SessionId::from("c0")).is_some());
+
+        let SessionUpdate::SubagentUpdate(update) = &held.notification.update else {
+            unreachable!();
+        };
+        ingress.mark_delivered(&held.notification.session_id, update);
+        admitted(&ingress, announce("root", "new")).await;
+        assert!(ingress.child_route(&SessionId::from("new")).is_some());
+        assert!(ingress.child_route(&SessionId::from("c0")).is_none());
     }
 
     #[tokio::test]
