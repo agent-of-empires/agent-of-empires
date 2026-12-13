@@ -153,8 +153,17 @@ test("installed app with the translucent status bar's band: the app says to re-a
   });
   await markStandalone(page);
   await page.setViewportSize({ width: 390, height: 844 - STATUS_BAR });
+  // In place as soon as `<head>` parses, before the app's module script runs.
+  await page.addInitScript((px) => {
+    new MutationObserver((_, observer) => {
+      if (!document.head) return;
+      observer.disconnect();
+      const style = document.createElement("style");
+      style.textContent = `div[style*="safe-area-inset-top"] { height: ${px}px !important; }`;
+      document.head.appendChild(style);
+    }).observe(document, { childList: true, subtree: true });
+  }, STATUS_BAR);
   await page.goto("/");
-  await page.addStyleTag({ content: `div[style*="safe-area-inset-top"] { height: ${STATUS_BAR}px !important; }` });
   await expect(page.getByText("add it again from Safari")).toBeVisible();
 });
 
