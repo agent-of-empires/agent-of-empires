@@ -629,6 +629,8 @@ describe("plugin sorts", () => {
   it("shows the Daemon's grouping on the first read when a restored pick applies before it", async () => {
     localStorage.setItem(PICK_KEY, JSON.stringify(cost));
     daemon.sidebar_view = { group_by: "group", sort: "newest" };
+    let asked = () => {};
+    const requested = new Promise<void>((r) => (asked = r));
     let answer = () => {};
     const held = new Promise<void>((r) => (answer = r));
     server.use(
@@ -636,6 +638,7 @@ describe("plugin sorts", () => {
         "*/api/sessions",
         async () => {
           const response = servedSessions();
+          asked();
           await held;
           return response;
         },
@@ -643,7 +646,9 @@ describe("plugin sorts", () => {
       ),
     );
     const { result } = mount();
-    await waitFor(() => expect(result.current.model.pluginSortRef).toEqual(cost));
+    await requested;
+    expect(result.current.model.pluginSortRef).toEqual(cost);
+    expect(writes).toEqual([]);
     answer();
     await waitFor(() => expect(result.current.sessions.sessions).toHaveLength(3));
     expect(result.current.model.groupBy).toBe("group");
