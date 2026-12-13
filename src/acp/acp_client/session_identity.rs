@@ -29,7 +29,7 @@ use crate::acp::state::{AuthStatus, AUTH_STATUS_UPDATE_METHOD};
 const MAX_PENDING_UPDATES: usize = MAX_CONTROL_QUEUE_FRAMES;
 const MAX_PENDING_BYTES: usize = MAX_CONTROL_QUEUE_BYTES;
 
-// Bounds the child routes one connection can admit.
+// Bounds the child routes one connection holds at once.
 pub(super) const MAX_CHILDREN: usize = 256;
 
 // Only the daemon control reader writes this synthetic transport field.
@@ -257,6 +257,12 @@ fn register_child(
                 );
                 return true;
             };
+            tracing::debug!(
+                target: "acp.protocol",
+                evicted = %idle.0,
+                new_child = %child.0,
+                "evicted idle subagent route at the cap"
+            );
             children.remove(&idle);
         }
         _ => {}

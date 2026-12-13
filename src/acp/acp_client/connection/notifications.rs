@@ -42,9 +42,9 @@ use crate::acp::control_protocol::PromptOutcome;
 fn subagent_limit_notice() -> Event {
     Event::SessionNotice {
         severity: "warning".into(),
-        title: "Subagent limit reached".into(),
+        title: "Subagent tracking limit reached".into(),
         description: Some(
-            "256 subagents are running, so new ones are not tracked in this view until one goes idle and the agent announces them again."
+            "Too many subagents are running at once, so new ones are not tracked in this view until one goes idle and the agent announces them again."
                 .into(),
         ),
         key: Some("subagent-route-limit".into()),
@@ -712,6 +712,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::acp_client::session_identity::MAX_CHILDREN;
     use agent_client_protocol::v1::schema::{ContentChunk, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -818,7 +819,7 @@ mod tests {
         shared.settle_discarded().await;
         assert!(event_rx.try_recv().is_err(), "no refusal, no notice");
 
-        for i in 0..=256 {
+        for i in 0..=MAX_CHILDREN {
             shared
                 .ingress
                 .notification(announce(format!("c{i}")), None)
