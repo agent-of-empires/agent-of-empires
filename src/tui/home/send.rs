@@ -305,8 +305,15 @@ impl HomeView {
                 match inst.lock_for_input(recovery.map(|r| r.generation)) {
                     Ok(lock) => Some(lock),
                     Err(e) => {
-                        let target = live_send::LiveSendTarget::Agent;
-                        self.refuse_send(session_id, target, &inst.title, message, &e.to_string());
+                        let refusal =
+                            match e.downcast_ref::<crate::session::LifecycleReservationError>() {
+                                Some(crate::session::LifecycleReservationError::Superseded) => {
+                                    "The agent changed before the message was sent. Try again."
+                                        .to_string()
+                                }
+                                _ => e.to_string(),
+                            };
+                        self.refuse_send(session_id, target, &inst.title, message, &refusal);
                         return;
                     }
                 }

@@ -1804,7 +1804,7 @@ fn check_recovery_handoff(replace_generation: bool) {
     }
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while env.view.info_dialog.is_none() {
+    loop {
         assert!(env.view.take_native_attachment().is_none());
         if env.view.info_dialog.is_some() {
             break;

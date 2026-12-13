@@ -1725,6 +1725,43 @@ fn send_from_dialog(env: &mut TestEnv, id: &str, typed: &str) -> Option<Action> 
     env.view.handle_key(key(KeyCode::Enter), None)
 }
 
+#[test]
+#[serial]
+fn recovered_send_keeps_the_draft_when_the_agent_changes_before_delivery() {
+    use crate::tui::session_feed::{NativeLease, RecoveryPane};
+
+    let mut env = create_test_env_with_sessions(1);
+    let _native = env.view.session_feed.engagement_native_driver_for_test();
+    let inst = env.view.instance_at(0);
+    let id = inst.id.clone();
+    let receipt = RecoveryPane {
+        generation: inst.lifecycle_generation,
+        pane_id: "%42".into(),
+    };
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, _| {
+            rows[0].lifecycle_generation += 1;
+            Ok(())
+        })
+        .unwrap();
+    env.view.finish_send(
+        &id,
+        "unused",
+        crate::tui::home::live_send::LiveSendTarget::Agent,
+        "hello",
+        &NativeLease::valid_for_test(),
+        Some(&receipt),
+    );
+    assert_reopens_with_hello(
+        &mut env,
+        &id,
+        "replaced agent",
+        "The agent changed before the message was sent. Try again.",
+        false,
+    );
+}
+
 /// A send refused before or at delivery, or dropped by something the person didn't do, keeps
 /// its text: once the refusal is dismissed, the send dialog reopens for the same session with
 /// that text, and Enter sends it again. A trashed row's refusal is the end instead.

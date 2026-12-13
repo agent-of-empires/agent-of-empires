@@ -1272,7 +1272,7 @@ fn capture_via_tmux(
     let session = crate::tmux::Session::from_name(&target.session);
     match session.capture_pane_with_cursor_with_deadline(lines, target.pane.as_deref(), deadline) {
         Ok((content, cur)) => (Some(content), cur),
-        Err(_) if forward_empty => (Some(String::new()), None),
+        Err(_) if forward_empty && target.pane.is_none() => (Some(String::new()), None),
         Err(_) => (None, None),
     }
 }
@@ -3861,6 +3861,48 @@ mod tests {
         }));
         assert!(results.next().is_none(), "must recheck the first miss");
         assert!(!pane.lost.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pinned_preview_keeps_the_last_frame_on_timeout_and_clears_a_missing_pane() {
+        use crate::tmux::test_helpers::{
+            only_pane_id, require_tmux, settle_server, split_pane, wait_for_pane_command,
+            TmuxTestSession,
+        };
+        use crate::tmux::TmuxCommandDeadline;
+
+        require_tmux!();
+        settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_pin_preview");
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", fixture.name(), "cat"])
+            .status()
+            .unwrap()
+            .success());
+        let first = only_pane_id(fixture.name());
+        let pane = split_pane(fixture.name(), "echo preview-marker; exec cat");
+        wait_for_pane_command(&pane, "cat");
+        let target = CaptureTarget {
+            session: fixture.name().into(),
+            pane: Some(pane.clone()),
+            ..Default::default()
+        };
+        let capture = |deadline| capture_via_tmux(&target, 10, true, &deadline).0;
+        assert!(capture(TmuxCommandDeadline::new())
+            .unwrap()
+            .contains("preview-marker"));
+        assert_eq!(
+            capture(TmuxCommandDeadline::until(std::time::Instant::now())),
+            None
+        );
+        assert!(crate::tmux::tmux_command()
+            .args(["kill-pane", "-t", &pane])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(only_pane_id(fixture.name()), first);
+        assert_eq!(capture(TmuxCommandDeadline::new()).as_deref(), Some(""));
     }
 
     #[test]

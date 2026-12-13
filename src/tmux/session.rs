@@ -1564,7 +1564,7 @@ impl Session {
     ) -> Result<String> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let target = match pinned_pane {
-            Some(pane) if self.confirms_live_agent_in(pane, &deadline) => {
+            Some(pane) if self.probe_live_agent_in(pane, &deadline)? => {
                 std::borrow::Cow::Borrowed(pane)
             }
             Some(_) => return Ok(String::new()),
@@ -1668,8 +1668,16 @@ impl Session {
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
+        self.probe_live_agent_in(pane, deadline).unwrap_or(false)
+    }
+
+    fn probe_live_agent_in(
+        &self,
+        pane: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<bool> {
         if !super::utils::is_pane_id(pane) {
-            return false;
+            return Ok(false);
         }
         // Only this pane may contribute command text to the result.
         const FIELDS: &str = "#{pane_dead}\t#{pane_current_command}\t#{pane_start_command}";
@@ -1682,21 +1690,31 @@ impl Session {
             "-F",
             &format!("#{{?#{{==:#{{pane_id}},{pane}}},{FIELDS},}}"),
         ]);
-        deadline.run(&mut command).is_ok_and(|output| {
-            if !output.status.success() {
-                return false;
+        let output = deadline.run(&mut command)?;
+        if !output.status.success() {
+            if super::utils::session_confirmed_absent(&output.stderr, &self.name, deadline) {
+                return Ok(false);
             }
-            let Ok(fields) = std::str::from_utf8(&output.stdout) else {
-                return false;
-            };
-            let mut fields = fields.trim_matches('\n').splitn(3, '\t');
-            matches!(
-                (fields.next(), fields.next(), fields.next()),
-                (Some("0"), Some(current), Some(start))
-                    if !current.is_empty() && !super::utils::is_pane_running_shell_command(
-                        current, start.contains(PANE_ENV_FILE_PREFIX))
-            )
-        })
+            bail!(
+                "tmux list-panes failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let fields = std::str::from_utf8(&output.stdout)?.trim_matches('\n');
+        if fields.is_empty() {
+            return Ok(false);
+        }
+        let mut fields = fields.splitn(3, '\t');
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some("1"), _, _) => Ok(false),
+            (Some("0"), Some(current), Some(start)) if !current.is_empty() => {
+                Ok(!super::utils::is_pane_running_shell_command(
+                    current,
+                    start.contains(PANE_ENV_FILE_PREFIX),
+                ))
+            }
+            _ => bail!("tmux did not report the state of pane {pane}"),
+        }
     }
 
     pub(crate) fn capture_pane_with_cursor_with_deadline(
@@ -1706,7 +1724,7 @@ impl Session {
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
         let target = match pinned_pane {
-            Some(pane) if self.confirms_live_agent_in(pane, deadline) => {
+            Some(pane) if self.probe_live_agent_in(pane, deadline)? => {
                 std::borrow::Cow::Borrowed(pane)
             }
             Some(_) => return Ok((String::new(), None)),
@@ -1759,6 +1777,12 @@ impl Session {
         let output = deadline.run(&mut command)?;
 
         if !output.status.success() {
+            if pinned_pane.is_some() {
+                bail!(
+                    "tmux capture failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return Ok((String::new(), None));
         }
 
