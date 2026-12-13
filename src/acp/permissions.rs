@@ -121,6 +121,7 @@ mod tests {
             ("Bash", "other", r#"{"command":"ls -la"}"#, false),
             ("Write", "other", r#"{"path":"/etc/hosts"}"#, true),
             ("Edit", "other", r#"{"path":"/etc/hosts"}"#, true),
+            ("Write", "execute", r#"{"path":"/etc/hosts"}"#, true),
             ("Read", "read", r#"{"path":"/etc/hosts"}"#, false),
             // only the second line of the command is dangerous
             ("Run a command", "execute", r#"{"command":"cd ~\nrm -rf work"}"#, true),

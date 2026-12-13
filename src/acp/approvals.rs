@@ -114,33 +114,34 @@ pub struct ResolvedApproval {
 /// Heuristic for "this tool call is destructive enough that mobile UI
 /// should require long-press confirmation."
 pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
+    let runs_command = matches!(tool_name, "Bash" | "Terminal") || kind == "execute";
+    let edits_file = matches!(tool_name, "Write" | "Edit") || kind == "edit";
     let title_and_args = format!("{tool_name}\n{args_preview}").to_lowercase();
-    match (tool_name, kind) {
-        ("Bash" | "Terminal", _) | (_, "execute") => {
-            title_and_args.contains("rm -rf")
-                || title_and_args.contains("rm -fr")
-                || title_and_args.contains("git push --force")
-                || title_and_args.contains("git push -f ")
-                || title_and_args.contains("drop table")
-                || title_and_args.contains("truncate ")
-                || title_and_args.contains("> /dev/sda")
-        }
-        ("Write" | "Edit", _) | (_, "edit") => {
-            // The arguments also hold the file's text, where `#!/usr/bin/env`
-            // would match, so they only count when no path can be read.
-            let path = summarize_target("edit", args_preview).to_lowercase();
-            let target = if path.is_empty() {
-                title_and_args
-            } else {
-                path
-            };
-            target.contains("/etc/")
-                || target.contains("/usr/")
-                || target.contains("/system/")
-                || target.contains("$home/.ssh")
-        }
-        _ => false,
+
+    let dangerous_command = runs_command
+        && (title_and_args.contains("rm -rf")
+            || title_and_args.contains("rm -fr")
+            || title_and_args.contains("git push --force")
+            || title_and_args.contains("git push -f ")
+            || title_and_args.contains("drop table")
+            || title_and_args.contains("truncate ")
+            || title_and_args.contains("> /dev/sda"));
+    if dangerous_command || !edits_file {
+        return dangerous_command;
     }
+
+    // The arguments also hold the file's text, where `#!/usr/bin/env`
+    // would match, so they only count when no path can be read.
+    let path = summarize_target("edit", args_preview).to_lowercase();
+    let target = if path.is_empty() {
+        title_and_args
+    } else {
+        path
+    };
+    target.contains("/etc/")
+        || target.contains("/usr/")
+        || target.contains("/system/")
+        || target.contains("$home/.ssh")
 }
 
 pub(crate) const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
