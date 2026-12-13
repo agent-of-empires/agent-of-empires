@@ -3,7 +3,6 @@ import { useSnapshotStore } from "./useSnapshotStore";
 import { listen } from "./domEvents";
 import { isIOS } from "../lib/platform";
 import { mayHaveSoftKeyboard } from "../lib/editingFocus";
-import { appWindowHeight } from "../lib/iosWindowHeight";
 
 interface MobileKeyboardSnapshot {
   isMobile: boolean;
@@ -71,7 +70,7 @@ export function useMobileKeyboard(releaseOnResume?: RefObject<HTMLElement | null
       const totalOcclusion = fullHeightRef.current - currentVvH;
       const open = editing && totalOcclusion > 100;
 
-      const padding = open ? Math.max(0, appWindowHeight() - currentVvH - safeBottom) : 0;
+      const padding = open ? Math.max(0, window.innerHeight - currentVvH - safeBottom) : 0;
 
       // Remembered per focus so a hardware keyboard, which never occludes, is not mistaken for a lost one.
       if (open) softKeyboardFor = focused;

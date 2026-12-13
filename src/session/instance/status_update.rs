@@ -375,6 +375,12 @@ impl Instance {
         )
     }
 
+    /// The `last_error` of a Terminal handoff that recovery dropped because it can no longer
+    /// finish, with the reason.
+    pub(crate) fn handoff_dropped(reason: &str) -> String {
+        format!("{HANDOFF_ENDED}: {reason}")
+    }
+
     /// What ended the row, when its error names the remedy in either form AoE writes: a poll's
     /// [`Self::name_refused_restart`] or an ended handoff's [`Self::handoff_refused`]. A bare tmux
     /// lead reads as that latch's own message.
