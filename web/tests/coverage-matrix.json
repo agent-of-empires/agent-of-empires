@@ -6093,9 +6093,17 @@
       "id": "acp.story.follow-up-order",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/useAcpSession.test.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
-      "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/PromptStrips.tsx"],
-      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus attachment upload time (#6691)."
+      "specs": [
+        "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/QueuedPromptsStrip.test.tsx",
+        "src/components/acp/StructuredView.queuedHeader.test.tsx"
+      ],
+      "components": [
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/components/acp/PromptStrips.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus about 5 s per MB of attachments, and only one tab sends it (#6691)."
     },
     {
       "id": "acp.story.queue-clear-composer",
