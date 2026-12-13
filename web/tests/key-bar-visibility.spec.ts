@@ -159,7 +159,7 @@ test("Settings › Terminal saves Key bar to the Daemon, for every browser", asy
       return route.fulfill({ json: { ok: true } });
     },
   );
-  await page.goto("/settings/terminal");
+  await page.goto("/settings/web-terminal");
 
   const select = page.getByRole("combobox").filter({ has: page.getByRole("option", { name: "Only with keyboard" }) });
   await expect(select).toHaveValue("always");

@@ -761,10 +761,20 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
     }).then((s) => {
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
