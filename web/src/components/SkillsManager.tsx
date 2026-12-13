@@ -363,7 +363,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               type="button"
               disabled={readOnly}
               onClick={() => setShowCreateForm((current) => !current)}
-              className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
               + New skill
             </button>
@@ -402,7 +402,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
               type="button"
               disabled={busy || readOnly || !newDirectory.trim()}
               onClick={() => void create()}
-              className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+              className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
               Create
             </button>
@@ -628,7 +628,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                         type="button"
                         disabled={busy || !dirty || readOnly}
                         onClick={() => void save()}
-                        className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="h-8 cursor-pointer rounded-md bg-brand-600 px-4 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Save
                       </button>
@@ -638,7 +638,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                       type="button"
                       disabled={busy || readOnly}
                       onClick={() => void adopt()}
-                      className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="h-8 cursor-pointer rounded-md bg-brand-600 px-3 text-[12px] md:text-meta font-semibold text-text-on-brand transition-colors duration-150 hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Adopt into AoE
                     </button>
