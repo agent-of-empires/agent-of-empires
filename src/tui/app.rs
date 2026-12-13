@@ -6960,6 +6960,51 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_declared_in_another_profile_keeps_the_no_agents_message_closed() {
+        for already_open in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::get_profile_dir("test").unwrap();
+            std::fs::write(
+                crate::session::get_profile_dir("elsewhere")
+                    .unwrap()
+                    .join("config.toml"),
+                "[session.custom_agents]\nelsewhere-agent = \"elsewhere-cmd\"\n",
+            )
+            .unwrap();
+            crate::session::config::update_config(|config| {
+                config.acp.structured_view = crate::session::config::StructuredView::Off;
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            if already_open {
+                app.home.show_no_agents();
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&[]),
+                detection: Default::default(),
+            })
+            .unwrap();
+
+            assert!(app.poll_tool_detection());
+
+            assert!(
+                app.home.no_agents_dialog.is_none(),
+                "message open after detection, already open before: {already_open}"
+            );
+        }
+    }
+
+    #[tokio::test]
     #[cfg(unix)]
     #[serial_test::serial]
     async fn forced_recheck_survives_an_in_flight_detection() {
