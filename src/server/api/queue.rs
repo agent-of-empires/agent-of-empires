@@ -22,8 +22,8 @@ use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::{ApiErrorCode, PromptAttachmentRef};
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
-    EditQueuedOutcome, QueuePersistFailed, QueueRoom, QueueSender, MAX_QUEUED_PROMPTS_PER_SESSION,
-    MAX_QUEUED_TEXT_BYTES,
+    EditQueuedOutcome, QueueOutcome, QueuePersistFailed, QueueRoom, QueueSender,
+    MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
 };
 use crate::server::AppState;
 
@@ -88,21 +88,16 @@ pub async fn queue_enqueue(
     // Serialize replacements with a concurrent drain (#3621). The prompt
     // endpoint already holds this guard before calling buffer_and_enqueue.
     let _submission = state.session_service.prompt_submission(&id).await;
-    // A client that lost the response to an earlier POST re-posts the same id; once the
-    // drain has delivered it, queueing it again would send it twice.
-    if state.session_service.was_prompt_delivered(&id, &req.id)
-        && !state
-            .session_service
-            .queued_prompts_snapshot(&id)
-            .await
-            .iter()
-            .any(|q| q.id == req.id)
-    {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({ "id": req.id, "delivered": true })),
-        )
-            .into_response();
+    // An in-flight retry can reach the Daemon after the original row is gone.
+    if let Some(outcome) = state.session_service.recent_queue_outcome(&id, &req.id) {
+        let rows = state.session_service.queued_prompts_snapshot(&id).await;
+        if !rows.iter().any(|q| q.id == req.id) {
+            let status = match outcome {
+                QueueOutcome::Delivered => "delivered",
+                QueueOutcome::Cleared => "cleared",
+            };
+            return Json(serde_json::json!({ "id": req.id, (status): true })).into_response();
+        }
     }
     if let Some((status, msg)) = queue_refusal(
         state
@@ -562,6 +557,8 @@ mod tests {
         assert_eq!(refused.headers().get(code).unwrap(), value);
         assert_eq!(list_ids("target").await, ["a", "b"]);
 
+        // A replay can still be in transit when GET lists the original row.
+        let replay = request(Method::POST, "target", Some(r#"{"id":"a","text":"a"}"#));
         for _ in 0..2 {
             assert_eq!(
                 request(
@@ -577,6 +574,14 @@ mod tests {
             assert_eq!(list_ids("target").await, ["b"]);
             assert_eq!(list_ids("other").await, ["a"]);
         }
+        let late = replay.await.unwrap();
+        assert_eq!(late.status(), StatusCode::OK);
+        assert_eq!(list_ids("target").await, ["b"]);
+        let body = to_bytes(late.into_body(), 8192).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({ "id": "a", "cleared": true })
+        );
         let pending = |session, prompt| {
             state
                 .acp_event_store

@@ -2289,7 +2289,7 @@ async function queueWrite(sessionId: string, init: RequestInit, successStatus: n
 }
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id that identifies the optimistic row. Both queueing and prior delivery return 200. */
+ *  id that identifies the optimistic row. A 200 can also acknowledge prior delivery or Clear. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {

@@ -294,6 +294,12 @@ Missing or malformed scopes return a client error. Duplicate and
 absent IDs are ignored. A `204` confirms persisted removal of matching rows.
 Attachment cleanup is best-effort.
 
+The Daemon remembers the last 100 IDs removed by a successful bulk Clear in
+each Session, separately from the last 100 delivered IDs. A late
+`POST /api/sessions/{id}/queue` for a removed row returns `200` with
+`{"id":"prompt-id","cleared":true}` without requeueing it. This history is
+in memory and ends when the Session is deleted or the Daemon restarts.
+
 A failed write with a completed rollback returns `500` with
 `AoE-Error-Code: queue_clear_not_saved`. A `503` with
 `AoE-Error-Code: outcome_unconfirmed` means the write may have succeeded.

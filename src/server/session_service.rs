@@ -8,7 +8,7 @@
 //! same underlying state, so both views stay consistent; neither owns the
 //! other, which avoids an `AppState`/`PluginHost` reference cycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -224,9 +224,18 @@ pub(crate) enum QueuePersistFailed {
 /// than just memory.
 pub(crate) const MAX_QUEUED_PROMPTS_PER_SESSION: usize = 100;
 
-/// How many delivered prompt ids a session remembers, see
-/// [`SessionService::was_prompt_delivered`].
-const MAX_DELIVERED_PROMPT_IDS: usize = MAX_QUEUED_PROMPTS_PER_SESSION;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueOutcome {
+    Delivered,
+    Cleared,
+}
+
+// Clearing a full queue must not evict the last delivery's retry protection.
+#[derive(Default)]
+struct RecentQueueIds {
+    delivered: VecDeque<String>,
+    cleared: VecDeque<String>,
+}
 
 /// Cap on a single queued prompt's text. Unlike `/acp/prompt`, which streams straight to the
 /// agent, this text is persisted and rewritten on every subsequent queue mutation, so
@@ -350,9 +359,8 @@ pub struct SessionService {
     /// Per-session prompt-submission locks. See
     /// [`SessionService::prompt_submission`].
     prompt_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Recently delivered queue-row ids per session, newest last, so a re-POST
-    /// of a delivered id is answered rather than queued again. In memory only.
-    delivered_prompt_ids: std::sync::Mutex<HashMap<String, std::collections::VecDeque<String>>>,
+    /// Recent queue outcomes per session, in memory only.
+    recent_queue_ids: std::sync::Mutex<HashMap<String, RecentQueueIds>>,
     /// Test-only tap on [`SessionService::prompt_submission`], fired before it
     /// reaches `prompt_locks`. See [`SessionService::watch_submission_claims`].
     #[cfg(test)]
@@ -579,7 +587,7 @@ impl SessionService {
             persist_locks: RwLock::new(HashMap::new()),
             reload_gate: Arc::new(RwLock::new(())),
             prompt_locks: RwLock::new(HashMap::new()),
-            delivered_prompt_ids: std::sync::Mutex::new(HashMap::new()),
+            recent_queue_ids: std::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             submission_claims: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -2584,6 +2592,7 @@ impl SessionService {
                 return Ok(());
             };
             persisted?;
+            service.record_queue_outcome(&id, &cleared_ids, QueueOutcome::Cleared);
             for prompt_id in &cleared_ids {
                 service
                     .acp_event_store
@@ -2939,37 +2948,47 @@ impl SessionService {
         );
         // Recorded before the retire, under the submission guard, so any later
         // POST of one of these ids sees it.
-        self.record_delivered_prompts(id, &sent_ids);
+        self.record_queue_outcome(id, &sent_ids, QueueOutcome::Delivered);
         // Retire only the delivered rows; prompts enqueued during the send
         // survive into the next drain.
         self.retire_drained_rows(id, sent_ids).await;
     }
 
-    fn record_delivered_prompts(&self, id: &str, ids: &[String]) {
+    fn record_queue_outcome(&self, id: &str, ids: &[String], outcome: QueueOutcome) {
         let mut all = self
-            .delivered_prompt_ids
+            .recent_queue_ids
             .lock()
-            .expect("delivered_prompt_ids mutex poisoned");
+            .expect("recent_queue_ids mutex poisoned");
         let recent = all.entry(id.to_string()).or_default();
-        recent.extend(ids.iter().cloned());
-        while recent.len() > MAX_DELIVERED_PROMPT_IDS {
-            recent.pop_front();
+        let history = match outcome {
+            QueueOutcome::Delivered => &mut recent.delivered,
+            QueueOutcome::Cleared => &mut recent.cleared,
+        };
+        history.extend(ids.iter().cloned());
+        while history.len() > MAX_QUEUED_PROMPTS_PER_SESSION {
+            history.pop_front();
         }
     }
 
-    /// Whether the drain delivered `prompt_id` recently and its row is gone.
-    pub(crate) fn was_prompt_delivered(&self, id: &str, prompt_id: &str) -> bool {
-        self.delivered_prompt_ids
+    pub(crate) fn recent_queue_outcome(&self, id: &str, prompt_id: &str) -> Option<QueueOutcome> {
+        let all = self
+            .recent_queue_ids
             .lock()
-            .expect("delivered_prompt_ids mutex poisoned")
-            .get(id)
-            .is_some_and(|recent| recent.iter().any(|p| p == prompt_id))
+            .expect("recent_queue_ids mutex poisoned");
+        let recent = all.get(id)?;
+        if recent.delivered.iter().any(|p| p == prompt_id) {
+            Some(QueueOutcome::Delivered)
+        } else if recent.cleared.iter().any(|p| p == prompt_id) {
+            Some(QueueOutcome::Cleared)
+        } else {
+            None
+        }
     }
 
-    pub(crate) fn forget_delivered_prompts(&self, id: &str) {
-        self.delivered_prompt_ids
+    pub(crate) fn forget_queue_outcomes(&self, id: &str) {
+        self.recent_queue_ids
             .lock()
-            .expect("delivered_prompt_ids mutex poisoned")
+            .expect("recent_queue_ids mutex poisoned")
             .remove(id);
     }
 
@@ -6039,23 +6058,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivered_prompt_ids_are_bounded_and_dropped_with_the_session() {
+    async fn queue_outcomes_are_bounded_independently_and_dropped_with_the_session() {
         let service = crate::server::test_support::build_test_app_state(vec![])
             .session_service
             .clone();
-        let ids = |n: usize| (0..n).map(|n| format!("q{n}")).collect::<Vec<_>>();
-        // A full-queue batch keeps every id, so a retry of its first row is still answered.
-        service.record_delivered_prompts("s", &ids(MAX_QUEUED_PROMPTS_PER_SESSION));
-        assert!(service.was_prompt_delivered("s", "q0"));
-        service.record_delivered_prompts(
-            "s",
-            &ids(MAX_DELIVERED_PROMPT_IDS + 1)[MAX_DELIVERED_PROMPT_IDS..],
-        );
-        assert!(!service.was_prompt_delivered("s", "q0"), "oldest evicted");
-        assert!(service.was_prompt_delivered("s", &format!("q{MAX_DELIVERED_PROMPT_IDS}")));
-        assert!(!service.was_prompt_delivered("other", "q1"));
-        service.forget_delivered_prompts("s");
-        assert!(!service.was_prompt_delivered("s", "q1"));
+        let cases = [
+            ("sent", QueueOutcome::Delivered),
+            ("removed", QueueOutcome::Cleared),
+        ];
+        for (prefix, outcome) in cases {
+            let ids = (0..MAX_QUEUED_PROMPTS_PER_SESSION)
+                .map(|n| format!("{prefix}{n}"))
+                .collect::<Vec<_>>();
+            service.record_queue_outcome("s", &ids, outcome);
+        }
+        for (prefix, outcome) in cases {
+            let first = format!("{prefix}0");
+            assert_eq!(service.recent_queue_outcome("s", &first), Some(outcome));
+            assert_eq!(service.recent_queue_outcome("other", &first), None);
+            let next = format!("{prefix}-next");
+            service.record_queue_outcome("s", std::slice::from_ref(&next), outcome);
+            assert_eq!(service.recent_queue_outcome("s", &first), None);
+            assert_eq!(service.recent_queue_outcome("s", &next), Some(outcome));
+        }
+        service.forget_queue_outcomes("s");
+        assert_eq!(service.recent_queue_outcome("s", "sent1"), None);
+        assert_eq!(service.recent_queue_outcome("s", "removed1"), None);
     }
 
     #[tokio::test]
@@ -9692,6 +9720,7 @@ blocked_markers = ["reached the concurrent session limit"]
         drop(fail_writes);
 
         assert!(matches!(failed, Err(QueuePersistFailed::RolledBack)));
+        assert_eq!(service.recent_queue_outcome(&id, "a"), None);
         assert_eq!(disk_ids(), ["a", "b"]);
         let memory = service.queued_prompts_snapshot(&id).await;
         assert_eq!(
