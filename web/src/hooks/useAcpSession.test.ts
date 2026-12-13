@@ -2731,7 +2731,8 @@ describe("server queue", () => {
   it.each([
     ["before its POST runs", "before"],
     ["while its POST is in flight", "in-flight"],
-  ] as const)("re-sends the latest text of a row the user edits %s", async (_, when) => {
+    ["while its POST is in flight and the follow-up PATCH fails", "refused"],
+  ] as const)("confirms a pending edit only after the server saves it %s", async (_, when) => {
     const a = `sess-edited-${when}`;
     const queuedAt = "2026-01-01T00:00:00.000Z";
     const pending = ["A", "B"].map((id) => ({ id, text: id, queuedAt, pending: true }));
@@ -2760,16 +2761,25 @@ describe("server queue", () => {
     queuePostHeld = null;
     queuePostStarted = null;
     queuePostUncommitted = null;
-    act(() => void hook.result.current.editQueuedPrompt("B", "B edited"));
+    if (when === "refused") queuePatchRefusal = { status: 500, message: "queue change could not be saved" };
+    const saved = vi.fn();
+    act(() => void hook.result.current.editQueuedPrompt("B", "B edited").then(saved));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    await flushAsync();
     const listed = lists();
-    release.resolve();
+    try {
+      expect(saved).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    await waitFor(() => expect(saved).toHaveBeenCalledWith(when !== "refused"));
     await waitFor(() => expect(lists()).toBeGreaterThan(listed));
-    expect(serverQueue.get("B")?.text).toBe("B edited");
+    const expected = when === "refused" ? "B" : "B edited";
+    expect(serverQueue.get("B")?.text).toBe(expected);
     // An edit before the POST runs is posted as is; one in flight is patched after the save.
     const postedB = posts("/queue").filter((c) => JSON.parse(c.body!).id === "B");
     expect(postedB.map((c) => JSON.parse(c.body!).text)).toEqual([when === "before" ? "B edited" : "B"]);
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["A", "B edited"]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["A", expected]);
     hook.unmount();
   });
 
@@ -2790,7 +2800,10 @@ describe("server queue", () => {
     queuePostUncommitted = null;
     queuePostStarted = null;
     const id = hook.result.current.state.queuedPrompts[0]!.id;
-    act(() => void hook.result.current.editQueuedPrompt(id, "edited"));
+    let editing = Promise.resolve(false);
+    act(() => {
+      editing = hook.result.current.editQueuedPrompt(id, "edited");
+    });
     await flushAsync();
     expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
     expect(serverQueue.has(id)).toBe(false);
@@ -2798,6 +2811,7 @@ describe("server queue", () => {
 
     hook.unmount();
     commit.resolve();
+    expect(await editing).toBe(false);
     await waitFor(() => expect(serverQueue.get(id)?.text).toBe("original"));
     const reopened = await openSession(sessionId);
     await waitFor(() => expect(serverQueue.get(id)?.text).toBe("edited"));

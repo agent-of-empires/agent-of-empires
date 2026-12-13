@@ -4974,7 +4974,7 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/hooks/useAcpSession.ts"
       ],
-      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. An accepted submission clears its draft even if its queue row has since drained. Reopening preserves a pending edit and reconciliation keeps the latest text. If reconciliation fails after the server accepts the POST, the client reports the error and follows the server's row through drain. An intentional repeat gets a new ID."
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. An accepted submission clears its draft even if its queue row has since drained. An edit that reaches the server before its row closes the editor only when the enqueue or a follow-up PATCH confirms the text. Reopening preserves a pending edit and reconciliation keeps the latest text. If reconciliation fails after the server accepts the POST, the client reports the error and follows the server's row through drain. An intentional repeat gets a new ID."
     },
     {
       "id": "acp.prompt-idempotency",

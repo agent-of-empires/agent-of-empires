@@ -167,7 +167,7 @@ interface QueuePosts {
   tail: Promise<unknown>;
   posted: Set<string>;
   removed: Set<string>;
-  edited: Map<string, string>;
+  edited: Map<string, { text: string; confirm: () => void }>;
 }
 const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
@@ -322,11 +322,11 @@ function showServerQueued(sessionId: string, id: string, text: string, attachmen
 }
 
 function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Promise<T>): Promise<T> {
-  const entry = queuePosts.get(sessionId) ?? {
+  const entry: QueuePosts = queuePosts.get(sessionId) ?? {
     tail: Promise.resolve(),
     posted: new Set<string>(),
     removed: new Set<string>(),
-    edited: new Map<string, string>(),
+    edited: new Map(),
   };
   const run = entry.tail.then(() => task(entry));
   entry.tail = run;
@@ -347,7 +347,7 @@ async function postQueuedRow(
   pendingEdit?: string,
 ): Promise<QueuePostResult> {
   if (entry.posted.has(row.id) || entry.removed.has(row.id)) return "confirmed";
-  const sent = entry.edited.get(row.id) ?? row.text;
+  const sent = entry.edited.get(row.id)?.text ?? row.text;
   const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent });
   if (!saved) return "post_failed";
   entry.posted.add(row.id);
@@ -368,7 +368,7 @@ async function postQueuedRow(
   }
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;
-  let latest = entry.edited.get(row.id) ?? pendingEdit;
+  let latest = entry.edited.get(row.id)?.text ?? pendingEdit;
   while (latest !== undefined && latest !== storedText) {
     const write = editServerQueuedPrompt(sessionId, row.id, latest);
     trackQueueWrite(sessionId, write);
@@ -377,7 +377,7 @@ async function postQueuedRow(
       dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
       return "confirmed";
     }
-    const next = entry.edited.get(row.id);
+    const next = entry.edited.get(row.id)?.text;
     if (result !== "saved" && (next === undefined || next === latest)) {
       dispatchQueueAction(sessionId, { kind: "confirm_queued_prompt", id: row.id, text: latest });
       dispatchQueueAction(sessionId, {
@@ -389,6 +389,7 @@ async function postQueuedRow(
     if (result === "saved") storedText = latest;
     latest = next;
   }
+  entry.edited.get(row.id)?.confirm();
   bumpQueueMutations();
   dispatchQueueAction(sessionId, { kind: "confirm_queued_prompt", id: row.id });
   return "confirmed";
@@ -430,8 +431,15 @@ function enqueueServer(
   });
 }
 
-function markQueuedEdited(sessionId: string, id: string, text: string): void {
-  queuePosts.get(sessionId)?.edited.set(id, text);
+async function markQueuedEdited(sessionId: string, id: string, text: string): Promise<boolean> {
+  const entry = queuePosts.get(sessionId);
+  if (!entry) return false;
+  return new Promise<boolean>((resolve) => {
+    entry.edited.set(id, { text, confirm: () => resolve(true) });
+    // A failed or skipped POST can finish without confirming the edit.
+    const unconfirmed = () => resolve(false);
+    void entry.tail.then(unconfirmed, unconfirmed);
+  });
 }
 
 // Tracks optimistic queue changes and acknowledged admissions.
@@ -819,7 +827,7 @@ export function useAcpSession(
       if (!sessionId || Array.from(queueWrites.get(sessionId)?.values() ?? []).includes(id)) return false;
       const pending = queuedPromptsRef.current.some((q) => q.id === id && q.pending);
       dispatch({ kind: "edit_queued_prompt", id, text });
-      markQueuedEdited(sessionId, id, text);
+      const savedByPost = markQueuedEdited(sessionId, id, text);
       bumpQueueMutations();
       const write = editServerQueuedPrompt(sessionId, id, text).then((result) => {
         if (result === "saved") {
@@ -829,7 +837,7 @@ export function useAcpSession(
           }
           return true;
         }
-        if (result === "gone" && pending) return false;
+        if (result === "gone" && pending) return savedByPost;
         if (result === "gone") {
           dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
         } else if (typeof result === "object") {
