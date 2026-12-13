@@ -187,7 +187,7 @@ impl Shared {
         {
             return;
         }
-        if matches!(update.capabilities, MaybeUndefined::Undefined) {
+        if local_prompt_signals && matches!(update.capabilities, MaybeUndefined::Undefined) {
             let known = self
                 .subagents
                 .lock()
@@ -1001,6 +1001,50 @@ mod tests {
             })
             .collect();
         assert_eq!(published, [true, true]);
+    }
+
+    /// A replayed batch registers whole, so its route is not the roster's
+    /// stale view: the roster must not overwrite the route's capability.
+    #[tokio::test]
+    async fn replay_does_not_restore_cancel_capability_from_the_roster() {
+        let (ingress, shared, _events) = harness();
+        let update = |extra: serde_json::Value| {
+            let mut update = serde_json::json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child",
+                "state": { "state": "running" },
+            });
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::json!({ "sessionId": "root", "update": update })
+        };
+        feed(
+            &ingress,
+            &shared,
+            update(serde_json::json!({ "capabilities": { "cancel": {} } })),
+        )
+        .await;
+        shared
+            .subagents
+            .lock()
+            .unwrap()
+            .get_mut("child")
+            .unwrap()
+            .cancel_capable = false;
+        let (replayed, _guard) = ingress
+            .notification(notification(update(serde_json::json!({}))), None)
+            .await
+            .unwrap()
+            .unwrap();
+        shared.handle_notification(replayed, false).await;
+        assert!(
+            ingress
+                .child_route(&"child".to_string().into())
+                .unwrap()
+                .cancel_capable
+        );
     }
 
     /// A child silent past the floor stops holding the turn even while a

@@ -225,6 +225,7 @@ fn register_child(
     idle_clock: &mut u64,
     root: Option<&SessionId>,
     notification: &SessionNotification,
+    evict: bool,
 ) -> bool {
     let SessionUpdate::SubagentUpdate(update) = &notification.update else {
         return false;
@@ -244,7 +245,7 @@ fn register_child(
             let parents: HashSet<&SessionId> = children.values().map(|r| &r.parent).collect();
             let idle = children
                 .iter()
-                .filter(|(id, _)| *id != parent && !parents.contains(id))
+                .filter(|(id, _)| evict && *id != parent && !parents.contains(id))
                 .filter_map(|(id, route)| Some((route.idle_since?, id)))
                 .min_by_key(|(since, _)| *since)
                 .map(|(_, id)| id.clone());
@@ -406,21 +407,13 @@ impl SessionIngress {
                     &mut state.idle_clock,
                     id.as_ref(),
                     &notification,
+                    false,
                 );
                 updates.push(notification);
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
             }
         }
-        // A child evicted later in the batch must not replay as root traffic.
-        updates.retain(|notification| {
-            let routed = Some(&notification.session_id) == id.as_ref()
-                || children.contains_key(&notification.session_id);
-            if !routed && is_adapter_frame(notification) {
-                discarded += 1;
-            }
-            routed
-        });
         state.discarded_adapter_frames = state.discarded_adapter_frames.saturating_add(discarded);
         state.route_limit_hit = limit_hit;
         state.current = id;
@@ -500,7 +493,8 @@ impl SessionIngress {
             idle_clock,
             ..
         } = &mut *state;
-        *route_limit_hit |= register_child(children, idle_clock, current.as_ref(), &notification);
+        *route_limit_hit |=
+            register_child(children, idle_clock, current.as_ref(), &notification, true);
         Ok(Some(notification))
     }
 
@@ -522,6 +516,7 @@ impl SessionIngress {
     }
 
     /// Re-apply a capability an evicted route lost; the roster remembers it.
+    /// Live path only: a replayed batch registers whole before it is handled.
     pub(super) fn restore_cancel_capable(&self, id: &SessionId, capable: bool) {
         if let Some(route) = self.state.lock().unwrap().children.get_mut(id) {
             route.cancel_capable = capable;
@@ -1074,26 +1069,25 @@ mod tests {
     }
 
     #[test]
-    fn finish_drops_frames_of_a_route_evicted_in_the_same_batch() {
+    fn finish_refuses_a_new_child_at_the_cap_instead_of_evicting() {
         let root = SessionId::from("root");
         let ingress = SessionIngress::new(Some(root.clone()));
         ingress.begin();
         let idle = || serde_json::json!({ "state": "idle" });
-        let running = || serde_json::json!({ "state": "running" });
-        let mut batch = vec![announce_in_state("root", "c0", idle()), notif("c0")];
-        for i in 1..MAX_CHILDREN {
-            batch.push(announce_in_state("root", &format!("c{i}"), running()));
-        }
-        // Evicts c0, the only idle leaf.
-        batch.push(announce("root", "new"));
-        for n in batch {
+        for i in 0..MAX_CHILDREN {
+            let n = announce_in_state("root", &format!("c{i}"), idle());
             ingress.route(n, None).unwrap();
         }
+        ingress.route(announce("root", "new"), None).unwrap();
         let replay = ingress.finish(Some(root)).unwrap();
-        assert!(replay.iter().all(|n| n.session_id.0.as_ref() != "c0"));
         assert_eq!(replay.len(), MAX_CHILDREN + 1);
-        assert!(ingress.child_route(&SessionId::from("c0")).is_none());
-        assert_eq!(ingress.take_discarded_adapter_frames(), 1);
+        assert!(ingress.take_route_limit_hit());
+        assert!(ingress.child_route(&SessionId::from("new")).is_none());
+        for i in 0..MAX_CHILDREN {
+            assert!(ingress
+                .child_route(&SessionId::from(format!("c{i}")))
+                .is_some());
+        }
     }
 
     #[tokio::test]
