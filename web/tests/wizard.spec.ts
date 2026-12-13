@@ -104,6 +104,22 @@ test.describe("essentials", () => {
     await expect(wizard(page).getByLabel("First message")).toBeFocused();
   });
 
+  test("a project's New session button leaves Group empty although its latest session has one", async ({ page }) => {
+    await startWizard(page, {
+      project: false,
+      sessions: [sessionStub({ group_path: "backend" })],
+      groups: [{ path: "backend", session_count: 1, archived: false }],
+    });
+    await page
+      .getByRole("button", { name: /New session in .*example/i })
+      .first()
+      .click();
+    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await showMoreOptions(page);
+    await expect(wizard(page).getByLabel(GROUP_LABEL, { exact: true })).toHaveValue("");
+  });
+
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
     // Tooltips portal a fixed z-50 span to body; an equal-z overlay loses to the later DOM node.
     await mockWizardApis(page, { sessions: [] });
@@ -912,7 +928,7 @@ test.describe("View row", () => {
           }),
         );
         await reason.getByRole("button", { name: "Change in Settings" }).click();
-        await expect(page).toHaveURL(/\/settings\/structured-view\?(.*&)?field=acp\.allowed_agents$/);
+        await expect(page).toHaveURL(/\/settings\/defaults\?(.*&)?field=acp\.allowed_agents$/);
         await expect(page.locator('[data-settings-field="acp.allowed_agents"]')).toBeVisible();
       });
 

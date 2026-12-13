@@ -68,6 +68,9 @@ pub struct AgentProfile {
     /// plugin credentials as references and keep the values off the command line. Verified
     /// for `claude-agent-acp` only; other agents get no plugin entries.
     pub expands_mcp_env_refs: bool,
+    /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
+    /// entries loses nothing and needs no notice.
+    pub ignores_mcp_servers: bool,
     /// The agent's todo tool is trusted, so title heuristics may render a todo card.
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
@@ -238,6 +241,7 @@ impl AgentProfile {
             native_config_agent: None,
             supports_subagents: false,
             expands_mcp_env_refs: false,
+            ignores_mcp_servers: false,
             todos: false,
             skills: false,
             legacy_mode_fallback: false,
@@ -477,6 +481,7 @@ pub static PI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "pi".into();
         p.native_config_agent = Some("pi");
+        p.ignores_mcp_servers = true;
     })
 });
 

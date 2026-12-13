@@ -49,7 +49,7 @@ test("a Settings tab intro reads on a phone, folds into About, and stays folded 
   const about = page.getByRole("button", { name: "About this tab" });
   await deferSetup(page, serve.baseUrl);
   await page.setViewportSize({ width: 375, height: 800 });
-  await page.goto(`${serve.baseUrl}/settings/worktree`);
+  await page.goto(`${serve.baseUrl}/settings/worktrees`);
   await expect(intro).toBeVisible({ timeout: 10_000 });
   const box = await intro.boundingBox();
   expect(box && box.x >= 0 && box.x + box.width <= 375).toBe(true);
@@ -76,7 +76,7 @@ test("a read-only dashboard keeps a Settings intro fold on the device across a r
 }) => {
   const intro = page.getByRole("region", { name: "About this tab" });
   const about = page.getByRole("button", { name: "About this tab" });
-  await page.goto(`${serveReadOnly.baseUrl}/settings/worktree`);
+  await page.goto(`${serveReadOnly.baseUrl}/settings/worktrees`);
   await expect(intro).toBeVisible({ timeout: 10_000 });
   await intro.getByRole("button", { name: "Got it" }).click();
   await expect(about).toBeVisible();

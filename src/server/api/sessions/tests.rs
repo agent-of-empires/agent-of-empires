@@ -2254,6 +2254,121 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_stop_fences_the_target_and_keeps_the_existing_noop() -> anyhow::Result<()> {
+    use crate::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use tower::ServiceExt;
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("stopped Terminal", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.view = crate::session::View::Terminal;
+    row.status = Status::Stopped;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_test_app_state_with_policy(
+        vec![row.clone()],
+        vec!["localhost".into()],
+        Vec::new(),
+        None,
+    );
+    let storage = Storage::new("default", state.file_watch.clone())?;
+    storage.update(|rows, _| {
+        rows.push(row);
+        Ok(())
+    })?;
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+    let epoch = state
+        .runtime
+        .publish(&state)
+        .await?
+        .value
+        .cursor
+        .epoch
+        .clone();
+    let app = crate::server::test_support::build_router_for_test(state);
+    let request = |route: &str, epoch: Option<&str>, profile: &str| {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/{route}"))
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                crate::server::peer::ConnectionPeer::UnixOwner {
+                    uid: nix::unistd::geteuid().as_raw(),
+                },
+            ));
+        if let Some(epoch) = epoch {
+            builder = builder.header(RUNTIME_EPOCH_HEADER, epoch);
+        }
+        builder
+            .body(if route == "stop" {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(serde_json::json!({"expected_profile": profile}).to_string())
+            })
+            .unwrap()
+    };
+    for (request_epoch, profile, code) in [
+        (None, "default", "runtime_epoch_mismatch"),
+        (
+            Some("previous-daemon-lifetime"),
+            "default",
+            "runtime_epoch_mismatch",
+        ),
+        (Some(epoch.as_str()), "different-profile", "stale_target"),
+    ] {
+        let before = std::fs::read(storage.sessions_path())?;
+        let response = app
+            .clone()
+            .oneshot(request("stop-terminal", request_epoch, profile))
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    }
+
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Structured;
+        Ok(())
+    })?;
+    let before = std::fs::read(storage.sessions_path())?;
+    let refusal = app
+        .clone()
+        .oneshot(request("stop-terminal", Some(&epoch), "default"))
+        .await?;
+    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(refusal.headers()[ERROR_CODE_HEADER], "stale_target");
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    storage.update(|rows, _| {
+        rows[0].view = crate::session::View::Terminal;
+        Ok(())
+    })?;
+
+    for (route, outcome) in [("stop", None), ("stop-terminal", Some("already_stopped"))] {
+        let response = app
+            .clone()
+            .oneshot(request(route, Some(&epoch), "default"))
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[RUNTIME_EPOCH_HEADER], epoch);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["id"], id);
+        assert_eq!(
+            body.get("outcome").and_then(serde_json::Value::as_str),
+            outcome
+        );
+        let saved = storage.load()?;
+        assert_eq!(saved[0].status, Status::Stopped);
+        assert!(saved[0].lifecycle_reservation.is_none());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Result<()> {
@@ -6431,41 +6546,88 @@ async fn create_rejects_a_workspace_without_a_worktree() {
 #[serial_test::serial]
 async fn create_takes_the_bundled_agent_only_in_structured_view() {
     let _home = crate::session::test_support::isolate_app_dir();
+    // A default that would pick Terminal proves the bundled agent keeps Structured for an
+    // omitted view instead of taking the configured default.
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+    })
+    .unwrap();
     let project = tempfile::tempdir().unwrap();
+    // An installed `aoe-agent` would answer the adapter probe, so hide both PATH and the
+    // fixed directories the resolver scans past it.
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    let _fixed_dirs = crate::acp::acp_client::skip_fixed_search_dirs();
     let state = crate::server::test_support::build_test_app_state(Vec::new());
-    // An omitted view opens Structured for it rather than the profile's default.
-    for (view, refused_as) in [
-        (
-            Some("terminal"),
-            Some("aoe-agent runs only in Structured view"),
-        ),
-        (Some("structured"), None),
-        (None, None),
-    ] {
+    let request = |extra: serde_json::Value| {
         let mut body = serde_json::json!({
             "path": project.path().to_string_lossy(),
             "tool": "aoe-agent",
             "title": "bundled",
         });
-        if let Some(view) = view {
-            body["view"] = view.into();
-        }
-        let (status, json) = post_create(&state, body).await;
-        match refused_as {
-            Some(message) => {
-                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
-                assert_eq!(json["message"], message);
-            }
-            // No adapter is installed here, so only the view and identity checks are in question.
-            None => {
-                assert_ne!(json["message"], "Unknown agent 'aoe-agent'", "{json}");
-                assert_ne!(
-                    json["message"], "aoe-agent runs only in Structured view",
-                    "{json}"
-                );
-            }
-        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    // No adapter is installed here, so a Structured create gets past the identity check and
+    // the view and stops at the adapter refusal; that code is what proves both.
+    for extra in [
+        serde_json::json!({ "view": "structured" }),
+        serde_json::json!({}),
+    ] {
+        let (status, json) = post_create(&state, request(extra.clone())).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{extra}: {json}"
+        );
+        assert_eq!(json["error"], "acp_adapter_missing", "{extra}: {json}");
     }
+    let (status, json) =
+        post_create(&state, request(serde_json::json!({ "view": "terminal" }))).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(
+        json["message"], "aoe-agent runs only in Structured view",
+        "{json}"
+    );
+    assert!(state.instances.read().await.is_empty());
+}
+
+/// A configured agent that happens to be named like the bundled one keeps its own commands.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_treats_a_configured_aoe_agent_as_a_tool() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .custom_agents
+            .insert("aoe-agent".into(), "/bin/true".into());
+    })
+    .unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, json) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "aoe-agent", "view": "terminal",
+            "profile": "test", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{json}");
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == json["id"].as_str().unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(row.tool, "aoe-agent");
+    assert_eq!(row.command, "/bin/true");
+    assert_eq!(row.view, crate::session::View::Terminal);
 }
 
 #[test]
@@ -11629,7 +11791,9 @@ fn a_create_cancelled_during_its_container_setup_pull_reads_as_cancelled() {
                 cancel.cancel();
             }
             if shared {
-                runtime.cancel_pull(IMAGE, Duration::from_secs(5));
+                runtime
+                    .cancel_pull(IMAGE, None, Duration::from_secs(5))
+                    .unwrap();
             } else {
                 until("the create's cancel didn't end its setup", &|| {
                     create.is_finished()
