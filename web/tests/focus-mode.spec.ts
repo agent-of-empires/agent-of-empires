@@ -1,7 +1,7 @@
 // Focus mode (`/session/<id>?focus=1`): a window showing only one Session, entered in place from the Session menu.
 
 import type { Page } from "@playwright/test";
-import { test, expect } from "./helpers/mockedTest";
+import { installDefaultMocks, test, expect } from "./helpers/mockedTest";
 import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
 import { sessionResponse } from "./helpers/sessions";
 
@@ -279,4 +279,62 @@ test("Open in its own window pops the session out and leaves this tab as it was"
   await expect(popup).toHaveURL(/\/session\/s-2\?focus=1$/);
   await expect(page).toHaveURL("/session/s-1");
   await expect(page.locator(SIDEBAR)).toBeVisible();
+});
+
+test("Open in its own window keeps the dashboard's plugin sort marker, also after that window closes", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const dashboard = await installSidebarMocks(page, { sessions: SESSIONS });
+  const entries = [
+    {
+      plugin_id: "acme.kit",
+      slot: "sort-key",
+      id: "by-metric",
+      payload: { label: "Metric", column: "metric", direction: "desc" },
+    },
+  ];
+  await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries, notifications: [] } }));
+  await page.goto("/session/s-1");
+  await page.getByTestId("sidebar-view-toggle").click();
+  await page.getByTestId("sidebar-sort-option-plugin-by-metric").click();
+  await expect.poll(() => dashboard.view.web_plugin_sort).toBe("Metric");
+  await page.keyboard.press("Escape");
+
+  // The popup's routes can only be installed once it exists, so it first loads an empty document.
+  await page.context().route(
+    (url) => url.pathname === "/session/s-2",
+    (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+    { times: 1 },
+  );
+  await page.locator(SIDEBAR).getByTestId("sidebar-session-row").filter({ hasText: "Goths" }).click({
+    button: "right",
+  });
+  await page.getByTestId("sidebar-context-menu-more").click();
+  const [popup] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.getByTestId("sidebar-context-menu-own-window").click(),
+  ]);
+  await installDefaultMocks(popup);
+  const focus = await installSidebarMocks(popup, { sessions: SESSIONS, view: dashboard.view });
+  // A window writes the shared view only once /api/about says it may, so answer that before the first read.
+  const writable = popup.waitForEvent("requestfinished", (r) => new URL(r.url()).pathname === "/api/about");
+  let reads = 0;
+  await popup.route(
+    (url) => url.pathname === "/api/sessions",
+    async (r) => {
+      reads += 1;
+      await writable;
+      await r.fallback();
+    },
+  );
+  await popup.reload();
+  await expect(popup.getByRole("button", { name: /^All Sessions/ })).toBeVisible();
+  // The window decides about a leftover marker on its first read, so by the next one it has written any clear.
+  await expect.poll(() => reads, { timeout: 10_000 }).toBeGreaterThan(1);
+  expect(focus.viewPatches).toEqual([]);
+
+  await popup.close({ runBeforeUnload: true });
+  await expect.poll(() => popup.isClosed()).toBe(true);
+  expect(focus.viewPatches).toEqual([]);
 });
