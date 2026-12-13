@@ -857,7 +857,7 @@ Repository hook and MCP approvals are persisted against the source repository
 before provisioning begins. Failure to persist approval aborts creation.
 
 The optional `cli` object carries CLI selection intent: `parent`, `projects`,
-`command`, `fork_source`, `generated_name`, `no_submodules`, and `worktree_path_id`.
+`command`, `fork_source`, `generated_name`, `no_submodules`, `workspace`, `no_sandbox`, and `worktree_path_id`.
 Selectors, project registries, configuration and paths are resolved on the Daemon host.
 A `cli.parent` follows `parent_session_id`'s rules and codes: a missing or trashed parent is
 `400 parent_not_found`. The parent is checked
@@ -871,6 +871,7 @@ launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
 `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
+`cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
 Interrupting the CLI while launch is pending leaves the created session intact;
 inspect Daemon state before retrying launch.

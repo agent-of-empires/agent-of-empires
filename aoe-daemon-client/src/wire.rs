@@ -222,6 +222,9 @@ pub struct CliCreationOptions {
     /// `None` follows `worktree.workspace_by_default` on the Daemon host.
     #[serde(default)]
     pub workspace: Option<bool>,
+    /// Skip `sandbox.enabled_by_default` on the Daemon host.
+    #[serde(default)]
+    pub no_sandbox: bool,
     pub worktree_path_id: Option<String>,
 }
 
