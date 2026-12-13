@@ -857,13 +857,67 @@ mod tests {
         assert_eq!(subagent.parent_tool_call_id, None);
     }
 
+    /// A `subagent_update` from the root for `child`.
+    fn subagent_state(child: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sessionId": "root",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": child,
+                "state": { "state": state },
+            },
+        })
+    }
+
+    /// Admits `value` and publishes nothing: fills the cap without
+    /// overflowing the event channel.
+    async fn route_only(ingress: &SessionIngress, value: serde_json::Value) {
+        ingress
+            .notification(notification(value), None)
+            .await
+            .unwrap();
+    }
+
+    /// Anchored past any adapter frame a test sends, so the gate holds it.
+    const HELD: u64 = 1_000_000;
+
+    /// A held child frame is still child traffic once its route and its
+    /// tombstone are gone, so its prose never reaches the root transcript.
+    #[tokio::test]
+    async fn a_held_child_frame_stays_child_traffic_after_its_route_is_gone() {
+        let (ingress, shared, events) = harness();
+        route_only(&ingress, subagent_state("child", "idle")).await;
+        feed(
+            &ingress,
+            &shared,
+            serde_json::json!({
+                "sessionId": "child",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "child prose" },
+                    "_meta": { "aoe": { "v": 3, "key": "held", "after_adapter_sequence": HELD } },
+                },
+            }),
+        )
+        .await;
+        // Evicts "child" first, then enough routes to push out its tombstone.
+        for i in 0..2 * MAX_CHILDREN {
+            route_only(&ingress, subagent_state(&format!("r{i}"), "idle")).await;
+        }
+        assert!(ingress.child_route(&"child".to_string().into()).is_none());
+        ingress.skip_adapter_frames(HELD);
+        shared.settle_discarded().await;
+        let events = drain(shared, events).await;
+        assert!(events.is_empty(), "{events:?}");
+    }
+
     async fn feed(ingress: &SessionIngress, shared: &Shared, value: serde_json::Value) {
         let admitted = ingress
             .notification(notification(value), None)
             .await
             .unwrap();
-        if let Some((notification, _guard)) = admitted {
-            shared.handle_notification(notification, true).await;
+        if let Some((admitted, _guard)) = admitted {
+            shared.handle_notification(admitted, true).await;
         }
     }
 

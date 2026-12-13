@@ -181,8 +181,7 @@ struct IdentityState {
     /// Subagent sessions announced by an admitted session. Routing metadata
     /// only; titles and state live in the reduced event state.
     children: HashMap<SessionId, ChildRoute>,
-    /// Routes evicted at the cap, so frames admitted before the eviction
-    /// still read as child traffic and a re-announcement keeps its capability.
+    /// Routes evicted at the cap, so a re-announcement keeps its capability.
     evicted: Tombstones,
     pending: Option<Establishment>,
     generation: u64,
@@ -225,6 +224,15 @@ impl Tombstones {
         self.order.retain(|queued| queued != id);
         Some(capable)
     }
+}
+
+/// A frame admitted for the current session or one of its subagents. Whether
+/// it is subagent traffic is decided here: the ordering gate may hold it past
+/// its route's eviction.
+#[derive(Debug)]
+pub(super) struct Admitted {
+    pub(super) notification: SessionNotification,
+    pub(super) from_child: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,7 +425,7 @@ impl SessionIngress {
     pub(super) fn finish(
         &self,
         id: Option<SessionId>,
-    ) -> agent_client_protocol::Result<Vec<SessionNotification>> {
+    ) -> agent_client_protocol::Result<Vec<Admitted>> {
         let mut state = self.state.lock().unwrap();
         if state.failed {
             return Err(Self::overflow_error());
@@ -453,7 +461,10 @@ impl SessionIngress {
                     &notification,
                     false,
                 );
-                updates.push(notification);
+                updates.push(Admitted {
+                    from_child: Some(&notification.session_id) != id.as_ref(),
+                    notification,
+                });
             } else if is_adapter_frame(&notification) {
                 discarded += 1;
             }
@@ -473,21 +484,21 @@ impl SessionIngress {
         &self,
         notification: SessionNotification,
         wire_bytes: Option<usize>,
-    ) -> agent_client_protocol::Result<Option<(SessionNotification, MutexGuard<'_, ()>)>> {
-        let Some(notification) = self.route(notification, wire_bytes)? else {
+    ) -> agent_client_protocol::Result<Option<(Admitted, MutexGuard<'_, ()>)>> {
+        let Some(admitted) = self.route(notification, wire_bytes)? else {
             return Ok(None);
         };
         let guard = self.fence.lock().await;
         Ok(self
-            .route(notification, wire_bytes)?
-            .map(|notification| (notification, guard)))
+            .route(admitted.notification, wire_bytes)?
+            .map(|admitted| (admitted, guard)))
     }
 
     fn route(
         &self,
         notification: SessionNotification,
         wire_bytes: Option<usize>,
-    ) -> agent_client_protocol::Result<Option<SessionNotification>> {
+    ) -> agent_client_protocol::Result<Option<Admitted>> {
         let mut state = self.state.lock().unwrap();
         if state.failed {
             return Ok(None);
@@ -547,7 +558,10 @@ impl SessionIngress {
             &notification,
             true,
         );
-        Ok(Some(notification))
+        Ok(Some(Admitted {
+            from_child: current.as_ref() != Some(&notification.session_id),
+            notification,
+        }))
     }
 
     /// Frames the runner numbered before this connection received any: they
@@ -565,13 +579,6 @@ impl SessionIngress {
     /// Whether the route cap refused a new subagent since the last call.
     pub(super) fn take_route_limit_hit(&self) -> bool {
         std::mem::take(&mut self.state.lock().unwrap().route_limit_hit)
-    }
-
-    /// Whether `id` is a subagent session, routed or evicted since its frames
-    /// were admitted.
-    pub(super) fn is_child(&self, id: &SessionId) -> bool {
-        let state = self.state.lock().unwrap();
-        state.children.contains_key(id) || state.evicted.capable.contains_key(id)
     }
 
     /// Route of a subagent session as of now; a later live frame may evict it.
@@ -1026,14 +1033,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_evicted_child_is_still_identified_as_a_child() {
-        let ingress = full_with_capable_first().await;
-        let c0 = SessionId::from("c0");
-        assert!(ingress.is_child(&c0));
-        admitted(&ingress, announce("root", "new")).await;
-        assert!(ingress.child_route(&c0).is_none());
-        assert!(ingress.is_child(&c0));
-        assert!(!ingress.is_child(&SessionId::from("stranger")));
+    async fn admission_records_whether_a_frame_is_subagent_traffic() {
+        let ingress = SessionIngress::new(Some(SessionId::from("root")));
+        admitted(&ingress, announce("root", "c1")).await;
+        for (id, from_child) in [("root", false), ("c1", true)] {
+            let (frame, _guard) = ingress
+                .notification(notif(id), None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.from_child, from_child, "{id}");
+        }
+        ingress.begin();
+        ingress.route(notif("c1"), None).unwrap();
+        let replay = ingress.finish(Some(SessionId::from("root"))).unwrap();
+        assert!(replay[0].from_child, "replayed");
     }
 
     #[tokio::test]
@@ -1111,7 +1125,7 @@ mod tests {
         admitted(&ingress, announce("root", "new")).await;
         ingress.begin();
         ingress.finish(Some(SessionId::from("fresh"))).unwrap();
-        assert!(!ingress.is_child(&SessionId::from("c0")));
+        assert!(ingress.state.lock().unwrap().evicted.capable.is_empty());
     }
 
     #[tokio::test]
@@ -1225,7 +1239,10 @@ mod tests {
             assert!(!admitted(&ingress, n).await);
         }
         let replay = ingress.finish(Some(root.clone())).unwrap();
-        let ids: Vec<_> = replay.iter().map(|n| n.session_id.0.to_string()).collect();
+        let ids: Vec<_> = replay
+            .iter()
+            .map(|n| n.notification.session_id.0.to_string())
+            .collect();
         assert_eq!(ids, ["root", "c2", "c1"]);
         assert!(admitted(&ingress, notif("c1")).await);
         assert!(admitted(&ingress, notif("c2")).await);

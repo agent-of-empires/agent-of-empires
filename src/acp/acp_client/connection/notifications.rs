@@ -6,9 +6,7 @@ use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
 use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
-use agent_client_protocol::v1::schema::{
-    ContentBlock, SessionId, SessionNotification, SessionUpdate,
-};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,7 +20,7 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
-use crate::acp::acp_client::session_identity::SessionIngress;
+use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
     restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
@@ -301,9 +299,9 @@ impl Shared {
     }
 
     /// Replayed updates carry no local prompt, so they only rebuild state.
-    pub(super) async fn apply_replay(&self, replay: Vec<SessionNotification>) {
-        for notification in replay {
-            self.handle_notification(notification, false).await;
+    pub(super) async fn apply_replay(&self, replay: Vec<Admitted>) {
+        for admitted in replay {
+            self.handle_notification(admitted, false).await;
         }
     }
 
@@ -345,11 +343,7 @@ impl Shared {
     /// `local_prompt_signals` is false for a replayed update committed with
     /// the session: it belongs to no local prompt, so it must not reach the
     /// per-prompt watchdog.
-    pub(super) async fn handle_notification(
-        &self,
-        notification: SessionNotification,
-        local_prompt_signals: bool,
-    ) {
+    pub(super) async fn handle_notification(&self, admitted: Admitted, local_prompt_signals: bool) {
         // A frame the contract consumes without delivering (a lease renewal)
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
@@ -358,7 +352,7 @@ impl Shared {
         let epoch = self.prompt_epoch.load(Ordering::Relaxed);
         let ingested = self
             .aoe
-            .ingest(notification, local_prompt_signals, epoch, now_ms());
+            .ingest(admitted, local_prompt_signals, epoch, now_ms());
         self.handle_ingested(ingested).await;
     }
 
@@ -394,7 +388,7 @@ impl Shared {
                 self.emit(event).await;
             }
             self.handle_adapter_notification(
-                frame.notification,
+                frame.admitted,
                 frame.local_prompt_signals,
                 frame.epoch,
             )
@@ -416,13 +410,16 @@ impl Shared {
 
     async fn handle_adapter_notification(
         &self,
-        mut notification: SessionNotification,
+        admitted: Admitted,
         local_prompt_signals: bool,
         epoch: u64,
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
-        let from_child = self.ingress.is_child(&notification.session_id);
+        let Admitted {
+            mut notification,
+            from_child,
+        } = admitted;
         let suppressing = self.suppress_history_replay.load(Ordering::Relaxed);
         // Replayed children died with the old adapter; ingress already routed them.
         if suppressing
@@ -713,7 +710,7 @@ impl Shared {
 mod tests {
     use super::*;
     use crate::acp::acp_client::session_identity::MAX_CHILDREN;
-    use agent_client_protocol::v1::schema::{ContentChunk, TextContent};
+    use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(8);
@@ -741,7 +738,13 @@ mod tests {
         let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("hello")));
         shared
             .handle_notification(
-                SessionNotification::new("native", SessionUpdate::UserMessageChunk(chunk)),
+                Admitted {
+                    notification: SessionNotification::new(
+                        "native",
+                        SessionUpdate::UserMessageChunk(chunk),
+                    ),
+                    from_child: false,
+                },
                 local_prompt_signals,
             )
             .await;
