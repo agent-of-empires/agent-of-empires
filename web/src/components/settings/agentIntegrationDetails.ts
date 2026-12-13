@@ -10,6 +10,11 @@ export function displayAgentText(value: string): string {
   return out;
 }
 
+/** Single-quotes an argv element unless it is plain ASCII, so `["a b"]` and `["a", "b"]` differ. */
+function displayArg(arg: string): string {
+  return /^[A-Za-z0-9\-_./:=@+,%]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["supports_exit_plan_mode", "exit plan mode"],
   ["supports_wakeup_tools", "wakeup tools"],
@@ -116,7 +121,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
     if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
-    if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.join(" ")}`);
+    if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
     if (acp.adapter) {
       details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
       details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);

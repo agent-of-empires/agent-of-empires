@@ -1216,10 +1216,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        let script = dir.path().join("zzgrok.sh");
         let adapter = bin.join("zzgrok");
         std::fs::write(
-            &adapter,
-            "#!/bin/sh\n[ \"$*\" = 'agent stdio' ] || exit 64\n\
+            &script,
+            "#!/bin/sh\n[ $# -eq 2 ] && [ \"$1\" = agent ] && [ \"$2\" = stdio ] || exit 64\n\
              while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  \
              case $line in\n    \
              *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"_meta\":{\"agentVersion\":\"1.0.112\"}}}\\n' \"$id\" ;;\n    \
@@ -1227,6 +1228,13 @@ mod tests {
              esac\ndone\n",
         )
         .unwrap();
+        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
+        assert!(std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&adapter)
+            .status()
+            .unwrap()
+            .success());
         std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plugin = dir.path().join("plugin");
         std::fs::create_dir_all(plugin.join("bin")).unwrap();
@@ -1235,7 +1243,11 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let _path = crate::session::test_support::path_prepended(&bin);
 
-        for (adapter_args, starts) in [(r#"["agent", "stdio"]"#, true), ("[]", false)] {
+        for (adapter_args, starts) in [
+            (r#"["agent", "stdio"]"#, true),
+            (r#"["agent stdio"]"#, false),
+            ("[]", false),
+        ] {
             let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
                 "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
                  adapter_args = {adapter_args}\n\

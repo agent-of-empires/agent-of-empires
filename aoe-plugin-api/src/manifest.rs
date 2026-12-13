@@ -843,7 +843,7 @@ fn declaration_env_name_ok(name: &str) -> bool {
 }
 
 fn declaration_value_ok(value: &str) -> bool {
-    value.len() <= 4096 && value.chars().all(declaration_character_ok)
+    value.len() <= DECLARATION_VALUE_MAX && value.chars().all(declaration_character_ok)
 }
 
 /// A worker RPC method name: dotted identifier segments, nothing else.
@@ -1343,6 +1343,8 @@ fn validate_agent_trust(
 const ACP_ID_MAX: usize = 64;
 const ACP_NAME_LIST_MAX: usize = 64;
 const ACP_ADAPTER_ARGS_MAX: usize = 32;
+/// Longest declaration value, in bytes.
+const DECLARATION_VALUE_MAX: usize = 4096;
 
 fn acp_id_ok(id: &str) -> bool {
     (1..=ACP_ID_MAX).contains(&id.len())
@@ -1438,7 +1440,7 @@ fn validate_acp_declaration(
                 .iter()
                 .all(|arg| !arg.is_empty() && declaration_value_ok(arg)),
         format!(
-            "{at}.adapter_args must hold at most {ACP_ADAPTER_ARGS_MAX} nonempty printable arguments"
+            "{at}.adapter_args must hold at most {ACP_ADAPTER_ARGS_MAX} nonempty printable arguments of at most {DECLARATION_VALUE_MAX} bytes"
         ),
     );
     if let Some(adapter) = &acp.adapter {

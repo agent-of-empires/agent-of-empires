@@ -574,6 +574,20 @@ pub fn display_command(command: &str) -> String {
     out
 }
 
+/// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
+/// `["a b"]` and `["a", "b"]` disclose differently.
+fn display_arg(arg: &str) -> String {
+    let shown = display_command(arg);
+    if !shown.is_empty()
+        && shown
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&b))
+    {
+        return shown;
+    }
+    format!("'{}'", shown.replace('\'', "'\\''"))
+}
+
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
 pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
     let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
@@ -913,7 +927,7 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
             "    ACP adapter arguments: {}",
             acp.adapter_args
                 .iter()
-                .map(|arg| display_command(arg))
+                .map(|arg| display_arg(arg))
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
@@ -4007,7 +4021,7 @@ command = "acme-omp-shim"
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
-                adapter_args: vec!["--stdio".into(), "a\u{1b}b".into()],
+                adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
                     host_only: vec!["HELPER_HOME".into()],
@@ -4032,7 +4046,7 @@ command = "acme-omp-shim"
         for expected in [
             "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
             "ACP aliases: helper-cli",
-            "ACP adapter arguments: --stdio a\\u{1b}b",
+            "ACP adapter arguments: --stdio 'a\\u{1b}b' 'c d'",
             "ACP adapter: @acme/helper-acp@2.1.0",
             "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
             "ACP env defaults: HELPER_REGION=eu",
