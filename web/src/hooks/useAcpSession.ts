@@ -30,14 +30,7 @@ import {
 } from "../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
-import {
-  cacheGet,
-  cacheSet,
-  flushPersist,
-  isPendingRowFinished,
-  storedPendingText,
-  sweepExpiredStorage,
-} from "./acpSession/stateCache";
+import { cacheGet, cacheSet, flushPersist, sweepExpiredStorage } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
 import { reportError } from "../lib/toastBus";
@@ -230,10 +223,6 @@ const UPLOAD_BYTES_PER_MS = 250;
 // Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
 const heldBackIds = new Set<string>();
 
-// Held by the tab that will send a pending row. Plain http has no locks, so there two tabs can both send it.
-const pendingRowLock = (id: string) => `aoe-pending-prompt:${id}`;
-const heldByOtherTabIds = new Set<string>();
-
 /** Starts `send` once the session's earlier composer message is answered or out of time, showing a waiting row meanwhile. */
 function orderPromptSend(
   sessionId: string,
@@ -260,16 +249,13 @@ function orderPromptSend(
     if (mustWait) {
       heldBackIds.add(id);
       order.waiting.set(id, text);
-      void navigator.locks?.request(pendingRowLock(id), () => run).catch(() => {});
       dispatchQueueAction(sessionId, { kind: "enqueue_prompt", id, text, attachments });
       await earlier;
       const edited = order.waiting.get(id);
       if (edited === undefined) return;
-      current = edited === text ? (storedPendingText(sessionId, id) ?? text) : edited;
-      const removedElsewhere = isPendingRowFinished(sessionId, id);
       order.waiting.delete(id);
       flushSync(() => dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id }));
-      if (removedElsewhere) return;
+      current = edited;
     }
     const sending = send(id, current, earlier !== undefined);
     void beforeDeadline(sending, limitMs).then(done, done);
@@ -431,33 +417,6 @@ async function postQueuedRow(
   return true;
 }
 
-async function settlePendingRow(sessionId: string, entry: QueuePosts, row: QueuedPrompt): Promise<void> {
-  const { id, attachments } = row;
-  if (isPendingRowFinished(sessionId, id)) {
-    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
-    return;
-  }
-  await postQueuedRow(sessionId, entry, { id, text: storedPendingText(sessionId, id) ?? row.text, attachments });
-}
-
-/** Re-sends a row the server never confirmed. One that another tab is sending is settled after that tab is done with it. */
-async function recoverPendingRow(sessionId: string, entry: QueuePosts, row: QueuedPrompt): Promise<void> {
-  if (!navigator.locks) return settlePendingRow(sessionId, entry, row);
-  const name = pendingRowLock(row.id);
-  const heldElsewhere = await navigator.locks.request(name, { ifAvailable: true }, async (lock) => {
-    if (lock) await settlePendingRow(sessionId, entry, row);
-    return !lock;
-  });
-  if (!heldElsewhere) return;
-  heldByOtherTabIds.add(row.id);
-  void navigator.locks
-    .request(name, () => {
-      heldByOtherTabIds.delete(row.id);
-      return postQueuedInOrder(sessionId, (later) => settlePendingRow(sessionId, later, row));
-    })
-    .catch(() => {});
-}
-
 function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<boolean> {
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
   for (const { id } of pending) {
@@ -468,7 +427,7 @@ function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<boole
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
       if (queueAdmissionOrder.get(sessionId)?.clear) return false;
-      await recoverPendingRow(sessionId, entry, q);
+      await postQueuedRow(sessionId, entry, { id: q.id, text: q.text, attachments: q.attachments });
     }
     return true;
   });
@@ -538,9 +497,8 @@ export function useAcpSession(
   const visibleQueue = useMemo(() => {
     if (queueClearState) return [];
     const waiting = sessionId ? queueAdmissionOrder.get(sessionId)?.waiting : undefined;
-    const waits = (q: QueuedPrompt) => waiting?.has(q.id) || heldByOtherTabIds.has(q.id);
-    if (!state.queuedPrompts.some(waits)) return state.queuedPrompts;
-    return state.queuedPrompts.map((q) => (waits(q) ? { ...q, waiting: true } : q));
+    if (!waiting?.size) return state.queuedPrompts;
+    return state.queuedPrompts.map((q) => (waiting.has(q.id) ? { ...q, waiting: true } : q));
   }, [queueClearState, state.queuedPrompts, sessionId]);
   const visibleState = useMemo(
     () => (visibleQueue === state.queuedPrompts ? state : { ...state, queuedPrompts: visibleQueue }),

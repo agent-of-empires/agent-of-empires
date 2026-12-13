@@ -6103,7 +6103,7 @@
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus about 5 s per MB of attachments, and only one tab sends it (#6691)."
+      "notes": "A message sent while an earlier one is unanswered waits as a row in the queued strip, for at most 15 s plus about 5 s per MB of attachments (#6691)."
     },
     {
       "id": "acp.story.queue-clear-composer",
