@@ -7,6 +7,7 @@ const sources: Record<string, string> = import.meta.glob(
 );
 
 const OPAQUE = "\u0000";
+const DISABLED_HOVER = "disabled:hover:bg-brand-600";
 const VARIANT = /^(?:(?:[\w\-/@]+|\[[^\]]*\]):)*/;
 const SIZE = /^text-(?:xs|sm|base|lg|xl|[2-9]xl|meta|body|\[[\d.]+(?:px|rem|em|%)?\])$/;
 const LAYOUT = /^text-(?:left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip)$/;
@@ -41,8 +42,8 @@ function brandFillViolations(literal: string): string[] {
     ) {
       return [`${token} (use ${variant}text-text-on-brand)`];
     }
-    if (variant && /^bg-brand-\d+$/.test(utility) && utility !== "bg-brand-500" && utility !== "bg-brand-600") {
-      return [`${token} (use ${variant}bg-brand-500)`];
+    if (variant && utility.startsWith("bg-brand-") && utility !== "bg-brand-hover" && token !== DISABLED_HOVER) {
+      return [`${token} (use ${variant}bg-brand-hover)`];
     }
     return [];
   });
@@ -59,14 +60,17 @@ describe("labels on a solid bg-brand-600 fill", () => {
       ["text-surface-950 (use text-text-on-brand)"],
     ],
     [
-      "darker hover fill",
-      '"bg-brand-600 text-text-on-brand hover:bg-brand-700"',
-      ["hover:bg-brand-700 (use hover:bg-brand-500)"],
+      "hover fill the label is not picked for",
+      '"bg-brand-600 text-text-on-brand hover:bg-brand-500"',
+      ["hover:bg-brand-500 (use hover:bg-brand-hover)"],
     ],
     [
       "variant label colour and variant fill",
       '"bg-brand-600 text-text-on-brand group-hover:text-white active:bg-brand-700"',
-      ["group-hover:text-white (use group-hover:text-text-on-brand)", "active:bg-brand-700 (use active:bg-brand-500)"],
+      [
+        "group-hover:text-white (use group-hover:text-text-on-brand)",
+        "active:bg-brand-700 (use active:bg-brand-hover)",
+      ],
     ],
     [
       "label after an apostrophe in JSX text",
@@ -80,13 +84,13 @@ describe("labels on a solid bg-brand-600 fill", () => {
     ],
     ["label-less toggle track", '"bg-brand-600"', []],
     [
-      "sizes, alignment, variant sizes and the 500 hover",
-      '"bg-brand-600 text-text-on-brand text-xs text-center md:text-meta text-[13px] hover:bg-brand-500"',
+      "sizes, alignment, variant sizes and the brand-hover fill",
+      '"bg-brand-600 text-text-on-brand text-xs text-center md:text-meta text-[13px] hover:bg-brand-hover"',
       [],
     ],
     ["translucent fill", '"bg-brand-600/20 text-text-primary"', []],
     ["hover-only fill", '"hover:bg-brand-600 text-text-primary"', []],
-    ["disabled hover fill", '"bg-brand-600 text-text-on-brand hover:bg-brand-500 disabled:hover:bg-brand-600"', []],
+    ["disabled hover fill", '"bg-brand-600 text-text-on-brand hover:bg-brand-hover disabled:hover:bg-brand-600"', []],
     [
       "interpolated token and nested literal",
       "const c = `bg-brand-600 text-${tone} ${on ? 'text-text-on-brand' : ''}`;",
