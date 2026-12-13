@@ -6,7 +6,6 @@ import {
   composeDraftKey,
   discardComposeDraft,
   getComposeDraft,
-  moveOldComposeDrafts,
   readComposeDraft,
   setComposeDraft,
   sweepOrphanComposeDrafts,
@@ -170,42 +169,59 @@ describe("terminalComposeDrafts", () => {
     expect(window.localStorage.getItem(key)).toBeNull();
   });
 
-  it("moves each draft stored before ids to its key once, unless one is already stored there", () => {
-    const [a, b] = [composeDraftKey("a", "agent", 0), composeDraftKey("b", "agent", 0)];
-    const [oldA, oldB] = ["terminal:compose-draft:a:agent:0", "terminal:compose-draft:b:agent:0"];
-    window.localStorage.setItem(oldA, "typed in v1.28.0");
-    window.localStorage.setItem(oldB, "older");
+  it("reads a draft stored before ids until this page stores the draft, which removes the old key", () => {
+    const [a, b, c] = ["a", "b", "c"].map((id) => composeDraftKey(id, "agent", 0));
+    const old = (id: string) => `terminal:compose-draft:${id}:agent:0`;
+    window.localStorage.setItem(old("a"), "typed in v1.28.0");
+    window.localStorage.setItem(old("b"), "older");
+    window.localStorage.setItem(old("c"), "cleared later");
     setComposeDraft(b, "newer");
-    moveOldComposeDrafts();
-    expect([getComposeDraft(a), getComposeDraft(b)]).toEqual(["typed in v1.28.0", "newer"]);
-    expect(
-      [oldA, oldB].map((k) => window.localStorage.getItem(k)),
-      "old keys",
-    ).toEqual([null, null]);
+    expect([a, b, c].map(getComposeDraft)).toEqual(["typed in v1.28.0", "newer", "cleared later"]);
     setComposeDraft(a, "edited");
-    moveOldComposeDrafts();
-    expect(getComposeDraft(a), "a second move changes nothing").toBe("edited");
+    setComposeDraft(c, "");
+    expect([a, b, c].map(getComposeDraft)).toEqual(["edited", "newer", ""]);
+    expect(
+      ["a", "b", "c"].map((id) => window.localStorage.getItem(old(id))),
+      "old keys",
+    ).toEqual([null, null, null]);
   });
 
-  it("keeps a draft stored before ids under its old key while storage refuses the move", () => {
+  it("shows a draft stored before ids while storage refuses every write, and keeps it for a later load", async () => {
+    const key = composeDraftKey("a", "agent", 0);
     const old = "terminal:compose-draft:a:agent:0";
     window.localStorage.setItem(old, "typed in v1.28.0");
     const spy = refuseWrites();
-    moveOldComposeDrafts();
+    const saved = renderHook(() => useComposeDraftSaved(key));
+    expect([readComposeDraft(key), saved.result.current], "what Compose and the Draft indicator read").toEqual([
+      { text: "typed in v1.28.0", stored: true },
+      true,
+    ]);
+    expect(setComposeDraft(key, "typed in v1.28.0, edited"), "the edit is refused").toBe(false);
+    expect(readComposeDraft(key)).toEqual({ text: "typed in v1.28.0, edited", stored: false });
     spy.mockRestore();
-    expect(window.localStorage.getItem(old)).toBe("typed in v1.28.0");
-    moveOldComposeDrafts();
-    expect(getComposeDraft(composeDraftKey("a", "agent", 0)), "the next load").toBe("typed in v1.28.0");
-  });
-
-  it("moves drafts stored before ids when the module loads", async () => {
-    window.localStorage.setItem("terminal:compose-draft:a:agent:0", "typed in v1.28.0");
     vi.resetModules();
     const fresh = await import("../terminalComposeDrafts");
-    expect(fresh.getComposeDraft(fresh.composeDraftKey("a", "agent", 0))).toBe("typed in v1.28.0");
+    expect(fresh.getComposeDraft(key), "the next load").toBe("typed in v1.28.0");
   });
 
-  it("never reads, writes or clears a draft under the old key after loading, which an older page may still be editing", () => {
+  it("keeps another tab's newer draft when this page loads before that tab stores it", async () => {
+    const key = composeDraftKey("a", "agent", 0);
+    const old = "terminal:compose-draft:a:agent:0";
+    window.localStorage.setItem(old, "typed in v1.28.0");
+    // This page loads and reads the old key; then the other tab stores its edit, which removes the old key.
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    vi.resetModules();
+    const fresh = await import("../terminalComposeDrafts");
+    expect(fresh.getComposeDraft(key)).toBe("typed in v1.28.0");
+    expect(writes, "loading writes nothing").not.toHaveBeenCalled();
+    writes.mockRestore();
+    const edit = otherTabWrites(key, "the other tab's edit");
+    window.localStorage.removeItem(old);
+    deliver(edit, new StorageEvent("storage", { key: old, oldValue: "typed in v1.28.0", newValue: null }));
+    expect([fresh.getComposeDraft(key), storedText(key)]).toEqual(["the other tab's edit", "the other tab's edit"]);
+  });
+
+  it("reads an older page's later edit under the old key only until this page stores the draft", () => {
     const key = composeDraftKey("a", "agent", 0);
     const old = "terminal:compose-draft:a:agent:0";
     const olderPageWrites = (text: string) => {
@@ -213,24 +229,12 @@ describe("terminalComposeDrafts", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: old, newValue: text }));
     };
     olderPageWrites("L");
-    expect(getComposeDraft(key), "not read").toBe("");
-    const spy = refuseWrites();
-    setComposeDraft(key, "X");
-    spy.mockRestore();
+    expect(getComposeDraft(key)).toBe("L");
     olderPageWrites("M");
-    olderPageWrites("L");
-    expect(readComposeDraft(key), "an edit and a restore there leave this page's copy").toEqual({
-      text: "X",
-      stored: false,
-    });
-    expect(clearComposeDraftIfHeld(key, "X"), "sending it").toBe(true);
+    expect(getComposeDraft(key)).toBe("M");
     setComposeDraft(key, "Y");
-    setComposeDraft(composeDraftKey("b", "agent", 0), "");
-    expect(window.localStorage.getItem(old), "the older page's draft").toBe("L");
-    expect(
-      Object.keys(window.localStorage).filter((k) => k.startsWith("terminal:compose-draft:")),
-      "old prefix",
-    ).toEqual([old]);
+    olderPageWrites("N");
+    expect(getComposeDraft(key), "this page's draft").toBe("Y");
   });
 
   it("drops a draft refused with none stored once another tab saves, even if that tab's clear then removes the key", () => {
