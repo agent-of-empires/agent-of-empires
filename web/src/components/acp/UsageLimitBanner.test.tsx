@@ -59,7 +59,7 @@ function mountBanner(overrides: Partial<BannerProps> = {}) {
     resumeState: "idle",
     resumeError: null,
     onResume: vi.fn(),
-    settingsHref: "/settings/structured-view?profile=work",
+    settingsHref: "/settings/defaults?profile=work",
     ...overrides,
   };
   render(
@@ -154,7 +154,7 @@ describe("UsageLimitBanner", () => {
   });
 
   it.each([
-    ["/settings/structured-view?profile=work", true],
+    ["/settings/defaults?profile=work", true],
     [null, false],
   ])("links Turn on to %s", (settingsHref, linked) => {
     mountBanner({ autoResume: false, settingsHref });

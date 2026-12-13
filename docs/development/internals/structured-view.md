@@ -163,7 +163,7 @@ Invariants worth knowing before touching this code:
 
 ## Terminal handoff
 
-Terminal handoff persists intent before retiring the original runner. It retains that intent through proven retirement, the exact Terminal commit, required terminal launch and projection cleanup. Cancellation or a committed-write adoption failure leaves recoverable debt, not a successful receipt. Recovery selects the matching intent and original authority; reservation age never permits another driver to steal it.
+Terminal handoff persists intent before retiring the original runner. Recovery retains the intent through proven retirement, the exact Terminal commit, required terminal launch and projection cleanup. Cancellation or a committed write awaiting adoption leaves recoverable debt. Recovery selects the matching intent and original authority; reservation age never permits another driver to steal it. If the matching intent’s generation differs from the Session’s current lifecycle generation, recovery ends the handoff and drops the stale intent. An archived or trashed Session refuses the Terminal launch for good, so a handoff owing that launch ends too. One already at the launch stage ends at a check before it claims anything, so it never claims a launch reservation: a claim bumps the lifecycle generation, and a retry loop must never do that. An earlier-stage handoff on such a Session may claim a launch reservation before its launch is refused with `StartBlocked`, and then ends in the same pass by releasing the reservation it holds. An ending drops the intent, so the projection cleanup that follows a launch is not run for it. When no other lifecycle reservation owns the status, recovery sets the error and, on a best-effort basis, publishes the reason as the Session's `last_error`. That reason is runtime-only: it is lost on restart and is not published if canonical adoption fails after the commit, so not every `Error` row has one. A failure to acquire the handoff driver is logged without recording a failure, so it has no backoff and recovery tries again on the next pass. Any other recovery failure keeps the intent and retries with a backoff that starts after five consecutive failures and caps at five minutes.
 
 A CLI-resumable handoff preserves the final native conversation and its exact execution/store binding, including newer identity from that recorded execution. Missing custody remains pending rather than launching a fresh conversation. Restore the original native store or explicitly bind a verified target with `aoe session set-session-id SESSION ID --store /absolute/store`. Explicitly clearing the ID with `aoe session set-session-id SESSION ""` authorizes a fresh terminal conversation. Target changes require completed original retirement, no active launch and no live pane; they retain handoff identity and invalidate older generation results. A marker-proven owned dead pane may remain for the ordinary start path to remove. A live, unowned or mismatched pane is retained. Retry disable to adopt an already-live matching pane without another launch.
 
@@ -240,15 +240,29 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
-- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
+- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame covers the whole session even with a `since` cursor, because clients adopt it verbatim; it starts from the stored control checkpoint, not from seq 0.
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
-With a `since` cursor, retained prefix events advance the projection watermark
-without recreating historical rows. Tool lifecycle and latest output survive
-the cursor, so later completions keep their correlation and turn ends close
+With a `since` cursor, prefix events advance the projection watermark
+without recreating historical rows. Tool lifecycle, latest output and turn
+state survive the cursor, so later completions keep their correlation and turn ends close
 only still-open tools once. Turn endings discard orphaned output; metadata
-alone does not reopen completed or elicited tools. After broadcast lag, both
-projections rebuild from retained history before processing queued frames.
+alone does not reopen completed or elicited tools. While `acp.replay_events`
+is 0, that prefix state is stored every 1,000 events (a rung), and a connect
+observes only the events after the newest rung at or below its cursor. A
+session without one builds it on that connect, unless the daemon's boot
+warm-up, which builds missing rungs and control checkpoints one long session
+at a time, got there first.
+
+A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
+instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
+true, and older rows come from the replay endpoint with
+`before=base_seq+1`. Replayed raw frames start after `base_seq` too, but live
+frames go out as queued, so one written during the connect can arrive at or
+below `base_seq` or repeat a replayed frame; clients dedupe frames by seq. `bounded=0`
+(sent by `aoe acp tail`) keeps the cursor instead. After broadcast
+lag, both projections rebuild the same way from the last seq the socket
+folded, as if it were the cursor, before processing queued frames.
 
 A non-zero `since` outside the retained window makes the daemon send one
 `cursor_outside_retained_history` frame (`since`, `lowest_seq`,
@@ -313,6 +327,13 @@ when older rows remain. The client paints the tail and pulls a small `since=0`
 prefix for the composer's handshake state. Scrolling to the top prepends older
 history with the scroll position frozen. Each page fetches both frames and rows;
 failure on either leg abandons the page without advancing its cursor.
+
+The TUI loads only the newest page of rows (`before` past the head, 1,000
+events) on open and after a lag, and pages older rows in front of them when the
+reader scrolls to the top, keeping the row at the top of the pane in place. A
+`transcript_snapshot` whose `base_seq` is below the rows held puts its older
+rows in front of them. One with `has_more_history` merges when the rows held
+reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
 

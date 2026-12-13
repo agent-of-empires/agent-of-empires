@@ -95,7 +95,7 @@ describe("useSettingsCommands", () => {
     await waitFor(() => expect(toggle()).toBeDefined());
     expect(toggle()?.subtitle).toBe("Opens settings · worktree");
     toggle()?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("worktree");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("worktrees");
     expect(updateSettings).not.toHaveBeenCalled();
 
     await act(async () => resolveSettings({ worktree: { auto_cleanup: true } } as never));
@@ -150,7 +150,7 @@ describe("useSettingsCommands", () => {
       expect(action("setting:session.live_send")?.subtitle).toBe("Opens settings · session");
       const saveCount = vi.mocked(updateSettings).mock.calls.length;
       action("setting:session.live_send")?.perform();
-      expect(onOpenSettingsTab).toHaveBeenCalledWith("session");
+      expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");
       expect(updateSettings).toHaveBeenCalledTimes(saveCount);
 
       await act(async () =>
@@ -167,13 +167,13 @@ describe("useSettingsCommands", () => {
   it("opens settings for non-toggle widgets, elevation, and telemetry consent", async () => {
     const { onOpenSettingsTab, action } = await render();
     action("setting:acp.replay")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("structured-view");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");
     action("setting:web.mobile_key_bar")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("terminal");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("web-terminal");
     action("setting:skills.auto_propagate")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("skills");
     action("setting:telemetry.enabled")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("telemetry");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("usage-data");
     action("setting:serve.funnel_port")?.perform();
     expect(onOpenSettingsTab).toHaveBeenCalledWith("updates");
     action("setting:plugin:demo.api_url")?.perform();
@@ -185,9 +185,9 @@ describe("useSettingsCommands", () => {
   it("turns every toggle into a jump in read-only mode", async () => {
     const { onOpenSettingsTab, action } = await render({ readOnly: true });
     action("setting:session.live_send")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("session");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("defaults");
     action("setting:web.auto_open_diff_pane")?.perform();
-    expect(onOpenSettingsTab).toHaveBeenCalledWith("panels");
+    expect(onOpenSettingsTab).toHaveBeenCalledWith("layout");
     expect(updateSettings).not.toHaveBeenCalled();
   });
 });

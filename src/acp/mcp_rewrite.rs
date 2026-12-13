@@ -31,6 +31,9 @@ pub struct McpRewriteContext {
     pub plugin_served: Vec<PluginServed>,
     /// Plugins already told at launch that this session cannot reach their servers.
     pub unreachable_notified: Vec<String>,
+    /// The adapter never connects MCP servers, so plugins are neither asked to serve any nor
+    /// told they were skipped.
+    pub ignores_mcp_servers: bool,
     /// Decides which plugin-served servers a hook may add.
     pub toggles: crate::session::mcp::mcp_toggle::OwnedToggleLayers,
 }
@@ -895,6 +898,7 @@ mod tests {
             cwd: "/w".into(),
             plugin_served: Vec::new(),
             unreachable_notified: Vec::new(),
+            ignores_mcp_servers: false,
             toggles: Default::default(),
         }
     }
