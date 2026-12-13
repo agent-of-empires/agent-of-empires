@@ -624,6 +624,95 @@ fn test_uppercase_p_picker_switch_profile() {
     assert!(view.profile_picker_dialog.is_none());
 }
 
+fn new_session_agents(view: &mut HomeView) -> Vec<String> {
+    view.open_new_session_dialog();
+    let dialog = view.new_dialog.as_mut().expect("new session dialog opens");
+    dialog.handle_key(key(KeyCode::Tab));
+    let first = dialog.selected_tool().to_string();
+    let mut agents = vec![first.clone()];
+    for _ in 0..8 {
+        dialog.handle_key(key(KeyCode::Right));
+        if dialog.selected_tool() == first {
+            break;
+        }
+        agents.push(dialog.selected_tool().to_string());
+    }
+    view.new_dialog = None;
+    agents.sort();
+    agents
+}
+
+fn project_form_agents(view: &mut HomeView) -> Vec<String> {
+    use crate::tui::dialogs::test_render::{draw, text};
+
+    view.open_project_session_picker();
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Right,
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Tab,
+        KeyCode::Tab,
+    ] {
+        view.handle_key(key(code), None);
+    }
+    let mut agents = Vec::new();
+    for _ in 0..8 {
+        view.handle_key(key(KeyCode::Right), None);
+        let dialog = view.projects_dialog.as_mut().expect("add form opens");
+        let screen = text(&draw(100, 40, |f, theme| dialog.render(f, f.area(), theme)));
+        let row = screen
+            .lines()
+            .find_map(|line| line.split_once("Default agent: < "))
+            .expect("default agent row is drawn");
+        let agent = row.1.split(" >").next().unwrap().to_string();
+        if agent == "(use profile default)" {
+            break;
+        }
+        agents.push(agent);
+    }
+    view.projects_dialog = None;
+    agents.sort();
+    agents
+}
+
+#[test]
+#[serial]
+fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer() {
+    let temp = TempDir::new().unwrap();
+    let _guard = setup_test_home(&temp);
+    for (profile, agent) in [("alpha", "alpha-agent"), ("beta", "beta-agent")] {
+        crate::session::create_profile(profile).unwrap();
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .unwrap()
+                .join("config.toml"),
+            format!("[session.custom_agents]\n{agent} = \"{agent}-cmd\"\n"),
+        )
+        .unwrap();
+    }
+    let _storage = Storage::new_unwatched("alpha").unwrap();
+    let mut view = HomeView::new_for_test(
+        Some("alpha".to_string()),
+        AvailableTools::with_tools(&["claude"]),
+        crate::file_watch::FileWatchService::noop(),
+    )
+    .unwrap();
+
+    let offered = |view: &mut HomeView| (new_session_agents(view), project_form_agents(view));
+    let expected = |agent: &str| {
+        let list = vec!["claude".to_string(), agent.to_string()];
+        (list.clone(), list)
+    };
+
+    assert_eq!(offered(&mut view), expected("alpha-agent"));
+    view.switch_profile(Some("beta".to_string())).unwrap();
+    assert_eq!(offered(&mut view), expected("beta-agent"));
+}
+
 /// Every overlay that takes the keyboard registers with `has_dialog`, which the mouse,
 /// scroll and shortcut gates all read.
 #[test]

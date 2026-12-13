@@ -1526,6 +1526,37 @@ mod tests {
 
     #[test]
     #[serial]
+    fn add_form_default_agent_offers_a_custom_agent_declared_only_in_the_profile() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        std::fs::write(
+            crate::session::get_profile_dir("test")
+                .unwrap()
+                .join("config.toml"),
+            "[session.custom_agents]\nprofile-agent = \"profile-agent-cmd\"\n",
+        )
+        .unwrap();
+        let repo = temp.path().join("profile-agent-project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let tools = crate::tmux::AvailableTools::with_tools(&["claude"]);
+
+        let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
+        dialog.handle_key(key(KeyCode::Char('a')), None);
+        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+        focus_open(&mut dialog, AddField::DefaultAgent);
+        for _ in 0..2 {
+            dialog.handle_key(key(KeyCode::Right), None);
+        }
+        dialog.handle_key(key(KeyCode::Enter), None);
+
+        assert_eq!(
+            saved_default_tool("profile-agent-project").as_deref(),
+            Some("profile-agent")
+        );
+    }
+
+    #[test]
+    #[serial]
     fn add_form_default_agent_with_no_tools_stays_on_profile_default_and_still_saves() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
