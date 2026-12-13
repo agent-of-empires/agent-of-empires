@@ -3691,6 +3691,18 @@ impl AvailableTools {
         !self.available.is_empty()
     }
 
+    pub(crate) fn for_session(&self, _session: &crate::session::config::SessionConfig) -> Self {
+        self.clone()
+    }
+
+    pub(crate) fn for_profile(&self, _profile: &str) -> Self {
+        self.clone()
+    }
+
+    pub(crate) fn any_in_profiles(&self) -> bool {
+        self.any_available()
+    }
+
     /// This set plus `tool`, for a surface that has another way to start a
     /// session besides a terminal command.
     pub(crate) fn with_tool(&self, tool: &str) -> Self {
@@ -4383,6 +4395,112 @@ mod tests {
             captured.contains("has an empty command"),
             "misconfigured custom agent must be surfaced once: {captured}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn for_session_merges_profile_custom_agents_onto_the_cached_list() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let found = HashSet::from(["claude".to_owned(), "codex".to_owned()]);
+        let mut global = crate::session::config::SessionConfig::default();
+        global.custom_agents = [
+            ("alpha-global", "alpha-cmd"),
+            ("zeta-global", "zeta-cmd"),
+            ("claude", "claude-wrapper"),
+        ]
+        .into_iter()
+        .map(|(name, command)| (name.to_owned(), command.to_owned()))
+        .collect();
+        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
+            .with_tool("plugin-agent");
+        assert_eq!(
+            cached.available_list(),
+            [
+                "claude",
+                "codex",
+                "alpha-global",
+                "zeta-global",
+                "plugin-agent"
+            ]
+        );
+
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let cases: [Case; 7] = [
+            (
+                "profile-only agents go last, sorted",
+                &[("new-b", "b-cmd"), ("aaa-new", "a-cmd")],
+                &[],
+                &["aaa-new", "new-b"],
+            ),
+            (
+                "global agents blanked by the profile are dropped",
+                &[("alpha-global", ""), ("zeta-global", "   ")],
+                &["alpha-global", "zeta-global"],
+                &[],
+            ),
+            (
+                "built-in name is listed once",
+                &[("codex", "my-codex"), ("claude", "my-claude")],
+                &[],
+                &[],
+            ),
+            (
+                "global custom name is listed once",
+                &[("alpha-global", "other-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "plugin name is listed once",
+                &[("plugin-agent", "plugin-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "entries with an empty name or a blank command are ignored",
+                &[("", "cmd"), ("blank-cmd", ""), ("spaces-cmd", "  ")],
+                &[],
+                &[],
+            ),
+            (
+                "built-in found on PATH stays listed when the profile blanks its name",
+                &[("claude", ""), ("codex", "  ")],
+                &[],
+                &[],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (case, overrides, dropped, added) in cases {
+            let mut profile = global.clone();
+            profile.custom_agents.extend(
+                overrides
+                    .iter()
+                    .map(|(name, command)| ((*name).to_owned(), (*command).to_owned())),
+            );
+            let expected: Vec<&str> = cached
+                .available_list()
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !dropped.contains(name))
+                .chain(added.iter().copied())
+                .collect();
+            let listed = cached.for_session(&profile);
+            if listed.available_list() != expected {
+                mismatches.push(format!(
+                    "{case}: expected {expected:?}, got {:?}",
+                    listed.available_list()
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     // Session names embed `SESSION_PREFIX`, which differs between release
