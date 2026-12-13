@@ -26,6 +26,7 @@ export function SessionBanners({
   dismissError,
   startingAgent,
   canRestart,
+  canSend,
   onRestarted,
   onRestartFailed,
   recreateContainer,
@@ -39,6 +40,9 @@ export function SessionBanners({
   startingAgent: string | null;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
+  /** False where the server refuses prompts: a read-only Daemon. A writable CityHall takes them, and a send wakes a
+   *  stopped Worker there, though its restart is refused. */
+  canSend: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
   recreateContainer: RecreateContainer;
@@ -98,7 +102,12 @@ export function SessionBanners({
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
       )}
       {variant === "generic" && (
-        <WorkerStoppedBanner sessionId={sessionId} restartFailure={state.restartFailure} canRestart={canRestart} />
+        <WorkerStoppedBanner
+          sessionId={sessionId}
+          restartFailure={state.restartFailure}
+          canRestart={canRestart}
+          canSend={canSend}
+        />
       )}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
@@ -412,15 +421,18 @@ function StoppedPanel({
   );
 }
 
-/** Without `canRestart` (a read-only Daemon, CityHall) neither a send nor Reconnect could start it, so neither is offered. */
+/** Each way back is offered only where the server allows it: a send where it takes prompts, Reconnect where it
+ *  allows a restart. */
 function WorkerStoppedBanner({
   sessionId,
   restartFailure,
   canRestart,
+  canSend,
 }: {
   sessionId: string;
   restartFailure: string | null;
   canRestart: boolean;
+  canSend: boolean;
 }) {
   const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
   return (
@@ -460,7 +472,11 @@ function WorkerStoppedBanner({
       }
     >
       The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown.{canRestart && " Sending a message starts it again, or press Reconnect."}
+      equivalent external teardown.
+      {canSend &&
+        (canRestart
+          ? " Sending a message starts it again, or press Reconnect."
+          : " Sending a message starts it again.")}
     </StoppedPanel>
   );
 }

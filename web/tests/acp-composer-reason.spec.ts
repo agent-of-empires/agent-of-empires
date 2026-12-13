@@ -100,3 +100,22 @@ test("a running Worker never assigned an Agent session names Send by the wait", 
   await expect(page.getByTestId("composer-reason")).toHaveText(waiting);
   await expect(composer(page).getByRole("button", { name: waiting })).toBeVisible();
 });
+
+test("with the Daemon unreachable, Send on a stopped Session promises no send on resume", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "unreachable",
+    workerState: "absent",
+    acpSessionId: "acp-1",
+    sessionFields: { acp_agent: "claude" },
+  });
+  await openStructuredSession(page, mock);
+  await expect(page.getByTestId("composer-reason")).toHaveText(STOPPED);
+  // The list poller marks the Daemon unreachable when its read fails.
+  await page.route(/\/api\/sessions(\?.*)?$/, (r) => r.fulfill({ status: 503, body: "" }));
+  await expect(page.getByTestId("composer-reason")).toHaveCount(0, { timeout: 15_000 });
+
+  await composer(page).locator("textarea").fill("pick up where we left off");
+  const send = composer(page).getByRole("button", { name: "Send message" });
+  await expect(send).toHaveAttribute("title", "Can't reach the Daemon right now.");
+  await expect(send).toBeEnabled();
+});

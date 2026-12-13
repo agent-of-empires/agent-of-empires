@@ -312,6 +312,7 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
+          canSend={!view.serverReadOnly}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
           recreateContainer={view.recreateContainer}
@@ -615,6 +616,7 @@ function ComposerDock({
           waitingFor={startingAgent}
           blockedReason={blockedReason}
           sendReason={reason && !reason.blocking ? reason.text : null}
+          serverDown={serverDown}
           connecting={connecting}
           availableModes={state.availableModes}
           currentModeId={state.currentModeId}

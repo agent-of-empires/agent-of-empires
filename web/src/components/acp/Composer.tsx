@@ -96,6 +96,8 @@ interface Props {
   blockedReason?: string | null;
   /** What Send does instead of sending now, shown under the composer. */
   sendReason?: string | null;
+  /** The Daemon is unreachable. A send that fails then isn't kept, so Send promises no later delivery. */
+  serverDown?: boolean;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
@@ -154,8 +156,11 @@ export function Composer(props: Props) {
   const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
   const line = offForClear || saves ? null : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
-  const sendTitle = props.blockedReason ?? (canSend ? sendReason : null);
-  const sendLabel = props.blockedReason ?? sendReason ?? null;
+  // Send's own fallbacks promise a send on resume or reconnect, which an unreachable Daemon can't keep.
+  const sendTitle =
+    props.blockedReason ??
+    (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
+  const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {

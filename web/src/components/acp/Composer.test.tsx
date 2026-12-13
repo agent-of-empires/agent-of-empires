@@ -151,6 +151,17 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a stopped Session", false],
+    ["a running turn", true],
+  ] as const)("promises no later send with the Daemon unreachable, on %s", (_label, isRunning) => {
+    const { textarea } = mount({ isRunning, connected: false, serverDown: true });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send message" });
+    expect([send.disabled, send.title]).toEqual([false, "Can't reach the Daemon right now."]);
+    expect(screen.queryByTestId("composer-reason")).toBeNull();
+  });
+
   it("says under the field what Send will do, as Send's name and its tooltip once there is text, and still sends", () => {
     const enqueuePrompt = vi.fn();
     const reason = "Claude Code is stopped: Send starts it, then sends.";
