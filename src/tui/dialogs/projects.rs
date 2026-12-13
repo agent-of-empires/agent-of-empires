@@ -95,7 +95,7 @@ impl ProjectsDialog {
             add_sandbox_override: None,
             add_focused: AddField::Path,
             more_open: crate::session::config::AppStateConfig::load()
-                .is_ok_and(|state| state.projects_more_options_open),
+                .is_ok_and(|state| state.projects_more_options.unwrap_or(false)),
             globals: crate::session::resolve_config(profile)
                 .ok()
                 .map(|config| GlobalDefaults {
@@ -431,7 +431,7 @@ impl ProjectsDialog {
             return;
         }
         self.more_open = open;
-        let _ = update_app_state(|state| state.projects_more_options_open = open);
+        let _ = update_app_state(|state| state.projects_more_options = Some(open));
     }
 
     /// Folded More options' one line: what is set, in the rows' order, then what follows the
@@ -440,8 +440,8 @@ impl ProjectsDialog {
         self.summary_with_base(self.add_base_branch.value().trim())
     }
 
-    /// The summary within `width` columns: only the base branch name gives way, ending in "…",
-    /// so the parts after it (": global" last) stay readable.
+    /// The summary within `width` columns: only the base branch gives way, its name ending in
+    /// "…", or the whole part once "base …" no longer fits, so ": global" stays readable.
     fn more_summary_within(&self, width: usize) -> String {
         use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
         let full = self.more_summary();
@@ -449,7 +449,9 @@ impl ProjectsDialog {
         if full.width() <= width || base.is_empty() {
             return full;
         }
-        let room = width.saturating_sub(full.width() - base.width() + 1);
+        let Some(room) = width.checked_sub(full.width() - base.width() + 1) else {
+            return self.summary_with_base("");
+        };
         let mut short = String::new();
         let mut used = 0;
         for c in base.chars() {
@@ -490,7 +492,8 @@ impl ProjectsDialog {
         parts.join(" \u{b7} ")
     }
 
-    /// A tri-state row's value: on, off, or the global default with its value when known.
+    /// A tri-state row's value: on, off, or the global default with its value when known. Global
+    /// scope reaches every profile's config, so only Profile scope can name the value.
     fn override_text(
         &self,
         value: Option<bool>,
@@ -499,8 +502,10 @@ impl ProjectsDialog {
         let on_off = |on: bool| if on { "on" } else { "off" };
         match (value, self.globals) {
             (Some(on), _) => on_off(on).to_string(),
-            (None, Some(globals)) => format!("global default ({})", on_off(global(&globals))),
-            (None, None) => "global default".to_string(),
+            (None, Some(globals)) if self.add_scope == ProjectScope::Profile => {
+                format!("global default ({})", on_off(global(&globals)))
+            }
+            (None, _) => "global default".to_string(),
         }
     }
 
@@ -1004,10 +1009,11 @@ mod tests {
         assert!(dialog.more_open, "\u{2192} opens it");
 
         // Remembered: a new dialog opens unfolded, and folding is remembered too.
-        assert!(
+        assert_eq!(
             crate::session::config::AppStateConfig::load()
                 .unwrap()
-                .projects_more_options_open
+                .projects_more_options,
+            Some(true)
         );
         let mut again = ProjectsDialog::new("test");
         again.handle_key(key(KeyCode::Char('a')), None);
@@ -1084,6 +1090,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
         let mut dialog = ProjectsDialog::new("globals-test");
+        dialog.add_scope = ProjectScope::Profile;
         dialog.globals = Some(GlobalDefaults {
             worktree: false,
             sandbox: false,
@@ -1103,6 +1110,13 @@ mod tests {
             dialog.override_text(dialog.add_sandbox_override, |g| g.sandbox),
             "on"
         );
+        dialog.add_scope = ProjectScope::Global;
+        assert_eq!(
+            dialog.override_text(None, |g| g.smart_rename),
+            "global default",
+            "other profiles inherit their own config"
+        );
+        dialog.add_scope = ProjectScope::Profile;
         dialog.globals = None;
         assert_eq!(dialog.override_text(None, |g| g.worktree), "global default");
     }
@@ -1307,6 +1321,23 @@ mod tests {
             row.contains("\u{2026} \u{b7}") && !row.contains(branch),
             "{row}"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn the_base_part_goes_once_even_base_ellipsis_does_not_fit() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        let mut d = ProjectsDialog::new("test");
+        d.add_base_branch = Input::new("main".into());
+        d.add_worktree_override = Some(true);
+        let rest = "worktree on \u{b7} container and rename: global";
+        assert_eq!(
+            d.more_summary_within(rest.chars().count() + 9),
+            format!("base \u{2026} \u{b7} {rest}"),
+            "\"base \u{2026}\" just fits"
+        );
+        assert_eq!(d.more_summary_within(rest.chars().count() + 8), rest);
     }
 
     #[test]
