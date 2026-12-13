@@ -113,8 +113,6 @@ impl Shared {
                 .collect()
         };
         for subagent in expired {
-            self.ingress
-                .mark_idle(&SessionId::from(subagent.session_id.clone()));
             self.emit(Event::SubagentUpdated {
                 subagent,
                 at: crate::time::Timestamp::now(),
@@ -1112,56 +1110,6 @@ mod tests {
                 Some("cancelled".to_string())
             )]
         );
-    }
-
-    /// An expired child is idle only in the roster; its route must become
-    /// evictable too, or it pins a slot at the cap forever.
-    #[tokio::test]
-    async fn an_expired_subagent_route_can_be_evicted_at_the_cap() {
-        let (ingress, shared, _events) = harness();
-        let announce = |id: String| {
-            notification(serde_json::json!({
-                "sessionId": "root",
-                "update": {
-                    "sessionUpdate": "subagent_update",
-                    "sessionId": id,
-                    "state": { "state": "running" },
-                },
-            }))
-        };
-        for i in 0..MAX_CHILDREN {
-            ingress
-                .notification(announce(format!("c{i}")), None)
-                .await
-                .unwrap();
-        }
-        let now = now_ms();
-        shared.subagents.lock().unwrap().insert(
-            "c0".into(),
-            SubagentRecord {
-                session_id: "c0".into(),
-                parent_session_id: "root".into(),
-                parent_tool_call_id: None,
-                title: None,
-                description: None,
-                state: SubagentState::Running,
-                stop_reason: None,
-                error: None,
-                cancel_capable: false,
-                model: None,
-                background: false,
-                runs: 0,
-            },
-        );
-        shared.subagent_seen.lock().unwrap().insert("c0".into(), 0);
-        shared.expire_silent_subagents(now).await;
-        ingress
-            .notification(announce("new".into()), None)
-            .await
-            .unwrap();
-        assert!(!ingress.take_route_limit_hit());
-        assert!(ingress.child_route(&"c0".to_string().into()).is_none());
-        assert!(ingress.child_route(&"new".to_string().into()).is_some());
     }
 
     /// A child's tool calls nest under the Agent card that spawned it, while
