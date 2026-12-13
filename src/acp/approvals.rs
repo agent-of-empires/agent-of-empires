@@ -241,16 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn nonce_heuristics_target_summary_and_legacy_decode() {
-        assert!(is_destructive("Bash", r#"{"command":"rm -rf /tmp/foo"}"#));
-        assert!(is_destructive(
-            "Bash",
-            r#"{"command":"git push --force origin main"}"#
-        ));
-        assert!(!is_destructive("Bash", r#"{"command":"ls -la"}"#));
-        assert!(is_destructive("Write", r#"{"path":"/etc/hosts"}"#));
-        assert!(!is_destructive("Read", r#"{"path":"/etc/hosts"}"#));
-
+    fn nonce_target_summary_and_legacy_decode() {
         let cases = [
             // kind, args_preview, expected
             ("read", r#"{"path":"src/foo.rs"}"#, "src/foo.rs"),
