@@ -27,10 +27,35 @@ use crate::daemon::RUNTIME_PROTOCOL_VERSION;
 const REPLAY_PAGE_ROWS: usize = 512;
 
 /// Cadence at which the server emits an application-level Ping.
-const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Short enough that the browser's 25s stale watchdog sees two heartbeats per window.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Maximum gap allowed between Pongs before we tear down a stuck socket.
+/// Maximum gap allowed between Pongs before we tear down a stuck socket. Kept long so a
+/// suspended phone can resume on the same socket.
 const PONG_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// A fixed label for a recv error, so peer-controlled text never reaches the log.
+fn recv_error_reason(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    if error.contains("without closing handshake") {
+        "reset_without_close"
+    } else if error.contains("connection reset") {
+        "connection_reset"
+    } else if error.contains("broken pipe") {
+        "broken_pipe"
+    } else if error.contains("timed out") {
+        "timed_out"
+    } else if error.contains("protocol") {
+        "protocol_error"
+    } else {
+        "other"
+    }
+}
+
+/// Whether a client close code means an expected disconnect (or none was given).
+fn close_is_normal(code: Option<u16>) -> bool {
+    matches!(code, None | Some(1000) | Some(CLOSE_CODE_GOING_AWAY))
+}
 
 /// The app-level keepalive frame emitted on every ping tick.
 fn heartbeat_frame() -> String {
@@ -204,7 +229,19 @@ async fn handle(
             }
             client_msg = socket.recv() => {
                 match client_msg {
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(frame))) => {
+                        let code = frame.as_ref().map(|f| f.code);
+                        if close_is_normal(code) {
+                            debug!(target: "acp.ws", session = %session_id, ?code, "client closed");
+                        } else {
+                            warn!(target: "acp.ws", session = %session_id, ?code, "client closed abnormally");
+                        }
+                        break;
+                    }
+                    None => {
+                        debug!(target: "acp.ws", session = %session_id, "client stream ended");
+                        break;
+                    }
                     Some(Ok(Message::Pong(_))) => {
                         // Browser ack of our keepalive Ping.
                         last_pong_at = Instant::now();
@@ -213,7 +250,12 @@ async fn handle(
                     // Inbound messages from the client are not used today.
                     Some(Ok(_)) => continue,
                     Some(Err(e)) => {
-                        warn!(target: "acp.ws", "client recv error: {e}");
+                        warn!(
+                            target: "acp.ws",
+                            session = %session_id,
+                            reason = recv_error_reason(&e.to_string()),
+                            "client recv error"
+                        );
                         break;
                     }
                 }
@@ -1268,6 +1310,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_classification_uses_fixed_labels() {
+        for (error, reason) in [
+            (
+                "WebSocket protocol error: Connection reset without closing handshake",
+                "reset_without_close",
+            ),
+            (
+                "IO error: Connection reset by peer (os error 104)",
+                "connection_reset",
+            ),
+            ("IO error: Broken pipe (os error 32)", "broken_pipe"),
+            ("operation timed out", "timed_out"),
+            ("secret token=abc\nforged log line", "other"),
+        ] {
+            assert_eq!(recv_error_reason(error), reason, "{error}");
+        }
+        for (code, normal) in [
+            (None, true),
+            (Some(1000), true),
+            (Some(1001), true),
+            (Some(1006), false),
+            (Some(1011), false),
+            (Some(4000), false),
+        ] {
+            assert_eq!(close_is_normal(code), normal, "{code:?}");
+        }
+    }
 
     fn background_launch() -> Event {
         Event::BackgroundAgentLaunched {

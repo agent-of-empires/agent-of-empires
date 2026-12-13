@@ -54,13 +54,13 @@ describe("SystemNotices", () => {
       "a drop once the Session has connected",
       { status: "error", reconnecting: true, retryCount: 1, hasEverOpened: true },
       "",
-      "Reconnecting… new messages wait until it is back.",
+      "Reconnecting… new messages wait until it is back.Reconnect",
     ],
     [
       "a drop while replay still delivers events",
       { status: "closed", reconnecting: true, retryCount: 2, hasEverOpened: true, replayedWhileDown: true },
       "",
-      "Reconnecting… showing history fetched meanwhile; new messages wait until it is back.",
+      "Reconnecting… showing history fetched meanwhile; new messages wait until it is back.Reconnect",
     ],
     [
       "a cap park with no limit snapshot",
@@ -92,10 +92,22 @@ describe("SystemNotices", () => {
   it.each([false, true])("offers recovery after retry exhaustion (previously connected: %s)", (hasEverOpened) => {
     const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
     const starting = isNewSessionStarting(emptyAcpState(), props, "resuming", false);
-    const { getByRole, queryByText } = render(<SystemNotices {...props} newSessionStarting={starting} />);
+    const { getByRole, getByTestId, queryByText } = render(<SystemNotices {...props} newSessionStarting={starting} />);
     expect(starting).toBe(false);
+    expect(getByTestId("acp-reconnect")).toBe(getByRole("button", { name: "Reconnect" }));
     expect(queryByText(hasEverOpened ? "Connection lost." : "Could not connect.")).not.toBeNull();
     fireEvent.click(getByRole("button", { name: "Reconnect" }));
+    expect(props.manualReconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers one Reconnect while a lost connection keeps redialing past the grace", () => {
+    vi.useFakeTimers();
+    const props = noticeProps({ status: "closed", reconnecting: true, retryCount: 3, hasEverOpened: true });
+    const { queryAllByRole, getByTestId } = render(<SystemNotices {...props} />);
+    expect(queryAllByRole("button")).toHaveLength(0);
+    act(() => vi.advanceTimersByTime(2000));
+    expect(queryAllByRole("button", { name: "Reconnect" })).toHaveLength(1);
+    fireEvent.click(getByTestId("acp-reconnect"));
     expect(props.manualReconnect).toHaveBeenCalledTimes(1);
   });
 });

@@ -46,3 +46,43 @@ test("a queued prompt whose POST response is lost clears the busy composer and t
   await expect(page.getByText("queued during compact")).toHaveCount(1);
   expect(posts).toBe(1);
 });
+
+test("a prompt the worker refuses falls back to the queue and shows once when delivered while its queue POST is outstanding", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-delivered-during-queue-post",
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { PromptCapabilities: { image: true, audio: false, embedded_context: true, steering: false } },
+    ],
+  });
+  const text = "Also update the changelog";
+  let queueId = "";
+  let queuePosts = 0;
+  let queuePostSeen!: () => void;
+  const posted = new Promise<void>((resolve) => (queuePostSeen = resolve));
+  await page.route("**/api/sessions/*/queue", (r) => {
+    if (r.request().method() === "GET") return r.fulfill({ json: [] });
+    if (r.request().method() !== "POST") return r.fallback();
+    queuePosts++;
+    queueId = (JSON.parse(r.request().postData() ?? "{}") as { id?: string }).id ?? "";
+    queuePostSeen();
+    // Never fulfilled: the response is still outstanding when the daemon delivers the prompt.
+  });
+  await page.route("**/api/sessions/*/acp/prompt", (r) => r.fulfill({ status: 503, body: "worker_not_ready" }));
+  await openStructuredSession(page, mock);
+
+  const composer = page.locator("[data-session-composer] textarea");
+  await composer.fill(text);
+  await composer.press("Enter");
+  await posted;
+  expect(queueId).not.toBe("");
+  await expect(page.getByTestId("queued-strip-header")).toBeVisible();
+
+  mock.pushEvents([{ UserPromptSent: { text, prompt_id: queueId } }]);
+
+  await expect(page.getByTestId("queued-strip-header")).toHaveCount(0);
+  await expect(page.getByText(text)).toHaveCount(1);
+  expect(queuePosts).toBe(1);
+});

@@ -1216,6 +1216,12 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   return next;
 }
 
+/** A pending queue row the daemon reports as sent was delivered even if its enqueue ack was lost. */
+export function dropSentQueued(queued: QueuedPrompt[], sent: ReadonlySet<string>): QueuedPrompt[] {
+  const kept = queued.filter((q) => !(q.pending && sent.has(q.id)));
+  return kept.length === queued.length ? queued : kept;
+}
+
 export function emptyAcpState(): AcpState {
   return {
     agent: null,
@@ -1566,6 +1572,8 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.inflightPromptIds = next.inflightPromptIds.filter((id) => !merged.includes(id));
       next.optimisticRows = next.optimisticRows.filter((r) => !merged.includes(r.id));
     }
+    if (next.queuedPrompts.length > 0)
+      next.queuedPrompts = dropSentQueued(next.queuedPrompts, new Set(pid ? [pid, ...merged] : merged));
     next.serverTurnActive = true;
     next.turnActive = true;
     if (!isSteeredContinuation(state)) {

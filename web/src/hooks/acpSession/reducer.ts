@@ -5,6 +5,7 @@ import {
   applyEvent,
   applyReducedState,
   deriveTurnActive,
+  dropSentQueued,
   emptyAcpState,
   mergePrependedActivity,
   mergeServerRows,
@@ -158,11 +159,17 @@ function pruneOptimisticRows(state: AcpState): AcpState {
 // A server prompt row proves the daemon has the prompt, so its own and merged ids stop being pending
 // even when the live event that would have settled them was missed.
 function settleServerPrompts(state: AcpState, rows: readonly ActivityRow[]): AcpState {
-  if (state.optimisticRows.length === 0 && state.inflightPromptIds.length === 0) return state;
+  if (!state.optimisticRows.length && !state.inflightPromptIds.length && !state.queuedPrompts.some((q) => q.pending))
+    return state;
   const serverIds = new Set(
     rows.flatMap((r) => (r.kind === "user_prompt" ? [r.id, ...(r.mergedPromptIds ?? [])] : [])),
   );
-  return retireQueuedOptimistics(state, serverIds);
+  if (serverIds.size === 0) return state;
+  const queuedPrompts = dropSentQueued(state.queuedPrompts, serverIds);
+  return retireQueuedOptimistics(
+    queuedPrompts === state.queuedPrompts ? state : { ...state, queuedPrompts },
+    serverIds,
+  );
 }
 
 function withServerRows(state: AcpState, activity: ActivityRow[]): AcpState {
@@ -191,6 +198,11 @@ function retireQueuedOptimistics(state: AcpState, serverIds: ReadonlySet<string>
     .concat(state.optimisticRows.map((r) => r.id))
     .filter((id) => serverIds.has(id));
   return queued.reduce(rollbackOptimisticPrompt, state);
+}
+
+// A history reset drops everything except unconfirmed queue rows, which are the only copy of those prompts.
+function resetKeepingPendingQueue(state: AcpState): AcpState {
+  return { ...emptyAcpState(), queuedPrompts: state.queuedPrompts.filter((q) => q.pending) };
 }
 
 // Keeps local attachment bytes for rows queued here, builds metadata-only views for the rest,
@@ -322,6 +334,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows: appendElicitationAnswerRow(state.optimisticRows, action.nonce, answers),
       };
     }
+    case "reset":
+      return resetKeepingPendingQueue(state);
     case "hydrate":
       return action.state;
     case "user_prompt": {
