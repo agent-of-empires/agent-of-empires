@@ -1884,6 +1884,14 @@
       ]
     },
     {
+      "id": "profiles.edit-links",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
+      "components": ["web/src/components/profiles/ProfilesSection.tsx"],
+      "notes": "A Profile's Edit configuration buttons each open their Settings page scoped to the Profile with ?profile=, Trash included, so the Profile's trash overrides stay reachable."
+    },
+    {
       "id": "profiles.hooks-readonly",
       "kind": "vitest",
       "risk": "high",
