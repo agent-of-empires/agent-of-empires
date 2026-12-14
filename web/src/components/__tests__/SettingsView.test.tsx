@@ -6,11 +6,11 @@ import { descriptor } from "../settings/__tests__/fixtures";
 
 // The pure config is asserted because the DOM renders the list twice.
 describe("buildSidebar", () => {
-  const order = (suggestions = false) =>
-    buildSidebar(suggestions).map((item) => (item.kind === "tab" ? item.id : `-- ${item.label}`));
+  const order = (platform: string | undefined, suggestions = false) =>
+    buildSidebar(suggestions, platform).map((item) => (item.kind === "tab" ? item.id : `-- ${item.label}`));
 
-  it("groups the pages that have content, in order, leaving out the four with none yet", () => {
-    expect(order()).toEqual([
+  it("groups the pages that have content, in order, leaving out the four with none yet, for a Linux Daemon", () => {
+    expect(order("linux")).toEqual([
       "-- Appearance",
       "theme",
       "layout",
@@ -42,8 +42,15 @@ describe("buildSidebar", () => {
     ]);
   });
 
+  it.each([["macos"], [undefined]])(
+    "leaves out Idle & sleep, which applies only on Linux, for a Daemon on %s",
+    (platform) => {
+      expect(order(platform)).toEqual(order("linux").filter((id) => id !== "idle-and-sleep"));
+    },
+  );
+
   it("adds Suggestions after Plugins only with a suggestion provider", () => {
-    expect(order(true)).toEqual([...order().slice(0, 12), "suggestions", ...order().slice(12)]);
+    expect(order("linux", true)).toEqual([...order("linux").slice(0, 12), "suggestions", ...order("linux").slice(12)]);
   });
 });
 

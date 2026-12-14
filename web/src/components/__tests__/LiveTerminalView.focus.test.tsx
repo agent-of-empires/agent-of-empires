@@ -4,7 +4,12 @@ import type { RefObject } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
-import { consumePendingTerminalFocus, dispatchFocusTerminal, setPendingTerminalFocus } from "../../lib/terminalFocus";
+import {
+  consumePendingTerminalFocus,
+  dispatchFocusTerminal,
+  requestSessionInputFocus,
+  setPendingTerminalFocus,
+} from "../../lib/terminalFocus";
 import { makeSession } from "./fixtures";
 
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -83,5 +88,48 @@ describe("LiveTerminalView paired focus with two docked terminals", () => {
     const input = renderTwoPaired();
     act(() => dispatchFocusTerminal("paired"));
     await waitFor(() => expect(document.activeElement).toBe(input(1)));
+  });
+});
+
+describe("LiveTerminalView agent focus on a sidebar select", () => {
+  // #6978: the request lands while the outgoing Session's terminal is still mounted.
+  it("focuses the selected Session's terminal, not the one it replaces", async () => {
+    const outgoing = makeSession({ id: "outgoing" });
+    const picked = makeSession({ id: "picked" });
+    const view = (session: typeof outgoing) => <LiveTerminalView key={session.id} readOnly={false} session={session} />;
+    const { rerender } = render(view(outgoing));
+    await act(async () => {});
+    const outgoingInput = screen.getByLabelText("Live terminal input");
+
+    act(() => requestSessionInputFocus(picked, false));
+    expect(document.activeElement).not.toBe(outgoingInput);
+
+    rerender(view(picked));
+    const pickedInput = await screen.findByLabelText("Live terminal input");
+    expect(pickedInput).not.toBe(outgoingInput);
+    await waitFor(() => expect(document.activeElement).toBe(pickedInput));
+  });
+
+  it("focuses a kept hidden terminal once it is shown", async () => {
+    const outgoing = makeSession({ id: "outgoing" });
+    const picked = makeSession({ id: "picked" });
+    const stack = (selected: string) => (
+      <>
+        {[outgoing, picked].map((session) => (
+          <div key={session.id} data-testid={session.id}>
+            <LiveTerminalView readOnly={false} session={session} active={session.id === selected} />
+          </div>
+        ))}
+      </>
+    );
+    const { rerender } = render(stack(outgoing.id));
+    await act(async () => {});
+    const input = (id: string) => within(screen.getByTestId(id)).getByLabelText("Live terminal input");
+
+    act(() => requestSessionInputFocus(picked, false));
+    expect(document.activeElement).toBe(document.body);
+
+    rerender(stack(picked.id));
+    await waitFor(() => expect(document.activeElement).toBe(input(picked.id)));
   });
 });

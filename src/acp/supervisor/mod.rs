@@ -39,6 +39,8 @@ pub(crate) use teardown::{RetirementResources, RetirementTarget};
 pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
 };
+pub(crate) use drain::container_remains;
+pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
 pub use sink::{BroadcastSink, ChannelSink, Persisted};
 
@@ -248,6 +250,7 @@ struct WorkerHandle {
     launch_epoch: u64,
     lease: Lease,
     native_session_id: Option<String>,
+    container: Option<String>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -332,6 +335,8 @@ pub struct Supervisor<S: BroadcastSink> {
     force_respawn: SharedSet,
     /// Sessions whose worker failed before establishing a session.
     startup_failures: SharedSet,
+    /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
+    explicit_retries: SharedSet,
     /// Signalled once a worker has ended on a provider rate limit, so the reconciler reacts at once.
     rate_limit_wake: Arc<tokio::sync::Notify>,
     /// Sessions whose isolated native identity is not durable yet.
@@ -654,6 +659,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
             startup_failures: Arc::default(),
+            explicit_retries: Arc::default(),
             rate_limit_wake: Arc::default(),
             pending_context_resets: Arc::default(),
             respawned_in_place: Arc::default(),
@@ -713,6 +719,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.startup_failures).drain().collect()
     }
 
+    pub fn note_explicit_retry(&self, session_id: &str) {
+        lock_recover(&self.explicit_retries).insert(session_id.to_string());
+    }
+
+    pub fn take_explicit_retries(&self) -> Vec<String> {
+        lock_recover(&self.explicit_retries).drain().collect()
+    }
+
     pub fn take_respawned_in_place(&self) -> Vec<String> {
         lock_recover(&self.respawned_in_place).drain().collect()
     }
@@ -766,6 +780,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             guard.remove(session_id);
         }
         lock_recover(&self.startup_failures).remove(session_id);
+        lock_recover(&self.explicit_retries).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
