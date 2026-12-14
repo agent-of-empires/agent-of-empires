@@ -591,6 +591,24 @@ describe("VoiceMode", () => {
     expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
   });
 
+  it("speaks the reply even when a later turn raises the banner", async () => {
+    const onSend = acceptsAs("u1");
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("run the tests", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
+    rerender(<VoiceMode {...props({ activity: landing, turnActive: true, onSend })} />);
+    // This turn replied, and another turn's failure raised the banner in the same pass.
+    const done: ActivityRow[] = [...landing, row("a1", "message", "All green.")];
+    rerender(<VoiceMode {...props({ activity: done, sessionError: "Rate limited.", onSend })} />);
+
+    expect(spoken.map((s) => s.text)).toEqual(["All green."]);
+    expect(screen.queryByText("Rate limited.")).toBeNull();
+  });
+
   it("reports a failure whose text repeats the banner", async () => {
     const onSend = acceptsAs("u1", true);
     const { rerender } = render(<VoiceMode {...props({ onSend, sessionError: "Rate limited." })} />);

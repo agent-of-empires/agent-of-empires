@@ -446,8 +446,9 @@ export function VoiceMode({
       return;
     }
     // A turn that failed after its prompt landed has no reply to read; listening again as if
-    // it succeeded would hide the failure from a hands-free user.
-    if (sessionError !== null && sessionError !== errorAtLandingRef.current) {
+    // it succeeded would hide the failure from a hands-free user. A reply of our own outranks a
+    // banner, which may belong to a later turn.
+    if (turn.reply === null && sessionError !== null && sessionError !== errorAtLandingRef.current) {
       applyRef.current({ kind: "error", message: sessionError });
       return;
     }
