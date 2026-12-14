@@ -1743,11 +1743,15 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "worker_not_ready",
             "worker not ready; retry",
         ),
-        // Unreachable: this plugin surface never sets `no_revive`.
         SendTurnError::RevivalRefused => DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "no_revive",
             "reviving a stopped worker is required",
+        ),
+        SendTurnError::ContainerMissing => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "container_missing",
+            "the session waits for its sandbox container; the message was not kept",
         ),
         // Both callers keep the message and add its id (`login_required_queued`).
         SendTurnError::LoginRequired(blocked) => login_required_error(
@@ -2660,9 +2664,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn message_send_refused_before_publish_keeps_the_pending_turn() {
-        let _home = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
         parked.view = crate::session::View::Structured;
@@ -2680,19 +2685,38 @@ mod tests {
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
         seed_native_rows(&state).await;
-        let result = dispatch(
-            &deps,
-            &ctx_with(&["session.message"]),
-            "sessions.message.send",
-            &message_params("sess-msg-pending", "wake up"),
-        )
-        .await;
-        assert!(result.is_err(), "the fake agent cannot start");
-        assert_eq!(
-            state.instances.read().await[0].pending_initial_turn,
-            Some(seeded),
-            "a message refused before publication must keep the pending turn"
-        );
+        for held in [false, true] {
+            let mut _runtime = None;
+            if held {
+                _runtime = Some(
+                    crate::server::test_support::sandbox_without_its_container(
+                        &state,
+                        home.path(),
+                        "sess-msg-pending",
+                    )
+                    .await,
+                );
+                state.acp_supervisor.publish_startup_error_with_cause(
+                    "sess-msg-pending",
+                    "the container is gone".into(),
+                    Some(crate::acp::state::StartupCause::ContainerMissing),
+                );
+            }
+            let result = dispatch(
+                &deps,
+                &ctx_with(&["session.message"]),
+                "sessions.message.send",
+                &message_params("sess-msg-pending", "wake up"),
+            )
+            .await;
+            let refused = result.expect_err("neither a fake agent nor a missing container starts");
+            assert_eq!(kind(&refused) == "container_missing", held, "{refused:?}");
+            assert_eq!(
+                state.instances.read().await[0].pending_initial_turn,
+                Some(seeded.clone()),
+                "a message refused before publication must keep the pending turn"
+            );
+        }
     }
 
     #[tokio::test]

@@ -69,6 +69,23 @@ pub fn build_test_app_state(prior: Vec<Instance>) -> Arc<AppState> {
     build_test_app_state_with_policy(prior, Vec::new(), Vec::new(), None)
 }
 
+/// Sandboxes the session, in memory and on disk, with a runtime that says its container is gone.
+#[cfg(all(test, unix))]
+pub(crate) async fn sandbox_without_its_container(
+    state: &Arc<AppState>,
+    home: &std::path::Path,
+    id: &str,
+) -> crate::session::test_support::EnvGuard {
+    for inst in state.instances.write().await.iter_mut() {
+        if inst.id == id {
+            let shared = crate::session::test_support::sandbox_needing_login(home, inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+        }
+    }
+    seed_native_rows_for_test(state).await;
+    crate::session::test_support::missing_container_runtime(home).0
+}
+
 /// Like [`build_test_app_state`] but with CityHall client mode on, so route
 /// tests can assert the mode's 403/400 guards fire (#7).
 pub fn build_test_app_state_cityhall(prior: Vec<Instance>) -> Arc<AppState> {

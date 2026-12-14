@@ -203,6 +203,20 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// As [`probing_container_runtime`], except inspecting a container or reading its logs is
+/// logged and answered as no such container; any other call is logged and fails.
+#[cfg(unix)]
+pub(crate) fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            calls.display()
+        ),
+    )
+}
+
 /// As [`probing_container_runtime`], except every session container already exists, built for
 /// `agent_tool` and `running` or stopped; any other call is logged and fails.
 #[cfg(unix)]
@@ -231,6 +245,38 @@ pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf)
 #[cfg(unix)]
 pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "ps*")
+}
+
+/// As [`hanging_pull_container_runtime`], for inspecting a container.
+#[cfg(unix)]
+pub(crate) fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "'container inspect '*")
+}
+
+/// As [`missing_container_runtime`], except the first inspection finds the container.
+#[cfg(unix)]
+pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let seen = root.join("inspected-once");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen.display()
+        ),
+    )
+}
+
+/// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and
+/// leaves a `met.*` file in `root` when it comes.
+#[cfg(unix)]
+pub(crate) fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) : > '{0}'/probe.$$; i=0; while [ $(ls '{0}' | grep -c '^probe\\.') -lt 2 ] && [ $i -lt 12 ]; do i=$((i + 1)); sleep 0.02; done; [ $i -lt 12 ] && : > '{0}'/met.$$; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            root.display()
+        ),
+    )
 }
 
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
