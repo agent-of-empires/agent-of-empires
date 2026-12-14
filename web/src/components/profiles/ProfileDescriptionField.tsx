@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { updateProfileSettings, type SaveOutcome } from "../../lib/api";
 import { FIELD_HINT, INPUT } from "../../lib/surfaces";
-import { refusedDraft, setRefusedDraft, wasDeleted, watchRefusedDraft } from "./refusedDrafts";
+import { newestSave, refusedDraft, sendSave, setRefusedDraft, wasDeleted, watchRefusedDraft } from "./refusedDrafts";
 
 /** How long typing must pause before the description saves. */
 export const DESCRIPTION_SAVE_DELAY_MS = 600;
@@ -37,29 +37,28 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
   const waiting = useRef<string | null>(null);
   // Text whose newest save didn't commit; the next flush resends it. A newer save replaces it.
   const unsaved = useRef<string | null>(seed?.text ?? null);
-  const inFlight = useRef<Promise<SaveOutcome> | null>(null);
   const latest = useRef<string | null>(seed?.text ?? null);
-  const seq = useRef(0);
+  // Whether the user typed on this mount; until then a refusal landing for this Profile replaces what it opened with.
+  const typed = useRef(false);
   const mounted = useRef(true);
 
   const save = (text: string): Promise<SaveOutcome> => {
-    const mine = ++seq.current;
     unsaved.current = null;
     if (mounted.current) setStatus({ kind: "saving" });
     const trimmed = text.trim();
-    const request = updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
-      if (mine !== seq.current) return outcome;
-      unsaved.current = outcome === "committed" ? null : text;
-      setRefusedDraft(profile, outcome === "committed" ? null : { text, outcome });
-      if (outcome === "committed" && waiting.current === null) onDraft("committed");
-      // A save shows its outcome only while the field still holds the text it sent.
-      if (mounted.current && latest.current === text) {
-        setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });
-      }
-      return outcome;
-    });
-    inFlight.current = request;
-    return request;
+    return sendSave(profile, (isNewest) =>
+      updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
+        if (!isNewest()) return outcome;
+        unsaved.current = outcome === "committed" ? null : text;
+        setRefusedDraft(profile, outcome === "committed" ? null : { text, outcome });
+        if (outcome === "committed" && waiting.current === null) onDraft("committed");
+        // A save shows its outcome only while the field still holds the text it sent.
+        if (mounted.current && latest.current === text) {
+          setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });
+        }
+        return outcome;
+      }),
+    );
   };
 
   const flush = async (): Promise<SaveOutcome> => {
@@ -68,7 +67,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
     const text = waiting.current ?? unsaved.current;
     waiting.current = null;
     if (text !== null) return save(text);
-    return inFlight.current ?? "committed";
+    return newestSave(profile) ?? "committed";
   };
 
   useEffect(() => {
@@ -80,17 +79,17 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
   });
 
   // A save the page sent before this field mounted (leaving Settings and coming back before it answered) can be
-  // refused after it: show that here as if seeded, unless the user has typed since.
+  // refused after it: show that here as if seeded, unless the user has typed on this mount.
   useEffect(
     () =>
-      watchRefusedDraft(profile, (draft) => {
-        if (latest.current !== null) return;
+      watchRefusedDraft(profile, seed, (draft) => {
+        if (typed.current) return;
         latest.current = draft.text;
         unsaved.current = draft.text;
         setEdited(draft.text);
         setStatus({ kind: "error", outcome: draft.outcome });
       }),
-    [profile],
+    [profile, seed],
   );
 
   useEffect(() => {
@@ -107,6 +106,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
   const onChange = (text: string) => {
     setEdited(text);
     setStatus({ kind: "idle" });
+    typed.current = true;
     latest.current = text;
     waiting.current = text;
     onDraft("typed");
@@ -135,12 +135,13 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
               {status.outcome === "uncertain" ? "Couldn't confirm it saved" : "Couldn't save"}
               <button
                 type="button"
+                disabled={readOnly}
                 onClick={() => {
                   // The button unmounts while saving, so keep the keyboard in the field it saves.
                   inputRef.current?.focus();
                   void save(value);
                 }}
-                className="underline underline-offset-2 cursor-pointer hover:text-text-primary"
+                className="underline underline-offset-2 cursor-pointer hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Try again
               </button>

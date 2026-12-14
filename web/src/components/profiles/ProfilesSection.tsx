@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { SETTINGS_TITLE_ID, settingsSubPageOf } from "../settings/settingsSubPage";
 import {
@@ -106,11 +106,23 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const [leaving, setLeaving] = useState(0);
   // Each mounted description field's flush, by Profile: the shown one and any kept hidden.
   const flushers = useRef(new Map<string, () => Promise<SaveOutcome>>());
-  // The history entry shown now, for actions that finish later.
-  const entryKey = useRef(location.key);
-  useEffect(() => {
-    entryKey.current = location.key;
+  // Back and Forward moves seen, and whether the section is still mounted, for actions that finish later. The page's
+  // own navigations don't count: React Router commits them in a transition after the state they go with, so a click
+  // in between would read them as leaving. Counted during the commit, so no click lands before the count.
+  const navigationType = useNavigationType();
+  const history = useRef({ key: location.key, moves: 0, mounted: true });
+  useLayoutEffect(() => {
+    const seen = history.current;
+    if (location.key !== seen.key && navigationType === "POP") seen.moves += 1;
+    seen.key = location.key;
   });
+  useLayoutEffect(() => {
+    const seen = history.current;
+    seen.mounted = true;
+    return () => {
+      seen.mounted = false;
+    };
+  }, []);
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
   const [refocusDelete, setRefocusDelete] = useState(false);
   useEffect(() => {
@@ -139,8 +151,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
   // didn't save; the banner names each. `go` navigates only while `here()`: a Back or Forward meanwhile wins.
   const leave = async (refusal: string | null, go: (here: () => boolean) => unknown, everyKept = false) => {
-    const startedOn = location.key;
-    const here = () => entryKey.current === startedOn;
+    const startedOn = history.current.moves;
+    const here = () => history.current.mounted && history.current.moves === startedOn;
     setLeaving((n) => n + 1);
     try {
       const kept = [...flushers.current].filter(([name]) => everyKept && name !== selected);
@@ -196,20 +208,20 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       { replace, state: { settingsSubPage: { label: name, back: "Profiles", profile: name } } },
     );
 
-  // Entering the detail focuses the header's title (the Profile's name); leaving it returns focus to the row it was
-  // opened from.
+  // Entering the detail focuses the header's title (the Profile's name); going back to the list returns focus to the
+  // row it was opened from. Widening keeps the detail on screen, so focus stays where it is.
   useEffect(() => {
     if (phoneDetail) {
       shownDetail.current = selected;
       document.getElementById(SETTINGS_TITLE_ID)?.focus();
-    } else if (wasDetail.current) {
+    } else if (wasDetail.current && !wide) {
       const rows = sectionRef.current?.querySelectorAll<HTMLElement>("[data-profile]") ?? [];
       Array.from(rows)
         .find((row) => row.dataset.profile === shownDetail.current)
         ?.focus();
     }
     wasDetail.current = phoneDetail;
-  }, [phoneDetail, selected]);
+  }, [phoneDetail, selected, wide]);
 
   useEffect(() => {
     let cancelled = false;
@@ -362,6 +374,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const [only] = profiles;
   const selectedInfo = single ? undefined : profiles.find((p) => p.name === selected);
   const isDefault = selectedInfo?.is_default ?? false;
+  // The Profile on screen, a lone one included; its configuration shows either way.
+  const shown = single ? only : selectedInfo;
   // Description fields sit at one place in the tree in every layout, so no layout change remounts one holding text
   // not yet saved. With one Profile, only a field holding such text shows, for its Try again.
   const fields = profiles.filter((p) => drafts.has(p.name) || refused.has(p.name) || (!single && p.name === selected));
@@ -399,7 +413,6 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
         </div>
       )}
       <div
-        hidden={single && fields.length === 0}
         className={
           single ? undefined : "md:grid md:grid-cols-[13rem_minmax(0,1fr)] md:border-t md:border-surface-700/40"
         }
@@ -530,7 +543,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
               </div>
             ))}
 
-            {selectedInfo && editTabs.length > 0 && (
+            {shown && editTabs.length > 0 && (
               <div>
                 <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
                 <div className="flex flex-wrap gap-2">
@@ -541,8 +554,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                       onClick={() =>
                         void leave(
                           stillOpen(),
-                          (here) =>
-                            here() && navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                          (here) => here() && navigate(`/settings/${tab}?profile=${encodeURIComponent(shown.name)}`),
                           true,
                         )
                       }
@@ -555,14 +567,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
               </div>
             )}
 
-            {selectedInfo && <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />}
+            {shown && <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />}
 
-            {selectedInfo && (
-              <McpToggles
-                key={selectedInfo.name}
-                scope={{ layer: "profile", profile: selectedInfo.name }}
-                readOnly={readOnly}
-              />
+            {shown && (
+              <McpToggles key={shown.name} scope={{ layer: "profile", profile: shown.name }} readOnly={readOnly} />
             )}
           </div>
         </div>

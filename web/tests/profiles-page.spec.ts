@@ -34,7 +34,7 @@ const nameOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("
 
 async function installProfilesPageMocks(
   page: Page,
-  opts: { profiles?: string[]; readOnly?: boolean } = {},
+  opts: { profiles?: string[]; readOnly?: boolean; schema?: unknown[] } = {},
 ): Promise<ProfilesPageMockHandle> {
   const names = opts.profiles ?? ["main"];
   const handle: ProfilesPageMockHandle = {
@@ -49,7 +49,7 @@ async function installProfilesPageMocks(
     holdDescriptions: null,
   };
 
-  await mockSettingsApis(page, { about: () => ({ read_only: handle.readOnly }) });
+  await mockSettingsApis(page, { about: () => ({ read_only: handle.readOnly }), schema: opts.schema });
 
   await page.route(
     (url) => url.pathname === "/api/profiles",
@@ -361,8 +361,14 @@ test.describe("phone", () => {
     await section(page).getByLabel("Description").fill("client repos");
     await page.setViewportSize({ width: 1024, height: 844 });
     await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
-    await expect(section(page).getByLabel("Description")).toHaveValue("client repos");
-    await expect.poll(() => mocks.descriptionPatches).toEqual([{ profile: "work", description: "client repos" }]);
+    // The list shows only once the wide layout has committed; the detail stays beside it, so typing goes on in
+    // Description.
+    await expect(list(page)).toBeVisible();
+    await expect(section(page).getByLabel("Description")).toBeFocused();
+    await page.keyboard.press("End");
+    await page.keyboard.type("!");
+    await expect(section(page).getByLabel("Description")).toHaveValue("client repos!");
+    await expect.poll(() => mocks.descriptionPatches.at(-1)).toEqual({ profile: "work", description: "client repos!" });
   });
 
   test("a rename started on one Profile's page closes when Back leads to another, which renames only itself", async ({
@@ -416,6 +422,41 @@ test.describe("phone", () => {
     await expect(list(page).getByRole("button")).toHaveText([/^main/, /^qa$/]);
     await expect(header(page).getByRole("heading", { name: "work" })).toHaveCount(0);
     await expect(header(page).getByRole("button", { name: "Back to Profiles" })).toHaveCount(0);
+  });
+
+  test("with one Profile its configuration shows under the name, and Edit configuration opens its pages", async ({
+    page,
+  }) => {
+    // One Profile-overridable field puts Theme in Edit configuration.
+    await installProfilesPageMocks(page, {
+      schema: [
+        {
+          section: "theme",
+          field: "name",
+          category: "Theme",
+          label: "Theme",
+          description: "",
+          widget: { kind: "text" },
+          web_write: { policy: "allow" },
+          profile_overridable: true,
+          validation: { rule: "none" },
+          advanced: false,
+        },
+      ],
+    });
+    await openProfiles(page);
+    await expect(section(page).getByText(/You have one Profile/)).toBeVisible();
+    await expect(list(page)).toHaveCount(0);
+    for (const name of ["Edit configuration", "Lifecycle hooks", "MCP servers"]) {
+      await expect(section(page).getByRole("heading", { name })).toBeVisible();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(
+      0,
+    );
+    await section(page)
+      .getByRole("button", { name: /^Theme/ })
+      .click();
+    await expect(page).toHaveURL(/\/settings\/theme\?profile=main$/);
   });
 
   test("a Profile's page leaves the explainer to the list", async ({ page }) => {

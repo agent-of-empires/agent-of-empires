@@ -2,11 +2,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { useEffect } from "react";
-import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from "react-router-dom";
+import { useEffect, useLayoutEffect } from "react";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type NavigateFunction } from "react-router-dom";
 import { ProfilesSection } from "../ProfilesSection";
-import { DESCRIPTION_SAVE_DELAY_MS } from "../ProfileDescriptionField";
-import { profileNamed, refusedDraft } from "../refusedDrafts";
+import { DESCRIPTION_SAVE_DELAY_MS, ProfileDescriptionField } from "../ProfileDescriptionField";
+import { profileNamed, refusedDraft, setRefusedDraft } from "../refusedDrafts";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
 import { onSettingsChanged } from "../../../lib/settingsEvents";
 
@@ -492,6 +492,9 @@ describe("ProfilesSection", () => {
     const qa = within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: "qa" });
     fireEvent.click(qa);
     await waitFor(() => expect(qa.getAttribute("aria-current")).toBe("true"));
+    await waitFor(() =>
+      expect(fetchSpy.mock.calls.some(([u]) => String(u) === "/api/profiles/qa/settings")).toBe(true),
+    );
     expect(api.queryByText("echo seeded"), "work's hooks while qa loads").toBeNull();
     release();
     await waitFor(() => api.getByText("echo seeded"));
@@ -826,8 +829,15 @@ describe("ProfilesSection", () => {
     let refuse = true;
     patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
     const first = await mountAndSelectWork();
-    fireEvent.change(description(first), { target: { value: "client repos" } });
-    first.unmount();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(description(first), { target: { value: "client repos" } });
+      await vi.advanceTimersByTimeAsync(DESCRIPTION_SAVE_DELAY_MS - 100);
+      expect(sentDescriptions(), "nothing is sent while the text waits").toEqual([]);
+      first.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
     await waitFor(() => expect(refusedDraft("work")).not.toBeNull());
     expect(sentDescriptions(), "the unmount sends the waiting text").toEqual(["client repos"]);
     const api = mount();
@@ -986,6 +996,175 @@ describe("ProfilesSection", () => {
     expect(api.getByTestId("loc").textContent, "the delete didn't step back a second entry").toBe("/settings/theme");
   });
 
+  it("picks a Profile while a navigation that isn't Back or Forward lands during its wait, as the page's own do", async () => {
+    let release: () => void = () => {};
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(jsonResponse({ ok: true }));
+        }),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    const main = within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: /^main/ });
+    fireEvent.click(main);
+    // The pick waits on work's save; meanwhile a navigation lands, as a create's or pick's own does a commit after
+    // the state it goes with.
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    act(() => void navigateTo("/settings/profiles", profileEntry("work")));
+    await act(async () => release());
+    await waitFor(() => expect(main.getAttribute("aria-current")).toBe("true"));
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+  });
+
+  it("leaves history alone when a save Edit configuration waits on finishes after a tab change unmounted the page", async () => {
+    let release: () => void = () => {};
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(jsonResponse({ ok: true }));
+        }),
+    );
+    const api = render(
+      <MemoryRouter initialEntries={["/settings/profiles"]}>
+        <Routes>
+          <Route
+            path="/settings/profiles"
+            element={<ProfilesSection readOnly={false} onRenamed={() => {}} editTabs={EDIT_TABS} />}
+          />
+          <Route path="*" element={null} />
+        </Routes>
+        <LocationProbe />
+        <Navigator />
+      </MemoryRouter>,
+    );
+    await selectWork(api);
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    // Another Settings page, as its nav link opens it; not Back or Forward, so only the unmount can stop the navigate.
+    act(() => void navigateTo("/settings/theme"));
+    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/theme"));
+    expect(api.queryByTestId("profiles-section"), "the tab change unmounted the page").toBeNull();
+    // The save settles and Edit configuration's wait ends in microtasks, so one task boundary sees them through.
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(api.getByTestId("loc").textContent, "the late save didn't open Edit configuration").toBe("/settings/theme");
+  });
+
+  it("shows a refusal that lands between a description field's render and its watch, with Try again", async () => {
+    // Its layout effect runs after the field read the store in render and before the field's effect subscribes.
+    function RefuseBeforeTheWatch() {
+      useLayoutEffect(() => setRefusedDraft("work", { text: "client repos", outcome: "rejected" }), []);
+      return null;
+    }
+    const api = render(
+      <>
+        <ProfileDescriptionField profile="work" stored="" onDraft={() => {}} flushers={{ current: new Map() }} />
+        <RefuseBeforeTheWatch />
+      </>,
+    );
+    await waitFor(() => expect(description(api).value).toBe("client repos"));
+    expect(api.getByText("Couldn't save")).toBeTruthy();
+    expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("makes a rename wait for a description save sent before the page came back, and stay if it's refused", async () => {
+    let refuse: () => void = () => {};
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          refuse = () => resolve(jsonResponse({ error: "invalid" }, 400));
+        }),
+    );
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "client repos" } });
+    first.unmount();
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    const api = await mountAndSelectWork();
+    renameTo(api, "office");
+    await waitFor(() => expect(description(api).disabled, "the rename waits").toBe(true));
+    expect(calls("/api/profiles/work/rename", "POST"), "nothing renamed while the save is out").toEqual([]);
+    await act(async () => refuse());
+    await waitFor(() => api.getByText("The description didn't save, so work wasn't renamed."));
+    expect(calls("/api/profiles/work/rename", "POST")).toEqual([]);
+  });
+
+  it("keeps a newer save's result over an older one that lands after it, across a remount", async () => {
+    const refusals: Array<() => void> = [];
+    patchWith(({ description }) =>
+      description === "first"
+        ? new Promise((resolve) => refusals.push(() => resolve(jsonResponse({ error: "invalid" }, 400))))
+        : Promise.resolve(jsonResponse({ ok: true })),
+    );
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "first" } });
+    first.unmount();
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "first" });
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "second" } });
+    await waitFor(() => api.getByText("Saved"), { timeout: 3000 });
+    // The older save's refusal settles in microtasks, so one task boundary sees it through.
+    await act(async () => {
+      refusals[0]();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(refusedDraft("work"), "the older refusal isn't kept over the newer save").toBeNull();
+    expect(api.queryByText("Couldn't save")).toBeNull();
+  });
+
+  it("shows a newer refusal in a field opened with an older one, until the user types there", async () => {
+    let refuseSecond: () => void = () => {};
+    patchWith(({ description }) =>
+      description === "first"
+        ? Promise.resolve(jsonResponse({ error: "invalid" }, 400))
+        : new Promise((resolve) => {
+            refuseSecond = () => resolve(jsonResponse({ error: "invalid" }, 400));
+          }),
+    );
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "first" } });
+    await waitFor(() => first.getByText("Couldn't save"), { timeout: 3000 });
+    fireEvent.change(description(first), { target: { value: "second" } });
+    first.unmount();
+    await waitFor(() =>
+      expect(calls("/api/profiles/work/settings", "PATCH").map(([, init]) => JSON.parse(init!.body as string))).toEqual(
+        [{ description: "first" }, { description: "second" }],
+      ),
+    );
+    const api = await mountAndSelectWork();
+    expect(description(api).value, "it opens with the older refusal").toBe("first");
+    await act(async () => refuseSecond());
+    await waitFor(() => expect(description(api).value).toBe("second"));
+    expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("keeps Try again off while a delete is under way", async () => {
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    let finish: () => void = () => {};
+    const patches = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) === "/api/profiles/work" && init?.method === "DELETE") {
+        return new Promise((resolve) => {
+          finish = () => resolve(jsonResponse({ ok: true }));
+        });
+      }
+      return patches(input, init);
+    });
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    expect((api.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled).toBe(true);
+    profileList = [TWO_PROFILES[0]];
+    finish();
+    await waitFor(() => api.getByText(/You have one Profile/));
+  });
+
   it("treats a Profile named constructor like any other", async () => {
     profileList = [TWO_PROFILES[0], { name: "constructor", is_default: false, description: "" }];
     const api = mount();
@@ -1011,6 +1190,11 @@ describe("ProfilesSection", () => {
     const work = within(list).getByRole("button", { name: "work" });
     fireEvent.click(work);
     await waitFor(() => expect(work.getAttribute("aria-current")).toBe("true"));
+    await waitFor(() =>
+      expect(
+        fetchSpy.mock.calls.some(([u, init]) => String(u) === "/api/profiles/work/settings" && !init?.method),
+      ).toBe(true),
+    );
     fireEvent.change(description(api), { target: { value: "client repos" } });
 
     releaseLoad();
@@ -1020,7 +1204,7 @@ describe("ProfilesSection", () => {
     await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
   });
 
-  it("with one Profile shows its name and New Profile, and nothing to pick, rename or delete", async () => {
+  it("with one Profile shows its name, New Profile and its configuration, and nothing to pick, rename or delete", async () => {
     profileList = [{ name: "main", is_default: true }];
     const api = mount();
     await waitFor(() => api.getByText(/You have one Profile/));
@@ -1031,6 +1215,12 @@ describe("ProfilesSection", () => {
       expect(api.queryByRole("button", { name })).toBeNull();
     }
     expect(api.queryByLabelText("Description")).toBeNull();
+    await waitFor(() => api.getByText("echo global"));
+    expect(api.getByRole("heading", { name: "Edit configuration" })).toBeTruthy();
+    await api.findByTestId("mcp-toggle-docs");
+    expect(fetchSpy.mock.calls.some(([u]) => String(u) === "/api/mcp/toggles?profile=main")).toBe(true);
+    fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
+    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/theme?profile=main"));
   });
 
   it("toggles MCP servers in the selected Profile's layer", async () => {
