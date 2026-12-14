@@ -3624,6 +3624,7 @@ echo "Error: No such container: $3" >&2; exit 1 ;;
 meeting)
 : > ROOT/probe.$$
 i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done
+[ $i -lt 100 ] && : > ROOT/met.$$
 echo "Error: No such container: $3" >&2; exit 1 ;;
 vanishing|removing|dead|running|exited)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
@@ -4067,9 +4068,10 @@ exit 0
                 reaped = sup.reap_user_stopped().await;
             }
             if let Some(late_tx) = late_tx {
-                let _ = late_tx
+                late_tx
                     .send(Event::startup_error("ACP connection failed: late"))
-                    .await;
+                    .await
+                    .expect("the drain still reads the worker's events");
             }
             if row.runtime == "slow" {
                 tokio::time::timeout(Duration::from_secs(5), launched.notified())
@@ -4170,13 +4172,13 @@ exit 0
             }
         }
         if row.runtime == "meeting" {
-            let probes = std::fs::read_dir(root)
+            let met = std::fs::read_dir(root)
                 .unwrap()
                 .flatten()
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with("probe."))
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("met."))
                 .count();
-            if probes != 2 {
-                note(format!("{probes} probes met, want 2"));
+            if met != 2 {
+                note(format!("{met} probes met, want 2"));
             }
         }
         if row.carried && !carried.is_empty() {

@@ -726,7 +726,7 @@ fn stop_moved_past(
 
 /// Keep a prompt the send held back (login or container missing, hook failed) in the queue and return
 /// the row's id. A named "Send now" row already is the queued copy. An enqueue the queue
-/// refuses is the answer instead; the pending initial turn is kept either way.
+/// refuses is the answer instead. The pending initial turn is left to the caller.
 async fn keep_held_prompt(
     state: &Arc<AppState>,
     id: &str,
