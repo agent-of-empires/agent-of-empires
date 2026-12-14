@@ -59,16 +59,17 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const [profiles, setProfiles] = useState<ProfileInfo[] | null>(null);
   const [picked, setPicked] = useState("");
   // A phone shows the list, then the picked Profile in its place, as its own history entry so Back returns to the list.
-  const detailName = wide ? null : (settingsSubPageOf(location.state)?.profile ?? null);
-  const phoneDetail = detailName !== null && !!profiles?.some((p) => p.name === detailName);
-  // The Profile every control edits: the one the phone's Profile page names, however that entry was reached.
-  const selected = (phoneDetail && detailName) || picked;
+  const entryName = settingsSubPageOf(location.state)?.profile ?? null;
+  const named = entryName !== null && !!profiles?.some((p) => p.name === entryName);
+  const phoneDetail = named && !wide;
+  // The Profile every control edits: the one this history entry names, at any width, so a resize never switches it.
+  const selected = (named && entryName) || picked;
   // The detail a phone showed last, so leaving it returns focus to that row.
   const shownDetail = useRef<string | null>(null);
   const sectionRef = useRef<HTMLDivElement>(null);
   const wasDetail = useRef(false);
   // The Profile a reload or Forward reopens on, read once by the first load.
-  const reopenDetail = useRef(detailName);
+  const reopenDetail = useRef(entryName);
   // Settings load per selection; a result counts only for the selection that asked for it.
   const selection = useMemo(() => ({ name: selected }), [selected]);
   const [loaded, setLoaded] = useState<{
@@ -82,8 +83,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState<NameInput | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  // A rename replaces the description field, so the field takes no edits until the rename settles.
-  const [renaming, setRenaming] = useState(false);
+  // Set while leaving the Profile shown waits on its description, so no edit made meanwhile escapes the save check.
+  const [leaving, setLeaving] = useState(false);
   const flushDescription = useRef<(() => Promise<SaveOutcome>) | null>(null);
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
   const [refocusDelete, setRefocusDelete] = useState(false);
@@ -103,22 +104,33 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   }, [selection]);
 
   const selectProfile = (name: string) => {
-    void flushDescription.current?.();
     setPicked(name);
     setConfirmingDelete(false);
     setRefocusDelete(false);
   };
 
-  // A row click waits for the description to save and stays on this Profile unless it did, as a rename does.
-  const pickProfile = async (name: string) => {
-    if (name !== selected) {
-      if (((await flushDescription.current?.()) ?? "committed") !== "committed") {
-        return setError(`The description didn't save, so ${selected} is still open.`);
-      }
+  // Every way off the Profile shown waits for its description to save, and runs `go` only if it committed; otherwise
+  // it shows `refusal` and the Profile stays open with its text and Try again. A null `refusal` goes on regardless.
+  const leave = async (refusal: string | null, go: () => unknown) => {
+    setLeaving(true);
+    try {
+      const committed = ((await flushDescription.current?.()) ?? "committed") === "committed";
+      if (!committed && refusal !== null) return setError(refusal);
+      await go();
+    } finally {
+      setLeaving(false);
+    }
+  };
+
+  const stillOpen = () => `The description didn't save, so ${selected} is still open.`;
+
+  const pickProfile = (name: string) => {
+    if (name === selected) return openDetail(name);
+    void leave(stillOpen(), () => {
       setError(null);
       selectProfile(name);
-    }
-    openDetail(name);
+      openDetail(name);
+    });
   };
 
   const reload = async () => setProfiles(await fetchProfiles());
@@ -195,38 +207,34 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     if (mode === "rename" && trimmed === selected) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    if (mode === "rename") {
-      setRenaming(true);
-      const refused = ((await flushDescription.current?.()) ?? "committed") !== "committed";
-      if (refused || !(await renameProfile(selected, trimmed))) {
-        setRenaming(false);
-        return setError(
-          refused ? `The description didn't save, so ${selected} wasn't renamed.` : `Couldn't rename ${selected}.`,
-        );
+    const rename = mode === "rename";
+    await leave(rename ? `The description didn't save, so ${selected} wasn't renamed.` : stillOpen(), async () => {
+      if (!(await (rename ? renameProfile(selected, trimmed) : createProfile(trimmed)))) {
+        return setError(rename ? `Couldn't rename ${selected}.` : `Couldn't create ${trimmed}.`);
       }
-    } else if (!(await createProfile(trimmed))) return setError(`Couldn't create ${trimmed}.`);
-    if (mode === "rename") await onRenamed();
-    closeInput();
-    await reload();
-    selectProfile(trimmed);
-    setRenaming(false);
-    if (mode === "create") openDetail(trimmed);
-    else if (phoneDetail) openDetail(trimmed, true);
+      if (rename) await onRenamed();
+      closeInput();
+      await reload();
+      selectProfile(trimmed);
+      if (!rename) openDetail(trimmed);
+      else if (named) openDetail(trimmed, true);
+    });
   };
 
-  const handleDelete = async (name: string) => {
-    await flushDescription.current?.();
-    if (!(await deleteProfile(name))) {
-      setRefocusDelete(true);
-      setConfirmingDelete(false);
-      return setError(`Couldn't delete ${name}.`);
-    }
-    setError(null);
-    const list = await fetchProfiles();
-    setProfiles(list);
-    selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
-    if (phoneDetail) navigate(-1);
-  };
+  // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
+  const handleDelete = (name: string) =>
+    leave(null, async () => {
+      if (!(await deleteProfile(name))) {
+        setRefocusDelete(true);
+        setConfirmingDelete(false);
+        return setError(`Couldn't delete ${name}.`);
+      }
+      setError(null);
+      const list = await fetchProfiles();
+      setProfiles(list);
+      selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
+      if (phoneDetail) navigate(-1);
+    });
 
   const handleSetDefault = async (name: string) => {
     setError(null);
@@ -358,7 +366,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 data-profile={p.name}
                 type="button"
                 aria-current={p.name === selected ? "true" : undefined}
-                onClick={() => void pickProfile(p.name)}
+                onClick={() => pickProfile(p.name)}
                 className={`flex items-center gap-2 text-left cursor-pointer md:min-h-8 md:px-3 md:rounded-md md:text-body max-md:min-h-12 max-md:px-4 max-md:text-[16px] max-md:[&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)] max-md:active:bg-surface-700/60 ${
                   p.name === selected
                     ? "md:bg-surface-700/70 text-text-primary"
@@ -461,7 +469,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 key={`description:${selectedInfo.name}`}
                 profile={selectedInfo.name}
                 stored={profileSettings ? (profileSettings.description ?? "") : null}
-                readOnly={readOnly || renaming}
+                readOnly={readOnly || leaving}
                 flushRef={flushDescription}
               />
 
@@ -473,7 +481,11 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                       <button
                         key={tab}
                         type="button"
-                        onClick={() => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`)}
+                        onClick={() =>
+                          void leave(stillOpen(), () =>
+                            navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                          )
+                        }
                         className={BUTTON_SECONDARY_SM}
                       >
                         {settingsPage(tab).label} &rarr;

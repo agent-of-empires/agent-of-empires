@@ -476,6 +476,75 @@ describe("ProfilesSection", () => {
     await waitFor(() => api.getByText("echo seeded"));
   });
 
+  it.each<[string, (api: Api) => void, (api: Api) => void]>([
+    [
+      "a row click",
+      (api) =>
+        fireEvent.click(within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: "qa" })),
+      (api) => {
+        const rows = within(api.getByRole("group", { name: "Profiles" }));
+        expect(rows.getByRole("button", { name: "work" }).getAttribute("aria-current")).toBe("true");
+        expect(fetchSpy.mock.calls.filter(([u]) => String(u) === "/api/profiles/qa/settings")).toEqual([]);
+      },
+    ],
+    [
+      "New Profile",
+      (api) => {
+        fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+        const input = api.getByLabelText("New Profile name");
+        fireEvent.change(input, { target: { value: "clients" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      },
+      () => expect(calls("/api/profiles", "POST")).toEqual([]),
+    ],
+    [
+      "an Edit configuration page",
+      (api) => fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` })),
+      (api) => expect(api.getByTestId("loc").textContent).toBe("/settings/profiles"),
+    ],
+  ])(
+    "takes no description edits while %s waits on its save, and stays on the Profile when it is refused",
+    async (_, leave, stayed) => {
+      profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+      let refuse: () => void = () => {};
+      patchWith(
+        () =>
+          new Promise((resolve) => {
+            refuse = () => resolve(jsonResponse({ error: "invalid" }, 400));
+          }),
+      );
+      const api = await mountAndSelectWork();
+      fireEvent.change(description(api), { target: { value: "client repos" } });
+      leave(api);
+      await waitFor(() => expect(description(api).disabled, "locked while the save waits").toBe(true));
+      await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+      refuse();
+      await waitFor(() => api.getByText("The description didn't save, so work is still open."));
+      stayed(api);
+      expect(description(api).disabled).toBe(false);
+      expect(description(api).value).toBe("client repos");
+      expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+    },
+  );
+
+  it("takes no description edits while a delete waits on its save, and deletes though it is refused", async () => {
+    let refuse: () => void = () => {};
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          refuse = () => resolve(jsonResponse({ error: "invalid" }, 400));
+        }),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await waitFor(() => expect(description(api).disabled, "locked while the save waits").toBe(true));
+    expect(calls("/api/profiles/work", "DELETE")).toEqual([]);
+    refuse();
+    await expectBody("/api/profiles/work", "DELETE");
+  });
+
   it("takes no description edits while a rename waits, and takes them again when the rename fails", async () => {
     let release: () => void = () => {};
     const sent = new Promise<void>((resolve) => {
