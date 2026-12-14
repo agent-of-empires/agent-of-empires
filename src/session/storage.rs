@@ -411,7 +411,7 @@ pub(crate) fn remove_file_no_follow_if(
     ) else {
         return Ok(false);
     };
-    if current.st_dev as i64 != entry.device || current.st_ino as u64 != entry.inode {
+    if current.st_dev != entry.device || current.st_ino != entry.inode {
         return Ok(false);
     }
     unlinkat(
@@ -440,10 +440,8 @@ struct AnchoredEntry {
     dir: std::os::fd::OwnedFd,
     name: std::ffi::OsString,
     bytes: Vec<u8>,
-    /// `dev_t` and `ino_t` widen differently per platform, so both are stored
-    /// widened and compared the same way.
-    device: i64,
-    inode: u64,
+    device: libc::dev_t,
+    inode: libc::ino_t,
 }
 
 #[cfg(unix)]
@@ -534,8 +532,8 @@ fn open_no_follow(
         dir,
         name: file_name.to_os_string(),
         bytes,
-        device: after.st_dev as i64,
-        inode: after.st_ino as u64,
+        device: after.st_dev,
+        inode: after.st_ino,
     }))
 }
 

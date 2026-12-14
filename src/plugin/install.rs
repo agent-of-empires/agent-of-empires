@@ -2078,8 +2078,13 @@ fn remove_external(id: &str) -> Result<()> {
     persist_suggestions_cleanup(id, true)?;
     // The extension runs inside the agent, so it must not outlive the plugin
     // that owns it. A file the user changed is kept and reported.
-    if let Err(error) = super::companion_extension::uninstall_plugin(id) {
-        bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed");
+    match super::companion_extension::uninstall_plugin(id) {
+        Ok(outcome) => {
+            for path in &outcome.kept {
+                tracing::warn!(target: "plugin.install", plugin = id, path, "kept a companion extension file the user changed");
+            }
+        }
+        Err(error) => bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed"),
     }
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;

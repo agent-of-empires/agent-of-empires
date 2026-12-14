@@ -339,8 +339,32 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
     Ok(Some(match record.choice {
         Choice::Skipped => State::Skipped,
         Choice::Installed if record.plugin_version == extension.plugin_version => State::Installed,
+        Choice::Installed if same_contents(&record, extension) => {
+            // A version bump that ships the same bytes needs no new answer.
+            let mut record = record.clone();
+            record.plugin_version = extension.plugin_version.clone();
+            if let Err(error) = save_record(&record) {
+                tracing::warn!(target: "plugin.extension", %error, "could not record the companion extension version");
+            }
+            State::Installed
+        }
         Choice::Installed => State::UpdateAvailable,
     }))
+}
+
+/// Whether the declaration ships exactly the bytes AoE recorded, in the same
+/// directory, so a plugin version bump alone needs no answer.
+fn same_contents(record: &Record, extension: &Extension) -> bool {
+    record.config_dir == extension.config_dir
+        && record.files.len() == extension.files.len()
+        && extension.files.iter().all(|file| {
+            let Ok(contents) = std::fs::read(extension.plugin_dir.join(&file.source)) else {
+                return false;
+            };
+            record.files.iter().any(|recorded| {
+                recorded.target == file.target && recorded.sha256 == digest(&contents)
+            })
+        })
 }
 
 /// Targets that already exist and that AoE did not install, or cannot verify.
@@ -846,6 +870,26 @@ mod tests {
 
         assert!(error.contains("open a new Session"), "{error}");
         assert!(!offered.host_path(FIRST).exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_version_bump_with_the_same_files_needs_no_answer() {
+        let fixture = fixture();
+        install(&fixture.extension("1.0.0")).unwrap();
+
+        let bumped = fixture.extension("2.0.0");
+
+        assert_eq!(
+            decided(&bumped).unwrap(),
+            Some(State::Installed),
+            "identical bytes are not an update to offer"
+        );
+        assert_eq!(
+            decided(&bumped).unwrap(),
+            Some(State::Installed),
+            "the recorded version moved with the bump"
+        );
     }
 
     #[test]

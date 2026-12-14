@@ -413,12 +413,12 @@ fn an_extension_declares_relative_files_and_only_from_api_41() {
         1
     );
 
-    for bad in [
-        // The table belongs to schema 41.
-        declared(".agent", &file("ext/a.js", "extensions/a.js")),
-    ] {
-        assert!(!invalid(40, &manifest(&bad)).is_empty());
-    }
+    // The table belongs to schema 41.
+    assert!(!invalid(
+        40,
+        &manifest(&declared(".agent", &file("ext/a.js", "extensions/a.js")))
+    )
+    .is_empty());
 
     for bad in [
         // Config directories and targets stay under the home directory and the

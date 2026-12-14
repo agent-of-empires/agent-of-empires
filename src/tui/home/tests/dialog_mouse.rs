@@ -18,8 +18,6 @@ fn render(env: &mut TestEnv) -> Buffer {
     terminal.backend().buffer().clone()
 }
 
-/// Each keyboard-driven dialog's drawn close/decline control, hovered then
-/// clicked through `HomeView`, closes it via its own key handling.
 #[test]
 #[serial]
 fn the_extension_offer_takes_its_own_clicks_and_records_the_skip() {
@@ -63,6 +61,8 @@ fn the_extension_offer_takes_its_own_clicks_and_records_the_skip() {
     );
 }
 
+/// Each keyboard-driven dialog's drawn close/decline control, hovered then
+/// clicked through `HomeView`, closes it via its own key handling.
 #[test]
 #[serial]
 fn a_clicked_hint_closes_its_dialog_through_the_key_path() {
