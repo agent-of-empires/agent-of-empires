@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{reconcile_acp_workers, ReapCadence};
+use crate::acp::state::StartupCause;
 use crate::acp::Event;
 use crate::server::AppState;
 use crate::session::test_support::AppDirGuard;
@@ -103,4 +104,39 @@ pub(super) fn startup_errors(state: &AppState, id: &str) -> usize {
 
 pub(super) fn capacity_startup_errors(state: &AppState, id: &str) -> usize {
     count_startup_errors(state, id, |m| m.contains("capacity full"))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Logged {
+    ContainerGone,
+    Assigned,
+    OtherStartupError,
+}
+
+pub(super) fn log_events(state: &AppState, id: &str, events: &[Logged]) {
+    let supervisor = &state.acp_supervisor;
+    for event in events {
+        match event {
+            Logged::ContainerGone => supervisor.publish_startup_error_with_cause(
+                id,
+                "This Session's sandbox container is gone.".into(),
+                Some(StartupCause::ContainerMissing),
+            ),
+            Logged::Assigned => supervisor.test_publish_worker_attached(id),
+            Logged::OtherStartupError => supervisor.publish_startup_error(id, "boom".into()),
+        }
+    }
+}
+
+pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<StartupCause> {
+    state
+        .acp_event_store
+        .replay_from(id, 0)
+        .into_iter()
+        .rev()
+        .find_map(|(_, e)| match e {
+            Event::AgentStartupError { cause, .. } => Some(cause),
+            _ => None,
+        })
+        .flatten()
 }

@@ -990,9 +990,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn attempted_id_rearms_only_on_a_late_restart_marker() {
-        for with_marker in [true, false] {
+        for (with_marker, held) in [(true, false), (false, false), (true, true), (false, true)] {
             let id = "s-late-marker";
             let (_home, state, _project) = test_state(id);
+            if held {
+                test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            }
             let mut tick = Tick::default();
             tick.attempted.insert(id.to_string());
             if with_marker {
@@ -1002,11 +1005,11 @@ mod tests {
 
             assert!(crate::process::worker_registry::peek_restart_marker(id).is_none());
             // The bogus agent fails fast, so a spawn attempt records one startup error.
-            let expected_events = usize::from(with_marker);
+            let expected_events = usize::from(held) + usize::from(with_marker);
             assert_eq!(
                 state.acp_event_store.replay_from(id, 0).len(),
                 expected_events,
-                "with_marker={with_marker}"
+                "with_marker={with_marker} held={held}"
             );
         }
     }
@@ -1865,18 +1868,17 @@ mod tests {
         assert!(registry::load(id).unwrap().is_none());
     }
 
-    /// A plugin message to a stopped, login-less sandbox: refused for the login and
-    /// kept in the queue, as the plugin API does.
+    /// The turn a plugin's scheduled message asks for, with an explicit revival.
     #[cfg(unix)]
-    async fn plugin_message_kept_for_login(
+    async fn plugin_message_turn(
         service: &Arc<crate::server::session_service::SessionService>,
         id: &str,
-    ) {
-        use crate::server::session_service::{SendTurnError, SendTurnRequest, SessionCaller};
+    ) -> Result<Option<u64>, crate::server::session_service::SendTurnError> {
+        use crate::server::session_service::{SendTurnRequest, SessionCaller};
         let caller = SessionCaller::PluginMessage {
             plugin_id: "cron".to_string(),
         };
-        let refused = service
+        service
             .send_turn(
                 &caller,
                 id,
@@ -1892,7 +1894,18 @@ mod tests {
                     origin: crate::daemon::PromptOrigin::Unknown,
                 },
             )
-            .await;
+            .await
+    }
+
+    /// A plugin message to a stopped, login-less sandbox: refused for the login and
+    /// kept in the queue, as the plugin API does.
+    #[cfg(unix)]
+    async fn plugin_message_kept_for_login(
+        service: &Arc<crate::server::session_service::SessionService>,
+        id: &str,
+    ) {
+        use crate::server::session_service::SendTurnError;
+        let refused = plugin_message_turn(service, id).await;
         assert!(matches!(refused, Err(SendTurnError::LoginRequired(_))));
         service
             .enqueue_prompt(
@@ -2087,19 +2100,65 @@ mod tests {
     /// A resume attempt that launch admission cancelled (row still `Stopped`)
     /// pins the id; once the row reads `Idle` with a queue, the pin must lift
     /// so the queue is not stranded behind a worker nothing starts (#5200).
+    /// A session whose newest startup error is `ContainerMissing` keeps waiting
+    /// instead, with its queue intact and no respawn budget charged (#6971).
     #[tokio::test]
     #[serial_test::serial]
     async fn a_pinned_idle_session_with_a_queue_is_resumed() {
         use crate::session::Status;
+        use test_fixtures::Logged::{Assigned, ContainerGone, OtherStartupError};
 
         let cases = [
-            ("idle with a queue", Status::Idle, 1),
-            ("error with a queue", Status::Error, 1),
-            ("deliberately stopped with a queue", Status::Stopped, 0),
+            ("idle with a queue", Status::Idle, &[][..], false, 1),
+            ("error with a queue", Status::Error, &[][..], false, 1),
+            (
+                "deliberately stopped with a queue",
+                Status::Stopped,
+                &[][..],
+                false,
+                0,
+            ),
+            (
+                "idle with a queue, container gone",
+                Status::Idle,
+                &[ContainerGone][..],
+                false,
+                0,
+            ),
+            (
+                "error with a queue, container gone",
+                Status::Error,
+                &[ContainerGone][..],
+                false,
+                0,
+            ),
+            (
+                "container gone, startup failure noted",
+                Status::Idle,
+                &[ContainerGone][..],
+                true,
+                0,
+            ),
+            (
+                "container gone, then the session was assigned",
+                Status::Idle,
+                &[ContainerGone, Assigned][..],
+                false,
+                1,
+            ),
+            (
+                "container gone, then another startup error",
+                Status::Idle,
+                &[ContainerGone, OtherStartupError][..],
+                false,
+                1,
+            ),
         ];
-        for (name, status, expected_attempts) in cases {
+        let mut failures = Vec::new();
+        for (name, status, logged, noted_failure, expected_attempts) in cases {
             let id = "sess-pinned";
             let (_home, state, _project) = test_fixtures::test_state(id);
+            test_fixtures::log_events(&state, id, logged);
             {
                 let mut instances = state.instances.write().await;
                 instances[0].status = status;
@@ -2107,17 +2166,28 @@ mod tests {
                     .queued_prompts
                     .push(test_fixtures::queued_prompt());
             }
+            let before = test_fixtures::startup_errors(&state, id);
 
             let mut tick = test_fixtures::Tick::default();
             tick.attempted.insert(id.to_string());
+            if noted_failure {
+                state.acp_supervisor.note_startup_failure(id);
+            }
             tick.run(&state).await;
 
-            assert_eq!(
-                test_fixtures::startup_errors(&state, id),
-                expected_attempts,
-                "{name}"
-            );
+            let attempts = test_fixtures::startup_errors(&state, id) - before;
+            let charged = tick.respawn_history.get(id).map_or(0, Vec::len);
+            let queued = state.instances.read().await[0].queued_prompts.len();
+            if (attempts, charged, queued, tick.parked.contains(id))
+                != (expected_attempts, expected_attempts, 1, false)
+            {
+                failures.push(format!(
+                    "{name}: attempts={attempts} charged={charged} queued={queued} parked={}",
+                    tick.parked.contains(id)
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]
@@ -2129,46 +2199,149 @@ mod tests {
             response::IntoResponse,
         };
 
-        let id = "sess-explicit-start";
-        let (_home, state, _project) = test_fixtures::test_state(id);
-        let stopped = {
-            let mut instances = state.instances.write().await;
-            instances[0].status = Status::Stopped;
-            instances[0].clone()
-        };
-        crate::server::test_support::seed_instances_on_disk_for_test(
-            &stopped.source_profile,
-            vec![stopped.clone()],
-        );
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let mut tick = test_fixtures::Tick::default();
-        tick.run(&state).await;
-        assert!(
-            tick.attempted.contains(id),
-            "stopped admission was attempted"
-        );
-        assert_eq!(test_fixtures::startup_errors(&state, id), 0);
+        for held in [false, true] {
+            let id = "sess-explicit-start";
+            let (_home, state, _project) = test_fixtures::test_state(id);
+            if held {
+                test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            }
+            let before = test_fixtures::startup_errors(&state, id);
+            let stopped = {
+                let mut instances = state.instances.write().await;
+                instances[0].status = Status::Stopped;
+                instances[0].clone()
+            };
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                &stopped.source_profile,
+                vec![stopped.clone()],
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let mut tick = test_fixtures::Tick::default();
+            tick.run(&state).await;
+            assert!(
+                tick.attempted.contains(id),
+                "stopped admission was attempted"
+            );
+            assert_eq!(test_fixtures::startup_errors(&state, id), before, "{held}");
 
-        let response = crate::server::api::sessions::start_session(
-            State(Arc::clone(&state)),
-            Path(id.to_string()),
-            Ok(None),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        tick.run(&state).await;
-        assert_eq!(
-            test_fixtures::startup_errors(&state, id),
-            1,
-            "explicit start must retry the fake agent without a queued prompt"
-        );
-        tick.run(&state).await;
-        assert_eq!(
-            test_fixtures::startup_errors(&state, id),
-            1,
-            "one explicit start must not create a retry loop"
-        );
+            let response = crate::server::api::sessions::start_session(
+                State(Arc::clone(&state)),
+                Path(id.to_string()),
+                Ok(None),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            tick.run(&state).await;
+            assert_eq!(
+                test_fixtures::startup_errors(&state, id),
+                before + 1,
+                "explicit start must retry the fake agent without a queued prompt, held={held}"
+            );
+            tick.run(&state).await;
+            assert_eq!(
+                test_fixtures::startup_errors(&state, id),
+                before + 1,
+                "one explicit start must not create a retry loop, held={held}"
+            );
+        }
+    }
+
+    /// A sandboxed session whose newest startup error is `ContainerMissing` is not started
+    /// by the reconciler, before or after a Daemon restart, nor revived by a plugin message,
+    /// whether or not its sandbox login is in place; the runtime is never called (#6971).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_sandboxed_session_waiting_on_a_missing_container_is_left_alone() {
+        use crate::server::session_service::SendTurnError;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let (_runtime, calls) =
+            crate::session::test_support::failing_container_runtime(home.path());
+        let project = tempfile::TempDir::new().unwrap();
+        let runtime_calls = || std::fs::read_to_string(&calls).unwrap_or_default();
+        let mut failures = Vec::new();
+
+        let reconciler_rows = [
+            ("queued, pinned", true, true, false),
+            ("queued, pinned, startup failure noted", true, true, true),
+            ("queued, after a restart", true, false, false),
+            ("nothing queued, after a restart", false, false, false),
+        ];
+        for (name, queued, pinned, noted_failure) in reconciler_rows {
+            let id = "s-gone-reconciler";
+            let mut inst =
+                test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+            let shared =
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+            crate::session::test_support::write_fake_shared_credential(&shared);
+            inst.status = crate::session::Status::Idle;
+            if queued {
+                inst.queued_prompts.push(test_fixtures::queued_prompt());
+            }
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            let calls_before = runtime_calls();
+
+            let mut tick = Tick::default();
+            if pinned {
+                tick.attempted.insert(id.to_string());
+            }
+            for _ in 0..3 {
+                if noted_failure {
+                    state.acp_supervisor.note_startup_failure(id);
+                }
+                tick.run(&state).await;
+            }
+
+            let observed = (
+                runtime_calls() == calls_before,
+                startup_errors(&state, id),
+                state.instances.read().await[0].queued_prompts.len(),
+                tick.respawn_history.get(id).map_or(0, Vec::len),
+                tick.parked.contains(id),
+            );
+            if observed != (true, 1, usize::from(queued), 0, false) {
+                failures.push(format!(
+                    "{name}: (no runtime call, startup errors, queued, charged, parked) = {observed:?}"
+                ));
+            }
+        }
+
+        for login_in_place in [false, true] {
+            let id = "s-gone-plugin";
+            let mut inst =
+                test_fixtures::structured_instance(id, &project.path().to_string_lossy());
+            let shared =
+                crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
+            if login_in_place {
+                crate::session::test_support::write_fake_shared_credential(&shared);
+            }
+            let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+            test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+            let calls_before = runtime_calls();
+
+            let refused = plugin_message_turn(&state.session_service, id).await;
+
+            let observed = (
+                matches!(refused, Err(SendTurnError::RevivalRefused)),
+                runtime_calls() == calls_before,
+                test_fixtures::newest_startup_cause(&state, id),
+            );
+            if observed
+                != (
+                    true,
+                    true,
+                    Some(crate::acp::state::StartupCause::ContainerMissing),
+                )
+            {
+                failures.push(format!(
+                    "plugin message, login_in_place={login_in_place}: (refused, no runtime call, newest cause) = {observed:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// A launch-prep race (here: memory and disk disagree on the row) must not
