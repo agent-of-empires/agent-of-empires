@@ -180,7 +180,8 @@ impl HomeView {
         let profile = self.config_profile();
         match crate::session::projects::load_merged(&profile) {
             Ok(projects) if projects.is_empty() => {
-                self.projects_dialog = Some(ProjectsDialog::new_adding(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new_adding(&profile).with_tools(&self.available_tools));
             }
             Ok(projects) => {
                 self.project_session_picker_dialog =

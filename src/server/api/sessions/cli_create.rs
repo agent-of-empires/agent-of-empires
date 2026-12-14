@@ -172,17 +172,21 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )?
     };
-    // A project's own agent outranks the profile default for sessions started in
-    // it. An explicit `--tool` and a fork's agent still win over both, so an
-    // unreadable registry must not refuse a request whose agent is already decided.
-    let needs_project_agent =
-        body.tool.trim().is_empty() && options.command.is_none() && inherited_tool.is_none();
-    if !body.scratch && needs_project_agent {
-        if let Some(tool) = crate::session::projects::default_tool_override(
+    // Skipped when the agent and sandbox are already decided, so an unreadable registry
+    // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
+    let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
+    let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
+    if !body.scratch && inherited_tool.is_none() && (needs_project_agent || needs_project_sandbox) {
+        if let Some(project) = crate::session::projects::find_by_canonical_path_strict(
             profile,
             std::path::Path::new(&body.path),
         )? {
-            config.session.default_tool = Some(tool);
+            if let Some(tool) = project.overrides.default_tool {
+                config.session.default_tool = Some(tool);
+            }
+            if let Some(enabled) = project.overrides.sandbox_enabled {
+                config.sandbox.enabled_by_default = enabled;
+            }
         }
     }
     if !options.projects.is_empty() {
@@ -442,7 +446,8 @@ fn resolve_host_creation(
         }
     }
     body.yolo_mode |= config.session.yolo_mode_default;
-    body.sandbox |= config.sandbox.enabled_by_default
+    body.sandbox |= !options.no_sandbox
+        && config.sandbox.enabled_by_default
         && crate::containers::get_container_runtime().is_available();
     if body.sandbox {
         body.sandbox_image = Some(
@@ -707,13 +712,140 @@ provider_versions = ["^18"]
         );
     }
 
-    /// A request that already names its agent does not need the project registry,
-    /// so an unreadable one must not refuse it.
-    #[test]
-    #[serial_test::serial]
-    fn an_explicit_tool_does_not_depend_on_the_project_registry() {
+    /// Sets the sandbox default and registers `repo` with a project setting.
+    #[cfg(unix)]
+    fn project_with_sandbox(
+        home: &std::path::Path,
+        default: bool,
+        setting: Option<bool>,
+    ) -> std::path::PathBuf {
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::update_config(|config| config.sandbox.enabled_by_default = default)
+            .unwrap();
+        let scope = crate::session::ProjectScope::Global;
+        let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
+        project.overrides.sandbox_enabled = setting;
+        crate::session::projects::add("default", scope, project, false).unwrap();
+        repo
+    }
+
+    #[cfg(unix)]
+    fn resolve_sandbox(
+        mut request: serde_json::Value,
+        no_sandbox: bool,
+        inherited_tool: Option<&str>,
+    ) -> Result<bool> {
+        if request["tool"].is_null() {
+            request["tool"] = "".into();
+        }
+        let options = crate::daemon::CliCreationOptions {
+            no_sandbox,
+            ..Default::default()
+        };
+        let body = serde_json::from_value(request).unwrap();
+        resolve_host_creation(body, options, inherited_tool.map(str::to_owned), "default")
+            .map(|(body, _)| body.sandbox)
+    }
+
+    /// Everything but a plain session in the project itself keeps the default.
+    #[cfg(unix)]
+    fn assert_the_project_setting_replaces_the_default(default: bool) {
+        use serde_json::json;
         let home = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::probing_container_runtime(home.path());
+        let repo = project_with_sandbox(home.path(), default, Some(!default));
+        for (case, request, inherited_tool, expected) in [
+            ("no project", json!({ "path": home.path() }), None, default),
+            (
+                "scratch",
+                json!({ "path": repo, "scratch": true }),
+                None,
+                default,
+            ),
+            ("fork", json!({ "path": repo }), Some("claude"), default),
+            ("project", json!({ "path": repo }), None, !default),
+        ] {
+            let sandboxed = resolve_sandbox(request, false, inherited_tool).unwrap();
+            assert_eq!(sandboxed, expected, "{case}");
+        }
+        crate::session::projects::update_overrides(
+            "default",
+            crate::session::ProjectScope::Global,
+            "repo",
+            |overrides| overrides.sandbox_enabled = None,
+        )
+        .unwrap();
+        let sandboxed = resolve_sandbox(json!({ "path": repo }), false, None).unwrap();
+        assert_eq!(sandboxed, default, "project without a setting");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_off_creates_a_host_session_when_the_default_is_on() {
+        assert_the_project_setting_replaces_the_default(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_on_creates_a_sandboxed_session_when_the_default_is_off() {
+        assert_the_project_setting_replaces_the_default(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_project_with_the_sandbox_on_creates_a_host_session_without_a_container_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+        let repo = project_with_sandbox(home.path(), false, Some(true));
+        assert!(!resolve_sandbox(serde_json::json!({ "path": repo }), false, None).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_flag_wins_over_the_project_setting() {
+        use serde_json::json;
+        for (flag, request, no_sandbox, expected) in [
+            ("-s", json!({ "sandbox": true }), false, true),
+            (
+                "--sandbox-image",
+                json!({ "sandbox": true, "sandbox_image": "img" }),
+                false,
+                true,
+            ),
+            ("--no-sandbox", json!({}), true, false),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+            let _runtime = crate::session::test_support::probing_container_runtime(home.path());
+            let mut request = request;
+            request["path"] = json!(project_with_sandbox(
+                home.path(),
+                !expected,
+                Some(!expected)
+            ));
+            let sandboxed = resolve_sandbox(request, no_sandbox, None).unwrap();
+            assert_eq!(sandboxed, expected, "{flag}");
+        }
+    }
+
+    /// The project decides the sandbox when no flag does, so an explicit tool alone
+    /// does not skip the registry. No runtime is available: the refusal must not
+    /// depend on one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn an_unreadable_project_registry_refuses_a_request_without_a_sandbox_flag() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _runtime = crate::session::test_support::failing_container_runtime(home.path());
         let repo = home.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         crate::session::update_config(|config| {
@@ -729,12 +861,18 @@ provider_versions = ["^18"]
         )
         .unwrap();
 
-        let body: CreateSessionBody =
-            serde_json::from_value(serde_json::json!({ "path": repo, "tool": "explicit-agent" }))
-                .unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
-            .expect("an explicit tool needs no registry");
-        assert_eq!(body.tool, "explicit-agent");
+        let request = json!({ "path": repo, "tool": "explicit-agent" });
+        let boxed = json!({ "path": repo, "tool": "explicit-agent", "sandbox": true });
+        assert!(resolve_sandbox(boxed, false, None).unwrap(), "-s");
+        assert!(
+            !resolve_sandbox(request.clone(), true, None).unwrap(),
+            "--no-sandbox"
+        );
+        let refused = resolve_sandbox(request, false, None).expect_err("no sandbox flag");
+        assert!(
+            format!("{refused:#}").contains("projects.json"),
+            "{refused:#}"
+        );
     }
 
     /// A reserved takeover of a bundled fallback is plugin-owned, so a one-off

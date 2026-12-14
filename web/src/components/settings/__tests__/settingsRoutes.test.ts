@@ -16,6 +16,8 @@ const SCHEMA = [
   ),
   field("web.auto_open_diff_pane", "panels"),
   field("web.mobile_key_bar", "terminal"),
+  field("session.tie_workdir_to_name", "worktrees"),
+  field("session.pre_trust_agent_folders", "worktrees"),
 ];
 
 describe("resolveSettingsRoute", () => {
@@ -47,6 +49,8 @@ describe("resolveSettingsRoute", () => {
     ["session", "session.smart_rename", false, "defaults"],
     [null, "web.auto_open_diff_pane", false, "layout"],
     [null, "web.mobile_key_bar", false, "web-terminal"],
+    ["session", "session.tie_workdir_to_name", false, "worktrees"],
+    [null, "session.pre_trust_agent_folders", false, "worktrees"],
     [null, "web.notify_on_idle", false, "notifications"],
     [null, "sound.enabled", false, "notifications"],
     [null, "systemd.enabled", false, "idle-and-sleep"],

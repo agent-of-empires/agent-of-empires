@@ -162,7 +162,7 @@ impl TurnTracker {
 
     /// Clears the live turn only when it is still `identity`, so a late
     /// terminal never ends a newer turn.
-    pub(super) fn end(&self, identity: Option<TurnIdentity>) {
+    pub(in crate::acp) fn end(&self, identity: Option<TurnIdentity>) {
         let mut live = self.live();
         if identity.is_some() && live.map(|(current, _)| current) == identity {
             *live = None;

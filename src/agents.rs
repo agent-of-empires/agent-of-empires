@@ -399,7 +399,6 @@ pub struct SiblingSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarFormat {
-    SettlToml,
     HermesYaml,
     KiroJson,
     KimiToml,
@@ -533,12 +532,6 @@ const GEMINI_HOOK_EVENTS: &[HookEvent<'static>] = &[
     hook("BeforeAgent", HookStatus::Running),
     hook("AfterAgent", HookStatus::Idle),
     matched_hook("Notification", "ToolPermission", HookStatus::Waiting),
-];
-
-pub(crate) const SETTL_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
-    sidecar("TurnStarted", HookStatus::Running),
-    sidecar("WaitingForHuman", HookStatus::Waiting),
-    sidecar("GameWon", HookStatus::Idle),
 ];
 
 pub(crate) const HERMES_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
@@ -822,29 +815,6 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         detect_status: status_detection::detect_droid_status,
         display_name: "Factory Droid",
         ..agent("droid", "droid", "npm install -g droid")
-    },
-    AgentDef {
-        aliases: &["settlers", "catan"],
-        yolo: Some(YoloMode::AlwaysYolo),
-        sidecar_hooks: Some(SidecarHooks {
-            host_config_subpath: ".settl/config.toml",
-            sandbox_config_subpath: "",
-            install: crate::hooks::install_settl_hooks_with_events,
-            uninstall: crate::hooks::uninstall_settl_hooks,
-            post_install_host: None,
-            selected_agent_hooks: None,
-            format: SidecarFormat::SettlToml,
-            events: SETTL_SIDECAR_EVENTS,
-            sibling_settings: &[],
-            post_install_note: None,
-        }),
-        host_only: true,
-        display_name: "Settl",
-        ..agent(
-            "settl",
-            "settl",
-            "brew install --cask mozilla-ai/tap/settl",
-        )
     },
     AgentDef {
         yolo: Some(YoloMode::CliFlag("--yolo")),
@@ -2060,7 +2030,7 @@ mod tests {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
             assert_eq!(is_always_yolo(agent.name), declared, "{}", agent.name);
         }
-        for name in ["pi", "settl", "prime-agent"] {
+        for name in ["pi", "prime-agent"] {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
@@ -2734,7 +2704,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
             ("mistral-vibe", Some("vibe")),
             ("github-copilot", Some("copilot")),
             ("factory-droid", Some("droid")),
-            ("catan", Some("settl")),
             ("kiro-cli", Some("kiro")),
             ("agy", Some("antigravity")),
             ("kimi-code", Some("kimi")),

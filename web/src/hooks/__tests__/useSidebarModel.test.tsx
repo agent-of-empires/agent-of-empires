@@ -601,7 +601,7 @@ describe("plugin sorts", () => {
     await waitFor(() => expect(daemon.sidebar_view.web_plugin_sort).toBe("Cost"));
   });
 
-  it("restores the pick in a normal window but not in a focus window, which sets no marker", async () => {
+  it("restores the pick in a normal window but not in a focus window, which sets no marker and clears none on close", async () => {
     localStorage.setItem(PICK_KEY, JSON.stringify(cost));
     const url = window.location.href;
     const normal = mount();
@@ -621,6 +621,10 @@ describe("plugin sorts", () => {
       expect(rows(focus.result)).toEqual(sharedCustomRows);
       expect(writes).toEqual([]);
       expect(sessionStorage.getItem("aoe-web-plugin-sort-marker")).toBeNull();
+      const sent = vi.spyOn(globalThis, "fetch");
+      window.dispatchEvent(new Event("pagehide"));
+      expect(sent).not.toHaveBeenCalled();
+      sent.mockRestore();
     } finally {
       window.history.replaceState(null, "", url);
     }
@@ -629,6 +633,8 @@ describe("plugin sorts", () => {
   it("shows the Daemon's grouping on the first read when a restored pick applies before it", async () => {
     localStorage.setItem(PICK_KEY, JSON.stringify(cost));
     daemon.sidebar_view = { group_by: "group", sort: "newest" };
+    let asked = () => {};
+    const requested = new Promise<void>((r) => (asked = r));
     let answer = () => {};
     const held = new Promise<void>((r) => (answer = r));
     server.use(
@@ -636,6 +642,7 @@ describe("plugin sorts", () => {
         "*/api/sessions",
         async () => {
           const response = servedSessions();
+          asked();
           await held;
           return response;
         },
@@ -643,7 +650,9 @@ describe("plugin sorts", () => {
       ),
     );
     const { result } = mount();
-    await waitFor(() => expect(result.current.model.pluginSortRef).toEqual(cost));
+    await requested;
+    expect(result.current.model.pluginSortRef).toEqual(cost);
+    expect(writes).toEqual([]);
     answer();
     await waitFor(() => expect(result.current.sessions.sessions).toHaveLength(3));
     expect(result.current.model.groupBy).toBe("group");
