@@ -156,10 +156,13 @@ describe("ProfilesSection", () => {
     await expectBody(url, method, body);
   });
 
-  it("deep-links into Settings scoped to the profile", async () => {
+  it.each([
+    ["Worktrees", "/settings/worktrees?profile=work"],
+    ["Trash", "/settings/trash?profile=work"],
+  ])("deep-links %s into Settings scoped to the profile", async (label, path) => {
     const api = await mountAndSelectWork();
-    fireEvent.click(api.getByRole("button", { name: /^Worktree/ }));
-    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/worktree?profile=work"));
+    fireEvent.click(api.getByRole("button", { name: new RegExp(`^${label}`) }));
+    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe(path));
   });
 
   it("hides mutation controls in read-only mode", async () => {

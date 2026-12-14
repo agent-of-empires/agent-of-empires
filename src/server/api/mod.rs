@@ -31,6 +31,7 @@ pub(crate) mod system;
 mod telemetry;
 
 pub(crate) use acp::structured_spawn_error_message;
+pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -41,7 +42,7 @@ pub use acp::{
     switch_acp_provider,
 };
 #[cfg(test)]
-pub(crate) use acp::{pane_answer, pane_pending_approvals, PaneAnswer};
+pub(crate) use acp::{pane_answer, pane_published_approval, PaneAnswer};
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,
@@ -95,8 +96,8 @@ pub use sessions::{
     select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
     session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
     session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, summarize_session, touch_session_access, trash_session, update_session_archive,
-    update_session_diff_base, update_session_group, update_session_ignored,
+    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
     update_session_mcp_access, update_session_notifications, update_session_pin,
     update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
     OutputQuery, SendMessageRequest,
@@ -601,6 +602,7 @@ mod tests {
                 "restore_session",
                 "start_session",
                 "stop_session",
+                "stop_terminal_session",
                 "summarize_session",
                 "touch_session_access",
                 "trash_session",
@@ -2070,6 +2072,7 @@ mod tests {
             ("PATCH", "/api/sessions/missing/snooze"),
             ("PATCH", "/api/sessions/missing/unread"),
             ("POST", "/api/sessions/missing/start"),
+            ("POST", "/api/sessions/missing/stop-terminal"),
             ("POST", "/api/sessions/missing/terminal"),
             ("POST", "/api/sessions/missing/container-terminal"),
             ("POST", "/api/profiles"),

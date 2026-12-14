@@ -226,6 +226,10 @@ pub struct AppState {
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
+    /// The decision each pane Session's published approval has taken, so a second
+    /// answer under the same nonce is refused instead of replacing the reply the
+    /// provider is about to read. Process-scoped: the reply file is what outlives it.
+    pub(crate) pane_approvals: super::api::PaneApprovals,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.
     /// Every cache a request opens reports here, so the shared-cache

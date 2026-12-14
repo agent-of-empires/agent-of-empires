@@ -347,6 +347,46 @@ describe("PluginPageView", () => {
     expect(screen.getByTestId("plugin-page-frame")).toBe(reopened);
   });
 
+  it("keeps the frame invisible until its first load, and a reopened one until its own", async () => {
+    const { frame } = await openFrame();
+    expect(frame.classList).toContain("invisible");
+    fireEvent.load(frame);
+    expect(frame.classList).not.toContain("invisible");
+    fireEvent.load(frame);
+    fireEvent.click(screen.getByText("Reopen"));
+    const reopened = await screen.findByTestId("plugin-page-frame");
+    expect(reopened.classList).toContain("invisible");
+    fireEvent.load(reopened);
+    expect(reopened.classList).not.toContain("invisible");
+  });
+
+  it("gives up on a frame that never loads, and Retry opens a fresh hidden one", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(true);
+      view();
+      // Resolves the mint and commits the frame with its effects.
+      await act(async () => {});
+      const frame = screen.getByTestId("plugin-page-frame");
+      act(() => vi.advanceTimersByTime(14_999));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+      expect(screen.getByText("This page did not load")).toBeTruthy();
+      fireEvent.click(screen.getByText("Retry"));
+      await act(async () => {});
+      expect(h.mint).toHaveBeenCalledTimes(2);
+      const retried = screen.getByTestId("plugin-page-frame");
+      expect(retried.classList).toContain("invisible");
+      fireEvent.load(retried);
+      act(() => vi.advanceTimersByTime(15_000));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(retried);
+      expect(retried.classList).not.toContain("invisible");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the frame and its ticket when a poll replaces the page object", async () => {
     const { frame, rerender } = await openFrame();
     fireEvent.load(frame);

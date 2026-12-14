@@ -1217,7 +1217,13 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     client
-        .prompt(session, &body, false, crate::daemon::PromptOrigin::Cli)
+        .prompt(
+            session,
+            &body,
+            None,
+            false,
+            crate::daemon::PromptOrigin::Cli,
+        )
         .await
         .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
@@ -1349,7 +1355,7 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             Ok(WsMessage::CursorOutsideRetainedHistory) => {
                 eprintln!("warning: cursor outside retained history; some events lost.");
             }
-            Ok(WsMessage::TranscriptSnapshot(_))
+            Ok(WsMessage::TranscriptSnapshot { .. })
             | Ok(WsMessage::TranscriptDelta { .. })
             | Ok(WsMessage::ReducedState { .. }) => {}
             Err(e) => {

@@ -1,6 +1,6 @@
-//! Kimi Code's `config.toml`: settl's `[[hooks]]` shape in a file that also
-//! holds provider, model and OAuth settings, so edits go through `toml_edit`
-//! to keep the rest of the document byte-stable.
+//! Kimi Code's `config.toml`: a flat `[[hooks]]` array of `{ event, command }`
+//! in a file that also holds provider, model and OAuth settings, so edits go
+//! through `toml_edit` to keep the rest of the document byte-stable.
 
 use std::path::Path;
 

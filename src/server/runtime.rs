@@ -74,6 +74,9 @@ struct ProjectionInputs {
             Option<crate::daemon::AcpWorkerStart>,
         ),
     >,
+    /// Plugin report prompt identity for pane sessions, so a new approval
+    /// republishes without waiting for the safety net.
+    pane_prompts: HashMap<String, Option<String>>,
 }
 
 /// Whether a timer tick must project. Wake-driven ticks always do.
@@ -485,11 +488,27 @@ impl NativeRuntime {
     /// Read before projecting, so a change during the projection is seen by the next tick.
     /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
     async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
+        let instances = state.instances.read().await;
+        let mut pane_prompts = HashMap::new();
+        for inst in instances.iter() {
+            if inst.is_structured() || inst.is_archived() || inst.is_trashed() {
+                continue;
+            }
+            let identity = crate::plugin::agent_integration::snapshot(inst).and_then(|snapshot| {
+                snapshot
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| crate::plugin::agent_integration::prompt_nonce(&snapshot, prompt))
+            });
+            pane_prompts.insert(inst.id.clone(), identity);
+        }
+        drop(instances);
         ProjectionInputs {
             generation: self.projection_generation.load(Ordering::SeqCst),
             mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),
             events: state.acp_event_store.revision(),
             workers: state.acp_supervisor.worker_states_snapshot().await,
+            pane_prompts,
         }
     }
 
@@ -502,8 +521,9 @@ impl NativeRuntime {
 
     /// Mark a projection input changed by a writer that does not request a publish.
     /// Current writers: `set_dormant_in_memory`, the identity poller drain, the smart-rename
-    /// sets (`InflightGuard`, `try_smart_rename`, manual rename). A new writer of state
-    /// `project_sessions` reads must call this, or the change waits for the safety net.
+    /// sets (`InflightGuard`, `try_smart_rename`, manual rename), and a pane approval's
+    /// accepted answer. A new writer of state `project_sessions` reads must call this, or the
+    /// change waits for the safety net.
     pub(crate) fn bump_projection(&self) {
         self.projection_generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -592,6 +612,7 @@ impl NativeRuntime {
             cli_creation: true,
             cli_set_base_selection: true,
             cli_set_worktree_name: true,
+            cli_no_sandbox: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
@@ -1833,6 +1854,7 @@ mod tests {
             mutation_epoch: 1,
             events: 1,
             workers: HashMap::new(),
+            pane_prompts: HashMap::new(),
         };
         let last = Some((inputs.clone(), base));
         let at = |secs| base + Duration::from_secs(secs);
