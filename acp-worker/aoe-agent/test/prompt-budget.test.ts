@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { MAX_STEPS_ENV } from "../src/stepBudget.ts";
 
@@ -125,16 +126,23 @@ async function runTurn(
     AOE_AGENT_MODEL: "claude-test",
     ANTHROPIC_API_KEY: "isolated-test",
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
-    ...extraEnv,
   };
   delete env.AOE_ARTIFACT_DIR;
+  // An inherited budget would cap the cases that expect the default one.
+  delete env[MAX_STEPS_ENV];
+  Object.assign(env, extraEnv);
   const child: ChildProcessWithoutNullStreams = spawn(
     process.execPath,
     [
       "--experimental-strip-types",
-      new URL("../src/index.ts", import.meta.url).pathname,
+      fileURLToPath(new URL("../src/index.ts", import.meta.url)),
     ],
     { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"] },
+  );
+  // Registered before any RPC, so cleanup still settles if the child exits
+  // while a request is in flight.
+  const exited = new Promise<void>((resolve) =>
+    child.once("exit", () => resolve()),
   );
 
   let stderr = "";
@@ -211,9 +219,6 @@ async function runTurn(
       );
     return { stopReason: response.stopReason, text, modelCalls, stderr };
   } finally {
-    const exited = new Promise<void>((resolve) =>
-      child.once("exit", () => resolve()),
-    );
     child.kill();
     await exited;
     server.closeAllConnections();
