@@ -57,7 +57,6 @@ export function PluginJobProgressModal({ jobId, title, onClose }: PluginJobProgr
   const failedError = job?.job.status.state === "failed" ? job.job.status.error : null;
   const close = useCallback(() => onClose(!gone && state === "succeeded"), [onClose, gone, state]);
 
-  // Layout effect: a passive effect can run after the result is already on screen.
   useLayoutEffect(() => {
     if (!done) return;
     const onKey = (e: KeyboardEvent) => {

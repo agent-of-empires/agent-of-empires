@@ -45,7 +45,6 @@ export function PluginModal({
     if (!busy) onClose();
   };
 
-  // Layout effect: a passive effect can run after the failure is already on screen.
   useLayoutEffect(() => {
     if (!closeOnEscape) return;
     const onKey = (e: KeyboardEvent) => {

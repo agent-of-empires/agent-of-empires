@@ -123,7 +123,6 @@ export function SendCommentsDialog({
   }, [busy, comments, introDraft, outroDraft, isMultiRepo, sendEnabled, sessionId, delivery, onSent]);
 
   // Document-level so textareas do not swallow the hotkeys; Esc is ignored mid-send.
-  // Layout effect: a passive effect can run after the failure is already on screen.
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {

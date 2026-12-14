@@ -175,7 +175,6 @@ export function SandboxLoginDialog({
     return () => opener?.focus();
   }, []);
 
-  // Layout effect: a passive effect can run after the failure is already on screen.
   useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (otherModalHasFocus()) return;

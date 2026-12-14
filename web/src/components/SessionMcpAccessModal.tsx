@@ -32,7 +32,6 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
     };
   }, []);
   useFocusTrap(() => dialogRef.current);
-  // Layout effect: a passive effect can run after the failure is already on screen.
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || saving) return;

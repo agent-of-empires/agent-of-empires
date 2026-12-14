@@ -177,7 +177,6 @@ export function McpLoginDialog({
     if (!submitting) close();
   };
 
-  // Layout effect: a passive effect can run after the failure is already on screen.
   useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
