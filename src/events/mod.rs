@@ -310,29 +310,30 @@ pub(crate) fn retention_cutoff(
     .unwrap_or(None)
 }
 
+/// Returns how many events were pruned.
 pub fn prune_retention(
     conn: &Connection,
     schema: &Schema,
     topic: &str,
     max_events: usize,
     pinned_prefixes: &[&str],
-) {
+) -> usize {
     if max_events == 0 {
-        return;
+        return 0;
     }
     // Compute the cutoff once so the events and attachments deletes agree.
     let events = schema.events_table();
     let attachments = schema.attachments_table();
     let Some(cutoff) = retention_cutoff(conn, schema, topic, max_events) else {
-        return;
+        return 0;
     };
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
     // Deleting blobs whose events survive would leave replay pointing at missing data.
     let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
     let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
     prune_params.extend(patterns.into_iter().map(Value::Text));
-    match conn.execute(&prune_sql, params_from_iter(prune_params)) {
-        Ok(0) => return,
+    let pruned = match conn.execute(&prune_sql, params_from_iter(prune_params)) {
+        Ok(0) => return 0,
         Ok(pruned) => {
             debug!(
                 target: "events",
@@ -341,12 +342,13 @@ pub fn prune_retention(
                 cap = max_events,
                 "pruned oldest events past retention cap"
             );
+            pruned
         }
         Err(e) => {
             warn!(target: "events", "prune {topic}: {e}");
-            return;
+            return 0;
         }
-    }
+    };
     // Tie the delete to event existence so a pinned event keeps its blobs.
     if let Err(e) = conn.execute(
         &format!(
@@ -359,6 +361,7 @@ pub fn prune_retention(
     ) {
         warn!(target: "events", "prune attachments {topic}: {e}");
     }
+    pruned
 }
 
 /// Whether no unpinned row at or below `seq` survives. Retention deletes every

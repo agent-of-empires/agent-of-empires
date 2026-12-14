@@ -45,6 +45,8 @@ function useDraft(value: string, onCommit: (draft: string) => void) {
   };
   return {
     commit,
+    /** Whether the field shows the typed text; otherwise it shows `value`. */
+    editing: focused,
     props: {
       value: local,
       onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
@@ -90,7 +92,7 @@ export function CollapsibleSection({
           </svg>
           <div>
             <span className="text-sm font-medium text-text-primary">{title}</span>
-            {subtitle && <div className="text-[11px] md:text-meta text-text-dim mt-0.5">{subtitle}</div>}
+            {subtitle && <div className="text-meta text-text-secondary mt-0.5">{subtitle}</div>}
           </div>
           {badge && (
             <span className="text-[10px] md:text-meta font-mono text-text-dim bg-surface-700 px-1.5 py-0.5 rounded">
@@ -170,7 +172,7 @@ export function ToggleField({
     <div className="flex items-center justify-between gap-3">
       <div>
         <div className="text-sm text-text-primary">{label}</div>
-        {description && <div className="text-xs text-text-dim mt-0.5">{description}</div>}
+        {description && <div className="text-meta text-text-secondary mt-0.5">{description}</div>}
       </div>
       {toggle}
     </div>
@@ -186,6 +188,7 @@ export function TextField({
   mono,
   multiline,
   row,
+  onDraft,
 }: {
   label: string;
   description?: string;
@@ -195,10 +198,26 @@ export function TextField({
   mono?: boolean;
   multiline?: boolean;
   row?: RowLabel;
+  /** Called with the text the field shows while it is being edited, and with null when it shows the saved value. */
+  onDraft?: (draft: string | null) => void;
 }) {
   const draft = useDraft(value, (next) => {
+    onDraft?.(null);
     if (next !== value) onChange(next);
   });
+  const inputProps = onDraft
+    ? {
+        ...draft.props,
+        onChange: (e: { target: { value: string } }) => {
+          draft.props.onChange(e);
+          onDraft(draft.editing ? e.target.value : null);
+        },
+        onFocus: () => {
+          draft.props.onFocus();
+          onDraft(draft.props.value);
+        },
+      }
+    : draft.props;
 
   const cls = `${CONTROL} placeholder:text-text-dim ${FOCUS} ${mono ? "font-mono" : ""}`;
   return (
@@ -206,7 +225,7 @@ export function TextField({
       {multiline ? (
         <textarea
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
               e.preventDefault();
@@ -221,7 +240,7 @@ export function TextField({
         <input
           type="text"
           {...rowInputProps(row)}
-          {...draft.props}
+          {...inputProps}
           onKeyDown={(e) => {
             if (e.key === "Enter" && !isImeComposing(e)) draft.commit();
           }}
@@ -444,20 +463,26 @@ export function ListField({
         />
         <button
           onClick={submit}
-          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-500 text-sm font-medium text-surface-950 cursor-pointer"
+          className="px-3 py-1.5 rounded-md bg-brand-600 hover:bg-brand-hover text-sm font-medium text-text-on-brand cursor-pointer"
         >
           {editing === null ? "Add" : "Save"}
         </button>
-        <button onClick={cancel} className="px-2 py-1.5 text-sm text-text-dim hover:text-text-primary cursor-pointer">
+        <button
+          onClick={cancel}
+          className="px-2 py-1.5 text-sm text-text-secondary hover:text-text-primary cursor-pointer"
+        >
           Cancel
         </button>
       </div>
-      {error && <div className="text-xs text-red-400 mt-1">{error}</div>}
+      {error && <div className="text-xs md:text-meta text-red-400 mt-1">{error}</div>}
     </div>
   );
 
   const addButton = !adding && editing === null && (
-    <button onClick={() => setAdding(true)} className="text-xs text-brand-500 hover:text-brand-400 cursor-pointer">
+    <button
+      onClick={() => setAdding(true)}
+      className="text-xs md:text-meta text-brand-500 hover:text-brand-400 cursor-pointer"
+    >
       + Add
     </button>
   );
@@ -473,10 +498,12 @@ export function ListField({
             </label>
             {addButton}
           </div>
-          {description && <div className="text-xs text-text-dim mb-2">{description}</div>}
+          {description && <div className="text-meta text-text-secondary mb-2">{description}</div>}
         </>
       )}
-      {items.length === 0 && !adding && <div className="text-xs text-text-dim italic py-2">No items configured</div>}
+      {items.length === 0 && !adding && (
+        <div className="text-meta text-text-secondary italic py-2">No items configured</div>
+      )}
       <div className="space-y-1 max-h-[320px] overflow-y-auto">
         {items.map((item, i) =>
           editing === i ? (

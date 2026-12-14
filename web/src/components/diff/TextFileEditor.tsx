@@ -155,7 +155,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
       {changed && (
         <div
           role="alert"
-          className="px-3 py-2 text-xs text-status-warning bg-status-warning/10 border-b border-status-warning/30"
+          className="px-3 py-2 text-xs md:text-meta text-status-warning bg-status-warning/10 border-b border-status-warning/30"
         >
           <span className="flex items-start gap-2">
             <AlertTriangle size={15} className="shrink-0" aria-hidden="true" />
@@ -186,17 +186,17 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         </div>
       )}
       {editDisabledReason && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-meta text-text-secondary">
           {editDisabledReason}
         </div>
       )}
       {checkFailed && (
-        <div role="status" className="px-3 py-2 text-xs text-text-dim">
+        <div role="status" className="px-3 py-2 text-meta text-text-secondary">
           Cannot check disk changes. Your edits are kept.
         </div>
       )}
       {error && (
-        <div role="alert" className="px-3 py-2 text-xs text-status-error">
+        <div role="alert" className="px-3 py-2 text-xs md:text-meta text-status-error">
           {error}
         </div>
       )}

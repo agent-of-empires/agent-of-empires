@@ -38,7 +38,7 @@ export function FilesPane({ sessionId, structured }: Props) {
   };
 
   if (!sessionId) {
-    return <Centered className="bg-surface-900 text-text-dim">No active session</Centered>;
+    return <Centered className="bg-surface-900 text-text-secondary">No active session</Centered>;
   }
 
   if (selected) {
@@ -67,7 +67,7 @@ export function FilesPane({ sessionId, structured }: Props) {
       </div>
       <div className="flex-1 min-h-0 overflow-auto">
         {loading ? (
-          <Centered className="h-full text-text-dim">Loading files...</Centered>
+          <Centered className="h-full text-text-secondary">Loading files...</Centered>
         ) : error ? (
           // A failed fetch must not read as "this session has no files".
           <Centered className="h-full flex-col gap-2 text-status-error-text">
@@ -77,7 +77,7 @@ export function FilesPane({ sessionId, structured }: Props) {
             </button>
           </Centered>
         ) : shown.length === 0 ? (
-          <Centered className="h-full text-text-dim">
+          <Centered className="h-full text-text-secondary">
             {files.length === 0 ? "No files in this session" : "No matching files"}
           </Centered>
         ) : (

@@ -355,21 +355,18 @@ pub(crate) fn has_aoe_marker(target: &HookTarget) -> bool {
             }),
         HookTargetKind::CodexToml => codex_config_has_aoe_marker(&content),
         HookTargetKind::Sidecar(sidecar) => match sidecar.format {
-            // Kimi shares settl's flat `[[hooks]]` layout.
-            SidecarFormat::SettlToml | SidecarFormat::KimiToml => {
-                toml::from_str::<toml::Value>(&content).is_ok_and(|value| {
-                    value
-                        .get("hooks")
-                        .and_then(toml::Value::as_array)
-                        .is_some_and(|hooks| {
-                            hooks.iter().any(|hook| {
-                                hook.get("command")
-                                    .and_then(toml::Value::as_str)
-                                    .is_some_and(is_aoe_hook_command)
-                            })
+            SidecarFormat::KimiToml => toml::from_str::<toml::Value>(&content).is_ok_and(|value| {
+                value
+                    .get("hooks")
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|hooks| {
+                        hooks.iter().any(|hook| {
+                            hook.get("command")
+                                .and_then(toml::Value::as_str)
+                                .is_some_and(is_aoe_hook_command)
                         })
-                })
-            }
+                    })
+            }),
             SidecarFormat::HermesYaml => hermes_config_has_aoe_marker(&content),
             SidecarFormat::KiroJson => json_hook_entries(&content).any(|e| json_command_is_aoe(&e)),
         },

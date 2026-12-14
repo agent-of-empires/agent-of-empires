@@ -216,10 +216,12 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={callStatus} errorText={result?.text}>
           {run?.summary && (
-            <p className="border-t border-surface-800 px-3 py-2 text-xs text-text-secondary">{run.summary}</p>
+            <p className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta text-text-secondary">
+              {run.summary}
+            </p>
           )}
           {agents.length > 0 && (
-            <div className="border-t border-surface-800 px-3 py-2 text-xs">
+            <div className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta">
               {workflowPhases(agents).map(({ phase, agents: phaseAgents }) => {
                 const active = phaseAgents.filter(isActiveAgent).length;
                 return (
@@ -291,7 +293,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         ) : (
-          parsed?.type && <span className="hidden md:inline text-[11px] md:text-meta text-text-dim">{parsed.type}</span>
+          parsed?.type && <span className="hidden md:inline md:text-meta text-text-secondary">{parsed.type}</span>
         )
       }
       expanded={open}
@@ -323,7 +325,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
 function FrontmatterRow({ field, value }: { field: string; value: string }) {
   return (
     <>
-      <dt className="text-text-dim">{field}</dt>
+      <dt className="text-text-secondary">{field}</dt>
       <dd className="text-text-secondary">{value}</dd>
     </>
   );

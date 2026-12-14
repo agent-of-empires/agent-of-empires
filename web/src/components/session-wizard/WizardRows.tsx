@@ -48,6 +48,7 @@ export function NavRow({
   title,
   highlight = false,
   autoFocus = false,
+  wrapValue = false,
   buttonRef,
 }: {
   label: string;
@@ -60,6 +61,8 @@ export function NavRow({
   /** Draws attention to a required, still-empty row, or to one a failed create blames. */
   highlight?: boolean | "error";
   autoFocus?: boolean;
+  /** Shows a long value on more lines instead of truncating it. */
+  wrapValue?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
@@ -79,7 +82,11 @@ export function NavRow({
       <Label>
         <span aria-hidden="true">{label}</span>
       </Label>
-      <span className="flex-1 min-w-0 truncate text-[15px] md:text-sm font-mono text-text-primary">
+      <span
+        className={`flex-1 min-w-0 text-[15px] md:text-sm font-mono text-text-primary ${
+          wrapValue ? "py-1 break-words" : "truncate"
+        }`}
+      >
         {/* The space stays outside: accessible-name tools trim it from the hidden span. */}
         <span className="sr-only">{label}:</span> {value || <span className="text-text-dim">{placeholder}</span>}
       </span>
@@ -114,7 +121,7 @@ export function SwitchRow({
   /** Sits after the label, such as an info popover's icon. */
   info?: ReactNode;
 }) {
-  const summaryText = <span className="flex-1 min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>;
+  const summaryText = <span className="flex-1 min-w-0 truncate text-meta text-text-secondary">{summary}</span>;
   return (
     <div className={`${ROW} ${highlightClass(highlight)}`} data-testid={testId}>
       <Label info={info}>{label}</Label>
@@ -196,7 +203,7 @@ export function SegmentedRow<T extends string>({
       <span
         id={summaryId}
         title={typeof summary === "string" ? summary : undefined}
-        className="order-last basis-full text-[13px] md:text-xs text-text-dim md:order-none md:basis-auto md:flex-1 md:min-w-0 md:truncate"
+        className="order-last basis-full text-meta text-text-secondary md:order-none md:basis-auto md:flex-1 md:min-w-0 md:leading-snug"
       >
         {summary}
       </span>
@@ -243,7 +250,7 @@ export function SegmentedRow<T extends string>({
         })}
       </div>
       {note && (
-        <div id={noteId} className="order-last basis-full text-[13px] md:text-xs text-text-secondary">
+        <div id={noteId} className="order-last basis-full text-meta text-text-secondary">
           {note}
         </div>
       )}

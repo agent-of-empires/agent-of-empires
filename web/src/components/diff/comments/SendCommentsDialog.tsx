@@ -157,7 +157,7 @@ export function SendCommentsDialog({
       }
       footer={
         <>
-          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-[13px] md:text-meta text-text-dim cursor-pointer">
+          <label className="mr-auto max-md:basis-full max-md:min-h-11 flex items-center gap-2 text-meta text-text-secondary cursor-pointer">
             <input
               type="checkbox"
               checked={clearAfterSend}
@@ -197,7 +197,11 @@ export function SendCommentsDialog({
       <section>
         <div className={LABEL}>Comments preview (auto-generated, read-only)</div>
         <div className="border border-surface-700/60 rounded-lg p-3 bg-surface-950 max-h-72 overflow-auto text-[13px] md:text-body">
-          {preview ? <CommentMarkdown text={preview} /> : <span className="text-text-dim italic">No comments.</span>}
+          {preview ? (
+            <CommentMarkdown text={preview} />
+          ) : (
+            <span className="text-text-secondary italic">No comments.</span>
+          )}
         </div>
       </section>
 

@@ -32,12 +32,12 @@ export function TerminalSwitcherMenu({
       className="w-72 max-h-[60vh]"
     >
       {groups.length === 0 && (
-        <div className="px-3 py-1.5 text-[13px] md:text-body text-text-dim">No paired terminals are open</div>
+        <div className="px-3 py-1.5 text-[13px] md:text-body text-text-secondary">No paired terminals are open</div>
       )}
       {groups.map(({ session, shells }) => (
         <div key={session.id} role="group" aria-label={session.title} className="pb-1">
           <div
-            className="px-3 pt-2 pb-1 truncate font-mono text-[11px] md:text-meta text-text-dim"
+            className="px-3 pt-2 pb-1 truncate font-mono text-[11px] md:text-meta text-text-secondary"
             title={session.project_path}
           >
             {session.title}

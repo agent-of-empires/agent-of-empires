@@ -120,6 +120,25 @@ fn launch_gateway_model_for(
     crate::acp::quickstart::launch_gateway_model(agent, &config.acp, &env)
 }
 
+/// A structured session's first prompt, given with its create.
+#[derive(Debug, Clone)]
+pub(crate) struct InitialTurn {
+    pub text: String,
+    pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    pub origin_session: Option<String>,
+}
+
+impl InitialTurn {
+    pub(crate) fn new(text: String, origin: crate::daemon::PromptOrigin) -> Self {
+        Self {
+            text,
+            origin,
+            origin_session: None,
+        }
+    }
+}
+
 /// Validated creation inputs shared by HTTP and plugin callers.
 pub(crate) struct StructuredSessionSpec {
     pub title: Option<String>,
@@ -169,9 +188,8 @@ pub(crate) struct StructuredSessionSpec {
     pub plugin_create_idempotency: Option<crate::session::PluginCreateIdempotency>,
     /// Suggestion the session was started from, persisted onto the instance.
     pub suggestion: Option<crate::session::SuggestionOrigin>,
-    /// Initial prompt and its origin, persisted with the instance and delivered once
-    /// the ACP worker is live. Stamped by `SessionService::create_structured_session`.
-    pub pending_initial_turn: Option<(String, crate::daemon::PromptOrigin)>,
+    /// Persisted with the instance in the same write, and delivered once the ACP worker is live.
+    pub pending_initial_turn: Option<InitialTurn>,
     /// The session this one is a sub-session of, already checked by the caller.
     pub parent_session_id: Option<String>,
     /// The new session's own `mcp.access` level.
@@ -188,6 +206,7 @@ pub(crate) struct StructuredSessionSpec {
     pub import_binding: Option<crate::session::ConversationBinding>,
     pub fork_seed: Option<crate::session::ForkSeed>,
     pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    pub fork_workspace: Option<crate::session::WorkspaceInfo>,
     /// Id the new Session takes, when the caller named it before creating.
     pub session_id: Option<String>,
     /// Where the web wizard polls this create's stage and hook output.
@@ -371,6 +390,7 @@ pub(crate) async fn spawn_structured_session(
             import_binding,
             fork_seed,
             mcp_toggles,
+            fork_workspace,
             session_id,
             progress,
             cli,
@@ -479,7 +499,7 @@ pub(crate) async fn spawn_structured_session(
         // An untitled session is named after its first message, and its worktree branch after that.
         if let Some(title) = pending_initial_turn
             .as_ref()
-            .and_then(|(text, _)| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(text), &title_refs))
+            .and_then(|turn| builder::untitled_prompt_title(&params, crate::session::initial_prompt_title_text(&turn.text), &title_refs))
         {
             params.title = title;
             params.titled_by_prompt = true;
@@ -492,6 +512,16 @@ pub(crate) async fn spawn_structured_session(
             &profile,
         )?;
         let instance = &mut plan.result.instance;
+        let inherited_workspace = match fork_workspace {
+            Some(workspace)
+                if crate::session::path_identity::canonicalize_or_raw(&instance.project_path)
+                    == crate::session::path_identity::canonicalize_or_raw(&workspace.workspace_dir) =>
+            {
+                instance.workspace_info = Some(workspace);
+                true
+            }
+            _ => false,
+        };
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -514,14 +544,15 @@ pub(crate) async fn spawn_structured_session(
         instance.suggestion = suggestion;
         instance.mcp_toggles = mcp_toggles;
         instance.pending_initial_turn =
-            pending_initial_turn.map(|(text, origin)| crate::session::PendingInitialTurn {
-                text,
+            pending_initial_turn.map(|turn| crate::session::PendingInitialTurn {
+                text: turn.text,
                 attachments: Vec::new(),
                 synthesized: false,
                 error: None,
                 error_code: None,
                 id: crate::session::PendingInitialTurn::fresh_id(),
-                origin,
+                origin: turn.origin,
+                origin_session: turn.origin_session,
             });
         instance.acp_mode_id = acp_mode_id;
         instance.callback_url = callback_url;
@@ -766,7 +797,8 @@ pub(crate) async fn spawn_structured_session(
             session_id: instance.id.clone(),
             delete_worktree: created_worktree.as_ref().is_some_and(|worktree| worktree.checkout_created)
                 || created_workspace_worktrees.iter().any(|worktree| worktree.checkout_created)
-                || instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete),
+                || (!inherited_workspace
+                    && instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete)),
             delete_branch: created_worktree.as_ref().is_some_and(|worktree| worktree.owned_branch.is_some())
                 || created_workspace_worktrees.iter().any(|worktree| worktree.owned_branch.is_some()),
             delete_sandbox: instance.sandbox_info.as_ref().is_some_and(|sandbox| sandbox.enabled),
@@ -1598,7 +1630,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn pre_launch_hook_failure_rolls_back_resources_and_owner() {
-        // Unapproved status hooks refuse before the row exists, so a Client never sees its id;
+        // Unapproved agent hooks refuse before the row exists, so a Client never sees its id;
         // a launch step that fails after it rolls the row back.
         for (approved, tool, extra_args) in [(false, "claude", ""), (true, "omp", "--api-key=x")] {
             let temp = tempfile::tempdir().unwrap();
@@ -1676,6 +1708,7 @@ mod tests {
                 fork_seed: None,
                 mcp_access: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 session_id: None,
                 progress: Some(progress.clone()),
                 cli: None,
@@ -1843,6 +1876,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 progress: None,
                 cli: None,
             };
@@ -1872,7 +1906,8 @@ mod tests {
             if shared {
                 tokio::task::spawn_blocking(|| {
                     crate::containers::get_container_runtime()
-                        .cancel_pull(IMAGE, Duration::from_secs(5))
+                        .cancel_pull(IMAGE, None, Duration::from_secs(5))
+                        .unwrap()
                 })
                 .await
                 .unwrap();
@@ -2127,6 +2162,7 @@ mod tests {
                 import_binding: None,
                 fork_seed: None,
                 mcp_toggles: Default::default(),
+                fork_workspace: None,
                 session_id: None,
                 progress: Some(Arc::clone(&progress)),
                 cli: Some(crate::daemon::CliCreationOptions {
@@ -2137,6 +2173,7 @@ mod tests {
                     generated_name: false,
                     no_submodules: false,
                     workspace: None,
+                    no_sandbox: false,
                     worktree_path_id: None,
                 }),
             };

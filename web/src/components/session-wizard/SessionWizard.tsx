@@ -98,13 +98,17 @@ import { DIALOG_BODY } from "../../lib/surfaces";
 const LAST_USED_TOOL_KEY = "aoe-acp-last-tool";
 const LAST_USED_INSTRUCTION_KEY = "aoe-new-session-last-instruction";
 
+const MCP_ACCESS_LABEL: Record<WizardData["mcpAccess"], string> = {
+  inherit: "Default",
+  tree: "Tree",
+  profile: "Profile wide",
+  full: "Full",
+};
+
 // Path of the last launched session, seeded into a plain open: an absolute path, or
 // LAST_PROJECT_SCRATCH so a user who works in Scratch isn't sent back to a project each time.
 const LAST_USED_PROJECT_KEY = "aoe-new-session-last-project";
 const LAST_PROJECT_SCRATCH = "scratch";
-
-// Per-browser view state: once unfolded, the advanced rows stay unfolded on later opens.
-export const MORE_OPTIONS_KEY = "aoe-new-session-more-options";
 
 /** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
 function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
@@ -383,7 +387,7 @@ function MoreOptions({
           />
         </svg>
         <span className="shrink-0">More options</span>
-        {!open && summary && <span className="min-w-0 truncate text-[13px] md:text-xs text-text-dim">{summary}</span>}
+        {!open && summary && <span className="min-w-0 truncate text-meta text-text-secondary">{summary}</span>}
       </button>
       {open && (
         <div id={id} className="mt-2 space-y-3">
@@ -398,11 +402,11 @@ function SourceStrip({ source }: { source: NonNullable<WizardPrefill["source"]> 
   return (
     <div
       data-testid="wizard-source"
-      className="flex flex-wrap items-center gap-2 rounded-md border border-surface-700/60 bg-surface-900 px-2.5 py-2 text-xs text-text-secondary"
+      className="flex flex-wrap items-center gap-2 rounded-md border border-surface-700/60 bg-surface-900 px-2.5 py-2 text-xs md:text-meta text-text-secondary"
     >
       <span className="font-mono font-medium">{source.label}</span>
       <span className="min-w-[200px] flex-1 text-text-primary">{source.title}</span>
-      <span className="text-[11px] md:text-meta text-text-dim">issue text not included</span>
+      <span className="text-meta text-text-secondary">issue text not included</span>
       {/^https?:\/\//i.test(source.url) && (
         <a href={source.url} target="_blank" rel="noreferrer" className="text-brand-500 hover:underline">
           Open &#8599;
@@ -472,13 +476,8 @@ export function SessionWizard({
   });
 
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [moreOpen, setMoreOpen] = useState(
-    () => safeGetItem(MORE_OPTIONS_KEY) === "1" || (!restore && prefillSetsHiddenRow(prefill)),
-  );
-  const toggleMore = () => {
-    safeSetItem(MORE_OPTIONS_KEY, moreOpen ? "0" : "1");
-    setMoreOpen(!moreOpen);
-  };
+  const [moreOpen, setMoreOpen] = useState(() => !restore && prefillSetsHiddenRow(prefill));
+  const toggleMore = () => setMoreOpen(!moreOpen);
   const [hiddenRowNeeded, setHiddenRowNeeded] = useState(false);
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
@@ -1511,7 +1510,7 @@ export function SessionWizard({
   });
   const pullOfferRef = useLatestRef(pullOffer);
   // The folded rows unfold when one of them must be seen to launch: a failure that blames the
-  // sandbox, a switch left on that can't launch, or a deleted Profile to pick again.
+  // sandbox, or a switch left on that can't launch.
   const needsHiddenRow =
     !nameOnly &&
     ((!!state.failure && failureFields(state.failure).some((f) => f !== "path")) ||
@@ -1522,8 +1521,7 @@ export function SessionWizard({
         d.structuredViewOffered &&
         structuredBlocked === "adapter_missing" &&
         canFixStructuredView &&
-        selectedAgent?.acp_installable === true) ||
-      agentsStatus === "missing");
+        selectedAgent?.acp_installable === true));
   if (needsHiddenRow !== hiddenRowNeeded) {
     setHiddenRowNeeded(needsHiddenRow);
     if (needsHiddenRow) setMoreOpen(true);
@@ -1560,14 +1558,17 @@ export function SessionWizard({
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
-    profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
+    d.structuredViewOffered && !viewPending && agentsStatus !== "missing" && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
+    d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
     d.sandboxEnabled && "sandbox",
     d.group && `group ${d.group}`,
+    // Last, so a long title cannot truncate the switches out of the one-line summary.
+    d.title.trim() && `title ${d.title.trim()}`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -1661,6 +1662,14 @@ export function SessionWizard({
           highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
           onOpen={openPanel("project")}
         />
+        {profileRowShown && (
+          <NavRow
+            label="Profile"
+            value={`${d.profile || serverDefault}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+            wrapValue
+            onOpen={openPanel("profile")}
+          />
+        )}
         <NavRow
           label="Agent"
           testId="wizard-agent-row"
@@ -1692,7 +1701,7 @@ export function SessionWizard({
           </p>
         )}
         {prefill?.template && onEditPreset && (
-          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-[11px] md:text-meta text-text-dim">
+          <p data-testid="wizard-template" className="px-4 md:px-3 pb-2 text-meta text-text-secondary">
             From the {prefill.source?.kindLabel ?? prefill.template.criterion} preset
             {" \u00b7 "}
             <button type="button" onClick={() => onEditPreset(prefill.template!)} className={BUTTON_INLINE}>
@@ -1708,20 +1717,13 @@ export function SessionWizard({
               checked={d.includeIssueText}
               onChange={(v) => handleChange("includeIssueText", v)}
             />
-            <p className="px-4 pb-2 md:px-3 text-[13px] md:text-xs text-text-dim">Not checked by AoE.</p>
+            <p className="px-4 pb-2 md:px-3 text-meta text-text-secondary">Not checked by AoE.</p>
           </div>
         )}
       </RowGroup>
 
       <MoreOptions open={moreOpen} onToggle={toggleMore} summary={foldedSummary}>
         <RowGroup>
-          {profileRowShown && (
-            <NavRow
-              label="Profile"
-              value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}
-              onOpen={openPanel("profile")}
-            />
-          )}
           {d.path && !d.scratch && (
             <NavRow
               label="Extra repos"
@@ -1773,7 +1775,7 @@ export function SessionWizard({
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {
                       onClose();
-                      onOpenSettingsTab("structured-view", "acp.allowed_agents");
+                      onOpenSettingsTab("defaults", "acp.allowed_agents");
                     }}
                     installing={adapterInstalls[d.tool]?.pending === true}
                     installError={adapterInstalls[d.tool]?.error ?? null}
@@ -1807,10 +1809,14 @@ export function SessionWizard({
               value={d.mcpAccess}
               onChange={(v) => handleChange("mcpAccess", v)}
               options={[
-                { value: "inherit", label: "Default", name: "Use the project, profile or global setting" },
-                { value: "tree", label: "Tree", name: "Own tree" },
-                { value: "profile", label: "Profile wide", name: "Whole profile" },
-                { value: "full", label: "Full", name: "Everything" },
+                {
+                  value: "inherit",
+                  label: MCP_ACCESS_LABEL.inherit,
+                  name: "Use the project, profile or global setting",
+                },
+                { value: "tree", label: MCP_ACCESS_LABEL.tree, name: "Own tree" },
+                { value: "profile", label: MCP_ACCESS_LABEL.profile, name: "Whole profile" },
+                { value: "full", label: MCP_ACCESS_LABEL.full, name: "Everything" },
               ]}
               summary={MCP_ACCESS_SUMMARY[d.mcpAccess]}
               note={
@@ -1834,7 +1840,7 @@ export function SessionWizard({
               <WorktreeInfo
                 onOpenSettings={() => {
                   onClose();
-                  onOpenSettingsTab("worktree");
+                  onOpenSettingsTab("worktrees");
                 }}
               />
             }
@@ -1892,7 +1898,7 @@ export function SessionWizard({
                 Pull latest image first
               </span>
             </label>
-            <div id="wizard-pull-latest-hint" className="pl-6 text-xs text-text-secondary" aria-live="polite">
+            <div id="wizard-pull-latest-hint" className="pl-6 text-meta text-text-secondary" aria-live="polite">
               {pullOffer.command ? (
                 <>
                   <CopyCommand command={pullOffer.command} />

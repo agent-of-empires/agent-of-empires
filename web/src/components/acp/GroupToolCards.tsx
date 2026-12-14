@@ -137,7 +137,7 @@ export function AsyncSubagentCard({ tool }: { tool: ToolCall }) {
           <button
             type="button"
             onClick={() => openPane(agent?.agentId ?? roster?.session_id)}
-            className="text-[11px] md:text-meta text-text-dim hover:text-text-secondary"
+            className="text-meta text-text-secondary hover:text-text-primary"
           >
             Open in side pane
           </button>

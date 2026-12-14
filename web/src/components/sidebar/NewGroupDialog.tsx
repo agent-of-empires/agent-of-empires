@@ -168,7 +168,7 @@ export function NewGroupDialog({
                   <input type="checkbox" disabled={busy} checked={checked.has(s.id)} onChange={() => toggle(s.id)} />
                   <span className="font-mono truncate">{s.title}</span>
                   {s.group_path && (
-                    <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{s.group_path}</span>
+                    <span className="shrink-0 text-[11px] md:text-meta text-text-secondary">{s.group_path}</span>
                   )}
                 </label>
               ))}

@@ -53,20 +53,20 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Ctrl+T from any field: run in a fresh scratch dir (no project path needed)",
     },
     FieldHelp {
-        name: "Profile",
-        description: "Settings profile for session defaults (Left/Right to cycle)",
-    },
-    FieldHelp {
-        name: "Title",
-        description: "Session name (auto-generates if empty)",
-    },
-    FieldHelp {
         name: "Path",
         description: "Working directory for the session",
     },
     FieldHelp {
+        name: "Profile",
+        description: "Settings profile for session defaults (Left/Right to cycle)",
+    },
+    FieldHelp {
         name: "Agent",
         description: "Which agent to run (1-9 to pick, Ctrl+P to configure command and extra args)",
+    },
+    FieldHelp {
+        name: "Title",
+        description: "Session name (auto-generates if empty)",
     },
     FieldHelp {
         name: "More options",
@@ -323,6 +323,8 @@ pub struct NewSessionDialog {
     pub(super) browsing_from_recent: bool,
     pub(super) dir_picker: DirPicker,
     pub(super) error_message: Option<String>,
+    /// The registry load failure shown in `error_message`, so a later successful load clears only it.
+    registry_error: Option<String>,
     pub(super) show_help: bool,
     pub(super) path_invalid_flash_until: Option<Instant>,
     /// Ghost text completion for the path field (fish-shell style).
@@ -569,9 +571,9 @@ pub(super) struct FieldIndices {
     pub prompt: usize,
     pub path: usize,
     pub tool: usize,
+    pub title: usize,
     pub issue_text: usize,
     pub more: usize,
-    pub title: usize,
     pub profile: usize,
     pub structured: usize,
     pub yolo: usize,
@@ -593,9 +595,9 @@ impl FieldIndices {
             (before.prompt, self.prompt),
             (before.path, self.path),
             (before.tool, self.tool),
+            (before.title, self.title),
             (before.issue_text, self.issue_text),
             (before.more, self.more),
-            (before.title, self.title),
             (before.profile, self.profile),
             (before.structured, self.structured),
             (before.yolo, self.yolo),
@@ -796,6 +798,7 @@ impl NewSessionDialog {
             extra_args: Input::new(extra_args_value),
             command_override: Input::new(command_override_value),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -841,6 +844,15 @@ impl NewSessionDialog {
 
     pub fn set_group(&mut self, group: String) {
         self.group = Input::new(group);
+    }
+
+    #[cfg(test)]
+    pub fn title_focused(&self) -> bool {
+        self.focused_field == self.field_indices().title
+    }
+
+    pub fn focus_title(&mut self) {
+        self.focused_field = self.field_indices().title;
     }
 
     pub fn set_title(&mut self, title: String) {
@@ -1403,11 +1415,11 @@ impl NewSessionDialog {
         FieldIndices {
             prompt: take(self.has_prompt()),
             path: take(true),
+            profile: take(self.has_profile_selection()),
             tool: take(self.available_tools.len() > 1),
+            title: take(true),
             issue_text: take(self.has_issue_text()),
             more: take(true),
-            title: take(open),
-            profile: take(open && self.has_profile_selection()),
             structured: take(open && self.structured_capable),
             yolo: take(open && !self.selected_tool_always_yolo()),
             mcp_access: take(open),
@@ -1440,7 +1452,6 @@ impl NewSessionDialog {
     /// What the folded rows would launch with that a glance at the form would miss: the view
     /// when it differs from the configured one, and every option that is on or filled in.
     pub(super) fn folded_summary(&self) -> String {
-        let title = self.title.value().trim();
         let group = self.group.value().trim();
         let view = (self.structured_capable && self.structured_enabled != self.structured_default)
             .then_some(if self.structured_enabled {
@@ -1450,9 +1461,6 @@ impl NewSessionDialog {
             });
         let host_only = self.selected_tool_host_only();
         [
-            (!title.is_empty()).then(|| format!("title {title}")),
-            self.has_profile_selection()
-                .then(|| format!("profile {}", self.selected_profile())),
             view.map(str::to_string),
             self.effective_yolo().then(|| "yolo on".to_string()),
             (self.worktree_enabled && !self.scratch && !host_only)
@@ -1682,6 +1690,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -1780,6 +1789,7 @@ impl NewSessionDialog {
             extra_args: Input::default(),
             command_override: Input::default(),
             error_message: None,
+            registry_error: None,
             show_help: false,
             path_invalid_flash_until: None,
             path_ghost: None,
@@ -2520,9 +2530,18 @@ impl NewSessionDialog {
         // A registry that cannot be read must not pass for one with no
         // projects; the picker still opens over the recent sessions, or browse.
         let projects = match crate::session::projects::load_merged(&self.profile) {
-            Ok(projects) => projects,
+            Ok(projects) => {
+                if let Some(shown) = self.registry_error.take() {
+                    if self.error_message.as_ref() == Some(&shown) {
+                        self.error_message = None;
+                    }
+                }
+                projects
+            }
             Err(error) => {
-                self.error_message = Some(format!("Could not load registered Projects: {error}"));
+                let message = format!("Could not load registered Projects: {error}");
+                self.error_message = Some(message.clone());
+                self.registry_error = Some(message);
                 Vec::new()
             }
         };

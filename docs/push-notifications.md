@@ -4,7 +4,7 @@ The web dashboard can push browser notifications when an agent wants your attent
 
 ## What triggers one
 
-Three status events, each independently toggleable in Settings and overridable per session: **Waiting** (the session holds that status for five seconds), **Idle** (a long job settles), and **Error**. A 60-second per-session cooldown prevents re-buzzing when a session flickers.
+Three status events, each independently toggleable in Settings and overridable per session: **Waiting** (the session holds that status for five seconds), **Idle** (a long job settles), and **Error**. An Idle that follows Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled retry) ended no turn and sends nothing. A 60-second per-session cooldown prevents re-buzzing when a session flickers.
 
 Two more, **approval** and **question** ([AskUserQuestion](structured-view/controls.md#questions-askuserquestion)), wait `web.notify_wait_for_response_secs` seconds for you to answer in AoE before they fire (10 by default, `0` notifies immediately), then bypass the suppression rules below: with the dashboard or TUI foregrounded you still get an in-app toast, plus the browser chime described in [Sound effects](sounds.md). The window delays push delivery only: the chime plays as soon as the request arrives. Answering within the window therefore sends no push, though the chime has already played. A session that stops, is trashed or is deleted during the window sends nothing either, since the request no longer has a device that can settle it.
 

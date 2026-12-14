@@ -74,7 +74,7 @@ export function FilterMenuItem({
       aria-pressed={selected}
       title={title}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-surface-700 ${indent ? "pl-6" : ""} ${
+      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs md:text-meta hover:bg-surface-700 ${indent ? "pl-6" : ""} ${
         selected ? "text-text-primary" : "text-text-secondary"
       }`}
     >

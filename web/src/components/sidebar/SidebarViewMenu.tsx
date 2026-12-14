@@ -19,7 +19,7 @@ type PluginSortRef = { pluginId: string; entryId: string };
 
 const OPEN_TINT = "text-text-primary bg-surface-700/60";
 const GROUPINGS: readonly SidebarGroupBy[] = ["project", "group"];
-const SORTS: readonly SidebarSort[] = ["custom", "newest", "name"];
+const SORTS: readonly SidebarSort[] = ["custom", "newest", "last_activity", "name"];
 
 function Option({
   role,
@@ -50,7 +50,7 @@ function Option({
       onClick={(e) => onSelect(e.detail === 0)}
     >
       {label}
-      {hint && <span className="text-text-dim"> · {hint}</span>}
+      {hint && <span className="text-text-secondary"> · {hint}</span>}
     </MenuItem>
   );
 }

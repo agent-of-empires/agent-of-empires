@@ -205,7 +205,7 @@ export function TopBar({
             )}
           </span>
           {onExitFocusMode && (
-            <span className="text-xs leading-none whitespace-nowrap" aria-hidden="true">
+            <span className="text-xs md:text-meta leading-none whitespace-nowrap" aria-hidden="true">
               All Sessions
             </span>
           )}
@@ -227,7 +227,9 @@ export function TopBar({
             <img src="/icon-192.png" alt="" width="18" height="18" className="rounded-sm shrink-0" />
             {/* This zone matches the sidebar column, so a compact rail leaves no room for the wordmark next to the
                toggle and the logo: it would sit flush against the divider and read as clipped. */}
-            <span className={`font-mono text-xs leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>aoe</span>
+            <span className={`font-mono text-xs md:text-meta leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>
+              aoe
+            </span>
           </button>
         )}
         {page && (
@@ -240,7 +242,13 @@ export function TopBar({
               <ChevronLeft className="size-4" strokeWidth={1.75} aria-hidden />
               Back
             </button>
-            <span className="text-[13px] md:text-body font-medium text-text-primary truncate">{page.title}</span>
+            {/* A plugin names its own page, at any length; capped so the header's controls keep their place. */}
+            <span
+              className="max-w-80 text-[13px] md:text-body font-medium text-text-primary truncate"
+              title={page.title}
+            >
+              {page.title}
+            </span>
           </>
         )}
         {/* The left zone is content-sized unless the sidebar column is showing, so the chips are capped and hidden
@@ -301,7 +309,7 @@ export function TopBar({
                   other than the agent names itself instead. */}
               <span
                 data-testid="session-title-status"
-                className="max-w-full flex items-center gap-1.5 text-[11px] md:text-meta text-text-dim"
+                className="max-w-full flex items-center gap-1.5 text-meta text-text-secondary"
               >
                 {!phoneViews?.label && (
                   <span
@@ -327,7 +335,8 @@ export function TopBar({
               <PaletteTriggerPill onClick={onOpenPalette} />
             </div>
           )}
-          <PluginPageButtons />
+          {/* A phone with the session drawer lists plugin pages there instead. */}
+          {!phoneFloat && <PluginPageButtons />}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
       </div>

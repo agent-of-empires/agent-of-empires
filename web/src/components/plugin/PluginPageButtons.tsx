@@ -36,3 +36,29 @@ export function PluginPageButtons() {
     </div>
   );
 }
+
+/** A phone's drawer lists the plugin pages above its footer controls, in place of the TopBar's buttons. */
+export function PluginPageDrawerRows() {
+  const pages = usePluginPages();
+
+  if (!pages?.length) return null;
+  return (
+    <nav aria-label="Plugin pages" className="flex w-full flex-col">
+      {pages.map((page) => {
+        const path = pluginPagePath(page);
+        return (
+          <button
+            key={path}
+            type="button"
+            // Navigating closes the drawer (App's navigate listener).
+            onClick={() => requestNavigate(path)}
+            className="w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] text-text-secondary cursor-pointer active:bg-surface-800 transition-colors"
+          >
+            <PluginIdentityIcon icon={page.icon} className="size-[18px]" />
+            <span className="truncate">{page.title}</span>
+          </button>
+        );
+      })}
+    </nav>
+  );
+}

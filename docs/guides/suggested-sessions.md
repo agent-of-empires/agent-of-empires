@@ -31,12 +31,12 @@ The full view lists every suggestion, one line per row, grouped by repo:
 - Two header rows: the title with a status line (the count and each provider's "Updated 2 min ago", "Waiting for first results", "Nothing new", "Refreshing…" or "Couldn't refresh: <error>"), **Refresh** and the gear for Settings › Suggestions; then **Search**, **All repos ▾** and **All kinds ▾**. Items from a failing provider stay listed from the last fetch.
 - **Search** matches the title, source reference, reason and repo, ignoring case. **All repos ▾** lists the repos with counts. Keys of the form `org/repo` are grouped: the org row selects everything under that org, a repo row only that repository. **All kinds ▾** narrows to kinds such as Review requests. Selected rows combine, and **Clear filters** resets them.
 - Source chips (**All**, one per source) appear only with two or more sources, and **Dismissed** once something is dismissed.
-- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no Project yet says so in its header.
+- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no linked Project says so in its header.
 - On a phone each row takes two lines, and **Start**, **▾** and ✕ keep a 44px tap area. **▾** opens as a bottom sheet.
 
 ### Starting one
 
-**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
+**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. The Session records the item's own source, when the provider publishes one, for plugins to read. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
 
 If the repo defines [hooks](repo-config.md) you have not approved, Start pauses on **Review this repo's hooks**. **Approve and start** trusts them and starts in one step. Start cannot skip this review, and it asks again when the hooks change.
 
@@ -45,7 +45,7 @@ If the repo defines [hooks](repo-config.md) you have not approved, Start pauses 
 - **Start with changes**: opens the New session dialog prefilled from the preset, for this one only. A strip above the form names the source and says "issue text not included", which is the default: AoE does not add the item's preview to the prompt unless you turn on the Issue text switch. The editable **First message** under the Project and Agent rows holds the preset's or the provider's draft, which the provider writes and can quote the source, so read it before you launch. The dialog also shows "From the <kind> preset" with an **Edit preset** link.
 - **Copy prompt**, **Open in <provider> ↗**, and **Edit the <kind> preset** (Settings › Suggestions).
 
-If the repo has no Project yet, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
+If the repo has no linked Project, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
 
 ### Start several at once
 
@@ -102,13 +102,13 @@ If a provider is switched off, its items are hidden and the view says "<provider
 
 Each kind of suggestion has a preset: what **Start** uses for every suggestion of that kind. **Edit** on a kind opens it with the New session dialog's settings, **Agent**, **View** (Structured or Terminal), **Worktree**, **Sandbox** and **Yolo mode**, plus the **Prompt**. The Project is not part of a preset: it comes from the repo's link, so one preset works across repos.
 
-Until you edit it, a preset follows your new-session defaults (Yolo mode included) and the plugin's own prompt, so a later change to the defaults flows through. The **Agent** is settled in this order: a saved preset's own agent, then the item's Project's `default_tool` (the same agent the New session dialog and `aoe add` start with in that project, set through `PATCH /api/projects` or `projects.json`, so a repository cannot choose the agent), then the profile's `session.default_tool`, then Claude Code. An item whose repo is linked to no Project skips the Project step. **Save** stores the whole preset for the current Profile. **Reset to <source>'s settings** removes your edits.
+Until you edit it, a preset follows your new-session defaults (Yolo mode included) and the plugin's own prompt, so a later change to the defaults flows through. The **Agent** is settled in this order: a saved preset's own agent, then the item's Project's `default_tool` (the same agent the New session dialog and `aoe add` start with in that project, set from the project forms, with `aoe project add --default-tool`, `aoe project edit`, `PATCH /api/projects/{name}?scope=global`, or in `projects.json`, so a repository cannot choose the agent), then the profile's `session.default_tool`, then Claude Code. An item whose repo is linked to no Project skips the Project step. **Save** stores the whole preset for the current Profile. **Reset to <source>'s settings** removes your edits.
 
 The prompt is a template. `{name}` expands to the item's variable of that name; unknown names stay as typed. The editor lists the available variables and previews the result against a current item. An empty prompt starts the session with no prompt, so you type the first message. Kinds whose text comes from other people, such as Mentions and New issues, start the same way, so Start sends their text as the prompt. To read it first, use **▾ › Start with changes**.
 
 ### Projects
 
-**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "no Project yet". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
+**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "No Project linked". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
 
 #### Mapping wizard
 
@@ -124,7 +124,7 @@ Change any proposal with its select, then **Link N repos** stores every checked 
 
 > The TUI keys below are provisional until #4597 settles the key bindings.
 
-**Home.** With **Show in the sidebar** on (off by default; `h` in the pane turns it on or off), one **Suggested (N)** row sits below the live sessions, pinned with Archived and Trash at the bottom of the list and directly above them. It is absent when there are no open suggestions, unless a provider failed: then the row stays, marked `!`. Selecting the row shows every suggestion in the preview pane, the way the System Health strip shows its view there. Enter, Tab or → moves the keys into the pane, and Esc gives them back to the row. `S` (`Ctrl+S` in strict mode) selects the row and moves the keys into the pane from anywhere; with the row hidden it still opens the pane, and Esc returns to the Session you were on. Clicking the pane moves the keys into it, and clicking a row in the list gives them back. If the row goes away while the pane has the keys (`h` hid it, or the suggestions belong to another profile), the pane stays until Esc, which lands on the row that took its place.
+**Home.** With **Show in the sidebar** on (off by default; `h` in the pane turns it on or off), one **Suggested (N)** row sits below the live sessions, pinned with Archived and Trash at the bottom of the list and directly above them. It is absent when there are no open suggestions, unless a provider failed: then the row stays, marked `!`. Selecting the row shows every suggestion in the preview pane, the way the System Health strip shows its view there. Enter, Tab or → moves the keys into the pane, and Esc or `q` gives them back to the row. Vim `l` does not enter it, so `h` (which shows or hides the row) is never mistaken for the way out. `S` (`Ctrl+S` in strict mode) selects the row and moves the keys into the pane from anywhere; with the row hidden it still opens the pane, and Esc returns to the Session you were on. Clicking the pane moves the keys into it, and clicking a row in the list gives them back. If the row goes away while the pane has the keys (`h` hid it, or the suggestions belong to another profile), the pane stays until Esc or `q`, which lands on the row that took its place.
 
 **Pane.** Items are grouped under their repo or Project, each with its source reference after the title and its author as "by <author>" on the reason line, with the author repeated above the prompt in the detail. The divider shows when each provider last updated, and a provider that failed to refresh is named at the top of the list with its fix and the key that retries. Below the divider are what Enter starts ("Starts with Claude Code · Structured · worktree"), the prompt, and the item's source text. While the pane has the keys, its key line shows only the keys for the selected item. Each row leads with the same status glyphs Home draws: `◇` while the item is open and ready to start, the Session's own glyph once it is started (`⠋` running, `⠃` waiting, `⠒` idle or stopped, `⠤` unknown, `✕` error, `▤` archived), and `✕` dimmed for an item no longer open at the source or `⠒` for a dismissed one. A started Session whose first prompt was not delivered shows `✕` in the error color even while it is idle: that marks the held prompt, not an error state of the Session, and Enter opens it. A started suggestion stays listed with its Session's status, and Enter opens the Session.
 
@@ -142,7 +142,7 @@ Strict mode moves the letters by Home's rule: a bare letter takes Shift, and a S
 | `X` | `Ctrl+F` | Dismiss forever, through later triggers. Press it, then Enter to confirm |
 | `d` | `D` | Show or hide dismissed items |
 | `t` | `T` | Turn on pre-trust, on a Session blocked on folder trust |
-| `h` | `H` | Show or hide the Suggested row on Home (the **Show in the sidebar** setting). The pane stays open until Esc |
+| `h` | `H` | Show or hide the Suggested row on Home (the **Show in the sidebar** setting). The pane stays open until Esc or `q` |
 | `r` | `R` | Ask providers to refresh, then reload the list. On a read-only dashboard it only reloads |
 | PgUp / PgDn | PgUp / PgDn | Scroll the detail: the prompt, then the item's source text |
 | `Ctrl+K` | `Ctrl+K` | Open in the provider |

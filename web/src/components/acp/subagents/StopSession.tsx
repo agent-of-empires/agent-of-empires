@@ -87,7 +87,7 @@ function ConfirmStop({
         <div
           role="alertdialog"
           aria-label="Confirm stop"
-          className="basis-full rounded-md border border-rose-700/50 bg-rose-950/20 px-3 py-2 text-xs text-text-secondary"
+          className="basis-full rounded-md border border-rose-700/50 bg-rose-950/20 px-3 py-2 text-meta text-text-secondary"
         >
           <p>{children}</p>
           <div className="mt-2 flex gap-2">

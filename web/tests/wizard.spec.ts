@@ -4,7 +4,6 @@ import { test, expect } from "./helpers/mockedTest";
 import {
   CLAUDE_AGENT,
   closePanel,
-  keepMoreOptionsOpen,
   launch,
   mockWizardApis,
   openPanel,
@@ -12,6 +11,7 @@ import {
   selectAgent,
   selectProject,
   setTitle,
+  showMoreOptions,
   sessionStub,
   startWizard,
   wizard,
@@ -20,14 +20,13 @@ import {
 const WORKTREE_ON = { settings: { worktree: { enabled: true } } };
 const BRANCH_PLACEHOLDER = "Uses session title if empty";
 const GROUP_LABEL = "Group";
-// These cases drive the rows under More options; its folding is covered in Vitest.
-test.beforeEach(({ page }) => keepMoreOptionsOpen(page));
 
 const switchNamed = (page: import("@playwright/test").Page, name: string) => wizard(page).getByRole("switch", { name });
 
 test.describe("essentials", () => {
   test("the form shows one row per field; worktree details open in a panel", async ({ page }) => {
     await startWizard(page, WORKTREE_ON);
+    await showMoreOptions(page);
     const w = wizard(page);
     await expect(w.getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
     await expect(w.locator("#wizard-title")).toHaveValue("");
@@ -55,6 +54,7 @@ test.describe("essentials", () => {
 
   test("structured_view = terminal selects Terminal view and creates a terminal (#3517)", async ({ page }) => {
     const created = await startWizard(page, { settings: { acp: { structured_view: "terminal" } } });
+    await showMoreOptions(page);
     await expect(wizard(page).getByRole("radio", { name: "Structured view" })).toHaveAttribute("aria-checked", "false");
     await launch(page);
     await expect.poll(() => created[0]?.view).toBe("terminal");
@@ -102,6 +102,22 @@ test.describe("essentials", () => {
     await expect(wizard(page).getByRole("button", { name: /Launch session/ })).toBeEnabled();
     // A Structured session with its project chosen starts on the First message.
     await expect(wizard(page).getByLabel("First message")).toBeFocused();
+  });
+
+  test("a project's New session button leaves Group empty although its latest session has one", async ({ page }) => {
+    await startWizard(page, {
+      project: false,
+      sessions: [sessionStub({ group_path: "backend" })],
+      groups: [{ path: "backend", session_count: 1, archived: false }],
+    });
+    await page
+      .getByRole("button", { name: /New session in .*example/i })
+      .first()
+      .click();
+    await expect(page.getByRole("heading", { name: "New session" })).toBeVisible();
+    await expect(wizard(page).getByTestId("wizard-project-row")).toHaveAttribute("title", "/tmp/example");
+    await showMoreOptions(page);
+    await expect(wizard(page).getByLabel(GROUP_LABEL, { exact: true })).toHaveValue("");
   });
 
   test("wizard overlay outranks the z-50 tooltip layer on mobile", async ({ page }) => {
@@ -281,8 +297,7 @@ test.describe("mobile", () => {
   });
 
   test("the wizard is a bottom sheet sized to its rows, with Launch right under them", async ({ page }) => {
-    // A first visit's sheet, with More options folded.
-    await page.addInitScript(() => localStorage.removeItem("aoe-new-session-more-options"));
+    // The sheet as it opens, with More options folded.
     await mockWizardApis(page);
     await page.goto("/");
     // The `n` shortcut is live once the dashboard has loaded its sessions.
@@ -470,14 +485,30 @@ test.describe("agents and presets", () => {
 
     await w.getByRole("radio", { name: /yolo-sandbox/ }).click();
     // A pick returns to the form.
+    await showMoreOptions(page);
     for (const label of ["Run in a safe container", "Yolo mode"]) {
       await expect(switchNamed(page, label)).toHaveAttribute("aria-checked", "true");
     }
     expect(settingsProfiles).toContain("yolo-sandbox");
   });
 
+  test("at 375px, the Profile row shows the served Profile's whole name", async ({ page }) => {
+    await startWizard(page, {
+      servedProfile: "client-work",
+      profiles: [
+        { name: "default", is_default: true },
+        { name: "client-work", is_default: false },
+      ],
+    });
+    await page.setViewportSize({ width: 375, height: 812 });
+    const value = wizard(page).getByText("Server default (client-work)");
+    await expect(value).toBeVisible();
+    expect(await value.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  });
+
   test("sandbox toggle is disabled when Docker is not running", async ({ page }) => {
     await startWizard(page);
+    await showMoreOptions(page);
     await expect(switchNamed(page, "Run in a safe container")).toBeDisabled();
     await expect(wizard(page).getByTestId("wizard-sandbox-row")).toContainText("Docker is not running");
   });
@@ -508,6 +539,7 @@ test.describe("agents and presets", () => {
       },
       profileAgents: { Alpha: [CLAUDE_AGENT, wrapper(true)], Beta: [CLAUDE_AGENT, wrapper(false)] },
     });
+    await showMoreOptions(page);
     const yoloRow = wizard(page).getByTestId("wizard-yolo-row");
     await expect(yoloRow).toContainText("always on for wrapper");
     await expect(switchNamed(page, "Yolo mode")).toBeDisabled();
@@ -536,6 +568,7 @@ test.describe("agents and presets", () => {
       settings: { session: { yolo_mode_default: false, default_tool: "own-pi" } },
       agents: [CLAUDE_AGENT, ownPi],
     });
+    await showMoreOptions(page);
     const w = wizard(page);
     const yoloRow = w.getByTestId("wizard-yolo-row");
     const yolo = switchNamed(page, "Yolo mode");
@@ -575,6 +608,7 @@ test.describe("agents and presets", () => {
         { ...CLAUDE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
       ],
     });
+    await showMoreOptions(page);
     const w = wizard(page);
     await openPanel(page, "Agent");
     await expect(w.getByText("No agents installed")).toHaveCount(0);
@@ -622,6 +656,7 @@ test.describe("confirmations before create", () => {
         return r.fulfill({ json: { has_acknowledged_volume_ignores_globs: true } });
       });
       const created = await startWizard(page, { docker: true });
+      await showMoreOptions(page);
       const sandbox = switchNamed(page, "Run in a safe container");
       await sandbox.click();
       await expect(sandbox).toHaveAttribute("aria-checked", "true");
@@ -662,6 +697,7 @@ test.describe("Group field", () => {
 
   test("arrows and Enter pick a group; Esc closes and keeps the text", async ({ page }) => {
     await startWizard(page, { groups: GROUPS });
+    await showMoreOptions(page);
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
     await field.click();
@@ -690,6 +726,7 @@ test.describe("Group field", () => {
       session_count: 1,
     }));
     await startWizard(page, { groups: many });
+    await showMoreOptions(page);
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
     await field.click();
@@ -724,6 +761,7 @@ test.describe("Group field", () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/");
     await openWizard(page);
+    await showMoreOptions(page);
     await selectProject(page, "/tmp/example");
     const w = wizard(page);
     const field = w.getByRole("combobox", { name: "Group" });
@@ -749,6 +787,7 @@ test.describe("Group field", () => {
 
     test("with the keyboard up, the list fits the room left", async ({ page }) => {
       await startWizard(page, { groups: GROUPS });
+      await showMoreOptions(page);
       const w = wizard(page);
       const field = w.getByRole("combobox", { name: "Group" });
       // A short viewport stands in for the on-screen keyboard, leaving under 96px on either side.
@@ -774,6 +813,7 @@ test.describe("Group field", () => {
 
     test("the list opens upward inside the sheet, with 44px rows", async ({ page }) => {
       await startWizard(page, { groups: GROUPS });
+      await showMoreOptions(page);
       await page.setViewportSize({ width: 375, height: 812 });
       const w = wizard(page);
       const field = w.getByRole("combobox", { name: "Group" });
@@ -794,6 +834,7 @@ test.describe("Group field", () => {
 test.describe("View row", () => {
   test("arrow keys move between Structured view and Terminal view", async ({ page }) => {
     const created = await startWizard(page);
+    await showMoreOptions(page);
     const w = wizard(page);
     const group = w.getByRole("radiogroup", { name: "View" });
     const structured = group.getByRole("radio", { name: "Structured view" });
@@ -825,6 +866,7 @@ test.describe("View row", () => {
 
     test("the summary wraps under the label and segments, with nothing cut off", async ({ page }) => {
       await startWizard(page);
+      await showMoreOptions(page);
       await page.setViewportSize({ width: 375, height: 812 });
       const row = wizard(page).getByTestId("wizard-view-row");
       const label = (await row.getByText("View", { exact: true }).boundingBox())!;
@@ -874,6 +916,7 @@ test.describe("View row", () => {
 
       test("not allowed: the reason and Change in Settings fit", async ({ page }) => {
         await startWizard(page, { agents: [{ ...CLAUDE_AGENT, display_name: "Claude Code", acp_allowed: false }] });
+        await showMoreOptions(page);
         // startWizard opens at 1280px.
         await page.setViewportSize({ width, height: 812 });
         const reason = wizard(page).getByTestId("wizard-structured-reason");
@@ -900,7 +943,7 @@ test.describe("View row", () => {
           }),
         );
         await reason.getByRole("button", { name: "Change in Settings" }).click();
-        await expect(page).toHaveURL(/\/settings\/structured-view\?(.*&)?field=acp\.allowed_agents$/);
+        await expect(page).toHaveURL(/\/settings\/defaults\?(.*&)?field=acp\.allowed_agents$/);
         await expect(page.locator('[data-settings-field="acp.allowed_agents"]')).toBeVisible();
       });
 
@@ -919,6 +962,7 @@ test.describe("View row", () => {
             },
           ],
         });
+        await showMoreOptions(page);
         await projectAgents;
         await page.setViewportSize({ width, height: 812 });
         const reason = wizard(page).getByTestId("wizard-structured-reason");
@@ -953,6 +997,7 @@ test.describe("Sandbox row", () => {
           docker: true,
           settings: { sandbox: { enabled_by_default: true, default_image: image } },
         });
+        await showMoreOptions(page);
         await page.setViewportSize({ width: 375, height: 812 });
         const row = wizard(page).getByTestId("wizard-sandbox-row");
         const status = row.getByTestId("sandbox-image-status");
@@ -1024,6 +1069,7 @@ test.describe("Sandbox row", () => {
           return true;
         },
       });
+      await showMoreOptions(page);
       await page.setViewportSize({ width, height: width === 375 ? 812 : 800 });
       const w = wizard(page);
       const box = w.getByRole("checkbox", { name: "Pull latest image first" });
@@ -1132,6 +1178,7 @@ test.describe("create failure", () => {
                 .then(() => true)
             : undefined,
       });
+      await showMoreOptions(page);
       await page.setViewportSize({ width, height: width < 768 ? 812 : 900 });
       const w = wizard(page);
       await expect(switchNamed(page, "Run in a safe container")).toHaveAttribute("aria-checked", "true");
