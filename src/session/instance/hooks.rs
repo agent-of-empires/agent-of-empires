@@ -297,8 +297,8 @@ pub(crate) fn host_hook_disclosure(
             }));
     }
     // Only Codex reads a feature flag, and only beside its hooks.json. Kimi
-    // and settl name their own `config.toml` but install their hooks whatever
-    // it says, so probing them would drop events a launch still writes.
+    // names its own `config.toml` but installs its hooks whatever it says, so
+    // probing it would drop events a launch still writes.
     disclosure.disabled_by_agent = is_codex_json
         .then(|| crate::hooks::codex_hooks_disabled_at(&path))
         .flatten();
@@ -1971,8 +1971,8 @@ mod tests {
     }
 
     /// Only Codex reads a feature flag, and only beside its own hooks.json.
-    /// Kimi and settl name a `config.toml` too, so a probe that reads it for
-    /// every agent drops events their installer still writes.
+    /// Kimi names a `config.toml` too, so a probe that reads it for every
+    /// agent drops events its installer still writes.
     #[test]
     #[serial_test::serial]
     fn only_codex_reads_a_feature_flag_beside_its_hooks() {
@@ -1985,7 +1985,6 @@ mod tests {
         for (tool, file) in [
             ("codex", ".codex/hooks.json"),
             ("kimi", ".kimi-code/config.toml"),
-            ("settl", ".settl/config.toml"),
         ] {
             let host = tmp.path().join(file).parent().unwrap().to_path_buf();
             std::fs::create_dir_all(&host).unwrap();
@@ -2685,7 +2684,7 @@ mod tests {
 
     #[test]
     fn host_launch_env_prefix_adds_identity_only_for_hooks() {
-        for agent in ["codex", "hermes", "settl", "claude", "kiro", "kimi"] {
+        for agent in ["codex", "hermes", "claude", "kiro", "kimi"] {
             let binary = crate::agents::get_agent(agent).unwrap().binary;
             for program in [None, Some(binary)] {
                 assert_eq!(

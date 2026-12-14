@@ -101,6 +101,10 @@ The composer keeps messages the session cannot accept yet:
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
 
+In the dashboard, **Clear all** waits for earlier sends. If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself once that Clear has finished.
+
+If the dashboard cannot confirm a Clear it already sent, it pauses sending in that session and keeps the draft. A later confirmation or refusal lets you send again. If the browser's request ends without a clear result, click **Resume sending** to refresh the queue, then send the draft yourself. An earlier Clear can still finish after you resume or reload and remove a later queued message.
+
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 
 ## Stopping a turn

@@ -904,11 +904,6 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
-    /// The TUI Projects add form's More options was left open. Missing means folded, so older
-    /// state files need no rewrite.
-    #[serde(default)]
-    pub projects_more_options_open: bool,
-
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -951,6 +946,10 @@ pub struct AppStateConfig {
     /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_session_more_options: Option<bool>,
+
+    /// Whether the TUI Projects add form opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_more_options: Option<bool>,
 
     /// The agent last launched from the TUI New Session dialog, which it preselects next time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1184,8 +1183,8 @@ pub struct SessionConfig {
 
     /// Width in columns below which the TUI switches to `narrow_layout`: the
     /// list above the preview instead of beside it. The preview also compares
-    /// its own pane width against this value to pick its compact title over its
-    /// info header, so a narrow preview can be compact while the layout is still
+    /// its own pane width against this value to drop its info header, so a
+    /// narrow preview can be compact while the layout is still
     /// side by side. Narrower than this is also where a collapsed sidebar stops
     /// being available to `one_pane`. Values below 50
     /// are raised to 50, the narrowest side-by-side split that keeps the
@@ -3483,16 +3482,17 @@ pub struct SandboxConfig {
     )]
     pub auto_cleanup: bool,
 
-    /// Let the web dashboard pull a newer sandbox image. Off, it shows the Container runtime's
-    /// pull command to run instead. Read globally by the Daemon, so it can't be set per profile.
+    /// Let the web dashboard and the TUI pull a newer sandbox image through the Daemon. Off, they
+    /// show the Container runtime's pull command to run instead. Read globally by the Daemon, so
+    /// it can't be set per profile.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Allow image pull from the Web dashboard",
+        label = "Allow image pull from the dashboard and TUI",
         widget = "toggle",
         web = "local_only:pulls images on the host as the daemon user",
         global_only,
         advanced,
-        summary = "Lets the Web dashboard download a newer image. Applies to every Profile. Off shows the command to run instead."
+        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Applies to every Profile. Off shows the command to run instead."
     )]
     pub allow_image_pull: bool,
 

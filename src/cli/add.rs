@@ -144,6 +144,10 @@ pub struct AddArgs {
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
 
+    /// Create a host session even when `sandbox.enabled_by_default` is on.
+    #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
+    no_sandbox: bool,
+
     /// Env var for the host `before_start` hook only, never the container
     /// (`KEY=VALUE` or `KEY`; repeatable; requires --sandbox)
     #[arg(long = "hook-env", value_name = "KEY[=VALUE]")]
@@ -403,6 +407,10 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         info.cli_creation,
         "Daemon does not support CLI creation; run `aoe serve --restart`"
     );
+    anyhow::ensure!(
+        !args.no_sandbox || info.cli_no_sandbox,
+        "Daemon does not support --no-sandbox; upgrade the Daemon"
+    );
     let epoch = info.epoch.clone();
     let rows = client
         .list_sessions(Some(crate::session::SessionScope::All))
@@ -553,6 +561,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                 (_, true) => Some(false),
                 _ => None,
             },
+            no_sandbox: args.no_sandbox,
             worktree_path_id: review.worktree_path_id,
         }),
     };
@@ -1377,6 +1386,21 @@ mod tests {
         assert!(
             crate::cli::Cli::try_parse_from(["aoe", "add", ".", "-w", "b", "--workspace"]).is_ok()
         );
+    }
+
+    #[test]
+    fn no_sandbox_conflicts_with_every_sandbox_flag() {
+        for flags in [&["-s"][..], &["--sandbox-image", "img"][..]] {
+            let argv = [&["aoe", "add", ".", "--no-sandbox"][..], flags].concat();
+            let Err(error) = parse_add(&argv) else {
+                panic!("{argv:?} parsed");
+            };
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?}"
+            );
+        }
     }
 
     /// `--terminal-view` states a view, so it conflicts with the flags that ask for the

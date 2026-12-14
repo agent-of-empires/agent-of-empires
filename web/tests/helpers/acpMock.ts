@@ -50,6 +50,8 @@ export interface AcpSessionMock {
   telemetryPings: Array<{ surface?: string }>;
   /** Deliver events as frames, buffered until the WS connects. */
   pushEvents: (events: unknown[]) => void;
+  /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
+  sendReducedState: (patch: Record<string, unknown>) => void;
 }
 
 /**
@@ -166,6 +168,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     configOptionBodies: [],
     telemetryPings: [],
     pushEvents,
+    sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
   };
 
   await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
@@ -352,30 +355,34 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       JSON.stringify({
         kind: "transcript_snapshot",
         rows: rowLog.filter((entry) => entry.seq > since).map((entry) => entry.row),
+        base_seq: since,
+        has_more_history: false,
       }),
     );
-    if (opts.reducedState) {
-      const state = {
-        agent: "claude",
-        model: null,
-        mode: "Default",
-        current_plan: null,
-        in_flight_tool: null,
-        pending_approvals: [],
-        pending_elicitations: [],
-        thinking: null,
-        rate_limit: null,
-        available_commands: [],
-        available_modes: [],
-        current_mode_id: null,
-        turn_active: false,
-        cancelling: false,
-        compacting: false,
-        ...opts.reducedState,
-      };
-      route.send(JSON.stringify({ kind: "reduced_state", state }));
-    }
+    if (opts.reducedState) route.send(JSON.stringify({ kind: "reduced_state", state: snapshot() }));
   });
+
+  function snapshot(patch: Record<string, unknown> = {}) {
+    return {
+      agent: "claude",
+      model: null,
+      mode: "Default",
+      current_plan: null,
+      in_flight_tool: null,
+      pending_approvals: [],
+      pending_elicitations: [],
+      thinking: null,
+      rate_limit: null,
+      available_commands: [],
+      available_modes: [],
+      current_mode_id: null,
+      turn_active: false,
+      cancelling: false,
+      compacting: false,
+      ...opts.reducedState,
+      ...patch,
+    };
+  }
 
   pushEvents(opts.initialEvents ?? []);
   return handle;

@@ -31,12 +31,12 @@ The full view lists every suggestion, one line per row, grouped by repo:
 - Two header rows: the title with a status line (the count and each provider's "Updated 2 min ago", "Waiting for first results", "Nothing new", "Refreshing…" or "Couldn't refresh: <error>"), **Refresh** and the gear for Settings › Suggestions; then **Search**, **All repos ▾** and **All kinds ▾**. Items from a failing provider stay listed from the last fetch.
 - **Search** matches the title, source reference, reason and repo, ignoring case. **All repos ▾** lists the repos with counts. Keys of the form `org/repo` are grouped: the org row selects everything under that org, a repo row only that repository. **All kinds ▾** narrows to kinds such as Review requests. Selected rows combine, and **Clear filters** resets them.
 - Source chips (**All**, one per source) appear only with two or more sources, and **Dismissed** once something is dismissed.
-- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no Project yet says so in its header.
+- Each repo group has a header with the count that collapses its rows. Rows show `#123` rather than `owner/repo#123`, then the reason once, such as "Review requested", then "by <author>" when the plugin reports one. A repo with no linked Project says so in its header.
 - On a phone each row takes two lines, and **Start**, **▾** and ✕ keep a 44px tap area. **▾** opens as a bottom sheet.
 
 ### Starting one
 
-**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
+**Start** runs the suggestion's kind [preset](#presets) at once: agent, view, worktree, sandbox, Yolo mode and the prompt, in the Project the repo is linked to. The Session records the item's own source, when the provider publishes one, for plugins to read. There is no New session dialog and no prompt review. A toast names the Session ("Started “<title>”") with **Open**, and the other rows stay usable meanwhile.
 
 If the repo defines [hooks](repo-config.md) you have not approved, Start pauses on **Review this repo's hooks**. **Approve and start** trusts them and starts in one step. Start cannot skip this review, and it asks again when the hooks change.
 
@@ -45,7 +45,7 @@ If the repo defines [hooks](repo-config.md) you have not approved, Start pauses 
 - **Start with changes**: opens the New session dialog prefilled from the preset, for this one only. A strip above the form names the source and says "issue text not included", which is the default: AoE does not add the item's preview to the prompt unless you turn on the Issue text switch. The editable **First message** under the Project and Agent rows holds the preset's or the provider's draft, which the provider writes and can quote the source, so read it before you launch. The dialog also shows "From the <kind> preset" with an **Edit preset** link.
 - **Copy prompt**, **Open in <provider> ↗**, and **Edit the <kind> preset** (Settings › Suggestions).
 
-If the repo has no Project yet, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
+If the repo has no linked Project, **Start in… ▾** replaces Start. Picking a Project links the repo to it, then starts, so later suggestions from that repo start in one click. It is off on read-only dashboards and in CityHall mode, which cannot save the link.
 
 ### Start several at once
 
@@ -102,13 +102,13 @@ If a provider is switched off, its items are hidden and the view says "<provider
 
 Each kind of suggestion has a preset: what **Start** uses for every suggestion of that kind. **Edit** on a kind opens it with the New session dialog's settings, **Agent**, **View** (Structured or Terminal), **Worktree**, **Sandbox** and **Yolo mode**, plus the **Prompt**. The Project is not part of a preset: it comes from the repo's link, so one preset works across repos.
 
-Until you edit it, a preset follows your new-session defaults (Yolo mode included) and the plugin's own prompt, so a later change to the defaults flows through. The **Agent** is settled in this order: a saved preset's own agent, then the item's Project's `default_tool` (the same agent the New session dialog and `aoe add` start with in that project, set through `PATCH /api/projects` or `projects.json`, so a repository cannot choose the agent), then the profile's `session.default_tool`, then Claude Code. An item whose repo is linked to no Project skips the Project step. **Save** stores the whole preset for the current Profile. **Reset to <source>'s settings** removes your edits.
+Until you edit it, a preset follows your new-session defaults (Yolo mode included) and the plugin's own prompt, so a later change to the defaults flows through. The **Agent** is settled in this order: a saved preset's own agent, then the item's Project's `default_tool` (the same agent the New session dialog and `aoe add` start with in that project, set with `aoe project add --default-tool`, `aoe project edit`, `PATCH /api/projects/{name}?scope=global` or `projects.json`, so a repository cannot choose the agent), then the profile's `session.default_tool`, then Claude Code. An item whose repo is linked to no Project skips the Project step. **Save** stores the whole preset for the current Profile. **Reset to <source>'s settings** removes your edits.
 
 The prompt is a template. `{name}` expands to the item's variable of that name; unknown names stay as typed. The editor lists the available variables and previews the result against a current item. An empty prompt starts the session with no prompt, so you type the first message. Kinds whose text comes from other people, such as Mentions and New issues, start the same way, so Start sends their text as the prompt. To read it first, use **▾ › Start with changes**.
 
 ### Projects
 
-**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "no Project yet". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
+**Linked repos** pins a source key (for example a repository) to one or more registered Projects. **Start in…** makes the same link. Unlinked keys show "No Project linked". Rules for how a Project is resolved are in the [API reference](../plugin-api.md#project-mappings).
 
 #### Mapping wizard
 

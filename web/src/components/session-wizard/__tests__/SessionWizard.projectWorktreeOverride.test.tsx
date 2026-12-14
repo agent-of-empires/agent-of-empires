@@ -4,10 +4,11 @@
 // (`prefill.worktreeEnabled`) and the remembered last-used project.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 import { fetchProfileAgents } from "../../../lib/api";
-import { MORE_OPTIONS_KEY, SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { SessionWizard, type WizardPrefill } from "../SessionWizard";
+import { renderUnfolded as render } from "./renderUnfolded";
 import { agent } from "./fixtures";
 
 async function clickLaunch(getByText: (m: RegExp) => HTMLElement) {
@@ -65,7 +66,6 @@ describe("SessionWizard prefill.worktreeEnabled (project override on quick-creat
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchProjects.mockResolvedValue([]);
     fetchDockerStatus.mockResolvedValue({
@@ -143,7 +143,6 @@ describe("project agent on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchDockerStatus.mockResolvedValue({
@@ -194,7 +193,6 @@ describe("project sandbox override on the remembered last-used path", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    localStorage.setItem(MORE_OPTIONS_KEY, "1");
     localStorage.setItem("aoe-new-session-last-project", "/repo/alpha");
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
     fetchSettings.mockResolvedValue({ sandbox: { enabled_by_default: false } });

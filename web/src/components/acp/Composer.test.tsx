@@ -56,11 +56,13 @@ function Harness({
         connected
         turnActive={isRunning}
         enqueuePrompt={() => {}}
+        queueClearState={null}
+        resumeAfterClear={() => {}}
         promptCapabilities={null}
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
         queuedPrompts={[]}
-        editQueuedPrompt={() => {}}
+        editQueuedPrompt={() => Promise.resolve(true)}
         {...overrides}
       />
     </AssistantRuntimeProvider>
@@ -135,6 +137,71 @@ describe("toolbar and send", () => {
     expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
+    "keeps a waiting draft when the %s",
+    (changed) => {
+      const enqueuePrompt = vi.fn();
+      const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+      const props = {
+        enqueuePrompt,
+        pendingAttachments: [file],
+        setPendingAttachments: vi.fn(),
+        queueClearState: "pending" as const,
+      };
+      const { textarea, rerender } = mount(props);
+      fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      expect(textarea().value).toBe("waiting draft");
+
+      if (changed === "text edited" || changed === "text restored") {
+        fireEvent.change(textarea(), { target: { value: "new draft" } });
+        if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+      } else if (changed === "file replaced") {
+        props.pendingAttachments = [{ ...file }];
+        rerender(<Harness {...props} />);
+      } else if (changed === "view covered") {
+        rerender(<Harness {...props} active={false} />);
+      } else if (changed === "page left") {
+        fireEvent(window, new Event("pagehide"));
+      } else {
+        rerender(<Harness {...props} queueClearState="unconfirmed" />);
+        expect(screen.getByRole("status").textContent).toMatch(/Clear all is unconfirmed/);
+        fireEvent.submit(textarea().form!);
+      }
+
+      rerender(<Harness {...props} active queueClearState={null} />);
+      expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(props.setPendingAttachments).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a waiting draft when Clear settles while a selected file still loads", async () => {
+    const readAsDataURL = FileReader.prototype.readAsDataURL;
+    let finishReading!: () => void;
+    vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function (this: FileReader, file) {
+      finishReading = () => readAsDataURL.call(this, file);
+    });
+    const props = {
+      enqueuePrompt: vi.fn(),
+      setPendingAttachments: vi.fn(),
+      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+    };
+    const { textarea, container, rerender } = mount({ ...props, queueClearState: "pending" });
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" })] },
+    });
+    expect(finishReading).toBeTypeOf("function");
+
+    rerender(<Harness {...props} />);
+    finishReading();
+    await waitFor(() => expect(props.setPendingAttachments).toHaveBeenCalledWith(expect.any(Function)));
+    expect(props.enqueuePrompt).not.toHaveBeenCalled();
+    expect(textarea().value).toBe("waiting draft");
   });
 
   it.each([
@@ -404,14 +471,69 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
-  it("edits a recalled prompt in place on Enter", async () => {
-    const editQueuedPrompt = vi.fn();
+  it("clears a recalled edit on acceptance while preserving newer text", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const rejected = Promise.withResolvers<boolean>();
+    const saved = Promise.withResolvers<boolean>();
+    const editQueuedPrompt = vi
+      .fn<ComposerProps["editQueuedPrompt"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(rejected.promise)
+      .mockReturnValueOnce(saved.promise);
     const { textarea, enter } = mountRecall({ editQueuedPrompt });
     await enter();
     fireEvent.change(textarea(), { target: { value: "second queued edited" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited"));
+    expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited");
+    await flush();
+    expect(textarea().value).toBe("second queued edited");
+
+    fireEvent.change(textarea(), { target: { value: "newer edit" } });
+    await act(async () => first.resolve(true));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit");
+    await act(async () => rejected.resolve(false));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await act(async () => saved.resolve(true));
+    await waitFor(() => expect(textarea().value).toBe(""));
   });
+
+  it("skips held rows when recalling a queued prompt", async () => {
+    const { key, banner } = mountRecall({ queuedPrompts: [QUEUE[0]!, { ...QUEUE[1]!, held: true }] });
+    await key("ArrowUp", "first queued");
+    expect(banner()).toContain("1 of 1");
+    await key("ArrowDown", "");
+    expect(banner()).toBeNull();
+  });
+
+  it.each([true, false])(
+    "keeps the replacement when the recalled row becomes held (active turn %s)",
+    async (isRunning) => {
+      const editQueuedPrompt = vi.fn();
+      const enqueuePrompt = vi.fn();
+      const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      await enter();
+      fireEvent.change(textarea(), { target: { value: "replacement draft" } });
+      rerender(
+        <Harness
+          isRunning={isRunning}
+          queuedPrompts={[QUEUE[0]!, { ...QUEUE[1]!, held: true }]}
+          editQueuedPrompt={editQueuedPrompt}
+          enqueuePrompt={enqueuePrompt}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await flush();
+      expect(editQueuedPrompt).not.toHaveBeenCalled();
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("replacement draft");
+      expect(banner()).toBeNull();
+    },
+  );
 
   it("sends through enqueue on plain mid-turn Enter", async () => {
     const enqueuePrompt = vi.fn();
@@ -478,6 +600,26 @@ describe("draft persistence", () => {
     fireEvent.change(textarea(), { target: { value: "typed then switched" } });
     unmount();
     expect(stored("sess-a")).toBe("typed then switched");
+  });
+
+  it("restores the original draft after leaving a recalled edit during Clear", async () => {
+    const sessionId = "sess-clear-recall";
+    const { textarea, rerender, unmount } = mount({
+      sessionId,
+      queuedPrompts: [{ id: "old", text: "old queued prompt", queuedAt: "2026-01-01T00:00:00Z" }],
+    });
+    fireEvent.change(textarea(), { target: { value: "original draft" } });
+    textarea().setSelectionRange(0, 0);
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await act(async () => vi.advanceTimersByTime(50));
+    expect(textarea().value).toBe("old queued prompt");
+
+    rerender(<Harness sessionId={sessionId} queueClearState="pending" />);
+    fireEvent.change(textarea(), { target: { value: "edited queued prompt" } });
+    advance(250);
+    expect(stored(sessionId)).toBe("original draft");
+    unmount();
+    expect((await mountSession(sessionId)).textarea().value).toBe("original draft");
   });
 });
 
