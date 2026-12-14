@@ -22,14 +22,17 @@ beforeEach(() => {
 describe("MobileKeysSettings", () => {
   it("edits the row: remove, reorder, add, and reset", () => {
     render(<MobileKeysSettings />);
-    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "CtrlCtrl", "PastePaste from clipboard"]);
+    expect(rowLabels()).toEqual(["EscEscape", "TabTab", "PastePaste from clipboard"]);
     expect(screen.getByLabelText("Move Escape up")).toHaveProperty("disabled", true);
 
     fireEvent.click(screen.getByLabelText("Remove Paste from clipboard"));
     fireEvent.click(screen.getByLabelText("Add Compose"));
     fireEvent.click(screen.getByLabelText("Move Compose up"));
     fireEvent.click(screen.getByLabelText("Add Enter"));
-    expect(stored().mobileToolbarKeys).toEqual(["esc", "tab", "compose", "ctrl", "enter"]);
+    expect(stored().mobileToolbarKeys).toEqual(["esc", "compose", "tab", "enter"]);
+    // Ctrl left the default but stays in the catalog.
+    fireEvent.click(screen.getByLabelText("Add Ctrl"));
+    expect(stored().mobileToolbarKeys).toEqual(["esc", "compose", "tab", "enter", "ctrl"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
     expect(stored().mobileToolbarKeys).toEqual(DEFAULT_TOOLBAR_KEYS);
@@ -40,6 +43,16 @@ describe("MobileKeysSettings", () => {
       case: "a past default saved before revisions",
       stored: { revision: undefined, keys: ["esc", "tab", "ctrl", "paste", "compose"] },
       shown: DEFAULT_TOOLBAR_KEYS,
+    },
+    {
+      case: "the default with Ctrl saved at revision 1",
+      stored: { revision: 1, keys: ["esc", "tab", "ctrl", "paste"] },
+      shown: DEFAULT_TOOLBAR_KEYS,
+    },
+    {
+      case: "a customised row with Ctrl saved at revision 1",
+      stored: { revision: 1, keys: ["esc", "ctrl", "paste"] },
+      shown: ["esc", "ctrl", "paste"],
     },
     {
       case: "the same row saved at the current revision",

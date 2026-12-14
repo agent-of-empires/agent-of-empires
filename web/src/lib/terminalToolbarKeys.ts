@@ -52,11 +52,14 @@ export const TOOLBAR_KEY_CATALOG: readonly ToolbarKeySpec[] = [
 ];
 
 // Compose opens from the typing bar; the key stays in the catalog for a row that wants it.
-export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "ctrl", "paste"];
+export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "paste"];
 
 /** Bumped with the default row. Any settings write stores the row, so a stored default is not a choice. */
-export const TOOLBAR_KEYS_REVISION = 1;
-const PAST_DEFAULTS: readonly (readonly ToolbarKeyId[])[] = [["esc", "tab", "ctrl", "paste", "compose"]];
+export const TOOLBAR_KEYS_REVISION = 2;
+const PAST_DEFAULTS: readonly (readonly ToolbarKeyId[])[] = [
+  ["esc", "tab", "ctrl", "paste", "compose"],
+  ["esc", "tab", "ctrl", "paste"],
+];
 
 /** A row stored before the current revision that equals a past default follows the current default. */
 export function upgradeToolbarKeys(value: unknown, revision: unknown): unknown {
