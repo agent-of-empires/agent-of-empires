@@ -658,8 +658,10 @@ describe("ProfilesSection", () => {
     fireEvent.click(api.getByRole("button", { name: "New Profile" }));
     const input = api.getByLabelText("New Profile name");
     fireEvent.change(input, { target: { value: "qa" } });
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false }];
     fireEvent.keyDown(input, { key: "Enter" });
     await expectBody("/api/profiles", "POST", { name: "qa" });
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
     expect(calls("/api/profiles/main/settings", "PATCH")).toHaveLength(1);
     expect(sentDescriptions(), "work's refused text isn't sent for main's check").toEqual(["client repos"]);
   });
@@ -678,6 +680,136 @@ describe("ProfilesSection", () => {
     expect(sentDescriptions(), "work's text is sent again before leaving").toEqual(["client repos", "client repos"]);
     expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
     expect(api.getByText("The description for work didn't save. Open work to try again.")).toBeTruthy();
+  });
+
+  it.each<[string, (api: Api) => void, string, string, unknown[]]>([
+    [
+      "a rename",
+      (api) => renameTo(api, "clients"),
+      "/api/profiles/work/rename",
+      "PATCH",
+      [TWO_PROFILES[0], { name: "clients", is_default: false }],
+    ],
+    [
+      "a new Profile",
+      (api) => {
+        fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+        const input = api.getByLabelText("New Profile name");
+        fireEvent.change(input, { target: { value: "qa" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      },
+      "/api/profiles",
+      "POST",
+      [...TWO_PROFILES, { name: "qa", is_default: false }],
+    ],
+    [
+      "a delete",
+      (api) => {
+        fireEvent.click(api.getByRole("button", { name: "Delete" }));
+        fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+      },
+      "/api/profiles/work",
+      "DELETE",
+      TWO_PROFILES,
+    ],
+  ])(
+    "keeps description edits locked while %s is out, though a row click made meanwhile has finished",
+    async (what, start, url, method, after) => {
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const others = fetchSpy.getMockImplementation()!;
+      fetchSpy.mockImplementation((input, init) =>
+        String(input) === url && init?.method === method
+          ? held.then(() => jsonResponse({ ok: true }))
+          : others(input, init),
+      );
+      const api = await mountAndSelectWork();
+      start(api);
+      await expectBody(url, method);
+      const main = within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: /^main/ });
+      fireEvent.click(main);
+      await waitFor(() => expect(main.getAttribute("aria-current")).toBe("true"));
+      expect(description(api).disabled, `locked while ${what} is out`).toBe(true);
+      profileList = after;
+      release();
+      await waitFor(() =>
+        expect(
+          api.queryAllByRole("textbox", { name: "Description" }).map((f) => (f as HTMLInputElement).disabled),
+        ).toEqual([false]),
+      );
+    },
+  );
+
+  it("keeps a refused description on the Profile left after the other is deleted, with Try again", async () => {
+    const mainSaves: unknown[] = [];
+    fetchSpy.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/profiles/main/settings" && init?.method === "PATCH") {
+        mainSaves.push(JSON.parse(init.body as string).description);
+        return Promise.resolve(jsonResponse({ error: "invalid" }, 400));
+      }
+      return Promise.resolve(route(url, init));
+    });
+    const api = mount();
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    fireEvent.change(description(api), { target: { value: "personal" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    act(() => void navigateTo("/settings/profiles", profileEntry("work")));
+    await waitFor(() => api.getByText("The description for main didn't save. Open main to try again."));
+    profileList = [TWO_PROFILES[0]];
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await waitFor(() => api.getByText(/You have one Profile/));
+    expect(description(api).value).toBe("personal");
+    const sent = mainSaves.length;
+    fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mainSaves.length).toBe(sent + 1));
+  });
+
+  it("keeps a description kept for another Profile once the one shown leaves the list", async () => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false }];
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    act(() => void navigateTo("/settings/profiles", profileEntry("main")));
+    await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."), {
+      timeout: 3000,
+    });
+    const list = api.getByRole("group", { name: "Profiles" });
+    fireEvent.click(within(list).getByRole("button", { name: "qa" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    // qa is deleted in another tab, and Make default's reload drops it from under the page.
+    profileList = TWO_PROFILES;
+    fireEvent.click(api.getByRole("button", { name: "Make default" }));
+    await waitFor(() => expect(within(list).queryByRole("button", { name: "qa" })).toBeNull());
+    fireEvent.click(within(list).getByRole("button", { name: "work" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename work" }));
+    expect(description(api).value).toBe("client repos");
+    expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("drops a deleted Profile's refused description, so a new one of the same name shows no stale banner", async () => {
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    profileList = [TWO_PROFILES[0]];
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await waitFor(() => api.getByText(/You have one Profile/));
+    // The field's unmount resends the refused text to the deleted Profile, and that is refused too.
+    await waitFor(() => expect(sentDescriptions()).toHaveLength(3));
+    profileList = TWO_PROFILES;
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    const input = api.getByLabelText("New Profile name");
+    fireEvent.change(input, { target: { value: "work" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => api.getByRole("button", { name: "Rename work" }));
+    fireEvent.click(within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: /^main/ }));
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    expect(api.queryByRole("alert")).toBeNull();
   });
 
   it("closes a rename form once another Profile is shown, and a new one names that Profile", async () => {

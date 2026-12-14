@@ -88,6 +88,12 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // Profiles whose description holds text not yet saved. Their fields stay mounted, hidden, while another Profile is
   // shown, so the text, its save and a refusal outlive a Back, Forward or resize that no gate can hold.
   const [drafts, setDrafts] = useState<Record<string, Exclude<DraftState, "committed">>>({});
+  // A draft goes with its Profile, even when a save settles after (a deleted Profile's field resends on unmount), so a
+  // later Profile of the same name starts clean.
+  const listedNames = profiles?.map((p) => p.name);
+  if (listedNames && Object.keys(drafts).some((name) => !listedNames.includes(name))) {
+    setDrafts(Object.fromEntries(Object.entries(drafts).filter(([name]) => listedNames.includes(name))));
+  }
   const noteDraft = (name: string, state: DraftState) =>
     setDrafts((all) => {
       if (state !== "committed") return all[name] === state ? all : { ...all, [name]: state };
@@ -96,8 +102,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       return rest;
     });
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  // Set while leaving the Profile shown waits on its description, so no edit made meanwhile escapes the save check.
-  const [leaving, setLeaving] = useState(false);
+  // How many ways off the Profile shown are waiting; edits stay locked until all have finished, so none escapes a check.
+  const [leaving, setLeaving] = useState(0);
   // Each mounted description field's flush, by Profile: the shown one and any kept hidden.
   const flushers = useRef(new Map<string, () => Promise<SaveOutcome>>());
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
@@ -128,7 +134,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
   // didn't save; the banner names each.
   const leave = async (refusal: string | null, go: () => unknown, everyKept = false) => {
-    setLeaving(true);
+    setLeaving((n) => n + 1);
     try {
       const kept = [...flushers.current].filter(([name]) => everyKept && name !== selected);
       const [shown, ...others] = await Promise.all([
@@ -139,7 +145,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       if (others.some((outcome) => outcome !== "committed")) return;
       await go();
     } finally {
-      setLeaving(false);
+      setLeaving((n) => n - 1);
     }
   };
 
@@ -250,11 +256,11 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
         return setError(`Couldn't delete ${name}.`);
       }
       setError(null);
-      noteDraft(name, "committed");
       const list = await fetchProfiles();
       setProfiles(list);
       selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
-      if (phoneDetail) navigate(-1);
+      // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
+      if (named) navigate(-1);
     });
 
   const handleSetDefault = async (name: string) => {
@@ -339,25 +345,13 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     );
   }
 
+  const single = profiles.length === 1;
   const [only] = profiles;
-  if (profiles.length === 1 && only) {
-    return (
-      <div className="space-y-4" data-testid="profiles-section">
-        {explainer}
-        {errorBanner}
-        <div className="flex flex-col gap-3 rounded-xl max-md:rounded-2xl border border-dashed border-surface-600 p-4">
-          <h3 className="text-[16px] md:text-body font-medium text-text-primary">{only.name}</h3>
-          <p className="text-[15px] md:text-body leading-normal text-text-secondary">
-            You have one Profile. Add another to keep a client or side project's Sessions and settings separate.
-          </p>
-          {newProfile}
-        </div>
-      </div>
-    );
-  }
-
-  const selectedInfo = profiles.find((p) => p.name === selected);
+  const selectedInfo = single ? undefined : profiles.find((p) => p.name === selected);
   const isDefault = selectedInfo?.is_default ?? false;
+  // Description fields sit at one place in the tree in every layout, so no layout change remounts one holding text
+  // not yet saved. With one Profile, only a field holding such text shows, for its Try again.
+  const fields = profiles.filter((p) => drafts[p.name] || (!single && p.name === selected));
 
   const renameButton = selectedInfo && !readOnly && (
     <button
@@ -380,47 +374,63 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   return (
     <div ref={sectionRef} className="space-y-4" data-testid="profiles-section">
       {/* A phone's Profile page is titled by the header and keeps the explainer to the list. */}
-      {!phoneDetail && explainer}
+      {(single || !phoneDetail) && explainer}
       {errorBanner}
-      <div className="md:grid md:grid-cols-[13rem_minmax(0,1fr)] md:border-t md:border-surface-700/40">
-        <div
-          className={`flex flex-col gap-3 md:pt-4 md:pr-4 md:border-r md:border-surface-700/40 ${phoneDetail ? "max-md:hidden" : ""}`}
-        >
-          <div
-            role="group"
-            aria-label="Profiles"
-            className="flex flex-col md:gap-0.5 max-md:bg-surface-800 max-md:border max-md:border-surface-700/50 max-md:rounded-2xl max-md:shadow-md max-md:overflow-hidden"
-          >
-            {profiles.map((p) => (
-              <button
-                key={p.name}
-                data-profile={p.name}
-                type="button"
-                aria-current={p.name === selected ? "true" : undefined}
-                onClick={() => pickProfile(p.name)}
-                className={`flex items-center gap-2 text-left cursor-pointer md:min-h-8 md:px-3 md:rounded-md md:text-body max-md:min-h-12 max-md:px-4 max-md:text-[16px] max-md:[&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)] max-md:active:bg-surface-700/60 ${
-                  p.name === selected
-                    ? "md:bg-surface-700/70 text-text-primary"
-                    : "text-text-secondary max-md:text-text-primary md:hover:bg-surface-800/60"
-                }`}
-              >
-                <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 md:py-1">
-                  <span className="min-w-0 max-w-full truncate">{p.name}</span>
-                  {p.is_default && <span className={DEFAULT_TAG}>Opens by default</span>}
-                </span>
-                <svg className="md:hidden w-3.5 h-3.5 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
-                  <path d="M4.5 2l4.5 4-4.5 4" stroke="currentColor" strokeWidth="1.5" fill="none" />
-                </svg>
-              </button>
-            ))}
-          </div>
+      {single && only && (
+        <div className="flex flex-col gap-3 rounded-xl max-md:rounded-2xl border border-dashed border-surface-600 p-4">
+          <h3 className="text-[16px] md:text-body font-medium text-text-primary">{only.name}</h3>
+          <p className="text-[15px] md:text-body leading-normal text-text-secondary">
+            You have one Profile. Add another to keep a client or side project's Sessions and settings separate.
+          </p>
           {newProfile}
         </div>
+      )}
+      <div
+        hidden={single && fields.length === 0}
+        className={
+          single ? undefined : "md:grid md:grid-cols-[13rem_minmax(0,1fr)] md:border-t md:border-surface-700/40"
+        }
+      >
+        {!single && (
+          <div
+            className={`flex flex-col gap-3 md:pt-4 md:pr-4 md:border-r md:border-surface-700/40 ${phoneDetail ? "max-md:hidden" : ""}`}
+          >
+            <div
+              role="group"
+              aria-label="Profiles"
+              className="flex flex-col md:gap-0.5 max-md:bg-surface-800 max-md:border max-md:border-surface-700/50 max-md:rounded-2xl max-md:shadow-md max-md:overflow-hidden"
+            >
+              {profiles.map((p) => (
+                <button
+                  key={p.name}
+                  data-profile={p.name}
+                  type="button"
+                  aria-current={p.name === selected ? "true" : undefined}
+                  onClick={() => pickProfile(p.name)}
+                  className={`flex items-center gap-2 text-left cursor-pointer md:min-h-8 md:px-3 md:rounded-md md:text-body max-md:min-h-12 max-md:px-4 max-md:text-[16px] max-md:[&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)] max-md:active:bg-surface-700/60 ${
+                    p.name === selected
+                      ? "md:bg-surface-700/70 text-text-primary"
+                      : "text-text-secondary max-md:text-text-primary md:hover:bg-surface-800/60"
+                  }`}
+                >
+                  <span className="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 md:py-1">
+                    <span className="min-w-0 max-w-full truncate">{p.name}</span>
+                    {p.is_default && <span className={DEFAULT_TAG}>Opens by default</span>}
+                  </span>
+                  <svg className="md:hidden w-3.5 h-3.5 text-text-dim" viewBox="0 0 12 12" aria-hidden="true">
+                    <path d="M4.5 2l4.5 4-4.5 4" stroke="currentColor" strokeWidth="1.5" fill="none" />
+                  </svg>
+                </button>
+              ))}
+            </div>
+            {newProfile}
+          </div>
+        )}
 
-        <div className={`min-w-0 md:pt-4 md:pl-5 ${phoneDetail ? "" : "max-md:hidden"}`}>
-          {selectedInfo && (
-            <div className="flex flex-col gap-5">
-              {nameInput?.mode === "rename" ? (
+        <div className={single ? "min-w-0" : `min-w-0 md:pt-4 md:pl-5 ${phoneDetail ? "" : "max-md:hidden"}`}>
+          <div className="flex flex-col gap-5">
+            {selectedInfo &&
+              (nameInput?.mode === "rename" ? (
                 nameField("Profile name", "Rename")
               ) : phoneDetail && readOnly && !isDefault ? null : (
                 <div className="flex flex-wrap items-center gap-2 pb-3 border-b border-surface-700/40">
@@ -462,87 +472,82 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                     </div>
                   )}
                 </div>
-              )}
+              ))}
 
-              {confirmingDelete && !isDefault && (
-                <div
-                  role="group"
-                  aria-label={`Delete ${selectedInfo.name}`}
-                  className="flex flex-col gap-3 rounded-lg border border-status-error/40 bg-status-error/10 p-3"
-                >
-                  <p className="text-[15px] md:text-body text-text-primary">
-                    Delete {selectedInfo.name}? Its Sessions list and settings are removed, and this can't be undone.
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(selectedInfo.name)}
-                      className={BUTTON_DANGER}
-                    >
-                      Delete {selectedInfo.name}
-                    </button>
-                    <button
-                      type="button"
-                      autoFocus
-                      onClick={() => {
-                        setRefocusDelete(true);
-                        setConfirmingDelete(false);
-                      }}
-                      className={BUTTON_GHOST}
-                    >
-                      Cancel
-                    </button>
-                  </div>
+            {selectedInfo && confirmingDelete && !isDefault && (
+              <div
+                role="group"
+                aria-label={`Delete ${selectedInfo.name}`}
+                className="flex flex-col gap-3 rounded-lg border border-status-error/40 bg-status-error/10 p-3"
+              >
+                <p className="text-[15px] md:text-body text-text-primary">
+                  Delete {selectedInfo.name}? Its Sessions list and settings are removed, and this can't be undone.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" onClick={() => void handleDelete(selectedInfo.name)} className={BUTTON_DANGER}>
+                    Delete {selectedInfo.name}
+                  </button>
+                  <button
+                    type="button"
+                    autoFocus
+                    onClick={() => {
+                      setRefocusDelete(true);
+                      setConfirmingDelete(false);
+                    }}
+                    className={BUTTON_GHOST}
+                  >
+                    Cancel
+                  </button>
                 </div>
-              )}
+              </div>
+            )}
 
-              {profiles
-                .filter((p) => p.name === selected || drafts[p.name])
-                .map((p) => (
-                  <div key={`description:${p.name}`} hidden={p.name !== selected}>
-                    <ProfileDescriptionField
-                      profile={p.name}
-                      stored={p.name === selected && profileSettings ? (profileSettings.description ?? "") : null}
-                      readOnly={readOnly || leaving}
-                      onDraft={(state) => noteDraft(p.name, state)}
-                      flushers={flushers}
-                    />
-                  </div>
-                ))}
+            {fields.map((p) => (
+              <div key={`description:${p.name}`} hidden={!single && p.name !== selected}>
+                <ProfileDescriptionField
+                  profile={p.name}
+                  stored={p.name === selected && profileSettings ? (profileSettings.description ?? "") : null}
+                  readOnly={readOnly || leaving > 0}
+                  onDraft={(state) => noteDraft(p.name, state)}
+                  flushers={flushers}
+                />
+              </div>
+            ))}
 
-              {editTabs.length > 0 && (
-                <div>
-                  <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
-                  <div className="flex flex-wrap gap-2">
-                    {editTabs.map((tab) => (
-                      <button
-                        key={tab}
-                        type="button"
-                        onClick={() =>
-                          void leave(
-                            stillOpen(),
-                            () => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
-                            true,
-                          )
-                        }
-                        className={BUTTON_SECONDARY_SM}
-                      >
-                        {settingsPage(tab).label} &rarr;
-                      </button>
-                    ))}
-                  </div>
+            {selectedInfo && editTabs.length > 0 && (
+              <div>
+                <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
+                <div className="flex flex-wrap gap-2">
+                  {editTabs.map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() =>
+                        void leave(
+                          stillOpen(),
+                          () => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                          true,
+                        )
+                      }
+                      className={BUTTON_SECONDARY_SM}
+                    >
+                      {settingsPage(tab).label} &rarr;
+                    </button>
+                  ))}
                 </div>
-              )}
+              </div>
+            )}
 
-              <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />
+            {selectedInfo && <HooksReadOnlyPanel groups={buildEffectiveHooks(profileSettings?.hooks, globalHooks)} />}
 
+            {selectedInfo && (
               <McpToggles
                 key={selectedInfo.name}
                 scope={{ layer: "profile", profile: selectedInfo.name }}
                 readOnly={readOnly}
               />
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
     </div>
