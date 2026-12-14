@@ -1454,6 +1454,24 @@
       "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
     },
     {
+      "id": "settings.worktrees-page",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/settings-worktrees.spec.ts",
+        "src/components/__tests__/SettingsView.worktrees.test.tsx",
+        "src/lib/worktreePathPreview.test.ts"
+      ],
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/WorktreePathPreview.tsx",
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/SettingRow.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ],
+      "notes": "Settings › New Sessions › Worktrees draws the everyday worktree rows, then `session.pre_trust_agent_folders` and `session.tie_workdir_to_name` (both carry web_tab = \"worktrees\"; Defaults no longer draws them), then the worktree Advanced fold, closed, subtitled Bare repositories, workspaces, submodules. Under Where worktrees go a preview fills the sample repo my-app, branch fix-login and Session id 1a2b3c4d into the template as the field shows it, before any save, and back to the saved value only when a rejected save resets the field (one focused again keeps its text), in one pass as the Daemon does: ~, $VAR and ${VAR} stay as written and $$ reads $. Spaces show as typed, and a long path wraps on a phone. Typing sends no PATCH; only Enter or leaving the field saves. The text field is aria-describedby it. A session row toggled here PATCHes `{ session: { ... } }`. Desktop and iPhone 13."
+    },
+    {
       "id": "settings.advanced-fold",
       "kind": "vitest",
       "risk": "medium",
