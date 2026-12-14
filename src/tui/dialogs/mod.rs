@@ -37,6 +37,7 @@ mod restart;
 mod sandbox_login;
 mod send_message;
 mod serve;
+mod session_filter;
 mod skills_manager;
 mod snooze_duration;
 mod tips;
@@ -80,6 +81,7 @@ pub use serve::{
     served_via, DashboardLaunch, ServeAction, ServeLaunchRequest, ServeStopRequest, ServeView,
 };
 pub(crate) use serve::{DashboardStop, ServeJobs, ServeLaunchFailure};
+pub(in crate::tui) use session_filter::SessionFilterDialog;
 pub use skills_manager::SkillsManagerDialog;
 pub use snooze_duration::SnoozeDurationDialog;
 pub use tips::{TipsDialog, TipsOutcome};

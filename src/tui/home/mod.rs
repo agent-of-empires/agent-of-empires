@@ -29,6 +29,7 @@ mod rows;
 mod sandbox_login;
 mod selection;
 mod send;
+pub(in crate::tui) mod session_filter;
 mod status;
 mod store_move;
 mod suggested;
@@ -57,8 +58,8 @@ use super::dialogs::{
     CreateHookFailedDialog, GroupDeleteOptionsDialog, GroupPickerDialog, HooksInstallDialog,
     InfoDialog, NewSessionData, NewSessionDialog, NoAgentsDialog, ProfilePickerDialog,
     ProjectSessionPickerDialog, ProjectsDialog, RenameDialog, RepoTrustDialog, RestartDialog,
-    SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog, UpdateConfirmDialog,
-    WelcomeDialog, WorktreeNameDialog,
+    SessionFilterDialog, SnoozeDurationDialog, SortPickerDialog, UnifiedDeleteDialog,
+    UpdateConfirmDialog, WelcomeDialog, WorktreeNameDialog,
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
@@ -701,6 +702,9 @@ pub struct HomeView {
     pub(super) hide_snoozed_with_stopped: bool,
     /// Show only the sessions that need you, in their usual places.
     pub(super) needs_you_only: bool,
+    /// The Statuses and Agents the Filter dialog keeps, for this run only.
+    pub(super) sessions_filter: session_filter::SessionsFilter,
+    pub(super) session_filter_dialog: Option<SessionFilterDialog>,
     /// The selected session the needs-you filter keeps listed after it stops needing you,
     /// until the selection leaves it.
     pub(super) needs_you_kept: Option<String>,

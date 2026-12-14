@@ -351,9 +351,33 @@ impl HomeView {
         });
     }
 
-    /// Whether the `y` filter or the needs-you filter is keeping `inst` out of the list.
+    /// Whether the `y` filter, the needs-you filter or the Filter dialog is keeping `inst` out
+    /// of the list.
     pub(super) fn hidden_by_filter(&self, inst: &Instance) -> bool {
-        (self.needs_you_only && !self.listed_by_needs_you(inst)) || self.hidden_as_stopped(inst)
+        (self.needs_you_only && !self.listed_by_needs_you(inst))
+            || self.hidden_as_stopped(inst)
+            || !self.sessions_filter.keeps(inst)
+    }
+
+    /// The sessions of the active view the `y` filter and the needs-you filter keep, without the
+    /// archived and trashed ones, which sit in their own sections: the pool the Filter dialog
+    /// counts, as the web counts the rows above its footer.
+    pub(super) fn instances_other_filters_keep(&self) -> Vec<Instance> {
+        self.cloned_instances_in_active_view()
+            .into_iter()
+            .filter(|inst| !inst.is_archived() && !inst.is_trashed())
+            .filter(|inst| !self.hidden_as_stopped(inst))
+            .filter(|inst| !self.needs_you_only || self.listed_by_needs_you(inst))
+            .collect()
+    }
+
+    /// The sessions of the active view the Filter dialog keeps.
+    fn passing_sessions_filter(&self) -> Vec<Instance> {
+        let filter = &self.sessions_filter;
+        self.cloned_instances_in_active_view()
+            .into_iter()
+            .filter(|inst| filter.keeps(inst))
+            .collect()
     }
 
     /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept.
@@ -454,7 +478,7 @@ impl HomeView {
             return self.build_flat_items_by_project(hide_stopped, needs_you_only);
         }
 
-        let mut pool = self.shown_in_groups(self.cloned_instances_in_active_view(), hide_stopped);
+        let mut pool = self.shown_in_groups(self.passing_sessions_filter(), hide_stopped);
         // Headers rank by every member, so the rows the filter hides do not move them.
         let ranked = needs_you_only.then(|| pool.clone());
         if needs_you_only {
@@ -484,6 +508,7 @@ impl HomeView {
         let mut grouped: Vec<Instance> = self
             .cloned_instances_in_active_view()
             .into_iter()
+            .filter(|inst| self.sessions_filter.keeps(inst))
             .map(|mut inst| {
                 inst.group_path = if inst.is_archived() || inst.is_trashed() {
                     project_group_key(&inst)

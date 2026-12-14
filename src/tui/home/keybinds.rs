@@ -551,6 +551,7 @@ mod tests {
             session_selected: false,
             project_group_selected: false,
             preview_scroll: false,
+            session_filter_active: false,
         };
         for (key, want) in [
             (
