@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { PromptSendOutcome } from "../../../hooks/useAcpSession";
 import type { ActivityRow } from "../../../lib/acpTypes";
 import { VoiceMode } from "../VoiceMode";
 
@@ -481,6 +482,108 @@ describe("VoiceMode", () => {
     });
 
     expect(screen.getByText("Could not send the command. Check the session and try again.")).toBeTruthy();
+  });
+
+  it("does not send a half-heard phrase when the panel closes", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    render(<VoiceMode {...props({ onSend })} />);
+
+    speakResult("deploy the", false);
+    expect(screen.getByTestId("voice-heard").textContent).toBe("deploy the");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close voice mode" }));
+    // The engine reports the end of the session that the close aborted.
+    act(() => recognition?.onend?.());
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("does not send a half-heard phrase when the session view is covered", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active />);
+
+    speakResult("deploy the", false);
+    rerender(<VoiceMode {...base} active={false} />);
+    act(() => recognition?.onend?.());
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("reads a turn that finished before the send id arrived", async () => {
+    let answer: (outcome: PromptSendOutcome) => void = () => {};
+    const onSend = vi.fn(
+      () =>
+        new Promise<PromptSendOutcome>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("run the tests", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
+
+    // The turn runs and ends with no prose while the POST is still open.
+    const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
+    rerender(<VoiceMode {...props({ activity: landing, turnActive: true, onSend })} />);
+    rerender(<VoiceMode {...props({ activity: landing, onSend })} />);
+
+    await act(async () => {
+      answer({ status: "accepted", promptId: "u1", queued: false });
+    });
+
+    // There is no reply to read, but the loop must not wait for a turn that already ran.
+    expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
+  });
+
+  it("does not read a later turn that was on screen when the row landed", async () => {
+    const onSend = acceptsAs("u1");
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("my task", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    // Another prompt already started its own turn before this row appeared.
+    const crowded: ActivityRow[] = [
+      row("u1", "user_prompt", "my task"),
+      row("u2", "user_prompt", "someone else"),
+      row("a2", "message", "Theirs."),
+    ];
+    rerender(<VoiceMode {...props({ activity: crowded, turnActive: true, onSend })} />);
+    rerender(<VoiceMode {...props({ activity: crowded, onSend })} />);
+
+    expect(spoken).toEqual([]);
+    expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
+  });
+
+  it("reports a failure whose text repeats the banner", async () => {
+    const onSend = acceptsAs("u1", true);
+    const { rerender } = render(<VoiceMode {...props({ onSend, sessionError: "Rate limited." })} />);
+    speakResult("run the tests", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
+    rerender(<VoiceMode {...props({ activity: landing, turnActive: true, sessionError: "Rate limited.", onSend })} />);
+    // The command failed with the same text that was already on the banner.
+    rerender(<VoiceMode {...props({ activity: landing, sessionError: "Rate limited.", onSend })} />);
+
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.queryByText("Listening. Say what you need.")).toBeNull();
   });
 
   it("reports a disabled session instead of listening", () => {

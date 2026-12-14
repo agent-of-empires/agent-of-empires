@@ -100,8 +100,12 @@ export function VoiceMode({
   const wantListeningRef = useRef(false);
   const speakingRef = useRef(false);
   const quietTimerRef = useRef<number | null>(null);
-  const sawTurnRef = useRef(false);
+  /** The session was busy while this command waited, which can happen before its id arrives. */
+  const busyWhileWaitingRef = useRef(false);
+  /** This command's own prompt row was on screen while the session was busy. */
+  const busyAfterLandingRef = useRef(false);
   const landedRef = useRef(false);
+  const landedLengthRef = useRef(0);
   const errorAtLandingRef = useRef<string | null>(null);
   const sameTurnIdsRef = useRef<Set<string>>(new Set());
   const settledTextRef = useRef("");
@@ -240,6 +244,10 @@ export function VoiceMode({
         applyRef.current({ kind: "error", message: recognitionErrorCopy(event.error) });
       };
       recognition.onend = () => {
+        // A session the loop stopped on purpose (close, a covered panel, a send) settles
+        // nothing: taking its half-heard words as the phrase would send what the user
+        // never finished.
+        if (!wantListeningRef.current) return;
         // Each recognition session starts an empty transcript, so what it settled
         // is kept; otherwise a restart mid-utterance drops the first half. A session
         // that ended because the command was sent keeps nothing for the next one.
@@ -283,8 +291,10 @@ export function VoiceMode({
         return;
       case "send":
         setSent(null);
-        sawTurnRef.current = false;
+        busyWhileWaitingRef.current = false;
+        busyAfterLandingRef.current = false;
         landedRef.current = false;
+        landedLengthRef.current = 0;
         errorAtLandingRef.current = null;
         sameTurnIdsRef.current.clear();
         settledTextRef.current = "";
@@ -406,10 +416,11 @@ export function VoiceMode({
   // store owned by the daemon, not a local prop event, so an effect is where it is observed.
   /* eslint-disable react-you-might-not-need-an-effect/no-event-handler, react-you-might-not-need-an-effect/no-pass-data-to-parent -- the turn's rows arrive from the daemon's transcript, and the loop owns the send it follows */
   useEffect(() => {
-    if (state.phase !== "waiting" || !sent) return;
-    // A dispatched command starts its own turn, so seeing the session busy after the receipt
-    // is this turn. A queued one waits behind another turn, whose end is not ours to read.
-    if (turnActive && !sent.queued) sawTurnRef.current = true;
+    if (state.phase !== "waiting") return;
+    // A dispatched command's turn can start and end before its id arrives, so the busy
+    // session is remembered from the moment the wait starts, not from the receipt.
+    if (turnActive) busyWhileWaitingRef.current = true;
+    if (!sent) return;
     // Resolved by id on every pass: replay can renumber the transcript, so a saved index can
     // bound another turn's rows.
     const turn = promptTurn(activity, sent.promptId, sameTurnIdsRef.current);
@@ -421,11 +432,13 @@ export function VoiceMode({
       landedRef.current = true;
       // An error already on the banner is an earlier turn's; only a later one is this turn's.
       errorAtLandingRef.current = sessionError;
+      landedLengthRef.current = activity.length;
     }
     if (turnActive) {
-      sawTurnRef.current = true;
-      // A prompt that arrived during this turn steered it, so its words are this turn's too.
-      for (const row of activity.slice(turn.index + 1)) {
+      busyAfterLandingRef.current = true;
+      // Only a prompt that arrives while this turn runs steered it. One already on screen
+      // when the row landed started a turn of its own, whose reply is not ours to read.
+      for (const row of activity.slice(Math.max(turn.index + 1, landedLengthRef.current))) {
         if (row.kind === "user_prompt") sameTurnIdsRef.current.add(row.id);
       }
       return;
@@ -437,9 +450,20 @@ export function VoiceMode({
       return;
     }
     // Queued and not started yet: the turn on screen is the one ahead of this command. A row
-    // after the prompt, or prose in it, means this command's turn already ran.
-    const turnSeen = sawTurnRef.current || turn.end < activity.length || turn.reply !== null;
+    // after the prompt, prose in it, or a busy session mean this command's turn already ran.
+    const turnSeen =
+      busyAfterLandingRef.current ||
+      turn.end < activity.length ||
+      turn.reply !== null ||
+      // A dispatched command is never queued, so the session was busy for its own turn.
+      (!sent.queued && busyWhileWaitingRef.current);
     if (!turnSeen) return;
+    // With no reply to read, a banner is the only sign this turn failed. It can repeat the
+    // previous turn's text, and a hands-free user hears nothing if the loop stays silent.
+    if (turn.reply === null && sessionError !== null) {
+      applyRef.current({ kind: "error", message: sessionError });
+      return;
+    }
     applyRef.current({ kind: "turn-ended", reply: turn.reply });
   }, [state.phase, sent, turnActive, activity, sessionError]);
   /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
