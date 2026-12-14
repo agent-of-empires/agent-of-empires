@@ -188,4 +188,22 @@ mod tests {
             "backward replay is attributed to its caller, not replay.rs"
         );
     }
+
+    #[test]
+    fn head_and_last_switch_is_counted_at_the_call_site() {
+        let (_tmp, store) = super::super::test_support::open_store(1000);
+        let called_at = line!() + 1;
+        let _ = store.try_head_and_last_switch("s-1", 0).unwrap();
+
+        let hit = GLOBAL
+            .snapshot()
+            .into_iter()
+            .find(|((kind, file, line), _)| {
+                *kind == "pooled_read" && file.ends_with("read_stats.rs") && *line == called_at
+            });
+        assert!(
+            hit.is_some(),
+            "head and last-switch reads are attributed to their caller"
+        );
+    }
 }
