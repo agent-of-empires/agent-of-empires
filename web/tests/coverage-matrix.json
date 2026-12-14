@@ -7302,9 +7302,14 @@
       "id": "settings.linux-only-pages",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/settings-linux-only.spec.ts"],
+      "specs": [
+        "tests/settings-linux-only.spec.ts",
+        "src/components/__tests__/SettingsView.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts",
+        "src/hooks/__tests__/useSettingsCommands.test.tsx"
+      ],
       "components": ["web/src/components/SettingsView.tsx"],
-      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. On any other or unknown platform the page, its search hits and its command palette entries are left out, and its URL opens another page. #6415."
+      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415."
     },
     {
       "id": "settings.search-empty-state",
