@@ -2,6 +2,7 @@
 //! and the idle bookkeeping they read.
 
 use super::*;
+use crate::session::config::PluginSessionCount;
 
 /// Mutually-exclusive lifecycle bucket a session belongs to, computed by
 /// `Instance::effective_bucket()`. Precedence is `Trashed > Archived >
@@ -317,15 +318,24 @@ impl Instance {
     /// `sessions.turn.send` sets it before waking a resting session, and the wake that follows
     /// clears those park flags moments later, so a target caught mid-wake by a concurrent
     /// count must not read as unparked-and-thus-uncounted.
-    pub(crate) fn counts_toward_plugin_session_cap(&self) -> bool {
-        !self.is_trashed()
-            && (self.plugin_revival_pending
-                || (!self.is_archived()
-                    && !self.is_snoozed()
-                    && matches!(
-                        self.status,
-                        Status::Creating | Status::Starting | Status::Running | Status::Waiting
-                    )))
+    pub(crate) fn counts_toward_plugin_session_cap(&self, count: PluginSessionCount) -> bool {
+        if self.is_trashed() {
+            return false;
+        }
+        match count {
+            // A Session left un-archived keeps its worktree and build cache, so
+            // the slot stays taken until the user deletes or archives it.
+            PluginSessionCount::Retained => !self.is_archived(),
+            PluginSessionCount::Live => {
+                self.plugin_revival_pending
+                    || (!self.is_archived()
+                        && !self.is_snoozed()
+                        && matches!(
+                            self.status,
+                            Status::Creating | Status::Starting | Status::Running | Status::Waiting
+                        ))
+            }
+        }
     }
 
     /// The mutually-exclusive lifecycle bucket a session renders in.
@@ -552,26 +562,26 @@ mod tests {
     fn plugin_revival_pending_counts_unconditionally() {
         let mut i = inst();
         i.status = Status::Idle;
-        assert!(!i.counts_toward_plugin_session_cap());
+        assert!(!i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
 
         i.plugin_revival_pending = true;
-        assert!(i.counts_toward_plugin_session_cap());
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
 
         // `sessions.turn.send` marks pending before the wake that follows clears these; a
         // concurrent count caught in that gap must still see it as occupying a slot.
         i.archived_at = Some(Timestamp::now());
-        assert!(i.counts_toward_plugin_session_cap());
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
         i.archived_at = None;
         i.snoozed_until = Some(Timestamp::now() + crate::time::Duration::hours(1));
-        assert!(i.counts_toward_plugin_session_cap());
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
         i.snoozed_until = None;
 
         i.plugin_revival_pending = false;
         i.status = Status::Running;
-        assert!(i.counts_toward_plugin_session_cap());
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
 
         i.status = Status::Idle;
-        assert!(!i.counts_toward_plugin_session_cap());
+        assert!(!i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
     }
 
     /// A trashed row never reaches `apply_status_intent` (which returns early on it), so
@@ -582,10 +592,42 @@ mod tests {
         let mut i = inst();
         i.status = Status::Idle;
         i.plugin_revival_pending = true;
-        assert!(i.counts_toward_plugin_session_cap());
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
 
         i.trashed_at = Some(Timestamp::now());
-        assert!(!i.counts_toward_plugin_session_cap());
+        assert!(!i.counts_toward_plugin_session_cap(PluginSessionCount::Live));
+    }
+
+    /// `retained` keeps the slot for every Session the plugin still has: idle,
+    /// snoozed, and even a finished run left un-archived all hold it, because
+    /// each one keeps its worktree and build cache. Only delete (trash) and
+    /// archive release it.
+    #[test]
+    fn retained_counts_every_session_until_it_is_archived_or_trashed() {
+        let mut i = inst();
+        for status in [Status::Idle, Status::Running, Status::Waiting] {
+            i.status = status;
+            assert!(
+                i.counts_toward_plugin_session_cap(PluginSessionCount::Retained),
+                "{status:?} should hold a slot"
+            );
+            assert_eq!(
+                i.counts_toward_plugin_session_cap(PluginSessionCount::Live),
+                matches!(status, Status::Running | Status::Waiting),
+                "{status:?} under live"
+            );
+        }
+
+        i.snoozed_until = Some(Timestamp::now() + crate::time::Duration::hours(1));
+        assert!(i.counts_toward_plugin_session_cap(PluginSessionCount::Retained));
+        i.snoozed_until = None;
+
+        i.archive();
+        assert!(!i.counts_toward_plugin_session_cap(PluginSessionCount::Retained));
+
+        let mut trashed = inst();
+        trashed.trash();
+        assert!(!trashed.counts_toward_plugin_session_cap(PluginSessionCount::Retained));
     }
 
     /// `touch_last_accessed` is what `aoe send` and the TUI dispatch path

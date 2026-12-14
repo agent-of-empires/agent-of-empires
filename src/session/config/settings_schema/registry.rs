@@ -407,6 +407,7 @@ mod tests {
                 "restrict_agents",
                 "allowed_agents",
                 "max_concurrent_workers",
+                "plugin_session_count",
                 "replay_events",
                 "node_path",
                 "show_tool_durations",

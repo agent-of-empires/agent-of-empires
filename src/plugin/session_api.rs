@@ -611,17 +611,19 @@ async fn admit_and_create(
         }
     }
 
-    // Counts sessions the plugin is still actively driving, not every session it has ever
-    // created and kept around for review; a finished run left un-archived (the common case
-    // for a plugin like cron, where past runs are meant to stay inspectable) must not
-    // permanently occupy a concurrency slot.
+    // Counts what the setting says a plugin's slot means: the Sessions it is still
+    // driving, or (retained) every Session it created that is not deleted or archived,
+    // since each of those keeps its worktree and build cache.
+    let count_mode = crate::session::config::Config::load()
+        .map(|config| config.acp.plugin_session_count)
+        .unwrap_or_default();
     let active_sessions = {
         let instances = deps.session_service.instances.read().await;
         instances
             .iter()
             .filter(|i| {
                 i.created_by_plugin.as_deref() == Some(plugin_id)
-                    && i.counts_toward_plugin_session_cap()
+                    && i.counts_toward_plugin_session_cap(count_mode)
             })
             .count()
     };
@@ -714,18 +716,24 @@ async fn sessions_turn_send(
         // asynchronously, off the ACP event listener. Archived and trashed targets are exempt,
         // since a prompt never revives them.
         let marked_pending = {
+            let count_mode = crate::session::config::Config::load()
+                .map(|config| config.acp.plugin_session_count)
+                .unwrap_or_default();
             let mut instances = deps.session_service.instances.write().await;
             let needs_reservation = instances
                 .iter()
                 .find(|i| i.id == req.session_id)
-                .is_some_and(|i| i.ensure_startable().is_ok() && !i.counts_toward_plugin_session_cap());
+                .is_some_and(|i| {
+                    i.ensure_startable().is_ok()
+                        && !i.counts_toward_plugin_session_cap(count_mode)
+                });
             if needs_reservation {
                 let active_sessions = instances
                     .iter()
                     .filter(|i| {
                         i.id != req.session_id
                             && i.created_by_plugin.as_deref() == Some(plugin_id.as_str())
-                            && i.counts_toward_plugin_session_cap()
+                            && i.counts_toward_plugin_session_cap(count_mode)
                     })
                     .count();
                 if active_sessions >= MAX_ACTIVE_PLUGIN_SESSIONS {

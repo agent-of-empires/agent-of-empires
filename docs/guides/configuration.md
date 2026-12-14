@@ -149,6 +149,7 @@ Structured view defaults live under `[acp]`, not `[session]`:
 | `acp.rate_limit_auto_resume` | `false` | Respawn a worker parked on a provider rate limit once the reported reset passes. See [Rate-limit recovery](../structured-view/troubleshooting.md#rate-limits-and-agent-hand-off). |
 | `acp.rate_limit_failover` | `false` | Continue a session parked on a rate limit on another account from `acp.rate_limit_failover_accounts` instead of waiting for the reset. Host Claude sessions only; local-only. See [Automatic account failover](../structured-view/troubleshooting.md#automatic-account-failover). You are responsible for complying with the agent provider's terms for the accounts you configure. |
 | `acp.rate_limit_failover_accounts` | `[]` | Ordered failover pool: tool names declared under `agent_config_dir` that run the same agent as the session. Others are ignored with a warning. |
+| `acp.plugin_session_count` | `live` | What occupies one of a plugin's active-Session slots (the `MAX_ACTIVE_PLUGIN_SESSIONS` limit and auto-start's per-project in-flight count). `live` counts the Sessions the plugin is still driving; `retained` counts every Session it created until that Session is deleted or archived, so an un-archived finished run keeps its worktree and build cache on the books. Global only. |
 
 Agent status overrides use `[agents.<name>]`:
 

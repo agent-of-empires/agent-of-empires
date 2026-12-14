@@ -533,6 +533,21 @@ pub struct AcpConfig {
         summary = "How many Structured view Sessions can have their Agent running at the same time. Lower it to save memory."
     )]
     pub max_concurrent_workers: u32,
+    /// What occupies one of a plugin's active-Session slots. `live` counts the
+    /// Sessions the plugin is still driving; `retained` counts every Session it
+    /// created until that Session is deleted or archived. A finished run left
+    /// un-archived keeps its worktree and build cache, so `retained` is the one
+    /// that bounds how much a plugin can accumulate.
+    #[serde(default)]
+    #[setting(
+        label = "Count a plugin's Sessions",
+        widget = "select",
+        options = "live:While they are being driven,retained:Until deleted or archived",
+        global_only,
+        advanced,
+        summary = "Retained keeps a slot for every Session a plugin created, so finished Sessions cannot pile up without bound; live frees the slot as soon as a Session stops being driven."
+    )]
+    pub plugin_session_count: PluginSessionCount,
     /// Per-session retention cap on acp events. 0 = unlimited (default);
     /// set a non-zero value to bound disk usage on long-running sessions.
     #[serde(default = "default_replay_events")]
@@ -773,6 +788,20 @@ fn default_silent_orphan_grace_secs() -> u32 {
     120
 }
 
+/// What occupies a plugin's active-Session slot. See
+/// [`AcpConfig::plugin_session_count`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSessionCount {
+    /// Only Sessions the plugin is still driving (creating, starting, running,
+    /// waiting, or explicitly revived) hold a slot.
+    #[default]
+    Live,
+    /// Every Session the plugin created holds a slot until it is deleted or
+    /// archived, whatever its status.
+    Retained,
+}
+
 impl Default for AcpConfig {
     fn default() -> Self {
         Self {
@@ -782,6 +811,7 @@ impl Default for AcpConfig {
             restrict_agents: false,
             allowed_agents: Vec::new(),
             max_concurrent_workers: default_max_workers(),
+            plugin_session_count: PluginSessionCount::default(),
             replay_events: default_replay_events(),
             node_path: String::new(),
             show_tool_durations: true,

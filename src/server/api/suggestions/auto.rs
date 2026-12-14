@@ -134,13 +134,14 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
+    count: crate::session::config::PluginSessionCount,
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for start in started {
         let Some(instance) = instances
             .iter()
             .find(|instance| instance.id == start.session_id)
-            .filter(|instance| instance.counts_toward_plugin_session_cap())
+            .filter(|instance| instance.counts_toward_plugin_session_cap(count))
         else {
             continue;
         };
@@ -362,6 +363,11 @@ async fn sweep_criterion(
     }
     // What this pass starts itself, since a publish is not due before these
     // creates land.
+    // What a Session has to be for the Project to count it as in flight: the
+    // Sessions the daemon is driving, or every Session the plugin still holds.
+    let count_mode = crate::session::config::Config::load()
+        .map(|config| config.acp.plugin_session_count)
+        .unwrap_or_default();
     let mut reserved: HashMap<String, usize> = HashMap::new();
     let remaining = allowance.left((provider.id.clone(), criterion.to_string()), cap);
     for item in candidates {
@@ -388,7 +394,7 @@ async fn sweep_criterion(
                     // while this pass awaited a create holds a slot too.
                     let held = {
                         let instances = state.instances.read().await;
-                        in_flight_per_project(&started, &instances)
+                        in_flight_per_project(&started, &instances, count_mode)
                             .get(&path)
                             .copied()
                             .unwrap_or(0)
@@ -602,7 +608,11 @@ mod tests {
         let started = [running("w", Some("/repos/linked-worktree"))];
         let instances = [running_instance("w", Some("/repos/main"))];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(
+                &started,
+                &instances,
+                crate::session::config::PluginSessionCount::Live,
+            ),
             HashMap::from([(String::from("/repos/linked-worktree"), 1)])
         );
     }
@@ -625,7 +635,11 @@ mod tests {
             parked,
         ];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(
+                &started,
+                &instances,
+                crate::session::config::PluginSessionCount::Live,
+            ),
             HashMap::from([
                 (String::from("/repos/main"), 1),
                 (String::from("/tmp/aoe-worktree/live"), 1),
