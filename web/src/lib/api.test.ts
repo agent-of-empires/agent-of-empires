@@ -1307,16 +1307,17 @@ it("pasteImage uploads raw base64 and returns the host path", async () => {
 });
 
 it.each([
-  ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), true],
-  ["another refusal", () => Promise.resolve(json({ error: "not_an_image" }, 400)), false],
-  ["an OK reply without a path", () => Promise.resolve(json({})), false],
-  ["a network error", () => Promise.reject(new TypeError("offline")), false],
-])("pasteImage throws a PasteImageError on %s", async (_name, reply, tooLarge) => {
+  ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), "too_large"],
+  ["a refused format", () => Promise.resolve(json({ error: "not_an_image" }, 400)), "unsupported"],
+  ["another refusal", () => Promise.resolve(json({ error: "empty" }, 400)), "failed"],
+  ["an OK reply without a path", () => Promise.resolve(json({})), "failed"],
+  ["a network error", () => Promise.reject(new TypeError("offline")), "failed"],
+])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
   fetchSpy.mockImplementationOnce(reply);
   const file = new File(["hi"], "img.png", { type: "image/png" });
   const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
   expect(thrown).toBeInstanceOf(api.PasteImageError);
-  expect((thrown as InstanceType<typeof api.PasteImageError>).tooLarge).toBe(tooLarge);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
 
 it("drops an image upload revoked during file decoding without replaying it", async () => {

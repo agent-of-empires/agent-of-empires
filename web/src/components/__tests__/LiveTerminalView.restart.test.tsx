@@ -399,14 +399,15 @@ describe("read-only live consumers with the real socket and terminal", () => {
   });
 
   it.each([
-    [413, "shot.png not attached: images over 5 MiB are refused."],
-    [500, "shot.png not attached: the upload failed."],
-  ])("reports a dropped image the Daemon answers with %i and pastes nothing", async (status, message) => {
+    [413, "too_large", "shot.png not attached: images over 5 MiB are refused."],
+    [400, "not_an_image", "shot.png not attached: only PNG, JPEG, GIF and WebP images are accepted."],
+    [500, "write_failed", "shot.png not attached: the upload failed."],
+  ])("reports a dropped image the Daemon answers with %i %s and pastes nothing", async (status, code, message) => {
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: "too_large" }), { status })),
+      vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: code }), { status })),
     );
     try {
       const view = render(<TerminalView session={makeSession({ id: `failed-image-${status}` })} readOnly={false} />);

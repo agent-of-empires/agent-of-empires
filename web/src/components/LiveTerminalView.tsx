@@ -60,6 +60,12 @@ interface Props {
   terminalIndex?: number;
 }
 
+const UPLOAD_REFUSALS: Record<PasteImageError["reason"], string> = {
+  too_large: "images over 5 MiB are refused.",
+  unsupported: "only PNG, JPEG, GIF and WebP images are accepted.",
+  failed: "the upload failed.",
+};
+
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
 export const BLOCKED_HOLD_MS = 2000;
 /** Past the fit's resize debounce: a view that reports no new grid by then claims with its last one. */
@@ -434,12 +440,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       try {
         return await pasteImage(session.id, file, canWrite);
       } catch (e) {
-        const name = file.name || "Image";
-        reportError(
-          e instanceof PasteImageError && e.tooLarge
-            ? `${name} not attached: images over 5 MiB are refused.`
-            : `${name} not attached: the upload failed.`,
-        );
+        const reason = e instanceof PasteImageError ? e.reason : "failed";
+        reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
         return null;
       }
     },

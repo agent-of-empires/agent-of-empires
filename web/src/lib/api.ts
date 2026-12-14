@@ -529,12 +529,12 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
-/** An image the Daemon did not store; `tooLarge` when it refused the size (HTTP 413). */
+/** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
 export class PasteImageError extends Error {
-  readonly tooLarge: boolean;
-  constructor(tooLarge: boolean) {
-    super(tooLarge ? "image too large" : "image upload failed");
-    this.tooLarge = tooLarge;
+  readonly reason: "too_large" | "unsupported" | "failed";
+  constructor(reason: PasteImageError["reason"]) {
+    super(`image upload ${reason}`);
+    this.reason = reason;
   }
 }
 
@@ -553,11 +553,12 @@ export async function pasteImage(id: string, file: File, canUpload: () => boolea
     if (!canUpload()) return null;
     reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
   } catch {
-    throw new PasteImageError(false);
+    throw new PasteImageError("failed");
   }
   const path = reply.ok ? stringField(reply.payload, "path") : undefined;
-  if (path === undefined) throw new PasteImageError(reply.status === 413);
-  return path;
+  if (path !== undefined) return path;
+  if (reply.status === 413) throw new PasteImageError("too_large");
+  throw new PasteImageError(stringField(reply.payload, "error") === "not_an_image" ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0

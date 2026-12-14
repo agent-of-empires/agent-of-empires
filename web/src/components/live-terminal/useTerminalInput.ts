@@ -18,9 +18,7 @@ import {
 } from "./keySequences";
 
 const textareaOf = (e: Event) => (e.target instanceof HTMLTextAreaElement ? e.target : null);
-// The formats paste-image accepts.
-const UPLOADABLE_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-const isUploadableImage = (f: { type: string }) => UPLOADABLE_IMAGE_TYPES.includes(f.type);
+const isImage = (f: { type: string }) => f.type.startsWith("image/");
 
 /** Keyboard, IME, paste, and file drop handling for the hidden terminal input and App's persistent keyboard proxy. */
 export function useTerminalInput({
@@ -203,7 +201,7 @@ export function useTerminalInput({
       const imageFiles = Array.from(e.clipboardData?.items ?? [])
         .filter((it) => it.kind === "file")
         .map((it) => it.getAsFile())
-        .filter((f): f is File => f != null && isUploadableImage(f));
+        .filter((f): f is File => f != null && isImage(f));
       e.preventDefault();
       invalidateRetainedImeContext(textareaOf(e));
       if (imageFiles.length === 0) {
@@ -220,24 +218,26 @@ export function useTerminalInput({
     (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
-      const images = Array.from(e.dataTransfer.items).some(isUploadableImage);
+      // Safari lists no items during a file drag, so only a listing without an image refuses it.
+      const items = Array.from(e.dataTransfer.items);
+      const images = items.length === 0 || items.some(isImage);
       e.dataTransfer.dropEffect = images && captureWriteAdmission()() ? "copy" : "none";
     },
     [captureWriteAdmission],
   );
 
-  // A drop types the uploaded images' paths, as a native terminal types a dropped file's path.
+  /** Types the uploaded images' paths, as a native terminal types a dropped file's path; true when it took any. */
   const onDrop = useCallback(
     (e: DragEvent) => {
-      if (!e.dataTransfer?.types.includes("Files")) return;
+      if (!e.dataTransfer?.types.includes("Files")) return false;
       e.preventDefault();
       const canWrite = captureWriteAdmission();
-      const imageFiles = Array.from(e.dataTransfer.files).filter(isUploadableImage);
-      if (!canWrite() || imageFiles.length === 0) return;
-      inputRef.current?.focus();
+      const imageFiles = Array.from(e.dataTransfer.files).filter(isImage);
+      if (!canWrite() || imageFiles.length === 0) return false;
       void pasteImages("", imageFiles, canWrite);
+      return true;
     },
-    [inputRef, pasteImages, captureWriteAdmission],
+    [pasteImages, captureWriteAdmission],
   );
 
   // Composition text is sent by the hidden input's diff at compositionend; this only gates key handling.

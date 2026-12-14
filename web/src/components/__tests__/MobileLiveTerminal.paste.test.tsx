@@ -157,22 +157,24 @@ describe("MobileLiveTerminal file drop", () => {
   });
 
   it("uploads dropped images and pastes their paths into the focused pane (#6979)", async () => {
-    const upload = vi.fn(async (f: File) => `/repo/${f.name}`);
+    const upload = vi.fn(async (f: File) => (f.type === "image/heic" ? null : `/repo/${f.name}`));
     const { input, sendPaste } = renderTerm(upload);
     const root = input.closest<HTMLElement>("[data-live-terminal]")!;
     const notes = new File(["x"], "notes.txt", { type: "text/plain" });
     const heic = new File(["x"], "photo.heic", { type: "image/heic" });
     const [a, b] = [png("a.png"), png("my shot.png")];
+    // Safari lists no items during a file drag, so an empty listing is taken too.
     for (const [dragged, effect] of [
       [[a, notes], "copy"],
-      [[notes, heic], "none"],
+      [[notes], "none"],
+      [[], "copy"],
     ] as const) {
       const over = files(...dragged);
       expect(fireEvent.dragOver(root, over)).toBe(false);
       expect(over.dataTransfer.dropEffect).toBe(effect);
     }
     expect(fireEvent.drop(root, files(a, notes, heic, b))).toBe(false);
-    expect(upload.mock.calls.map(([f]) => f)).toEqual([a, b]);
+    expect(upload.mock.calls.map(([f]) => f)).toEqual([a, heic, b]);
     expect(document.activeElement).toBe(input);
     await vi.waitFor(() => expect(sendPaste).toHaveBeenCalledWith(" /repo/a.png /repo/my\\ shot.png ", false));
   });
