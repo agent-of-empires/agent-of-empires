@@ -1510,7 +1510,7 @@ export function SessionWizard({
   });
   const pullOfferRef = useLatestRef(pullOffer);
   // The folded rows unfold when one of them must be seen to launch: a failure that blames the
-  // sandbox, a switch left on that can't launch, or a deleted Profile to pick again.
+  // sandbox, or a switch left on that can't launch.
   const needsHiddenRow =
     !nameOnly &&
     ((!!state.failure && failureFields(state.failure).some((f) => f !== "path")) ||
@@ -1521,8 +1521,7 @@ export function SessionWizard({
         d.structuredViewOffered &&
         structuredBlocked === "adapter_missing" &&
         canFixStructuredView &&
-        selectedAgent?.acp_installable === true) ||
-      agentsStatus === "missing");
+        selectedAgent?.acp_installable === true));
   if (needsHiddenRow !== hiddenRowNeeded) {
     setHiddenRowNeeded(needsHiddenRow);
     if (needsHiddenRow) setMoreOpen(true);
@@ -1560,7 +1559,6 @@ export function SessionWizard({
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
   const foldedSummary = [
-    profileRowShown && d.profile && `profile ${d.profile}`,
     d.extraRepoPaths.length > 0 && "extra repos",
     d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
@@ -1663,6 +1661,13 @@ export function SessionWizard({
           highlight={failed?.row === "project" ? "error" : !d.scratch && !d.path}
           onOpen={openPanel("project")}
         />
+        {profileRowShown && (
+          <NavRow
+            label="Profile"
+            value={`${d.profile || (servedProfile ? `Server default (${servedProfile})` : "Server default")}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+            onOpen={openPanel("profile")}
+          />
+        )}
         <NavRow
           label="Agent"
           testId="wizard-agent-row"
@@ -1717,13 +1722,6 @@ export function SessionWizard({
 
       <MoreOptions open={moreOpen} onToggle={toggleMore} summary={foldedSummary}>
         <RowGroup>
-          {profileRowShown && (
-            <NavRow
-              label="Profile"
-              value={`${d.profile || "Server default"}${d.profile && d.profileDirty ? " (custom)" : ""}`}
-              onOpen={openPanel("profile")}
-            />
-          )}
           {d.path && !d.scratch && (
             <NavRow
               label="Extra repos"
