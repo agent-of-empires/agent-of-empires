@@ -34,7 +34,7 @@ import { Composer } from "./Composer";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
-import type { NewSessionLike } from "./ContainerGoneBanner";
+import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
@@ -359,8 +359,6 @@ function AcpChrome({
           canRestart={!!view.canRestartAgent}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
-          recreateContainer={view.recreateContainer}
-          newSession={view.newSessionLike}
         />
       </div>
 
@@ -466,6 +464,18 @@ function AcpChrome({
                 }
               })}
 
+              {session.card === "container-gone" && state.startupError && (
+                <ContainerGoneCard
+                  sessionId={sessionId}
+                  message={state.startupError}
+                  canRestart={!!view.canRestartAgent}
+                  recreateContainer={view.recreateContainer}
+                  newSession={view.newSessionLike}
+                  onRestore={view.onRestore}
+                  // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
+                  onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
+                />
+              )}
               {session.card === "stopped" && (
                 <StoppedCard
                   sessionId={sessionId}

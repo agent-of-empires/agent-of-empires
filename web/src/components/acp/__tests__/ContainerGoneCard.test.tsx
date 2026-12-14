@@ -8,6 +8,7 @@ import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 import type { RecreateContainerBlock } from "../../sidebar/sessionActionTargets";
 import { composerBlockedReason, containerGoneRemedy, type ContainerGoneRemedy } from "../containerGone";
+import { ContainerGoneCard } from "../ContainerGoneCard";
 import { isNewSessionStarting } from "../startupWait";
 import { SessionBanners } from "../SessionBanners";
 
@@ -19,7 +20,8 @@ afterEach(() => {
 const GONE = "This Session's sandbox container is gone. Recreate it or start a new Session and container.";
 const frame = (seq: number, event: AcpEvent): Action => ({ kind: "frame", frame: { session_id: "s1", seq, event } });
 
-/** A started Session whose last startup error is `event`, owned as StructuredView owns it. */
+/** A started Session whose last startup error is `event`, with the banners and the card wired as StructuredView wires
+ *  them. */
 function renderFailed(
   event: AcpEvent,
   {
@@ -47,22 +49,35 @@ function renderFailed(
       maxRetries: 7,
     } as const;
     return (
-      <SessionBanners
-        sessionId="s1"
-        state={state}
-        startingAgent={isNewSessionStarting(state, connection, "absent", true) ? "Claude" : null}
-        canRestart={canRestart}
-        onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
-        acpWorkerState="absent"
-        trashedAt={null}
-        archivedAt={null}
-        snoozedUntil={null}
-        dismissError={vi.fn()}
-        onSwitchToTerminal={vi.fn()}
-        recreateContainer={{ block, title: "my-session" }}
-        onRestore={onRestore}
-        newSession={{ project: "proj", open: openNew }}
-      />
+      <>
+        <SessionBanners
+          sessionId="s1"
+          state={state}
+          startingAgent={isNewSessionStarting(state, connection, "absent", true) ? "Claude" : null}
+          canRestart={canRestart}
+          onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
+          acpWorkerState="absent"
+          trashedAt={null}
+          archivedAt={null}
+          snoozedUntil={null}
+          dismissError={vi.fn()}
+          onSwitchToTerminal={vi.fn()}
+          onRestore={onRestore}
+        />
+        {state.startupError && state.startupCause?.kind === "container_missing" && (
+          <ContainerGoneCard
+            sessionId="s1"
+            message={state.startupError}
+            canRestart={canRestart}
+            recreateContainer={{ block, title: "my-session" }}
+            newSession={{ project: "proj", open: openNew }}
+            onRestore={onRestore}
+            onRecreated={() =>
+              send({ kind: "restart_started", epoch: state.restartEpoch, retriedError: state.startupError ?? "" })
+            }
+          />
+        )}
+      </>
     );
   }
   render(<Owner />);
@@ -71,10 +86,9 @@ function renderFailed(
 
 const GONE_LINE = "This Session's sandbox container is gone.";
 const typed: AcpEvent = { AgentStartupError: { message: GONE, cause: { kind: "container_missing" } } };
-const buttons = () =>
-  Array.from(screen.getByTestId("container-gone-banner").querySelectorAll("button"), (b) => b.textContent);
+const buttons = () => Array.from(screen.getByTestId("state-card").querySelectorAll("button"), (b) => b.textContent);
 
-describe("ContainerGoneBanner", () => {
+describe("ContainerGoneCard", () => {
   it("offers Recreate container and a New Session in the Project, not Retry or Terminal view", async () => {
     const { openNew } = renderFailed(typed);
     expect(screen.queryByTestId("startup-error-banner")).toBeNull();
@@ -138,19 +152,19 @@ describe("ContainerGoneBanner", () => {
     expect(requests.some((r) => r.startsWith("POST"))).toBe(false);
     await act(async () => fireEvent.click(screen.getByTestId("recreate-container-confirm")));
     expect(requests).toContain("POST /api/sessions/s1/recreate-container");
-    expect(screen.queryByTestId("container-gone-banner")).toBeNull();
+    expect(screen.queryByTestId("state-card")).toBeNull();
     expect(screen.getByTestId("startup-wait-line").textContent).toContain("Starting Claude…");
   });
 
   it("leaves an untyped startup error to the generic banner", () => {
     renderFailed({ AgentStartupError: { message: GONE } });
-    expect(screen.queryByTestId("container-gone-banner")).toBeNull();
+    expect(screen.queryByTestId("state-card")).toBeNull();
     expect(screen.getByTestId("startup-error-banner")).toBeTruthy();
   });
 });
 
 describe("composerBlockedReason", () => {
-  it("names the same remedy as the banner, for every Session state the composer is shown in", () => {
+  it("names the same remedy as the card, for every Session state the composer is shown in", () => {
     const rows: [boolean, RecreateContainerBlock | null, ContainerGoneRemedy, string][] = [
       [true, null, "recreate", "Recreate the container to send messages."],
       [false, null, "owner", "Ask the owner to recreate the container."],

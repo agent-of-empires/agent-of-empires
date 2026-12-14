@@ -3,9 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import type { AcpState } from "../../lib/acpTypes";
 import { RATTLES } from "../../lib/rattles";
-import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { IntegrationLostBanner } from "./IntegrationLostBanner";
-import { ContainerGoneBanner, type NewSessionLike } from "./ContainerGoneBanner";
 import { BUTTON_SECONDARY_SM, BUTTON_WARNING_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { WarningStrip } from "../panelParts";
@@ -28,8 +26,6 @@ export function SessionBanners({
   canRestart,
   onRestarted,
   onRestartFailed,
-  recreateContainer,
-  newSession,
 }: {
   sessionId: string;
   /** The session's `tool`, for the sandbox login a startup error offers. */
@@ -41,9 +37,6 @@ export function SessionBanners({
   canRestart: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
-  recreateContainer: RecreateContainer;
-  /** Opens the wizard for a Session like this one; omitted on a read-only server. */
-  newSession?: NewSessionLike;
   acpWorkerState: "absent" | "resuming" | "running" | "stopping";
   trashedAt: string | null;
   archivedAt: string | null;
@@ -64,18 +57,6 @@ export function SessionBanners({
   const idle = healthy && !state.turnActive;
   return (
     <>
-      {state.startupError && state.startupCause?.kind === "container_missing" && (
-        <ContainerGoneBanner
-          sessionId={sessionId}
-          message={state.startupError}
-          canRestart={canRestart}
-          recreateContainer={recreateContainer}
-          newSession={newSession}
-          onRestore={onRestore}
-          // As a Retry does, so the startup line replaces the banner until the Agent starts or fails again.
-          onRecreated={() => onRestarted?.(state.restartEpoch, state.startupError ?? "")}
-        />
-      )}
       {state.startupError && state.startupCause?.kind !== "container_missing" && (
         <StartupErrorBanner
           sessionId={sessionId}
