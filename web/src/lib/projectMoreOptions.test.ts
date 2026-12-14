@@ -6,6 +6,7 @@ const none: MoreOptionsValues = {
   worktree: "inherit",
   container: "inherit",
   rename: "inherit",
+  agent: "",
   mcpAccess: "inherit",
 };
 
@@ -25,6 +26,10 @@ describe("moreOptionsSummary", () => {
     {
       values: { ...none, worktree: "on", mcpAccess: "tree" },
       line: "worktree on · tools own tree · container and rename: global",
+    },
+    {
+      values: { ...none, rename: "on", agent: "codex", mcpAccess: "tree" },
+      line: "rename on · agent codex · tools own tree · worktree and container: global",
     },
     {
       values: { ...none, rename: "off", mcpAccess: "profile" },
