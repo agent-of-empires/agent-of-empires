@@ -222,9 +222,6 @@ impl<S: BroadcastSink> Drain<S> {
                 );
                 self.drop_handle(&lease, Some("user_stopped"), Some(container_gone_error()))
                     .await;
-                if let Some(carried) = lease.carried_prompts() {
-                    carried.clear();
-                }
                 return;
             }
             if startup_unrecovered {
@@ -271,7 +268,7 @@ impl<S: BroadcastSink> Drain<S> {
     async fn pump(
         &mut self,
         inbound: &mut mpsc::Receiver<Event>,
-        generation: u64,
+        epoch: u64,
     ) -> (StreamEnd, Option<Persisted>) {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
@@ -279,8 +276,7 @@ impl<S: BroadcastSink> Drain<S> {
         while let Some(event) = inbound.recv().await {
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
-            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(generation)
-            {
+            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(epoch) {
                 continue;
             }
             match &event {
@@ -309,7 +305,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 &Event::SessionContextReset {
                                     reason: pending.reason,
                                 },
-                                generation,
+                                epoch,
                             )
                         });
                         let id = self.session_id.clone();
@@ -319,7 +315,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 &pending.profile,
                                 &id,
                                 crate::migrations::v033_isolate_sandbox_content::NativeContextView::Structured,
-                                generation,
+                                epoch,
                                 &pending.transactions,
                                 Some(&assigned),
                             )
@@ -338,7 +334,7 @@ impl<S: BroadcastSink> Drain<S> {
                                     &Event::startup_error(format!(
                                         "Could not commit the isolated native context: {error}"
                                     )),
-                                    generation,
+                                    epoch,
                                 )
                             });
                             let client = self
@@ -346,7 +342,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 .lock()
                                 .await
                                 .get(&self.session_id)
-                                .filter(|handle| handle.lease.epoch() == generation)
+                                .filter(|handle| handle.lease.epoch() == epoch)
                                 .map(|handle| Arc::clone(&handle.client));
                             if let Some(client) = client {
                                 let _ = client.shutdown().await;
@@ -361,7 +357,7 @@ impl<S: BroadcastSink> Drain<S> {
                     self.recovery = None;
                     let mut workers = self.workers.lock().await;
                     if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != generation {
+                        if handle.lease.epoch() != epoch {
                             continue;
                         }
                         handle.native_session_id = Some(acp_session_id.clone());
@@ -380,7 +376,7 @@ impl<S: BroadcastSink> Drain<S> {
                 Event::SessionContextReset { reason } => {
                     let mut workers = self.workers.lock().await;
                     if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != generation {
+                        if handle.lease.epoch() != epoch {
                             continue;
                         }
                         handle.native_session_id = None;
@@ -405,13 +401,13 @@ impl<S: BroadcastSink> Drain<S> {
                     &self.session_id,
                     |seq| {
                         self.sink
-                            .queue_from_worker(&self.session_id, seq, &event, generation)
+                            .queue_from_worker(&self.session_id, seq, &event, epoch)
                     },
                 ));
             } else {
                 publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
                     self.sink
-                        .publish_from_worker(&self.session_id, seq, &event, generation)
+                        .publish_from_worker(&self.session_id, seq, &event, epoch)
                 });
             }
             // A new connection retires the degraded notice, so a degraded worker re-asserts it.
@@ -426,7 +422,7 @@ impl<S: BroadcastSink> Drain<S> {
                             &self.session_id,
                             seq,
                             &proxy_degraded_notice(&name),
-                            generation,
+                            epoch,
                         )
                     });
                 }
@@ -666,7 +662,10 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     fn report_control_loss(&self, lease: &Lease, client: &AcpClient, loss: ControlLoss) {
-        if worker_registry::stop_requested(&self.session_id) {
+        let replaced = !lock_recover(&self.lifecycle)
+            .running(&self.session_id)
+            .is_some_and(|(current, _)| &current == lease);
+        if replaced || worker_registry::stop_requested(&self.session_id) {
             return;
         }
         // A completion published before the channel closed already ended the turn.
@@ -2078,6 +2077,35 @@ mod tests {
                 .count();
             assert_eq!(published, usize::from(!deliberate), "{name}: published");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_control_loss_is_not_reported_for_a_worker_already_torn_down() {
+        let (_home, _tmp) = isolate_home();
+        let id = "s-loss-after-teardown";
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        let (client, _client_tx) = crate::acp::acp_client::AcpClient::fake_for_test(
+            crate::acp::state::AcpSessionId(id.into()),
+        );
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let client = Arc::clone(&sup.workers.lock().await[id].client);
+        sup.test_remove_worker(id).await;
+
+        recovery_test_drain(&sup, id).report_control_loss(
+            &lease,
+            &client,
+            ControlLoss {
+                io_error: None,
+                turn_in_flight: true,
+                proxied: false,
+            },
+        );
+
+        assert!(sink.frames.lock().unwrap().is_empty());
     }
 
     /// A runner whose proxied agent is gone loses its integration; a plain
@@ -3556,7 +3584,6 @@ mod tests {
         );
     }
 
-    /// A sandboxed Session whose worker ended is reported as gone only when the runtime says its container is.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_crash_respawn_parks_only_when_the_sandbox_container_is_gone() {
@@ -3582,7 +3609,7 @@ n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
 echo "Error: No such container: $3" >&2; exit 1 ;;
 meeting)
 : > ROOT/probe.$$
-i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done
+i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 8 ]; do i=$((i + 1)); sleep 0.02; done
 echo "Error: No such container: $3" >&2; exit 1 ;;
 vanishing|removing|dead|running|exited)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
@@ -3628,7 +3655,6 @@ exit 0
             ContainerGoneRow {
                 name: "gone",
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3653,14 +3679,12 @@ exit 0
                 name: "gone, record deleted",
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "attached, gone",
                 attached: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3668,7 +3692,6 @@ exit 0
                 attached: true,
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3676,14 +3699,12 @@ exit 0
                 before_assignment: true,
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "before assignment, gone",
                 before_assignment: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3691,7 +3712,6 @@ exit 0
                 reaper: true,
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3700,7 +3720,6 @@ exit 0
                 attached: true,
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3790,7 +3809,6 @@ exit 0
                 name: "vanishing after one running answer",
                 runtime: "vanishing",
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3799,21 +3817,18 @@ exit 0
                 reaper: true,
                 record_deleted: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "removing for good",
                 runtime: "removing",
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "dead",
                 runtime: "dead",
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3854,6 +3869,8 @@ exit 0
             },
             ContainerGoneRow {
                 name: "reaper, restart marker of generation 7",
+                runtime: "dead",
+                probes: Some(0),
                 stopped: Some(&["restart_pending"]),
                 reaper: true,
                 record_deleted: true,
@@ -3863,30 +3880,17 @@ exit 0
                 ..ROW
             },
             ContainerGoneRow {
-                name: "reaper, restart marker, the runtime is not asked",
-                runtime: "dead",
-                stopped: Some(&["restart_pending"]),
-                reaper: true,
-                record_deleted: true,
-                restart_marker: true,
-                restart_pending: true,
-                probes: Some(0),
-                ..ROW
-            },
-            ContainerGoneRow {
                 name: "drain and reaper probe the same container together",
                 runtime: "meeting",
                 record_deleted: true,
                 alongside_reaper: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "gone, prompts carried by the lease",
                 carried: true,
                 reports_container_missing: true,
-                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
         ];
@@ -4096,10 +4100,10 @@ exit 0
             ));
         }
         let stopped = stopped_reasons(&sink, &id);
-        if row.reports_container_missing && stopped.len() != 1 {
-            note(format!("the turn ends exactly once, got {stopped:?}"));
-        }
-        if let Some(want) = row.stopped {
+        let ends_once = row
+            .reports_container_missing
+            .then_some(&["user_stopped"][..]);
+        if let Some(want) = row.stopped.or(ends_once) {
             if stopped != want {
                 note(format!("stopped: {stopped:?}, want {want:?}"));
             }

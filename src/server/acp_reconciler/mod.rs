@@ -157,7 +157,7 @@ fn open_turn_kinds(store: &EventStore, id: &str) -> Option<(bool, bool)> {
 
 /// `query_store` after the writer has stored every queued worker event: a probe that
 /// gates a stop or replacement must not miss work still in the write queue.
-async fn query_flushed<T: Send + 'static>(
+pub(crate) async fn query_flushed<T: Send + 'static>(
     supervisor: &Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
     store: &Arc<EventStore>,
     id: &str,
@@ -248,6 +248,14 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+        restart_requested.insert(id);
+    }
+    for id in supervisor.take_explicit_retries() {
+        if supervisor.worker_state(&id).await == AcpWorkerState::Stopping {
+            supervisor.note_explicit_retry(&id);
+            continue;
+        }
+        attempted.remove(&id);
         restart_requested.insert(id);
     }
     // Pre-session startup failures re-arm under the ordinary budget.
@@ -362,7 +370,6 @@ pub async fn reconcile_acp_workers(
             AcpWorkerState::Running | AcpWorkerState::Resuming => {
                 // Already owned; a live worker is also the user's retry, so un-park.
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
-                supervisor.take_explicit_retry(&id);
                 attempted.insert(id);
                 continue;
             }
@@ -385,6 +392,7 @@ pub async fn reconcile_acp_workers(
         if crate::process::worker_registry::stop_requested(&id) {
             if with_queued_prompts.contains(&id)
                 && !stop_notified.contains(&id)
+                && state.session_service.waits_on_missing_container(&id).await == Some(false)
                 && crate::server::api::publish_startup_error_if_current(
                     state,
                     &id,
@@ -406,9 +414,6 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         // A removed container waits for an explicit start, whatever is queued (#6971).
-        if supervisor.take_explicit_retry(&id) {
-            restart_requested.insert(id.clone());
-        }
         if !restart_requested.contains(&id) {
             let Some(waiting) = state.session_service.waits_on_missing_container(&id).await else {
                 continue;
@@ -2276,10 +2281,6 @@ mod tests {
         }
     }
 
-    /// A sandboxed session whose newest startup error is `ContainerMissing` and whose container
-    /// is missing, or can't be asked about, is not started by the reconciler, before or after a
-    /// Daemon restart, nor revived by a plugin message, whether or not its sandbox login is in
-    /// place. No container is created or started (#6971).
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2291,7 +2292,12 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let mut failures = Vec::new();
 
-        let runtimes: [(&str, fn(&std::path::Path) -> (EnvGuard, std::path::PathBuf)); 2] = [
+        type Install = fn(&std::path::Path) -> (EnvGuard, std::path::PathBuf);
+        let runtimes: [(&str, Install); 3] = [
+            (
+                "hanging runtime",
+                crate::session::test_support::hanging_inspect_container_runtime,
+            ),
             (
                 "failing runtime",
                 crate::session::test_support::failing_container_runtime,
@@ -2313,11 +2319,12 @@ mod tests {
             ];
             for (name, queued, pinned, noted_failure) in reconciler_rows {
                 let id = "s-gone-reconciler";
-                let mut inst =
-                    test_fixtures::structured_instance(id, &project.path().to_string_lossy());
-                let shared =
-                    crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
-                crate::session::test_support::write_fake_shared_credential(&shared);
+                let mut inst = test_fixtures::sandboxed_instance(
+                    home.path(),
+                    id,
+                    &project.path().to_string_lossy(),
+                    true,
+                );
                 inst.status = crate::session::Status::Idle;
                 if queued {
                     inst.queued_prompts.push(test_fixtures::queued_prompt());
@@ -2388,9 +2395,6 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// A session whose newest startup error is `ContainerMissing` waits only while its container
-    /// is really missing: once it exists again, or the session never lost it, the reconciler
-    /// starts the session, behind a queue or after a rate limit (#6971).
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2448,8 +2452,6 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// A plugin message to a session whose newest startup error is `ContainerMissing` is not
-    /// refused as a revival once the container exists (#6971).
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2473,21 +2475,22 @@ mod tests {
 
             let result = plugin_message_turn(&state.session_service, id).await;
 
-            assert!(
-                !matches!(result, Err(SendTurnError::RevivalRefused)),
-                "login_in_place={login_in_place}: refused as a revival"
-            );
-            if !login_in_place {
+            let answer = result.map_err(|e| e.to_string());
+            if login_in_place {
+                assert_eq!(
+                    answer,
+                    Err(SendTurnError::WorkerNotReady.to_string()),
+                    "the start was attempted"
+                );
+            } else {
                 assert!(
-                    matches!(result, Err(SendTurnError::LoginRequired(_))),
-                    "login_in_place=false: the login gate answers"
+                    answer.is_err_and(|e| e.contains("login")),
+                    "the login gate answers"
                 );
             }
         }
     }
 
-    /// An event log that can't be read leaves a session that waits on a missing container
-    /// unstarted and unpinned (#6971).
     #[tokio::test]
     #[serial_test::serial]
     async fn an_unreadable_log_leaves_a_waiting_session_unpinned_and_unstarted() {
@@ -2522,7 +2525,6 @@ mod tests {
         assert_eq!(startup_errors(&state, id), logged_errors);
     }
 
-    /// A plugin message is refused too when the log can't say whether the session waits (#6971).
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2558,8 +2560,6 @@ mod tests {
         );
     }
 
-    /// The restart ids the reaper returns pass the hold in the same tick; a worker it tears
-    /// down without a restart marker does not (#6971).
     #[tokio::test]
     #[serial_test::serial]
     async fn a_restart_the_reaper_finds_passes_the_hold_in_its_tick() {
@@ -2617,8 +2617,6 @@ mod tests {
         }
     }
 
-    /// An explicit start whose attempt ends in `Retry` is attempted again on the next tick,
-    /// though the session still waits on a missing container (#6971).
     #[tokio::test]
     #[serial_test::serial]
     async fn an_explicit_start_that_retries_is_not_held_on_the_next_tick() {
@@ -2628,9 +2626,14 @@ mod tests {
         let before = startup_errors(&state, id);
         let title = state.instances.read().await[0].title.clone();
         state.instances.write().await[0].title = "renamed in memory only".to_string();
-        state.acp_supervisor.request_respawn(id);
 
         let mut tick = Tick::default();
+        let stopping = state.acp_supervisor.test_hold_stopping(id).unwrap();
+        state.acp_supervisor.note_explicit_retry(id);
+        tick.run(&state).await;
+        assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
+        state.acp_supervisor.test_settle_stopping(&stopping);
+
         for attempt in 1..=2 {
             tick.run(&state).await;
             assert!(
@@ -2642,12 +2645,57 @@ mod tests {
         }
 
         state.instances.write().await[0].title = title;
+        let purge = state.acp_supervisor.fence_spawn_admission(id);
+        tick.run(&state).await;
+        assert!(!tick.attempted.contains(id), "a purge defers the admission");
+        assert_eq!(startup_errors(&state, id), before);
+        drop(purge);
+
         tick.run(&state).await;
 
         assert_eq!(
             startup_errors(&state, id),
             before + 1,
             "the retried explicit start reached the launch"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_notice_does_not_end_the_wait_for_a_missing_container() {
+        let id = "s-gone-stopped";
+        let (_home, state, project) = test_state(id);
+        {
+            let mut instances = state.instances.write().await;
+            instances[0].status = crate::session::Status::Idle;
+            instances[0]
+                .queued_prompts
+                .push(test_fixtures::queued_prompt());
+        }
+        let record = crate::process::worker_registry::WorkerRecord::new(
+            id.into(),
+            std::process::id(),
+            crate::process::worker_registry::socket_path_for(id).unwrap(),
+            "aoe-agent".into(),
+            "aoe-agent".into(),
+            project.path().to_path_buf(),
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        );
+        crate::process::worker_registry::save(&record).unwrap();
+        crate::process::worker_registry::request_stop(&record).unwrap();
+        crate::process::worker_registry::retire_selected(&record).unwrap();
+        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
+
+        Tick::default().run(&state).await;
+
+        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
+        assert_eq!(
+            state.session_service.waits_on_missing_container(id).await,
+            Some(true)
         );
     }
 

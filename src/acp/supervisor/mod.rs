@@ -40,6 +40,7 @@ pub(crate) use agents::{
     apply_agent_command_override, command_override_for_spawn, Classified, SessionAgent,
 };
 pub(crate) use drain::container_remains;
+pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
 pub use sink::{BroadcastSink, ChannelSink, Persisted};
 
@@ -722,8 +723,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.explicit_retries).insert(session_id.to_string());
     }
 
-    pub fn take_explicit_retry(&self, session_id: &str) -> bool {
-        lock_recover(&self.explicit_retries).remove(session_id)
+    pub fn take_explicit_retries(&self) -> Vec<String> {
+        lock_recover(&self.explicit_retries).drain().collect()
     }
 
     pub fn take_respawned_in_place(&self) -> Vec<String> {

@@ -4227,61 +4227,38 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
     );
 }
 
-/// A prompt typed on the CLI to a session that waits on a missing container is queued, whether
-/// or not a stop or a rate-limit park also holds the session. Nothing is started (#6971).
 #[tokio::test]
 #[serial_test::serial]
 async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
-    // (name, stop file, parked on a rate limit)
+    // (name, stop file, parked on a rate limit, the log can't be read)
     let rows = [
-        ("held", false, false),
-        ("held, stop file", true, false),
-        ("held, rate-limit parked", false, true),
-        ("held, rate-limit parked, stop file", true, true),
+        ("held", false, false, false),
+        ("held, stop file", true, false, false),
+        ("held, rate-limit parked", false, true, false),
+        ("held, rate-limit parked, stop file", true, true, false),
+        ("held, stop file, unreadable log", true, false, true),
     ];
     let mut failures = Vec::new();
-    for (name, stop_file, parked) in rows {
+    for (name, stop_file, parked, unreadable) in rows {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let id = "sess-gone-queued";
         let (state, launches) = failing_start_state(id, false).await;
+        if parked {
+            park_on_armed_rate_limit(&state, id);
+        }
         state.acp_supervisor.publish_startup_error_with_cause(
             id,
             "the container is gone".into(),
             Some(crate::acp::state::StartupCause::ContainerMissing),
         );
         state.acp_supervisor.flush_events();
-        if parked {
-            let store = &state.acp_event_store;
-            store
-                .record(
-                    id,
-                    2,
-                    &Event::RateLimit {
-                        info: crate::acp::state::RateLimitInfo {
-                            status: "limited".into(),
-                            resets_at: Some(
-                                crate::time::Timestamp::now() + crate::time::Duration::days(3),
-                            ),
-                            kind: "usage".into(),
-                        },
-                    },
-                )
-                .unwrap();
-            store
-                .record(
-                    id,
-                    3,
-                    &Event::Stopped {
-                        reason: "rate_limited".into(),
-                    },
-                )
-                .unwrap();
-            state.acp_supervisor.hydrate_seqs([(id.to_string(), 3)]);
-        }
         if stop_file {
             settle_stop_fence(id);
         }
 
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(true);
+        }
         let submitted = submit_prompt(
             &state,
             &SessionCaller::User,
@@ -4297,6 +4274,9 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
             },
         )
         .await;
+        if unreadable {
+            state.acp_event_store.test_set_unavailable(false);
+        }
 
         let queued = matches!(
             submitted,
@@ -4326,4 +4306,80 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _calls) = crate::session::test_support::vanishing_container_runtime(home.path());
+    let id = "sess-vanishing";
+    let (state, launches) = failing_start_state(id, true).await;
+    crate::session::test_support::sandbox_needing_login(
+        home.path(),
+        &mut state.instances.write().await[0],
+    );
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+
+    let submitted = submit_prompt(
+        &state,
+        &SessionCaller::User,
+        id,
+        PromptSubmission {
+            text: "hello",
+            uploads: &[],
+            prompt_id: None,
+            queued_prompt_id: None,
+            no_revive: false,
+            refuse_if_ignored: false,
+            origin: crate::daemon::PromptOrigin::Cli,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        submitted,
+        Ok(PromptSubmitted::Accepted {
+            dispatch: PromptDispatch::Queued { .. },
+            queued_id: Some(_),
+            ..
+        })
+    ));
+    let queued = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn diff_comments_do_not_start_a_session_waiting_on_a_missing_container() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "sess-gone-diff";
+    let (state, launches) = failing_start_state(id, false).await;
+    park_on_armed_rate_limit(&state, id);
+    state.acp_supervisor.publish_startup_error_with_cause(
+        id,
+        "the container is gone".into(),
+        Some(crate::acp::state::StartupCause::ContainerMissing),
+    );
+    // The detached start holds a `SessionService` clone until it ends.
+    let refs_at_rest = Arc::strong_count(&state.session_service);
+
+    let response = acp_prompt_diff_comments(
+        State(Arc::clone(&state)),
+        Path(id.to_string()),
+        diff_req("review this"),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(Arc::strong_count(&state.session_service), refs_at_rest);
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

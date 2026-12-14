@@ -3492,15 +3492,14 @@ impl SessionService {
     /// The session's container is gone, so it waits for an explicit start or for the container
     /// to exist again (#6971). `None` when the log can't be read.
     pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
-        let supervisor = Arc::clone(&self.acp_supervisor);
-        let store = Arc::clone(&self.acp_event_store);
-        let owned = id.to_string();
-        let logged = tokio::task::spawn_blocking(move || {
-            supervisor.flush_events();
-            store.waits_on_missing_container(&owned)
-        })
-        .await
-        .ok()??;
+        let logged = crate::server::acp_reconciler::query_flushed(
+            &self.acp_supervisor,
+            &self.acp_event_store,
+            id,
+            "missing container",
+            |store, id| store.logged_missing_container(id),
+        )
+        .await??;
         if !logged {
             return Some(false);
         }
@@ -3510,9 +3509,7 @@ impl SessionService {
             .await
             .iter()
             .find(|i| i.id == id)
-            .and_then(|i| i.sandbox_info.as_ref())
-            .filter(|sandbox| sandbox.enabled)
-            .map(|sandbox| sandbox.container_name.clone());
+            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()));
         let Some(container) = container else {
             return Some(true);
         };

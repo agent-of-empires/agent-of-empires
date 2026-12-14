@@ -1156,7 +1156,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-pub(super) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+pub(crate) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
     sandbox
         .filter(|sandbox| sandbox.enabled)
         .map(|sandbox| sandbox.container_name.clone())
@@ -3197,8 +3197,6 @@ time.sleep(60)
         );
     }
 
-    /// The handle of a worker whose session has an enabled sandbox names its container, however
-    /// the worker came to be: spawned here, or attached after a Daemon restart (#6971).
     #[tokio::test]
     #[serial_test::serial]
     async fn a_worker_handle_names_the_container_of_an_enabled_sandbox() {

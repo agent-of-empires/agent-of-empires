@@ -107,7 +107,7 @@ impl EventStore {
 
     /// The session's container is gone and nothing has started it since: automatic restarts
     /// wait for an explicit start. `None` when the log can't be read.
-    pub fn waits_on_missing_container(&self, session_id: &str) -> Option<bool> {
+    pub fn logged_missing_container(&self, session_id: &str) -> Option<bool> {
         Some(matches!(
             self.read_unassigned_startup_error(session_id)?,
             Some((_, _, Some(StartupCause::ContainerMissing)))

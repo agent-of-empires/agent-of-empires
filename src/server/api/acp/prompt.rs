@@ -648,6 +648,29 @@ async fn submit_prompt_locked(
             .await?;
             return Err(PromptSubmitError::HookFailed { message, queued_id });
         }
+        // The container went missing after the dispatch was chosen.
+        Err(SendTurnError::RevivalRefused) if !req.no_revive => {
+            let queued_id = keep_held_prompt(
+                state,
+                id,
+                &req,
+                queued_row,
+                &attachments,
+                QueueSender {
+                    plugin: origin_plugin,
+                    session: origin_session,
+                    origin,
+                },
+            )
+            .await?;
+            return Ok(PromptSubmitted::Accepted {
+                dispatch: PromptDispatch::Queued {
+                    reason: QueueReason::WorkerDown,
+                },
+                queued_id: Some(queued_id),
+                seq: None,
+            });
+        }
         // Admission refused the start because a newer stop won the race.
         Err(SendTurnError::ResumeFailed(SupervisorError::StopSuperseded(_))) => {
             return Err(PromptSubmitError::StopFenced);
@@ -699,7 +722,7 @@ fn stop_moved_past(
     }
 }
 
-/// Keep a prompt the send held back (login missing, hook failed) in the queue and return
+/// Keep a prompt the send held back (login or container missing, hook failed) in the queue and return
 /// the row's id. A named "Send now" row already is the queued copy. An enqueue the queue
 /// refuses is the answer instead; the pending initial turn is kept either way.
 async fn keep_held_prompt(
@@ -738,7 +761,7 @@ async fn keep_held_prompt(
             tracing::warn!(
                 target: "http.api.acp",
                 session = %id,
-                "prompt held for the sandbox login but enqueue failed: {msg}"
+                "prompt held back but enqueue failed: {msg}"
             );
             Err(PromptSubmitError::Enqueue(status, msg))
         }
@@ -816,6 +839,9 @@ pub async fn acp_prompt_diff_comments(
     }
     // Idle-dormant sessions and rate-limit parks are sendable with no live worker.
     let needs_resume = woke_idle_dormant || !state.acp_supervisor.is_running(&id).await;
+    if needs_resume && state.session_service.waits_on_missing_container(&id).await != Some(false) {
+        return diff_comments_not_now(QueueReason::WorkerDown);
+    }
     if needs_resume {
         use crate::server::acp_reconciler::ResumeTrigger;
         match crate::server::acp_reconciler::trigger_resume_background(

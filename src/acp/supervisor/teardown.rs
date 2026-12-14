@@ -1347,24 +1347,23 @@ impl<S: BroadcastSink> Supervisor<S> {
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
             .filter_map(|(id, handle)| {
-                table.running(id).map(|(lease, identity)| {
-                    let generation = identity.map_or(0, |identity| identity.generation);
-                    let container = handle.container.clone().filter(|_| {
-                        !worker_registry::stop_requested(id)
-                            && worker_registry::peek_restart_marker(id) != Some(generation)
-                    });
-                    (
-                        ReapCandidate {
-                            id: id.clone(),
-                            lease,
-                            identity,
-                            container_state: None,
-                        },
-                        container,
-                    )
-                })
+                let (lease, identity) = table.running(id)?;
+                if !registry_disowns(id, identity) {
+                    return None;
+                }
+                let generation = identity.map_or(0, |identity| identity.generation);
+                let container = handle.container.clone().filter(|_| {
+                    !worker_registry::stop_requested(id)
+                        && worker_registry::peek_restart_marker(id) != Some(generation)
+                });
+                let candidate = ReapCandidate {
+                    id: id.clone(),
+                    lease,
+                    identity,
+                    container_state: None,
+                };
+                Some((candidate, container))
             })
-            .filter(|(c, _)| registry_disowns(&c.id, c.identity))
             .collect()
     }
 

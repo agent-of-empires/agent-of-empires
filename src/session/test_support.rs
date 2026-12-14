@@ -247,6 +247,25 @@ pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathB
     hanging_container_runtime(root, "ps*")
 }
 
+/// As [`hanging_pull_container_runtime`], for inspecting a container.
+#[cfg(unix)]
+pub(crate) fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "'container inspect '*")
+}
+
+/// As [`missing_container_runtime`], except the first inspection finds the container.
+#[cfg(unix)]
+pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let seen = root.join("inspected-once");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen.display()
+        ),
+    )
+}
+
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
 /// for a minute.
 #[cfg(unix)]
