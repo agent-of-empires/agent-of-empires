@@ -1909,6 +1909,8 @@ pub(crate) async fn create_session_with(
             &body.tool,
             std::iter::empty(),
         )
+        // Create takes only a tool name, so a held agent matched by command is not the one named.
+        .filter(|agent| agent.tool == body.tool)
         .map_or_else(
             || format!("Unknown agent '{}'", body.tool),
             |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
