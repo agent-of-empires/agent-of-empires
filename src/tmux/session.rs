@@ -2138,15 +2138,19 @@ impl Session {
             "-F",
             "#{window_id}",
         ]);
-        let current = deadline
+        let Some(current) = deadline
             .run(&mut probe)
             .ok()
             .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        else {
+            // The successor's window is unknown, so leaving the moved window
+            // manual beats stomping a live owner's geometry.
+            return;
+        };
         for window in windows {
-            let target = format!("={}:@{window}", self.name);
-            if current.as_deref() != Some(target.as_str()) {
-                Self::reset_window_size(&target, &deadline);
+            if current != format!("@{window}") {
+                Self::reset_window_size(&format!("={}:@{window}", self.name), &deadline);
             }
         }
     }
@@ -4677,8 +4681,22 @@ mod tests {
         assert_eq!(pane_field(&moved, "#{window-size}"), "latest");
         assert_eq!(pane_field(&first, "#{window-size}"), "manual");
 
-        session.reset_pane_window_size_to_latest(&first);
-        assert_eq!(pane_field(&first, "#{window-size}"), "latest");
+        // The successor's current window must keep its own geometry.
+        assert!(crate::tmux::tmux_command()
+            .args(["select-window", "-t", &moved])
+            .status()
+            .unwrap()
+            .success());
+        assert!(crate::tmux::tmux_command()
+            .args(["resize-window", "-t", &moved, "-x", "90", "-y", "30"])
+            .status()
+            .unwrap()
+            .success());
+        session.restore_automatic_size_except(&[moved_window]);
+        assert_eq!(pane_field(&moved, "#{window-size}"), "manual");
+
+        session.reset_pane_window_size_to_latest(&moved);
+        assert_eq!(pane_field(&moved, "#{window-size}"), "latest");
     }
 
     #[test]
