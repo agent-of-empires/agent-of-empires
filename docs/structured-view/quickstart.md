@@ -130,8 +130,9 @@ model for `aoe-agent` yourself when the hook supplies an Otari key.
 
 One user turn may take up to 64 model steps by default. Set `AOE_AGENT_MAX_STEPS` to a
 positive integer to change that limit. An invalid value falls back to 64. When the limit
-ends a turn before the model replies, the adapter reports `max_turn_requests` instead of a
-normal end, so the turn does not look finished.
+ends a turn before the model finishes, the adapter appends a notice and reports
+`max_turn_requests` instead of a normal end, so the turn does not look finished. This also
+holds when the model had already written some text before its last tool call.
 
 ## Requirements
 

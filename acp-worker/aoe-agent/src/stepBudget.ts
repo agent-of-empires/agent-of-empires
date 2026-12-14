@@ -44,6 +44,15 @@ export function maxSteps(
 }
 
 /**
+ * Notice appended to a turn the step budget cut off. It reads as a closing
+ * remark, so it fits a turn that streamed no text and one that streamed a
+ * preamble before its last tool call.
+ */
+export function cutoffNotice(stepBudget: number): string {
+  return `\n[aoe-agent] stopped after ${stepBudget} steps; the turn was cut off before a final reply. Set ${MAX_STEPS_ENV} to a larger value to allow more steps.\n`;
+}
+
+/**
  * Whether a turn ended because the step budget ran out mid-work: the last
  * model call asked for more tool calls (`tool-calls`), and a `stopWhen`
  * condition, not the model, ended the loop. A turn that reaches the same

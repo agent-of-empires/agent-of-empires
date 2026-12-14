@@ -31,7 +31,7 @@ import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
-import { budgetExhausted, maxSteps } from "./stepBudget.ts";
+import { budgetExhausted, cutoffNotice, maxSteps } from "./stepBudget.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -173,16 +173,14 @@ async function handlePrompt(
     }
 
     session.pendingPrompt = null;
-    // The step budget cut the turn off mid-work, after a tool result and
-    // with no reply yet. Say so instead of reporting a normal end, so the
-    // client can tell the user the turn was cut off (#6772).
-    if (budgetExhausted(finishReason, stoppedBy) && !assistantBuffer) {
+    // A budget stop after tool work means the model never answered, whether
+    // or not it streamed a preamble first. Say so instead of reporting a
+    // normal end, so the client can tell the user the turn was cut off
+    // (#6772).
+    if (budgetExhausted(finishReason, stoppedBy)) {
       await update({
         sessionUpdate: "agent_message_chunk",
-        content: {
-          type: "text",
-          text: `\n[aoe-agent] stopped after ${stepBudget} steps; the turn was cut off before a reply. Set ${"AOE_AGENT_MAX_STEPS"} to a larger value to allow more steps.\n`,
-        },
+        content: { type: "text", text: cutoffNotice(stepBudget) },
       }).catch(() => undefined);
       return { stopReason: "max_turn_requests" };
     }
