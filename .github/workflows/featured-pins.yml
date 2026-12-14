@@ -181,18 +181,20 @@ jobs:
 
           branch_path, base_path, local_path, plugin = sys.argv[1:5]
 
-          def versions(path):
+          def entries(path):
               try:
                   with open(path, "rb") as file:
-                      return set(tomllib.load(file)["plugins"][plugin]["versions"])
+                      entry = tomllib.load(file)["plugins"][plugin]
+                      return {v: h for v, h in entry["versions"].items()}
               except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-                  return set()
+                  return {}
 
-          branch, local = versions(branch_path), versions(local_path)
-          if branch == local:
+          branch_map, base_map, local_map = entries(branch_path), entries(base_path), entries(local_path)
+          if branch_map == local_map:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write("carried=true\n")
-          newer = sorted((branch - versions(base_path)) - local)
+          # A newer version or a changed hash for an existing version
+          newer = sorted([v for v, h in local_map.items() if v not in base_map or base_map[v] != h])
           if not newer:
               raise SystemExit(0)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
