@@ -8,6 +8,7 @@
 //! longer has to be the one that reads the snapshot and writes the pane.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use aoe_plugin_api::agent_integration::{
@@ -29,9 +30,12 @@ pub(crate) enum PaneAnswer {
     /// The plugin's report could not be read or trusted, so the answer was not
     /// written. This is not evidence that the prompt was settled elsewhere.
     Unverifiable(&'static str),
-    /// The prompt is still pending but took no such answer, including one it
-    /// already took.
+    /// The prompt is still pending but took no such answer, including a
+    /// different answer to one it already took.
     Refused(String),
+    /// The decision was written but the pane was not woken, so the provider may
+    /// still be waiting. Repeating the same decision retries only the wake.
+    WakeFailed(String),
 }
 
 /// The one decision accepted for a pane prompt.
@@ -48,14 +52,36 @@ pub(crate) struct PaneApprovals {
     /// unsettled and then each write its reply. Separate from `settled`, which the
     /// projection reads while an answer is publishing.
     answering: Arc<Mutex<()>>,
+    /// Where the accepted decisions outlive the process, so a Daemon restart while the
+    /// provider still awaits the reply cannot let the other answer replace it.
+    store: Option<Arc<PathBuf>>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Settled {
     nonce: String,
     choice: IntegrationApprovalChoice,
+    /// When the answer was accepted, so the file keeps its newest entries.
+    #[serde(default)]
+    at_ms: u64,
 }
 
+/// Most accepted decisions the file keeps; one per Session, so this only bounds
+/// Sessions that no longer exist.
+const MAX_SETTLED: usize = 256;
+
 impl PaneApprovals {
+    /// A broker whose accepted decisions are also kept at `path`, and read back from it so
+    /// a restart while a provider still awaits its reply keeps that reply.
+    pub(crate) fn with_store(path: PathBuf) -> Self {
+        let settled = load_settled(&path);
+        Self {
+            settled: Arc::new(Mutex::new(settled)),
+            answering: Arc::default(),
+            store: Some(Arc::new(path)),
+        }
+    }
+
     /// Take the answer lane. Hold it across the settled check, the reply write and the
     /// record, then release it before waking the pane.
     fn answering(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -81,6 +107,7 @@ impl PaneApprovals {
     /// the pane is woken, so recording here is what preserves the decision when
     /// the wake fails.
     fn record(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
+        let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
         let mut settled = self
             .settled
             .lock()
@@ -90,9 +117,60 @@ impl PaneApprovals {
             Settled {
                 nonce: nonce.to_string(),
                 choice,
+                at_ms,
             },
         );
+        if let Some(path) = &self.store {
+            // Best effort: the reply file already carries the decision, and a restart that
+            // loses this record is the state this map had before it was durable.
+            if let Err(error) = save_settled(path, &settled) {
+                tracing::warn!(
+                    target: "http.api.acp",
+                    path = %path.display(),
+                    %error,
+                    "could not persist an accepted pane approval"
+                );
+            }
+        }
     }
+}
+
+/// The accepted decisions a previous Daemon kept, newest first when over the cap.
+fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(mut settled) = serde_json::from_str::<HashMap<String, Settled>>(&raw) else {
+        tracing::warn!(
+            target: "http.api.acp",
+            path = %path.display(),
+            "ignoring an unreadable pane approval record"
+        );
+        return HashMap::new();
+    };
+    if settled.len() > MAX_SETTLED {
+        let mut newest: Vec<(String, u64)> = settled
+            .iter()
+            .map(|(session, entry)| (session.clone(), entry.at_ms))
+            .collect();
+        newest.sort_by_key(|(_, at_ms)| std::cmp::Reverse(*at_ms));
+        for (session, _) in newest.into_iter().skip(MAX_SETTLED) {
+            settled.remove(&session);
+        }
+    }
+    settled
+}
+
+fn save_settled(path: &PathBuf, settled: &HashMap<String, Settled>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_vec(settled)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    // Written beside the file and renamed, so a crash mid-write cannot truncate it.
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, json)?;
+    std::fs::rename(&temporary, path)
 }
 
 fn choice_label(choice: IntegrationApprovalChoice) -> &'static str {
@@ -180,10 +258,20 @@ pub(crate) fn resolve(
     // then each write its reply.
     let answering = approvals.answering();
     if let Some(answered) = approvals.settled(&instance.id, nonce) {
-        return PaneAnswer::Refused(format!(
-            "this approval was already answered {}",
-            choice_label(answered)
-        ));
+        if answered != choice {
+            return PaneAnswer::Refused(format!(
+                "this approval was already answered {}",
+                choice_label(answered)
+            ));
+        }
+        // The same decision again, which can only be a retry: the reply file already
+        // carries it, so deliver the wake that the first answer could not. A provider
+        // waiting on the key press must not be left waiting by a refusal.
+        drop(answering);
+        return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
+            Ok(()) => PaneAnswer::Answered,
+            Err(error) => PaneAnswer::WakeFailed(error.to_string()),
+        };
     }
     // The reply file is what settles the prompt, so the decision is recorded before
     // the pane is woken: a wake that fails must not leave the next Client free to
@@ -198,12 +286,10 @@ pub(crate) fn resolve(
     approvals.record(&instance.id, nonce, choice);
     drop(answering);
     if let Err(error) = agent_integration::wake_pane(instance, &snapshot.reply_keys) {
-        tracing::warn!(
-            target: "http.api.acp",
-            session = %instance.id,
-            %error,
-            "pane approval reply written but the pane was not woken"
-        );
+        // The decision stands and the reply file holds it, so say the wake failed rather
+        // than answered: a Client that shows the prompt answered would hide a provider
+        // that is still waiting, and only this answer may be retried.
+        return PaneAnswer::WakeFailed(error.to_string());
     }
     PaneAnswer::Answered
 }
@@ -273,6 +359,74 @@ mod tests {
             ),
             PaneAnswer::Unverifiable(_)
         ));
+    }
+
+    /// A Daemon restart while the provider still awaits its reply: the revived broker
+    /// derives the same nonce from the same report, so without the record it would take the
+    /// opposite answer and overwrite the reply the provider is about to read.
+    #[test]
+    fn an_accepted_decision_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pane_approvals.json");
+        let first = PaneApprovals::with_store(path.clone());
+        first.record("s-1", "pane-aaa", IntegrationApprovalChoice::Deny);
+
+        let revived = PaneApprovals::with_store(path);
+        assert_eq!(
+            revived.settled("s-1", "pane-aaa"),
+            Some(IntegrationApprovalChoice::Deny),
+            "the revived broker knows the prompt is already answered"
+        );
+        assert_eq!(revived.settled("s-1", "pane-bbb"), None);
+    }
+
+    #[test]
+    fn an_answered_prompt_is_not_published_after_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pane_approvals.json");
+        PaneApprovals::with_store(path.clone()).record(
+            "s-1",
+            "pane-aaa",
+            IntegrationApprovalChoice::Allow,
+        );
+        let revived = PaneApprovals::with_store(path);
+        assert_eq!(
+            revived.settled("s-1", "pane-aaa"),
+            Some(IntegrationApprovalChoice::Allow)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_record_costs_only_the_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pane_approvals.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let approvals = PaneApprovals::with_store(path);
+        assert_eq!(approvals.settled("s-1", "pane-aaa"), None);
+    }
+
+    #[test]
+    fn the_record_keeps_its_newest_decisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pane_approvals.json");
+        let approvals = PaneApprovals::with_store(path.clone());
+        for index in 0..MAX_SETTLED + 8 {
+            approvals.record(
+                &format!("s-{index}"),
+                &format!("pane-{index:032}"),
+                IntegrationApprovalChoice::Allow,
+            );
+        }
+        let revived = PaneApprovals::with_store(path);
+        let kept = revived
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(
+            kept, MAX_SETTLED,
+            "the file keeps a bounded number of answers"
+        );
     }
 
     #[test]

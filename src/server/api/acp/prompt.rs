@@ -1108,6 +1108,19 @@ pub async fn resolve_approval(
                     )
                         .into_response()
                 }
+                Ok(super::PaneAnswer::WakeFailed(message)) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
+                        axum::Json(serde_json::json!({
+                            "error": "approval_wake_failed",
+                            "message": format!(
+                                "the decision is recorded but the pane was not woken: {message}"
+                            ),
+                        })),
+                    )
+                        .into_response()
+                }
                 Ok(super::PaneAnswer::Refused(message)) => {
                     return (
                         StatusCode::CONFLICT,

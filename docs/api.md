@@ -1441,8 +1441,13 @@ the plugin's report cannot be read, which writes nothing and can be retried.
 A prompt takes one answer: the Daemon records the decision it published and
 refuses a second one under the same nonce with `409 approval_refused`, naming the
 decision already taken, so two attached Clients cannot replace each other's reply
-before the provider reads it. The Session row stops publishing an answered
-approval, whether or not the pane could be woken to read it.
+before the provider reads it. That record is kept in the app directory
+(`pane_approvals.json`), so a Daemon restart while the provider still awaits its
+reply keeps the accepted decision instead of taking the opposite one. A wake that
+fails after the reply is written answers `503 approval_wake_failed`: the decision
+stands, and repeating the same decision re-sends the keys without accepting a
+different one. The Session row stops publishing an answered approval, whether or
+not the pane could be woken to read it.
 `keys` is false, because a structured surface carries no raw keys.
 
 **Responses**

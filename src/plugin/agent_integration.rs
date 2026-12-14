@@ -4588,6 +4588,39 @@ command = "acme-omp-shim"
             crate::server::api::pane_published_approval(&instance, &approvals).is_none(),
             "the row stops publishing an answered prompt"
         );
+
+        // The same decision again can only be a retry of the wake, so it delivers the key
+        // without letting a different answer take the decision.
+        assert!(matches!(
+            crate::server::api::pane_answer(
+                &instance,
+                &approvals,
+                &published.nonce,
+                crate::acp::protocol::ApprovalDecisionWire::Deny,
+                None,
+            ),
+            crate::server::api::PaneAnswer::Answered
+        ));
+        let pane = wait_for_wakes(2);
+        assert_eq!(
+            pane.matches("^[[24~").count(),
+            2,
+            "the retried answer wakes the pane again, got {pane:?}"
+        );
+
+        // A pane that is gone cannot be woken. The decision stands, and the answer says so
+        // rather than reporting a settled prompt the provider may still be waiting on.
+        let _ = tmux.kill();
+        assert!(matches!(
+            crate::server::api::pane_answer(
+                &instance,
+                &approvals,
+                &published.nonce,
+                crate::acp::protocol::ApprovalDecisionWire::Deny,
+                None,
+            ),
+            crate::server::api::PaneAnswer::WakeFailed(_)
+        ));
         drop(registry);
     }
 
