@@ -61,6 +61,7 @@ const MESSAGE_DEADLINE: std::time::Duration =
 pub struct SessionRpcDeps {
     pub session_service: Arc<SessionService>,
     pub policy: Arc<AutomationPolicy>,
+    pub message_keys: Arc<crate::plugin::message_keys::MessageKeys>,
     /// The serving profile new sessions are created under.
     pub profile: String,
     /// Terminal keystroke injection is closed in CityHall mode, so plugins may not reach it either.
@@ -904,17 +905,16 @@ async fn sessions_message_send(
             format!("message exceeds {} KiB", MAX_MESSAGE_BYTES / 1024),
         ));
     }
+    if let Some(key) = req.idempotency_key.as_deref() {
+        crate::plugin::message_keys::validate_key(key)?;
+    }
     let plugin_id = ctx.plugin_id.clone();
 
-    let result = async {
-        deps.policy.admit_message(&plugin_id)?;
-        let (task_deps, task_req, task_plugin) = (Arc::clone(deps), req.clone(), plugin_id.clone());
-        within_deadline(MESSAGE_DEADLINE, async move {
-            deliver_message(&task_deps, &task_plugin, &task_req).await
-        })
-        .await
-    }
-    .await;
+    let result = send_message_once(deps, &plugin_id, &req).await;
+    let replayed = match &result {
+        Ok(response) => response.replayed,
+        Err(e) => e.data.as_ref().is_some_and(|d| d.get("replayed").is_some()),
+    };
 
     deps.policy.audit(
         &plugin_id,
@@ -925,10 +925,51 @@ async fn sessions_message_send(
             "kind": result.as_ref().err().and_then(|e| {
                 e.data.as_ref().and_then(|d| d.get("kind")).cloned()
             }),
+            "replayed": replayed,
         }),
     );
     serde_json::to_value(result?)
         .map_err(|e| DispatchError::internal(format!("message response encode failed: {e}")))
+}
+
+/// Delivers `req`, or under an `idempotency_key` answers a repeat from the first delivery. A
+/// repeat is not charged against the message rate.
+async fn send_message_once(
+    deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
+    req: &MessageSendRequest,
+) -> Result<MessageSendResponse, DispatchError> {
+    use crate::plugin::message_keys::{wait_replay, Claim};
+
+    let pending = match req.idempotency_key.as_deref() {
+        None => None,
+        Some(key) => {
+            match deps
+                .message_keys
+                .claim(plugin_id, key, &req.session_id, &req.message)?
+            {
+                Claim::Replay(stored) => return stored.replay(),
+                Claim::Wait(done) => return wait_replay(done, MESSAGE_DEADLINE).await,
+                Claim::New(pending) => Some(pending),
+            }
+        }
+    };
+    if let Err(refused) = deps.policy.admit_message(plugin_id) {
+        if let Some(pending) = pending {
+            pending.finish(&Err(refused.clone()), false);
+        }
+        return Err(refused);
+    }
+    let (task_deps, task_req, task_plugin) = (Arc::clone(deps), req.clone(), plugin_id.to_string());
+    within_deadline(MESSAGE_DEADLINE, async move {
+        let mut taken = false;
+        let outcome = deliver_message(&task_deps, &task_plugin, &task_req, &mut taken).await;
+        if let Some(pending) = pending {
+            pending.finish(&outcome, taken || outcome.is_ok());
+        }
+        outcome
+    })
+    .await
 }
 
 /// The text of a structured session's last cleanly completed agent turn. Terminal sessions
@@ -1030,12 +1071,16 @@ async fn within_deadline<T: Send + 'static>(
         Ok(Err(e)) => Err(DispatchError::internal(format!(
             "delivery task failed: {e}"
         ))),
-        Err(_) => Err(DispatchError::with_kind(
-            codes::SERVICE_UNAVAILABLE,
-            "delivery_timeout",
-            "delivery did not finish in time; the message may still have been delivered",
-        )),
+        Err(_) => Err(delivery_timeout()),
     }
+}
+
+pub(crate) fn delivery_timeout() -> DispatchError {
+    DispatchError::with_kind(
+        codes::SERVICE_UNAVAILABLE,
+        "delivery_timeout",
+        "delivery did not finish in time; the message may still have been delivered",
+    )
 }
 
 fn blocked_error(blocked: crate::session::StartBlocked) -> DispatchError {
@@ -1050,10 +1095,13 @@ fn session_not_found() -> DispatchError {
     map_send_error(SendTurnError::SessionNotFound)
 }
 
+/// Sets `taken` once the session has the message, so an error after that point is not a
+/// refusal: the prompt is in the transcript, typed, or queued.
 async fn deliver_message(
     deps: &Arc<SessionRpcDeps>,
     plugin_id: &str,
     req: &MessageSendRequest,
+    taken: &mut bool,
 ) -> Result<MessageSendResponse, DispatchError> {
     let is_structured = {
         let instances = deps.session_service.instances.read().await;
@@ -1065,7 +1113,7 @@ async fn deliver_message(
         inst.is_structured()
     };
     if is_structured {
-        return deliver_structured(&deps.session_service, plugin_id, req).await;
+        return deliver_structured(&deps.session_service, plugin_id, req, taken).await;
     }
     if deps.cityhall_mode {
         return Err(DispatchError::with_kind(
@@ -1083,10 +1131,14 @@ async fn deliver_message(
         SendPane::LIVE,
     )
     .await
-    .map_err(|error| map_terminal_error(error.error))?;
+    .map_err(|error| {
+        *taken = error.typed;
+        map_terminal_error(error.error)
+    })?;
     Ok(MessageSendResponse {
         disposition: MessageDisposition::Sent,
         revived,
+        replayed: false,
     })
 }
 
@@ -1095,6 +1147,7 @@ async fn deliver_structured(
     service: &Arc<SessionService>,
     plugin_id: &str,
     req: &MessageSendRequest,
+    taken: &mut bool,
 ) -> Result<MessageSendResponse, DispatchError> {
     use crate::acp::dispatch::{PromptDispatch, QueueReason};
 
@@ -1151,6 +1204,7 @@ async fn deliver_structured(
             return Ok(MessageSendResponse {
                 disposition: MessageDisposition::Queued,
                 revived: woke_idle_dormant,
+                replayed: false,
             });
         }
     }
@@ -1175,14 +1229,17 @@ async fn deliver_structured(
         // A pending turn (a rate-limit continuation) stays as for a `no_revive` refusal:
         // after the login it and the kept message are both delivered.
         let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        *taken = true;
         return Err(login_required_queued(blocked, &queued_id));
     }
     if let Err(SendTurnError::HookFailed(message)) = &sent {
         // As for the login: the message is kept and the pending turn stays.
         let queued_id = keep_for_login(service, id, &req.message, Some(plugin_id)).await?;
+        *taken = true;
         return Err(hook_failed_queued(message, &queued_id));
     }
     if sent.as_ref().err().is_none_or(SendTurnError::published) {
+        *taken = true;
         service.clear_pending_initial_turn(id).await;
     }
     sent.map_err(map_send_error)?;
@@ -1193,6 +1250,7 @@ async fn deliver_structured(
             MessageDisposition::Sent
         },
         revived: woke_idle_dormant || !was_running,
+        replayed: false,
     })
 }
 
@@ -1479,12 +1537,14 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = crate::server::test_support::build_test_app_state(prior);
-        let policy =
-            Arc::new(AutomationPolicy::open(&dir.path().join("plugin_events.db")).expect("policy"));
+        let db = dir.path().join("plugin_events.db");
+        let policy = Arc::new(AutomationPolicy::open(&db).expect("policy"));
         (
             Arc::new(SessionRpcDeps {
                 session_service: state.session_service.clone(),
                 policy,
+                message_keys: crate::plugin::message_keys::MessageKeys::open(&db)
+                    .expect("message keys"),
                 profile: "test".to_string(),
                 cityhall_mode: false,
             }),
@@ -2028,6 +2088,170 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_send_with_a_key_delivers_once_and_replays_uncharged() {
+        use crate::plugin::automation_policy::MAX_PLUGIN_MESSAGES_PER_HOUR;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, _state, _dir, cmds) = foreign_live_session("sess-msg-key").await;
+        let ctx = ctx_with(&["session.message"]);
+        let keyed = |message: &str, key: &str| serde_json::json!({ "session_id": "sess-msg-key", "message": message, "idempotency_key": key });
+        let err = dispatch(&deps, &ctx, "sessions.message.send", &keyed("hi", ""))
+            .await
+            .expect_err("an empty key is refused");
+        assert_eq!(kind(&err), "idempotency_key_invalid");
+        let out = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &keyed("job done", "j@1"),
+        )
+        .await
+        .expect("first send");
+        assert_eq!(
+            out,
+            serde_json::json!({ "disposition": "sent", "revived": false })
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *cmds.lock().unwrap() != ["prompt"] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt must reach the worker, saw {:?}",
+                cmds.lock().unwrap()
+            );
+            tokio::task::yield_now().await;
+        }
+        for _ in 1..MAX_PLUGIN_MESSAGES_PER_HOUR {
+            deps.policy.admit_message("cron").expect("under the rate");
+        }
+        deps.policy
+            .admit_message("cron")
+            .expect_err("the rate is spent");
+        let out = dispatch(
+            &deps,
+            &ctx,
+            "sessions.message.send",
+            &keyed("job done", "j@1"),
+        )
+        .await
+        .expect("a repeat replays even with the rate spent");
+        assert_eq!(
+            out,
+            serde_json::json!({ "disposition": "sent", "revived": false, "replayed": true })
+        );
+        let err = dispatch(&deps, &ctx, "sessions.message.send", &keyed("other", "j@1"))
+            .await
+            .expect_err("another message under the key");
+        assert_eq!(err.code, codes::CONFLICT);
+        assert_eq!(kind(&err), "idempotency_conflict");
+        assert_eq!(*cmds.lock().unwrap(), ["prompt"], "delivered once");
+    }
+
+    /// Starts a keyed send whose prompt publish parks on `gate` until its second wait.
+    fn gated_keyed_send(
+        deps: &Arc<SessionRpcDeps>,
+        session: &str,
+        gate: &Arc<tokio::sync::Barrier>,
+    ) -> (Value, tokio::task::JoinHandle<Result<Value, DispatchError>>) {
+        let params = serde_json::json!({
+            "session_id": session, "message": "job done", "idempotency_key": "j@1",
+        });
+        deps.session_service
+            .acp_supervisor
+            .test_gate_prompt_publish(Arc::clone(gate));
+        let first = tokio::spawn({
+            let (deps, params) = (Arc::clone(deps), params.clone());
+            async move {
+                dispatch(
+                    &deps,
+                    &ctx_with(&["session.message"]),
+                    "sessions.message.send",
+                    &params,
+                )
+                .await
+            }
+        });
+        (params, first)
+    }
+
+    #[tokio::test]
+    async fn message_send_repeat_waits_on_the_keyed_delivery_in_flight() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (deps, _state, _dir, cmds) = foreign_live_session("sess-msg-inflight").await;
+        let ctx = ctx_with(&["session.message"]);
+        let limit = std::time::Duration::from_secs(10);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let (params, first) = gated_keyed_send(&deps, "sess-msg-inflight", &gate);
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let repeat = dispatch(&deps, &ctx, "sessions.message.send", &params);
+        tokio::pin!(repeat);
+        assert!(
+            futures_util::poll!(&mut repeat).is_pending(),
+            "the repeat waits while the first delivery is held"
+        );
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let first = first.await.unwrap().expect("first send");
+        assert_eq!(
+            first,
+            serde_json::json!({ "disposition": "sent", "revived": false })
+        );
+        let repeat = tokio::time::timeout(limit, repeat)
+            .await
+            .unwrap()
+            .expect("the repeat answers with the first result");
+        assert_eq!(
+            repeat,
+            serde_json::json!({ "disposition": "sent", "revived": false, "replayed": true })
+        );
+        deps.session_service
+            .acp_supervisor
+            .test_flush_worker_commands("sess-msg-inflight")
+            .await;
+        assert_eq!(*cmds.lock().unwrap(), ["prompt"], "delivered once");
+    }
+
+    #[tokio::test]
+    async fn message_send_keeps_its_key_once_the_prompt_is_published() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "sess-msg-lost";
+        let (deps, _state, _dir, _cmds) = foreign_live_session(id).await;
+        let limit = std::time::Duration::from_secs(10);
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let (params, first) = gated_keyed_send(&deps, id, &gate);
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        deps.session_service
+            .acp_supervisor
+            .test_remove_worker(id)
+            .await;
+        tokio::time::timeout(limit, gate.wait()).await.unwrap();
+        let first = first
+            .await
+            .unwrap()
+            .expect_err("the worker is gone after the publish");
+        let prompts = deps
+            .session_service
+            .acp_supervisor
+            .test_insert_worker_prompt_recording(id)
+            .await;
+        let repeat = dispatch(
+            &deps,
+            &ctx_with(&["session.message"]),
+            "sessions.message.send",
+            &params,
+        )
+        .await
+        .expect_err("the repeat replays the first error");
+        assert_eq!((repeat.code, &repeat.message), (first.code, &first.message));
+        assert_eq!(repeat.data.unwrap()["replayed"], true);
+        deps.session_service
+            .acp_supervisor
+            .test_flush_worker_commands(id)
+            .await;
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "the transcript already holds the message"
+        );
+    }
+
+    #[tokio::test]
     async fn message_send_queues_behind_a_busy_agent_instead_of_refusing() {
         use crate::acp::state::Event;
         use crate::acp::supervisor::BroadcastSink;
@@ -2198,6 +2422,7 @@ mod tests {
         let cityhall = Arc::new(SessionRpcDeps {
             session_service: deps.session_service.clone(),
             policy: deps.policy.clone(),
+            message_keys: deps.message_keys.clone(),
             profile: deps.profile.clone(),
             cityhall_mode: true,
         });

@@ -251,7 +251,7 @@ async fn commit_structured_view(
             // structured rows, so a Running/Waiting status would never settle.
             slot.status = Status::Idle;
             slot.idle_dormant_since = None;
-            slot.idle_entered_at = None;
+            slot.set_idle_entry(None);
             slot.last_error.clear();
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;

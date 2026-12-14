@@ -207,7 +207,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -996,6 +996,9 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
@@ -1045,6 +1048,12 @@ export interface PluginAcpDeclaration {
   failure_policy: "neutral_boot" | "refuse";
 }
 
+export interface PluginAgentPaneRule {
+  status: "running" | "waiting" | "idle" | "error";
+  contains?: string;
+  regex?: string;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1052,7 +1061,7 @@ export interface PluginAgentIntegration {
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
-  detection?: { mode: "native_only" };
+  detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
