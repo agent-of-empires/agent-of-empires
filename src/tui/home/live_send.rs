@@ -550,6 +550,10 @@ impl LiveSendWorker {
         let input_pane = pinned_pane.clone();
 
         std::thread::spawn(move || {
+            let mut pinned_sizing = input_pane.as_ref().map(|pane| PinnedWindowSizing {
+                pane: &pane.identity,
+                resized_windows: Vec::new(),
+            });
             use std::sync::atomic::Ordering;
             use std::sync::mpsc::RecvTimeoutError;
 
@@ -654,7 +658,7 @@ impl LiveSendWorker {
                                 &owner_id,
                                 batch,
                                 &lease,
-                                input_pane.as_ref().map(|pane| pane.identity.as_ref()),
+                                pinned_sizing.as_mut(),
                             ) {
                                 ResizeDispatchResult::Failed => {
                                     owned = false;
@@ -701,7 +705,11 @@ impl LiveSendWorker {
                     }
                 }
             }
-            session.release_size_owner(&owner_id);
+            if let Some(sizing) = pinned_sizing {
+                session.release_size_owner_for_windows(&owner_id, &sizing.resized_windows);
+            } else {
+                session.release_size_owner(&owner_id);
+            }
         });
         Self {
             tx,
@@ -2264,6 +2272,12 @@ impl LiveCaptureWorker {
         }
     }
 }
+
+struct PinnedWindowSizing<'a> {
+    pane: &'a crate::daemon::AgentPaneIdentity,
+    resized_windows: Vec<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResizeDispatchResult {
     None,
@@ -2278,7 +2292,7 @@ fn dispatch_batch(
     resize_owner: &str,
     batch: Vec<WorkerMsg>,
     lease: &crate::tui::session_feed::NativeLease,
-    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
+    mut pinned: Option<&mut PinnedWindowSizing<'_>>,
 ) -> ResizeDispatchResult {
     let actions = coalesce(batch);
     // A Paste can only go through tmux (`paste-buffer -p` decides whether the pane gets
@@ -2296,7 +2310,7 @@ fn dispatch_batch(
             &action,
             force_tmux,
             Some(resize_owner),
-            pinned_pane,
+            pinned.as_deref_mut(),
         ) {
             Ok(()) if is_resize => resize_result = ResizeDispatchResult::Succeeded,
             Ok(()) => {}
@@ -2323,9 +2337,10 @@ fn dispatch_via_fork(
     action: &TmuxAction,
     force_tmux: bool,
     resize_owner: Option<&str>,
-    pinned_pane: Option<&crate::daemon::AgentPaneIdentity>,
+    pinned: Option<&mut PinnedWindowSizing<'_>>,
 ) -> anyhow::Result<()> {
     use crate::tmux::InputPane;
+    let pinned_pane = pinned.as_ref().map(|pin| pin.pane);
 
     // Fast path (`[tmux] vt_live`): while a live input channel is armed for this pane,
     // ordinary batches send pane input through the socket, not `send-keys`. A batch
@@ -2387,10 +2402,14 @@ fn dispatch_via_fork(
             // later subprocess.
             let owner = resize_owner
                 .ok_or_else(|| anyhow::anyhow!("live-send resize has no owner token"))?;
-            let resized = match pinned_pane {
-                Some(identity) => {
-                    session.resize_agent_window_if_owner(identity, owner, *cols, *rows)?
-                }
+            let resized = match pinned {
+                Some(pin) => session.resize_agent_window_if_owner(
+                    pin.pane,
+                    owner,
+                    *cols,
+                    *rows,
+                    &mut pin.resized_windows,
+                )?,
                 None => session.resize_window_if_owner(owner, *cols, *rows),
             };
             if !resized {

@@ -7798,13 +7798,11 @@ impl HomeView {
         self.flash_status(message);
     }
 
-    /// Tear down live-send state and restore the tmux window's automatic sizing:
-    /// live-send's resize loop forces manual sizing, which would leave the next attach
-    /// from a full-size terminal cramped at the preview dimensions. Re-setting
-    /// `window-size latest` is best-effort, so a stuck pane never blocks the exit.
+    /// The pinned worker restores the exact windows it resized under its owner token.
     pub(super) fn exit_live_send_and_restore_sizing(&mut self, state: &live_send::LiveSendState) {
-        let session = crate::tmux::Session::from_name(&state.tmux_name);
-        session.reset_size_to_latest_client();
+        if self.live_pinned_pane().is_none() {
+            crate::tmux::Session::from_name(&state.tmux_name).reset_size_to_latest_client();
+        }
         self.teardown_live_send();
     }
 

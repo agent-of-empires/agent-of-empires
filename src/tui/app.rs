@@ -3612,6 +3612,12 @@ impl App {
         if instance.is_structured() {
             return Ok(());
         }
+        if instance.status == crate::session::Status::Error
+            && instance.agent_pane.state == crate::session::PanePresence::Alive
+        {
+            self.prepare_native_attachment(session_id, crate::tui::home::panes::NativePane::Agent);
+            return Ok(());
+        }
 
         let tmux_session = instance.tmux_session()?;
 
@@ -3743,23 +3749,26 @@ impl App {
         } else {
             crate::session::AuxiliaryTarget::Host { index: 0 }
         };
-        self.prepare_native_attachment(session_id, target);
+        self.prepare_native_attachment(
+            session_id,
+            crate::tui::home::panes::NativePane::Auxiliary(target),
+        );
     }
 
     fn attach_tool_session(&mut self, session_id: &str, tool_name: &str) {
         self.prepare_native_attachment(
             session_id,
-            crate::session::AuxiliaryTarget::Tool {
+            crate::tui::home::panes::NativePane::Auxiliary(crate::session::AuxiliaryTarget::Tool {
                 tool_name: tool_name.into(),
-            },
+            }),
         );
     }
 
-    fn prepare_native_attachment(&mut self, id: &str, target: crate::session::AuxiliaryTarget) {
-        use crate::tui::home::panes::{NativePane, PaneIntent};
+    fn prepare_native_attachment(&mut self, id: &str, pane: crate::tui::home::panes::NativePane) {
+        use crate::tui::home::panes::PaneIntent;
         if let Err(error) = self.home.prepare_native_attachment(
             id,
-            NativePane::Auxiliary(target),
+            pane,
             crate::terminal::get_size(),
             PaneIntent::Attach,
         ) {

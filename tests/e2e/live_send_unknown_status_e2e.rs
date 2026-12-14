@@ -265,6 +265,82 @@ agent_detect_as = { offline-probe = "omp" }"#,
         "live input must not relaunch the agent"
     );
 
+    // Move the agent away from the first window, which passive preview can resize on exit.
+    let tmux_ok = |args: &[&str]| {
+        let output = h.tmux().args(args).output().expect("tmux command");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let policy = |pane| tmux_ok(&["show-options", "-wv", "-t", pane, "window-size"]);
+    let manual_size = |pane| {
+        tmux_ok(&["resize-window", "-t", pane, "-x", "90", "-y", "30"]);
+        assert_eq!(policy(pane), "manual");
+    };
+    let target = format!("={session}:");
+    tmux_ok(&["break-pane", "-d", "-s", agent, "-t", &target]);
+    let unrelated = tmux_ok(&[
+        "new-window",
+        "-t",
+        &target,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "exec cat",
+    ]);
+    manual_size(&unrelated);
+    let width = tmux_ok(&["display-message", "-p", "-t", agent, "#{window_width}"]);
+    h.resize_window(160, 42);
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
+        let observed = tmux_ok(&["display-message", "-p", "-t", agent, "#{window_width}"]);
+        (observed != width && policy(agent) == "manual")
+            .then_some(())
+            .ok_or_else(|| format!("Live Send did not resize the moved agent: {observed}"))
+    });
+    h.send_keys("C-q");
+    h.wait_for_absent("LIVE", Duration::from_secs(10));
+    wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
+        let observed = policy(agent);
+        (observed == "latest")
+            .then_some(())
+            .ok_or_else(|| format!("exited Live Send with agent sizing still {observed}"))
+    });
+    assert_eq!(
+        policy(&unrelated),
+        "manual",
+        "exit touched the unrelated window"
+    );
+
+    tmux_ok(&["swap-window", "-d", "-s", agent, "-t", other]);
+    tmux_ok(&["select-window", "-t", &unrelated]);
+    wait_for_persisted_status(&h, TITLE, "error");
+    h.wait_for_timeout(&format!("✕ {TITLE}"), Duration::from_secs(10));
+    manual_size(agent);
+    let resume = h.terminal_resume_sequence();
+    h.send_keys_unfenced("Tab");
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let clients = tmux_ok(&["list-clients", "-F", "#{client_session} #{pane_id}"]);
+        clients
+            .lines()
+            .any(|line| line.split_once(' ') == Some((session.as_str(), agent)))
+            .then_some(())
+            .ok_or_else(|| format!("no client attached to agent {agent}: {clients:?}"))
+    });
+    assert_eq!(
+        policy(agent),
+        "latest",
+        "native attach left the agent cramped"
+    );
+    assert_eq!(
+        policy(&unrelated),
+        "manual",
+        "attach touched the unrelated window"
+    );
+    h.send_keys_unfenced("C-b");
+    h.send_keys_unfenced("d");
+    h.wait_for_terminal_resume(resume);
+    h.send_keys("Enter");
+    h.wait_for_timeout("LIVE", Duration::from_secs(10));
+
     // Same pane ID, same live session, but no agent. Live mode must end without
     // requiring the user to type a probe into what is now a shell.
     let respawn = h

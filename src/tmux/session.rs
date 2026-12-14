@@ -64,6 +64,18 @@ impl PaneEnvMutation {
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
 
+enum SizeRestore<'a> {
+    None,
+    Current,
+    Windows(&'a [u32]),
+}
+
+struct AgentResize<'a> {
+    window: u32,
+    pane: &'a AgentPaneIdentity,
+    resized_windows: &'a mut Vec<u32>,
+}
+
 /// Outcome of claiming a tmux owner lease. `Held` means a live owner exists;
 /// `Error` means tmux could not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,9 +839,11 @@ impl Session {
         }
         let target = match pinned {
             Some(pane) => {
-                let window =
-                    self.confirmed_agent_window(pane, &crate::tmux::TmuxCommandDeadline::new())?;
-                format!("={}:@{window}.{}", self.name, pane.pane_id)
+                let deadline = crate::tmux::TmuxCommandDeadline::new();
+                let window = self.confirmed_agent_window(pane, &deadline)?;
+                let target = format!("={}:@{window}", self.name);
+                Self::reset_window_size(&target, &deadline);
+                format!("{target}.{}", pane.pane_id)
             }
             None => format!("={}:", self.name),
         };
@@ -2090,15 +2104,21 @@ impl Session {
         if !self.exists() {
             return;
         }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "set-option",
-            "-t",
+        Self::reset_window_size(
             &format!("={}:", self.name),
+            &crate::tmux::TmuxCommandDeadline::new(),
+        );
+    }
+
+    fn reset_window_size(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) {
+        let _ = deadline.run(crate::tmux::tmux_command().args([
+            "set-option",
+            "-w",
+            "-t",
+            target,
             "window-size",
             "latest",
-        ]);
-        let _ = crate::tmux::run_tmux_command_with_timeout(&mut command);
+        ]));
     }
 
     /// Read the live vertical chrome (status-bar rows) for pane_target from
@@ -2236,25 +2256,41 @@ impl Session {
         hb_opt: &str,
         owner_id: &str,
         heartbeat: u64,
-        restore_window_size: bool,
+        restore: SizeRestore<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let condition = Self::owner_pair_condition(opt, hb_opt, owner_id, &heartbeat.to_string());
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        self.release_owner_matching_with_deadline(opt, hb_opt, &condition, restore, deadline);
+    }
+
+    fn release_owner_matching_with_deadline(
+        &self,
+        opt: &str,
+        hb_opt: &str,
+        condition: &str,
+        restore: SizeRestore<'_>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) {
+        use std::fmt::Write as _;
+
+        let session = format!("={}:", self.name);
+        let target = Self::tmux_command_string_literal(&session);
         let mut release =
             format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
-        if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
+        match restore {
+            SizeRestore::None => {}
+            SizeRestore::Current => {
+                let _ = write!(release, " ; set-option -w -t {target} window-size latest");
+            }
+            SizeRestore::Windows(windows) => {
+                for window in windows {
+                    let target = Self::tmux_command_string_literal(&format!("{session}@{window}"));
+                    let _ = write!(release, " ; set-option -qw -t {target} window-size latest");
+                }
+            }
         }
         let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
+        command.args(["if-shell", "-t", &session, "-F", condition, &release]);
         if let Err(error) = deadline.run(&mut command) {
             tracing::debug!(target: "tmux.command", %error, "owner release failed");
         }
@@ -2368,7 +2404,12 @@ impl Session {
         }
         if replaced.is_err() {
             self.release_owner_pair_at_with_deadline(
-                opt, hb_opt, owner_id, heartbeat, false, deadline,
+                opt,
+                hb_opt,
+                owner_id,
+                heartbeat,
+                SizeRestore::None,
+                deadline,
             );
             return OwnerClaim::Error;
         }
@@ -2578,29 +2619,12 @@ impl Session {
         opt: &str,
         hb_opt: &str,
         owner_id: &str,
-        restore_window_size: bool,
+        restore: SizeRestore<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
         let owner_id = Self::tmux_format_literal(owner_id);
         let condition = format!("#{{==:#{{{opt}}},{owner_id}}}");
-        let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
-        let mut release =
-            format!("set-option -u -t {target} {opt} ; set-option -u -t {target} {hb_opt}");
-        if restore_window_size {
-            release.push_str(&format!(" ; set-option -t {target} window-size latest"));
-        }
-        let mut command = crate::tmux::tmux_command();
-        command.args([
-            "if-shell",
-            "-t",
-            &format!("={}:", self.name),
-            "-F",
-            &condition,
-            &release,
-        ]);
-        if let Err(error) = deadline.run(&mut command) {
-            tracing::debug!(target: "tmux.command", %error, "owner release failed");
-        }
+        self.release_owner_matching_with_deadline(opt, hb_opt, &condition, restore, deadline);
     }
 
     pub fn release_vt_owner(&self, owner_id: &str) {
@@ -2617,7 +2641,7 @@ impl Session {
             VT_OWNER_OPT,
             VT_OWNER_HB_OPT,
             owner_id,
-            false,
+            SizeRestore::None,
             deadline,
         );
     }
@@ -2766,6 +2790,7 @@ impl Session {
         owner_id: &str,
         cols: u16,
         rows: u16,
+        resized_windows: &mut Vec<u32>,
     ) -> Result<bool> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let window = self.confirmed_agent_window(pane, &deadline)?;
@@ -2773,7 +2798,11 @@ impl Session {
             owner_id,
             cols,
             rows,
-            Some((window, pane)),
+            Some(AgentResize {
+                window,
+                pane,
+                resized_windows,
+            }),
             &deadline,
         ))
     }
@@ -2783,7 +2812,7 @@ impl Session {
         owner_id: &str,
         cols: u16,
         rows: u16,
-        pinned: Option<(u32, &AgentPaneIdentity)>,
+        mut pinned: Option<AgentResize<'_>>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         loop {
@@ -2801,13 +2830,23 @@ impl Session {
                 owner_id,
                 &heartbeat.to_string(),
             );
+            let target = pinned.as_mut().map(|resize| {
+                // A timed-out tmux client may already have applied the resize.
+                if cols != 0 && rows != 0 && !resize.resized_windows.contains(&resize.window) {
+                    resize.resized_windows.push(resize.window);
+                }
+                (resize.window, resize.pane)
+            });
             if self
-                .resize_window_if_format_with_deadline(&condition, pinned, cols, rows, deadline)
+                .resize_window_if_format_with_deadline(&condition, target, cols, rows, deadline)
                 .is_some()
             {
                 return true;
             }
 
+            let restore = pinned.as_ref().map_or(SizeRestore::Current, |resize| {
+                SizeRestore::Windows(resize.resized_windows)
+            });
             match self.owner_at_result_with_deadline(SIZE_OWNER_OPT, SIZE_OWNER_HB_OPT, deadline) {
                 Ok(Some((id, refreshed_heartbeat))) if id == owner_id => {
                     if refreshed_heartbeat != heartbeat {
@@ -2818,7 +2857,7 @@ impl Session {
                         SIZE_OWNER_HB_OPT,
                         owner_id,
                         refreshed_heartbeat,
-                        true,
+                        restore,
                         deadline,
                     );
                 }
@@ -2829,7 +2868,7 @@ impl Session {
                         SIZE_OWNER_HB_OPT,
                         owner_id,
                         heartbeat,
-                        true,
+                        restore,
                         deadline,
                     );
                 }
@@ -2943,12 +2982,20 @@ impl Session {
     /// lock is vacant so a later out-of-band `tmux attach` from a real terminal
     /// sizes the window to itself instead of staying pinned at our grid.
     pub fn release_size_owner(&self, owner_id: &str) {
+        self.release_size_owner_and_restore(owner_id, SizeRestore::Current);
+    }
+
+    pub(crate) fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
+        self.release_size_owner_and_restore(owner_id, SizeRestore::Windows(windows));
+    }
+
+    fn release_size_owner_and_restore(&self, owner_id: &str, restore: SizeRestore<'_>) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         self.release_owner_at_with_deadline(
             SIZE_OWNER_OPT,
             SIZE_OWNER_HB_OPT,
             owner_id,
-            true,
+            restore,
             &deadline,
         );
     }
@@ -4407,19 +4454,30 @@ mod tests {
         super::super::test_helpers::require_tmux!();
         super::super::test_helpers::settle_server();
         let fixture = TmuxTestSession::new("aoe_test_send_pin");
-        let session = start_composite_session(fixture.name(), 80, 24, "cat");
+        let session = start_composite_session(
+            fixture.name(),
+            80,
+            24,
+            "exec /bin/bash --noprofile --norc -c 'set -m; cat; echo SECOND_FOREGROUND; cat; :'",
+        );
         let pane = only_pane_id(fixture.name());
         wait_for_pane_command(&pane, "cat");
 
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let original_pid = pane_field(&pane, "#{pane_pid}");
         let target = pane.clone();
+        let name = fixture.name().to_owned();
         super::super::test_helpers::on_text_typed(&pane, move || {
-            assert!(crate::tmux::tmux_command()
-                .args(["respawn-pane", "-k", "-t", &target, "exec cat"])
-                .status()
-                .unwrap()
-                .success());
+            super::InputPane::Resolved(&target)
+                .send_keys(&["C-u"])
+                .unwrap();
+            super::InputPane::Resolved(&target)
+                .send_keys(&["C-d"])
+                .unwrap();
+            let session = Session::from_name(&name);
+            wait_for_pane_text(&session, "SECOND_FOREGROUND");
             wait_for_pane_command(&target, "cat");
+            assert_eq!(pane_field(&target, "#{pane_pid}"), original_pid);
         });
         let error = session
             .send_keys_to_agent_pane(&identity, "marker", 0)

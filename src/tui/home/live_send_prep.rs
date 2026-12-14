@@ -158,9 +158,8 @@ impl HomeView {
             .as_ref()
             .map(|state| state.tmux_name.clone())
             .filter(|name| name != &tmux_name);
-        if prev_tmux_name.is_some() {
-            // Drop worker first so its queued resizes (if any) drain
-            // against the old session before we reset its sizing.
+        if let Some(name) = prev_tmux_name {
+            let was_pinned = self.live_pinned_pane().is_some();
             self.live_send_worker = None;
             // The render reconcile retargets the capture worker, but drop the previous
             // session's cached previews here so the first frames after the switch don't
@@ -171,8 +170,8 @@ impl HomeView {
             self.terminal_preview_cache = PreviewCache::default();
             self.container_terminal_preview_cache = PreviewCache::default();
             self.tool_preview_cache = PreviewCache::default();
-            if let Some(name) = &prev_tmux_name {
-                crate::tmux::Session::from_name(name).reset_size_to_latest_client();
+            if !was_pinned {
+                crate::tmux::Session::from_name(&name).reset_size_to_latest_client();
             }
         }
         // The exit and leader applied with the keymap, not a fresh read: the watcher defers
