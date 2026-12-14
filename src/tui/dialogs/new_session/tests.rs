@@ -1358,6 +1358,56 @@ fn the_agent_list_follows_the_profile_the_dialog_is_on() {
 
 #[test]
 #[serial_test::serial]
+fn switching_profile_gives_the_same_sandbox_and_worktree_as_opening_on_it() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
+    declare_profile_agents("alpha", &[], None);
+    for (profile, custom_agents) in [
+        (
+            "custom",
+            "[session.custom_agents]\nhostplug = \"my-hostplug\"\n",
+        ),
+        ("plugin", ""),
+    ] {
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .expect("profile dir")
+                .join("config.toml"),
+            format!(
+                "[sandbox]\nenabled_by_default = true\n[worktree]\nenabled = true\n\
+                 [session]\ndefault_tool = \"hostplug\"\n{custom_agents}"
+            ),
+        )
+        .expect("profile config");
+    }
+
+    for (cached, profile, enabled) in [
+        (&["claude"][..], "custom", true),
+        (&["claude", "hostplug"][..], "plugin", false),
+    ] {
+        let opened = dialog_on_profile(cached, profile, &["alpha", profile]);
+        assert_eq!(opened.selected_tool(), "hostplug");
+        assert_eq!(opened.worktree_enabled, enabled, "opened on {profile}");
+        assert_eq!(
+            opened.sandbox_enabled,
+            enabled && opened.docker_available,
+            "opened on {profile}"
+        );
+
+        let mut switched = dialog_on_profile(cached, "alpha", &["alpha", profile]);
+        switched.docker_available = true;
+        focus(&mut switched, |f| f.profile);
+        switched.handle_key(key(KeyCode::Right));
+        assert_eq!(switched.selected_tool(), "hostplug");
+        assert_eq!(switched.worktree_enabled, enabled, "switched to {profile}");
+        assert_eq!(switched.sandbox_enabled, enabled, "switched to {profile}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
 fn cycling_profile_keeps_focus_on_it_as_the_agent_row_comes_and_goes() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());

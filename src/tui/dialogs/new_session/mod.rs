@@ -673,20 +673,14 @@ impl NewSessionDialog {
             ],
         );
 
-        let is_default_tool_host_only = available_tools
-            .get(tool_index)
-            .and_then(|t| crate::agents::get_agent(t))
-            .is_some_and(|a| a.host_only);
         let sandbox_enabled = docker_available
             && initial_overrides
                 .as_ref()
                 .and_then(|o| o.sandbox_enabled)
-                .unwrap_or(config.sandbox.enabled_by_default)
-            && !is_default_tool_host_only;
+                .unwrap_or(config.sandbox.enabled_by_default);
         let worktree_enabled = initial_overrides
             .and_then(|o| o.worktree_enabled)
-            .unwrap_or(config.worktree.enabled)
-            && !is_default_tool_host_only;
+            .unwrap_or(config.worktree.enabled);
         let yolo_mode = config.session.yolo_mode_default;
 
         let selected_tool = available_tools
@@ -822,6 +816,10 @@ impl NewSessionDialog {
             hover_rects: Vec::new(),
             hover: HoverState::default(),
         };
+        if dialog.selected_tool_host_only() {
+            dialog.set_sandbox_enabled(false);
+            dialog.worktree_enabled = false;
+        }
         // The bundled adapter has no terminal command, so it opens Structured.
         dialog.apply_structured_default();
         dialog
@@ -1539,6 +1537,10 @@ impl NewSessionDialog {
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
         self.available_tools = self.tools.for_session(&config.session).into_list();
+        self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
+        self.agent_detect_as = config.session.agent_detect_as.clone();
+        self.custom_agents = config.session.custom_agents.clone();
+        self.agent_command_override = config.session.agent_command_override.clone();
 
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
         // scratch session belongs to no project, so a retained path's overrides do not apply.
@@ -1596,10 +1598,6 @@ impl NewSessionDialog {
             !self.terminal_fork() && compute_structured_capable(&selected_tool, &config);
         // Each Agent can carry its own default view, so switch tools switches it.
         self.structured_default = starts_structured_in_tui(&config, &selected_tool);
-        self.agent_acp_cmd = config.session.agent_acp_cmd.clone();
-        self.agent_detect_as = config.session.agent_detect_as.clone();
-        self.custom_agents = config.session.custom_agents.clone();
-        self.agent_command_override = config.session.agent_command_override.clone();
         self.apply_structured_default();
         self.tool_config_mode = false;
         self.tool_config_focused_field = 0;
