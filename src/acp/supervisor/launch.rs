@@ -437,6 +437,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         info!(target: "acp.supervisor", session = %session_id, "structured view worker spawned");
         lock_recover(&self.incompatible_binaries).remove(session_id);
 
+        let container = enabled_container(config.sandbox_info.as_ref());
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
@@ -446,7 +447,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset),
+                (identity, context_reset, container),
                 kind,
             )
             .await?;
@@ -730,10 +731,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation: ResumeReservation,
         client: Arc<AcpClient>,
         inbound: mpsc::Receiver<Event>,
-        installation: (Option<RunnerIdentity>, Option<PendingContextReset>),
+        installation: (
+            Option<RunnerIdentity>,
+            Option<PendingContextReset>,
+            Option<String>,
+        ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset) = installation;
+        let (identity, context_reset, container) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -812,7 +817,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease,
-                container: None,
+                container,
             },
         );
         drop(workers);
@@ -1127,12 +1132,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
+        let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
         self.install_worker(
             &session_id,
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset),
+            (Some(identity), context_reset, container),
             WorkerKind::Attached,
         )
         .await?;
@@ -1148,6 +1154,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         Ok(())
     }
+}
+
+fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+    sandbox
+        .filter(|sandbox| sandbox.enabled)
+        .map(|sandbox| sandbox.container_name.clone())
 }
 
 /// Whether a launch failure comes from a proxy that never produced a valid hello. A launch

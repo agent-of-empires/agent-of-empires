@@ -198,8 +198,22 @@ impl<S: BroadcastSink> Drain<S> {
                 if let Some(carried) = lease.carried_prompts() {
                     carried.clear();
                 }
-                self.drop_handle(&lease, None).await;
+                self.drop_handle(&lease, None, None).await;
                 self.rate_limit_wake.notify_one();
+                return;
+            }
+            let container = self.probe_container(&lease).await;
+            if container == Some(ContainerState::Gone) {
+                warn!(
+                    target: "acp.supervisor",
+                    session = %self.session_id,
+                    "sandbox container is gone; parking session instead of respawning"
+                );
+                self.drop_handle(&lease, Some("user_stopped"), Some(container_gone_error()))
+                    .await;
+                if let Some(carried) = lease.carried_prompts() {
+                    carried.clear();
+                }
                 return;
             }
             if end.startup_failed && self.recovery.is_none() {
@@ -209,7 +223,7 @@ impl<S: BroadcastSink> Drain<S> {
                     "startup failed before a session was established; leaving the retry to the reconciler"
                 );
                 lock_recover(&self.startup_failures).insert(self.session_id.clone());
-                self.drop_handle(&lease, None).await;
+                self.drop_handle(&lease, None, None).await;
                 return;
             }
             if !end.agent_unresponsive {
@@ -228,7 +242,11 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 return;
             };
-            match self.respawn(&lease, config).await {
+            let respawned = match container {
+                Some(container) => self.respawn_probed(&lease, config, container).await,
+                None => self.respawn(&lease, config).await,
+            };
+            match respawned {
                 Some((next_lease, next_inbound)) => {
                     lease = next_lease;
                     inbound = next_inbound;
@@ -478,8 +496,30 @@ impl<S: BroadcastSink> Drain<S> {
         .await;
     }
 
+    /// `None` when the worker has no container, or a stop or restart was asked for. A missing
+    /// worker record says neither: the runner deletes its own when the agent exits.
+    async fn probe_container(&self, lease: &Lease) -> Option<ContainerState> {
+        let name = self
+            .workers
+            .lock()
+            .await
+            .get(&self.session_id)
+            .filter(|handle| handle.lease == *lease)
+            .and_then(|handle| handle.container.clone())?;
+        if worker_registry::stop_requested(&self.session_id) || self.restart_intended() {
+            return None;
+        }
+        Some(probe_sandbox_container(name).await)
+    }
+
     /// Keep ownership until a native, requested, or unprovable teardown settles.
-    async fn drop_handle(&self, lease: &Lease, stopped_reason: Option<&str>) {
+    /// `startup_error` is published once this call owns the teardown, before it settles.
+    async fn drop_handle(
+        &self,
+        lease: &Lease,
+        stopped_reason: Option<&str>,
+        startup_error: Option<Event>,
+    ) {
         let unproven_record = match worker_registry::load_strict(&self.session_id) {
             Ok(Some(record)) => record.agent_key == "prime-agent" || record.prime_runtime.is_some(),
             Ok(None) => false,
@@ -518,6 +558,9 @@ impl<S: BroadcastSink> Drain<S> {
                 super::teardown::retain_worker(&lease, handle, identity);
             }
             drop(guard);
+            if let Some(event) = startup_error {
+                self.publish(event);
+            }
             super::teardown::retire_registered_clients(&self.lifecycle, &lease).await;
             let settlement =
                 super::teardown::tear_down_lease(&*self.process_control, &lease, false).await;
@@ -856,20 +899,31 @@ impl<S: BroadcastSink> Drain<S> {
                     session = %session_id,
                     "worker stop requested; settling its handle without respawn"
                 );
-                self.drop_handle(lease, Some("user_stopped")).await;
+                self.drop_handle(lease, Some("user_stopped"), None).await;
                 return None;
             }
         }
-        self.drop_handle(lease, None).await;
+        self.drop_handle(lease, None, None).await;
         None
+    }
+
+    /// Relaunch a worker nobody probed the container of, so it counts as present.
+    async fn respawn(
+        &self,
+        lease: &Lease,
+        config: SpawnConfig,
+    ) -> Option<(Lease, mpsc::Receiver<Event>)> {
+        self.respawn_probed(lease, config, ContainerState::Present)
+            .await
     }
 
     /// Relaunch the worker under a fresh respawn epoch; returns the new lease
     /// and event stream once it is installed.
-    async fn respawn(
+    async fn respawn_probed(
         &self,
         lease: &Lease,
         mut config: SpawnConfig,
+        container: ContainerState,
     ) -> Option<(Lease, mpsc::Receiver<Event>)> {
         let session_id = &self.session_id;
         let original_prime = lease.prime();
@@ -897,7 +951,7 @@ impl<S: BroadcastSink> Drain<S> {
                     "the owed Stopped is not written; leaving the fresh spawn to the reconciler"
                 );
                 lock_recover(&self.startup_failures).insert(session_id.clone());
-                self.drop_handle(lease, None).await;
+                self.drop_handle(lease, None, None).await;
                 return None;
             }
             // One guard publishes the lease and its carrier: a lifecycle reader sees both or neither.
@@ -940,52 +994,22 @@ impl<S: BroadcastSink> Drain<S> {
         config.generation = respawn_lease.epoch();
         config.launch_lease = Some(respawn_lease.clone());
 
-        let container = config
-            .sandbox_info
-            .as_ref()
-            .filter(|sandbox| sandbox.enabled)
-            .map(|sandbox| sandbox.container_name.clone());
-        // The probe runs inside the backoff, so a healthy respawn waits no longer.
-        let container = tokio::select! {
+        tokio::select! {
             biased;
-            (_, state) = async {
-                tokio::join!(tokio::time::sleep(RESPAWN_BACKOFF), async {
-                    match container {
-                        Some(name) => probe_sandbox_container(name).await,
-                        None => ContainerState::Present,
-                    }
-                })
-            } => state,
+            () = tokio::time::sleep(RESPAWN_BACKOFF) => {}
             _ = reservation.cancellation().cancelled() => {
                 if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                     self.finish_cancelled(&respawn_lease, previous).await;
                 }
                 return None;
             }
-        };
+        }
         if worker_registry::stop_requested(session_id) {
             lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
         }
         let cancelled = lock_recover(&self.lifecycle).cancel_requested(&respawn_lease);
         if cancelled.is_some() {
             if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
-                self.finish_cancelled(&respawn_lease, previous).await;
-            }
-            return None;
-        }
-        // A respawn can't reach a removed container; only an explicit start rebuilds it.
-        if container == ContainerState::Gone {
-            warn!(
-                target: "acp.supervisor",
-                session = %session_id,
-                "sandbox container is gone; parking session instead of respawning"
-            );
-            if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
-                self.publish(Event::AgentStartupError {
-                    message: "This Session's sandbox container is gone. Recreate it or start a new Session and container."
-                        .into(),
-                    cause: Some(StartupCause::ContainerMissing),
-                });
                 self.finish_cancelled(&respawn_lease, previous).await;
             }
             return None;
@@ -1422,9 +1446,9 @@ impl<S: BroadcastSink> Drain<S> {
     }
 }
 
-/// What the respawn probe learned about a sandbox container.
+/// What a probe learned about a sandbox container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContainerState {
+pub(super) enum ContainerState {
     Gone,
     Present,
     /// A runtime error, or a probe slower than the respawn backoff; the slow probe is killed.
@@ -1441,9 +1465,19 @@ impl ContainerState {
     }
 }
 
-async fn probe_sandbox_container(name: String) -> ContainerState {
+/// A respawn can't reach a removed container; only an explicit start rebuilds it.
+pub(super) fn container_gone_error() -> Event {
+    Event::AgentStartupError {
+        message:
+            "This Session's sandbox container is gone. Recreate it or start a new Session and container."
+                .into(),
+        cause: Some(StartupCause::ContainerMissing),
+    }
+}
+
+pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     let cancel = tokio_util::sync::CancellationToken::new();
-    // Also kills the probe when a cancelled respawn drops this future.
+    // Also kills the probe when its caller is dropped.
     let _kill = cancel.clone().drop_guard();
     let probe = tokio::task::spawn_blocking(move || {
         crate::containers::get_container_runtime()

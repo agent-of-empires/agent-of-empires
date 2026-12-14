@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
 use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
@@ -1316,17 +1317,38 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart_pending
     }
 
+    /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
+        let mut candidates = self.disowned_candidates().await;
+        let probed = futures_util::future::join_all(candidates.iter().map(|candidate| async {
+            match &candidate.container {
+                Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                None => None,
+            }
+        }))
+        .await;
+        for (candidate, state) in candidates.iter_mut().zip(probed) {
+            candidate.container_state = state;
+        }
+        candidates
+    }
+
+    async fn disowned_candidates(&self) -> Vec<ReapCandidate> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
-            .filter_map(|(id, _)| {
+            .filter_map(|(id, handle)| {
                 table.running(id).map(|(lease, identity)| ReapCandidate {
                     id: id.clone(),
                     lease,
                     identity,
+                    container: handle
+                        .container
+                        .clone()
+                        .filter(|_| !worker_registry::stop_requested(id)),
+                    container_state: None,
                 })
             })
             .filter(|c| registry_disowns(&c.id, c.identity))
@@ -1334,11 +1356,14 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Tear down one candidate; `None` when a newer epoch replaced it since the snapshot.
+    /// The probe of its container is ignored when a restart was asked for.
     async fn reap_candidate(&self, candidate: ReapCandidate) -> Option<bool> {
         let ReapCandidate {
             id,
             lease,
             identity,
+            container_state,
+            ..
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1373,6 +1398,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
+        if !is_restart && container_state == Some(ContainerState::Gone) {
+            super::publish_next_persisted(
+                &*self.sink,
+                &self.next_seqs,
+                &id,
+                &container_gone_error(),
+            );
+        }
         retire_registered_clients(&self.lifecycle, &lease).await;
         let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
         self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1402,6 +1435,8 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
+    container: Option<String>,
+    container_state: Option<ContainerState>,
 }
 
 fn registry_disowns(session_id: &str, identity: Option<RunnerIdentity>) -> bool {
