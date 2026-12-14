@@ -456,6 +456,46 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("trash-read-failed")).toBeVisible({ timeout: 10_000 });
   });
 
+  test("an old split bookmark on a page without split_view never opens its session or marks it read", async ({
+    page,
+  }) => {
+    const plain = { ...PAGE, split_view: false };
+    await mockApis(page, [plain]);
+    let listServed!: () => void;
+    const served = new Promise<void>((resolve) => (listServed = resolve));
+    await page.route(/\/api\/sessions(\?.*)?$/, async (r) => {
+      if (r.request().method() !== "GET") return r.fallback();
+      const unread = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", unread: true };
+      await r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [sessionResponse(unread)], workspace_ordering: [] },
+      });
+      listServed();
+    });
+    // Pages land after the list: the order in which `?session=` alone used to mark the session read.
+    await page.route("**/api/plugins/ui-state", async (r) => {
+      await served;
+      await r.fulfill({ json: { entries: [], notifications: [], pages: [plain] } });
+    });
+    const writes: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() !== "GET" && new URL(req.url()).pathname.startsWith("/api/sessions/sess-a")) {
+        writes.push(`${req.method()} ${new URL(req.url()).pathname}`);
+      }
+    });
+    // Not in the sandboxed page frame, which has no storage.
+    await page.addInitScript(() => {
+      if (window === window.top) localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    });
+
+    await page.goto("/plugins/acme.kit/board?session=sess-a");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
+    expect(writes).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+  });
+
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await page.route(`**${PAGE.url}`, (r) =>

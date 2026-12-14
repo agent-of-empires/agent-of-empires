@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
 import {
@@ -29,6 +29,7 @@ import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { setSplitPaneSession } from "../../lib/splitPaneSession";
 import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
 interface Props {
@@ -40,7 +41,7 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
-  /** The split pane's session, kept by the dashboard so its docks follow it. */
+  /** The split pane's pending session, `?session=`; the pane may not show it, such as on a page without split view. */
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   /** The selected session's title and full view, or null when the dashboard does not know it. */
@@ -216,6 +217,11 @@ export function PluginPageView({
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
     if (!split && selectedSessionId && pages !== null) onSelectSession(null);
   }, [split, selectedSessionId, onSelectSession, pages]);
+  // Before paint, so the pane never renders without the dashboard's view of its session.
+  useLayoutEffect(() => {
+    setSplitPaneSession(shown);
+    return () => setSplitPaneSession(null);
+  }, [shown]);
   useEffect(() => {
     shownRef.current = shown;
     port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
