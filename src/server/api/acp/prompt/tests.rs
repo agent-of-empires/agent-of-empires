@@ -4313,7 +4313,7 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
 #[serial_test::serial]
 async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
     let home = crate::session::test_support::isolate_app_dir();
-    let (_runtime, _calls) = crate::session::test_support::vanishing_container_runtime(home.path());
+    let (_runtime, _) = crate::session::test_support::vanishing_container_runtime(home.path());
     let id = "sess-vanishing";
     let (state, launches) = failing_start_state(id, true).await;
     crate::session::test_support::sandbox_needing_login(

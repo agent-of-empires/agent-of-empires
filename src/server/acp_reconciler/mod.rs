@@ -2660,11 +2660,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
     async fn a_stop_notice_does_not_end_the_wait_for_a_missing_container() {
         let id = "s-gone-stopped";
-        let (_home, state, project) = test_state(id);
+        let (_home, state, _project) = test_state(id);
         {
             let mut instances = state.instances.write().await;
             instances[0].status = crate::session::Status::Idle;
@@ -2672,22 +2673,7 @@ mod tests {
                 .queued_prompts
                 .push(test_fixtures::queued_prompt());
         }
-        let record = crate::process::worker_registry::WorkerRecord::new(
-            id.into(),
-            std::process::id(),
-            crate::process::worker_registry::socket_path_for(id).unwrap(),
-            "aoe-agent".into(),
-            "aoe-agent".into(),
-            project.path().to_path_buf(),
-            None,
-            vec![],
-            vec![],
-            None,
-            None,
-        );
-        crate::process::worker_registry::save(&record).unwrap();
-        crate::process::worker_registry::request_stop(&record).unwrap();
-        crate::process::worker_registry::retire_selected(&record).unwrap();
+        settle_a_stop(id);
         test_fixtures::log_events(&state, id, &[test_fixtures::Logged::ContainerGone]);
 
         Tick::default().run(&state).await;

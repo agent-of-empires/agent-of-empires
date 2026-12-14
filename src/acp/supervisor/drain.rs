@@ -268,7 +268,7 @@ impl<S: BroadcastSink> Drain<S> {
     async fn pump(
         &mut self,
         inbound: &mut mpsc::Receiver<Event>,
-        epoch: u64,
+        generation: u64,
     ) -> (StreamEnd, Option<Persisted>) {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
@@ -276,7 +276,8 @@ impl<S: BroadcastSink> Drain<S> {
         while let Some(event) = inbound.recv().await {
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
-            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(epoch) {
+            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(generation)
+            {
                 continue;
             }
             match &event {
@@ -305,7 +306,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 &Event::SessionContextReset {
                                     reason: pending.reason,
                                 },
-                                epoch,
+                                generation,
                             )
                         });
                         let id = self.session_id.clone();
@@ -315,7 +316,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 &pending.profile,
                                 &id,
                                 crate::migrations::v033_isolate_sandbox_content::NativeContextView::Structured,
-                                epoch,
+                                generation,
                                 &pending.transactions,
                                 Some(&assigned),
                             )
@@ -334,7 +335,7 @@ impl<S: BroadcastSink> Drain<S> {
                                     &Event::startup_error(format!(
                                         "Could not commit the isolated native context: {error}"
                                     )),
-                                    epoch,
+                                    generation,
                                 )
                             });
                             let client = self
@@ -342,7 +343,7 @@ impl<S: BroadcastSink> Drain<S> {
                                 .lock()
                                 .await
                                 .get(&self.session_id)
-                                .filter(|handle| handle.lease.epoch() == epoch)
+                                .filter(|handle| handle.lease.epoch() == generation)
                                 .map(|handle| Arc::clone(&handle.client));
                             if let Some(client) = client {
                                 let _ = client.shutdown().await;
@@ -357,7 +358,7 @@ impl<S: BroadcastSink> Drain<S> {
                     self.recovery = None;
                     let mut workers = self.workers.lock().await;
                     if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != epoch {
+                        if handle.lease.epoch() != generation {
                             continue;
                         }
                         handle.native_session_id = Some(acp_session_id.clone());
@@ -376,7 +377,7 @@ impl<S: BroadcastSink> Drain<S> {
                 Event::SessionContextReset { reason } => {
                     let mut workers = self.workers.lock().await;
                     if let Some(handle) = workers.get_mut(&self.session_id) {
-                        if handle.lease.epoch() != epoch {
+                        if handle.lease.epoch() != generation {
                             continue;
                         }
                         handle.native_session_id = None;
@@ -401,13 +402,13 @@ impl<S: BroadcastSink> Drain<S> {
                     &self.session_id,
                     |seq| {
                         self.sink
-                            .queue_from_worker(&self.session_id, seq, &event, epoch)
+                            .queue_from_worker(&self.session_id, seq, &event, generation)
                     },
                 ));
             } else {
                 publish_with_next_seq(&self.next_seqs, &self.session_id, |seq| {
                     self.sink
-                        .publish_from_worker(&self.session_id, seq, &event, epoch)
+                        .publish_from_worker(&self.session_id, seq, &event, generation)
                 });
             }
             // A new connection retires the degraded notice, so a degraded worker re-asserts it.
@@ -422,7 +423,7 @@ impl<S: BroadcastSink> Drain<S> {
                             &self.session_id,
                             seq,
                             &proxy_degraded_notice(&name),
-                            epoch,
+                            generation,
                         )
                     });
                 }
