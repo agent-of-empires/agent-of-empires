@@ -60,6 +60,8 @@ Reconciliation is point-in-time, not a filesystem watcher. A directory moved aft
 
 ## Configuration
 
+In the web dashboard these settings are under **Settings › New Sessions › Worktrees**, with `session.tie_workdir_to_name` and `session.pre_trust_agent_folders`; the bare-repo, workspace and submodule options sit under its Advanced fold. Under the path template a preview shows where a worktree would land for a sample repository and branch as you type. It fills in the template variables only, not `~` or `$VAR`.
+
 ```toml
 [worktree]
 enabled = false

@@ -5,9 +5,8 @@ const TAG_RULES: [tag: string, applies: (d: SettingsFieldDescriptor) => boolean]
   ["Needs restart", (d) => !!d.restart],
   ["Web dashboard only", (d) => !!d.web_only],
   ["Terminal app only", (d) => !!d.tui_only],
-  // Every `acp` and `systemd` field qualifies; registry tests pin both sections' field lists.
+  // Every `acp` field qualifies; registry tests pin the section's field list.
   ["Structured view only", (d) => d.section === "acp"],
-  ["Linux only", (d) => d.section === "systemd"],
 ];
 
 export function settingTags(d: SettingsFieldDescriptor): string[] {
