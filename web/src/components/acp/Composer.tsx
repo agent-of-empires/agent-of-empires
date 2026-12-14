@@ -114,7 +114,7 @@ interface Props {
   primerPrefill?: { id: string; text: string } | null;
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
-  editQueuedPrompt: (id: string, text: string) => void;
+  editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -132,10 +132,11 @@ export function Composer(props: Props) {
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
+  const editableQueue = useMemo(() => queuedPrompts.filter((prompt) => !prompt.held), [queuedPrompts]);
   const clearing = props.queueClearState !== null;
   const clearUnconfirmed = clearing && props.queueClearState !== "pending";
   const canResumeAfterClear = props.queueClearState === "resumable";
-  const recall = useQueueRecall(queuedPrompts, client, loadText, clearing);
+  const recall = useQueueRecall(editableQueue, client, loadText, clearing);
   const { recallRef } = recall;
   const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
   const cancelPendingSend = useCallback(() => {
@@ -169,15 +170,19 @@ export function Composer(props: Props) {
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
-      recall.applyRecall(null);
-      const text = client.getState().text;
-      // Otherwise (no text, or the entry drained) it sends normally, so nothing is lost.
-      if (savesRecalled(queuedPrompts, cur.id, text)) {
-        props.editQueuedPrompt(cur.id, text.trim());
-        client.setText("");
-        if (taRef.current) taRef.current.style.height = "auto";
+      const prompt = queuedPrompts.find((p) => p.id === cur.id);
+      const draft = client.getState().text;
+      if (savesRecalled(queuedPrompts, cur.id, draft)) {
+        void props.editQueuedPrompt(cur.id, draft.trim()).then((saved) => {
+          if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
+          recall.applyRecall(null);
+          client.setText("");
+          if (taRef.current) taRef.current.style.height = "auto";
+        });
         return;
       }
+      recall.applyRecall(null);
+      if (prompt?.held) return;
     }
     if (clearing) {
       const text = client.getState().text;
@@ -259,10 +264,11 @@ export function Composer(props: Props) {
       altKey: e.altKey,
       isComposing: isImeComposing(e),
     };
+    const browsing = recall.recallRef.current != null;
     const recallAction = decideArrowRecall(keys, {
       caretAtStart: !!el && el.selectionStart === 0 && el.selectionEnd === 0,
-      browsing: recall.recallRef.current != null,
-      queueLen: queuedPrompts.length,
+      browsing,
+      queueLen: editableQueue.length,
     });
     if (!clearing && recallAction !== "default") {
       e.preventDefault();
@@ -271,7 +277,8 @@ export function Composer(props: Props) {
       return;
     }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
-    if (decideEnterAction(keys, { isMobile, turnActive, attachmentOnly }) === "default") return;
+    if (decideEnterAction(keys, { isMobile, intercept: turnActive || browsing || attachmentOnly }) === "default")
+      return;
     e.preventDefault();
     e.stopPropagation();
     submitComposer();

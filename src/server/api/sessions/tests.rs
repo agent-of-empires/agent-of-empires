@@ -8954,8 +8954,11 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
                 .await,
             crate::server::session_service::EditQueuedOutcome::NotFound
         ));
-        assert!(!service.remove_queued_prompt(&id, "q1".to_string()).await);
-        service.clear_queued_prompts(&id).await;
+        assert!(!service
+            .remove_queued_prompt(&id, "q1".to_string())
+            .await
+            .unwrap());
+        service.clear_queued_prompts(&id).await.unwrap();
     }
 
     assert_eq!(
@@ -19632,6 +19635,8 @@ async fn snooze_refuses_while_a_lifecycle_reservation_is_held() -> anyhow::Resul
 async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
     use std::os::unix::fs::PermissionsExt;
     let home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
     let _unset = crate::session::test_support::EnvGuard::unset(&[
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -19647,11 +19652,8 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         c.sandbox.shared_credential = crate::session::config::SharedCredentialMode::SeparateLogin;
         // A login-bound target makes the sandbox admission resolve the hook for it.
         c.session
-            .agent_command_override
-            .insert("settl".into(), "claude".into());
-        c.session
             .agent_detect_as
-            .insert("settl".into(), "claude".into());
+            .insert("hostplug".into(), "claude".into());
     })
     .unwrap();
     let bin = tempfile::tempdir().unwrap();
@@ -19693,7 +19695,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         Ok(None),
         lifecycle::AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
-            tool: Some("settl".into()),
+            tool: Some("hostplug".into()),
             ..Default::default()
         })),
     )
@@ -19704,7 +19706,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"], "host_only_agent_in_sandbox");
-    assert!(body["message"].as_str().unwrap().contains("settl"));
+    assert!(body["message"].as_str().unwrap().contains("hostplug"));
     assert!(
         !marker.exists(),
         "the before_start hook ran before the refusal"
@@ -19720,7 +19722,7 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
     let mut unsandboxed = row.clone();
     unsandboxed.sandbox_info = None;
     let body = crate::daemon::RestartSessionBody {
-        tool: Some("settl".into()),
+        tool: Some("hostplug".into()),
         ..Default::default()
     };
     assert!(lifecycle::host_only_refusal(&row, &body).is_some());
@@ -19731,6 +19733,8 @@ async fn a_sandboxed_restart_onto_a_host_only_agent_is_refused_before_anything_c
 #[serial_test::serial]
 async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_changes() {
     let _home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
     let project = tempfile::tempdir().unwrap();
     let marker = project.path().join("hook-ran");
     crate::session::config::update_config(|c| {
@@ -19758,7 +19762,7 @@ async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_ch
         Ok(None),
         lifecycle::AgentPreparation::Restart,
         Some(Arc::new(crate::daemon::RestartSessionBody {
-            tool: Some("settl".into()),
+            tool: Some("hostplug".into()),
             ..Default::default()
         })),
     )
@@ -19782,6 +19786,8 @@ async fn a_worktree_restart_onto_a_host_only_agent_is_refused_before_anything_ch
 #[serial_test::serial]
 async fn a_shelved_row_restarted_onto_a_host_only_agent_gets_the_shelved_refusal() {
     let _home = crate::session::test_support::isolate_app_dir();
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
     let project = tempfile::tempdir().unwrap();
     for (shelve, sandboxed, code) in [
         (
@@ -19829,7 +19835,7 @@ async fn a_shelved_row_restarted_onto_a_host_only_agent_gets_the_shelved_refusal
             Ok(None),
             lifecycle::AgentPreparation::Restart,
             Some(Arc::new(crate::daemon::RestartSessionBody {
-                tool: Some("settl".into()),
+                tool: Some("hostplug".into()),
                 ..Default::default()
             })),
         )
@@ -19850,21 +19856,7 @@ async fn a_host_only_agent_declared_after_the_early_check_is_refused_under_the_l
     let home = crate::session::test_support::isolate_app_dir();
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
+    crate::session::test_support::install_host_only_agent_plugin();
     // The early check sees an override, so `hostplug` is not host-only yet.
     crate::session::config::update_config(|c| {
         c.session
@@ -19965,21 +19957,7 @@ async fn a_host_only_agent_declared_after_the_early_check_leaves_a_structured_wo
     let home = crate::session::test_support::isolate_app_dir();
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
+    crate::session::test_support::install_host_only_agent_plugin();
     // The early check sees an override, so `hostplug` is not host-only yet.
     crate::session::config::update_config(|c| {
         c.session
@@ -20087,21 +20065,7 @@ async fn a_host_only_agent_declared_after_a_structured_teardown_reports_the_stop
     let home = crate::session::test_support::isolate_app_dir();
     let _reload = crate::plugin::ReloadRegistryOnDrop;
     let project = tempfile::tempdir().unwrap();
-    crate::session::test_support::install_agent_plugin(
-        "acme.host-only",
-        r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-    );
+    crate::session::test_support::install_host_only_agent_plugin();
     // The early check sees an override, so `hostplug` is not host-only yet.
     crate::session::config::update_config(|c| {
         c.session
@@ -20205,21 +20169,7 @@ async fn a_host_only_agent_declared_after_the_early_check_keeps_a_structured_sto
         let home = crate::session::test_support::isolate_app_dir();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
+        crate::session::test_support::install_host_only_agent_plugin();
         // The early check sees an override, so `hostplug` is not host-only yet.
         crate::session::config::update_config(|c| {
             c.session
@@ -20362,21 +20312,7 @@ async fn a_host_only_agent_declared_after_the_early_check_keeps_a_stop_after_ret
         let home = crate::session::test_support::isolate_app_dir();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
+        crate::session::test_support::install_host_only_agent_plugin();
         // The early check sees an override, so `hostplug` is not host-only yet.
         crate::session::config::update_config(|c| {
             c.session
@@ -20492,21 +20428,7 @@ async fn shelved_after_the_early_check_gets_the_shelved_refusal(structured: bool
         let home = crate::session::test_support::isolate_app_dir();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let project = tempfile::tempdir().unwrap();
-        crate::session::test_support::install_agent_plugin(
-            "acme.host-only",
-            r#"id = "acme.host-only"
-name = "Host only"
-version = "1.0.0"
-api_version = 21
-
-[[agent_integrations]]
-tool = "hostplug"
-command = "hostplug"
-
-[agent_integrations.launch]
-host_only = true
-"#,
-        );
+        crate::session::test_support::install_host_only_agent_plugin();
         // The early check sees an override, so `hostplug` is not host-only yet.
         crate::session::config::update_config(|c| {
             c.session

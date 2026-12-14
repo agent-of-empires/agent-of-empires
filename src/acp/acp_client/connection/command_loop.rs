@@ -36,7 +36,7 @@ use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
-use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::session_identity::{ordered_session_request, SessionRequestError};
 use crate::acp::acp_client::turns::CancelOutcome;
 
 pub(super) struct Session {
@@ -566,6 +566,7 @@ impl Session {
                 generation,
                 req,
                 |resp: &NewSessionResponse| resp.session_id.clone(),
+                self.control.is_some(),
             )
         })
         .await;
@@ -580,6 +581,11 @@ impl Session {
         if retained_id == self.acp_session_id {
             self.shared.apply_replay(std::mem::take(&mut replay)).await;
         }
+        let uncertain = matches!(
+            &result,
+            Err(ResetRequestError::TimedOut
+                | ResetRequestError::Request(SessionRequestError::Unconfirmed(_)))
+        );
         let message = match result {
             Ok(new_session) if new_session.session_id.0 != self.acp_session_id.0 => {
                 let new_id = new_session.session_id.clone();
@@ -636,7 +642,12 @@ impl Session {
                  instead of creating a fresh one; restart the \
                  structured view worker to clear context"
                 .to_string(),
-            Err(ResetRequestError::Acp(e)) => format!("session/new failed: {e}"),
+            Err(ResetRequestError::Request(error)) => {
+                format!("session/new failed: {}", error.into_acp_error())
+            }
+            Err(ResetRequestError::ExpiredBeforeRequest) => {
+                "reset deadline expired before sending session/new".to_string()
+            }
             Err(ResetRequestError::TimedOut) => {
                 "agent did not answer session/new before the reset deadline".to_string()
             }
@@ -652,7 +663,12 @@ impl Session {
                 reason: "session_reset_failed".into(),
             })
             .await;
-        let _ = respond_to.send(ResetSessionOutcome::Failed { message });
+        let outcome = if uncertain {
+            ResetSessionOutcome::Unknown { message }
+        } else {
+            ResetSessionOutcome::Failed { message }
+        };
+        let _ = respond_to.send(outcome);
         Ok(())
     }
 
@@ -759,7 +775,7 @@ impl Session {
                 }
                 Some(Ok(resp.config_options))
             }
-            Err(ResetRequestError::Acp(e)) => {
+            Err(ResetRequestError::Request(e)) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,
@@ -768,7 +784,7 @@ impl Session {
                 );
                 Some(Err(e.to_string()))
             }
-            Err(ResetRequestError::TimedOut) => {
+            Err(ResetRequestError::ExpiredBeforeRequest | ResetRequestError::TimedOut) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,
