@@ -208,11 +208,11 @@ impl NewSessionDialog {
             // From and attribution lines, then the Prompt row.
             constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
+        // Path, Profile, then Agent and Title; the Agent row shows even when there is nothing to pick.
         constraints.push(Constraint::Length(1));
         if fields.profile != super::FieldIndices::ABSENT {
             constraints.push(Constraint::Length(profile_field_height));
         }
-        // The Agent row shows even when there is nothing to pick.
         constraints.extend([Constraint::Length(1); 2]);
         for (field, height) in [
             (fields.issue_text, 1),

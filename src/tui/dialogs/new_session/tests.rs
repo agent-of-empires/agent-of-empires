@@ -71,6 +71,15 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
         .collect()
 }
 
+fn rows_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> Vec<String> {
+    screen_of(dialog, width, height)
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(width.into())
+        .map(|row| row.iter().collect())
+        .collect()
+}
+
 fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
     crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
@@ -3285,14 +3294,7 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     dialog.more_options = true;
     dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     dialog.error_message = Some(format!("{} end-of-error", "word ".repeat(36)));
-    let screen = screen_of(&mut dialog, 80, 24);
-    let rows: Vec<String> = screen
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(80)
-        .map(|row| row.iter().collect())
-        .collect();
-    let all = rows.join("\n");
+    let all = rows_of(&mut dialog, 80, 24).join("\n");
     for label in [
         "From GitHub",
         "Profile",
@@ -3313,20 +3315,16 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
 
 #[test]
 fn the_profile_row_sits_between_path_and_agent_while_more_options_is_folded() {
-    let mut dialog = multi_tool_dialog();
-    dialog.available_profiles = vec!["default".to_string(), "work".to_string()];
-    dialog.profile_descriptions = vec![None, None];
-    let screen = screen_of(&mut dialog, 100, 40);
-    let rows: Vec<String> = screen
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(100)
-        .map(|row| row.iter().collect())
-        .collect();
-    let row_of = |label: &str| rows.iter().position(|row| row.contains(label));
-    let path = row_of("Path:").expect("Path row");
-    assert_eq!(row_of("Profile:"), Some(path + 1), "{screen}");
-    assert_eq!(row_of("Agent:"), Some(path + 2), "{screen}");
+    for (description, height) in [(None, 1), (Some("Client work".to_string()), 2)] {
+        let mut dialog = multi_tool_dialog();
+        dialog.available_profiles = vec!["default".to_string(), "work".to_string()];
+        dialog.profile_descriptions = vec![description, None];
+        let rows = rows_of(&mut dialog, 100, 40);
+        let row_of = |label: &str| rows.iter().position(|row| row.contains(label));
+        let path = row_of("Path:").expect("Path row");
+        assert_eq!(row_of("Profile:"), Some(path + 1), "{rows:#?}");
+        assert_eq!(row_of("Agent:"), Some(path + 1 + height), "{rows:#?}");
+    }
 }
 
 #[test]
