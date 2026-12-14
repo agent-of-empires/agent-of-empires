@@ -25,7 +25,7 @@ import {
   INPUT,
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
-import { ProfileDescriptionField } from "./ProfileDescriptionField";
+import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
 import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
@@ -50,7 +50,8 @@ const PLUS_ICON = (
   </svg>
 );
 
-type NameInput = { mode: "create" | "rename"; value: string };
+/** A rename names the Profile it was opened on. */
+type NameInput = { mode: "create"; value: string } | { mode: "rename"; value: string; profile: string };
 
 export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const navigate = useNavigate();
@@ -82,10 +83,23 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const globalHooks = current?.hooks;
   const [error, setError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState<NameInput | null>(null);
+  // A rename form closes once another Profile is shown, by a click, Back, Forward or a resize.
+  if (nameInput?.mode === "rename" && nameInput.profile !== selected) setNameInput(null);
+  // Profiles whose description holds text not yet saved. Their fields stay mounted, hidden, while another Profile is
+  // shown, so the text, its save and a refusal outlive a Back, Forward or resize that no gate can hold.
+  const [drafts, setDrafts] = useState<Record<string, Exclude<DraftState, "committed">>>({});
+  const noteDraft = (name: string, state: DraftState) =>
+    setDrafts((all) => {
+      if (state !== "committed") return all[name] === state ? all : { ...all, [name]: state };
+      if (!(name in all)) return all;
+      const { [name]: _, ...rest } = all;
+      return rest;
+    });
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   // Set while leaving the Profile shown waits on its description, so no edit made meanwhile escapes the save check.
   const [leaving, setLeaving] = useState(false);
-  const flushDescription = useRef<(() => Promise<SaveOutcome>) | null>(null);
+  // Each mounted description field's flush, by Profile: the shown one and any kept hidden.
+  const flushers = useRef(new Map<string, () => Promise<SaveOutcome>>());
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
   const [refocusDelete, setRefocusDelete] = useState(false);
   useEffect(() => {
@@ -111,11 +125,18 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   // Every way off the Profile shown waits for its description to save, and runs `go` only if it committed; otherwise
   // it shows `refusal` and the Profile stays open with its text and Try again. A null `refusal` goes on regardless.
-  const leave = async (refusal: string | null, go: () => unknown) => {
+  // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
+  // didn't save; the banner names each.
+  const leave = async (refusal: string | null, go: () => unknown, everyKept = false) => {
     setLeaving(true);
     try {
-      const committed = ((await flushDescription.current?.()) ?? "committed") === "committed";
-      if (!committed && refusal !== null) return setError(refusal);
+      const kept = [...flushers.current].filter(([name]) => everyKept && name !== selected);
+      const [shown, ...others] = await Promise.all([
+        flushers.current.get(selected)?.() ?? "committed",
+        ...kept.map(([, flush]) => flush()),
+      ]);
+      if (shown !== "committed" && refusal !== null) return setError(refusal);
+      if (others.some((outcome) => outcome !== "committed")) return;
       await go();
     } finally {
       setLeaving(false);
@@ -189,8 +210,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     };
   }, []);
 
-  const openInput = (mode: NameInput["mode"], value: string) => {
-    setNameInput({ mode, value });
+  const openInput = (input: NameInput) => {
+    setNameInput(input);
     setConfirmingDelete(false);
     setError(null);
   };
@@ -202,21 +223,20 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   const submitName = async () => {
     if (!nameInput) return;
-    const { mode } = nameInput;
+    const from = nameInput.mode === "rename" ? nameInput.profile : null;
     const trimmed = nameInput.value.trim();
-    if (mode === "rename" && trimmed === selected) return closeInput();
+    if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    const rename = mode === "rename";
-    await leave(rename ? `The description didn't save, so ${selected} wasn't renamed.` : stillOpen(), async () => {
-      if (!(await (rename ? renameProfile(selected, trimmed) : createProfile(trimmed)))) {
-        return setError(rename ? `Couldn't rename ${selected}.` : `Couldn't create ${trimmed}.`);
+    await leave(from !== null ? `The description didn't save, so ${from} wasn't renamed.` : stillOpen(), async () => {
+      if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
+        return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
       }
-      if (rename) await onRenamed();
+      if (from !== null) await onRenamed();
       closeInput();
       await reload();
       selectProfile(trimmed);
-      if (!rename) openDetail(trimmed);
+      if (from === null) openDetail(trimmed);
       else if (named) openDetail(trimmed, true);
     });
   };
@@ -230,6 +250,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
         return setError(`Couldn't delete ${name}.`);
       }
       setError(null);
+      noteDraft(name, "committed");
       const list = await fetchProfiles();
       setProfiles(list);
       selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
@@ -242,9 +263,15 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     else setError(`Couldn't make ${name} the default.`);
   };
 
-  const errorBanner = error && (
+  const refusedElsewhere = (profiles ?? []).filter((p) => p.name !== selected && drafts[p.name] === "refused");
+  const errorBanner = (error || refusedElsewhere.length > 0) && (
     <div role="alert" className="px-3 py-2 bg-status-error/10 border border-status-error/30 rounded-lg">
-      <p className="text-[15px] md:text-body text-status-error">{error}</p>
+      {error && <p className="text-[15px] md:text-body text-status-error">{error}</p>}
+      {refusedElsewhere.map((p) => (
+        <p key={p.name} className="text-[15px] md:text-body text-status-error">
+          The description for {p.name} didn't save. Open {p.name} to try again.
+        </p>
+      ))}
     </div>
   );
 
@@ -280,7 +307,11 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     (nameInput?.mode === "create" ? (
       nameField("New Profile name", "Create")
     ) : (
-      <button type="button" onClick={() => openInput("create", "")} className={`${BUTTON_SECONDARY} self-start`}>
+      <button
+        type="button"
+        onClick={() => openInput({ mode: "create", value: "" })}
+        className={`${BUTTON_SECONDARY} self-start`}
+      >
         {PLUS_ICON}
         New Profile
       </button>
@@ -332,7 +363,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     <button
       type="button"
       aria-label={`Rename ${selectedInfo.name}`}
-      onClick={() => openInput("rename", selectedInfo.name)}
+      onClick={() => openInput({ mode: "rename", value: selectedInfo.name, profile: selectedInfo.name })}
       className={BUTTON_GHOST_SM}
     >
       <svg className="w-3.5 h-3.5" viewBox="0 0 16 16" aria-hidden="true">
@@ -465,13 +496,19 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 </div>
               )}
 
-              <ProfileDescriptionField
-                key={`description:${selectedInfo.name}`}
-                profile={selectedInfo.name}
-                stored={profileSettings ? (profileSettings.description ?? "") : null}
-                readOnly={readOnly || leaving}
-                flushRef={flushDescription}
-              />
+              {profiles
+                .filter((p) => p.name === selected || drafts[p.name])
+                .map((p) => (
+                  <div key={`description:${p.name}`} hidden={p.name !== selected}>
+                    <ProfileDescriptionField
+                      profile={p.name}
+                      stored={p.name === selected && profileSettings ? (profileSettings.description ?? "") : null}
+                      readOnly={readOnly || leaving}
+                      onDraft={(state) => noteDraft(p.name, state)}
+                      flushers={flushers}
+                    />
+                  </div>
+                ))}
 
               {editTabs.length > 0 && (
                 <div>
@@ -482,8 +519,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                         key={tab}
                         type="button"
                         onClick={() =>
-                          void leave(stillOpen(), () =>
-                            navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                          void leave(
+                            stillOpen(),
+                            () => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                            true,
                           )
                         }
                         className={BUTTON_SECONDARY_SM}

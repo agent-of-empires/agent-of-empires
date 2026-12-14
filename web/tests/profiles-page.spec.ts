@@ -323,6 +323,40 @@ test.describe("phone", () => {
     await expect.poll(() => mocks.descriptionPatches).toEqual([{ profile: "work", description: "client repos" }]);
   });
 
+  test("a rename started on one Profile's page closes when Back leads to another, which renames only itself", async ({
+    page,
+  }) => {
+    const mocks = await installProfilesPageMocks(page, { profiles: ["main", "work", "clients"] });
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await section(page).getByRole("button", { name: "Rename work" }).tap();
+    await section(page).getByLabel("Profile name").fill("w2");
+    await page.goBack();
+    await list(page).getByRole("button", { name: "clients", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "clients" })).toBeVisible();
+    await expect(section(page).getByLabel("Profile name")).toHaveCount(0);
+    await section(page).getByRole("button", { name: "Rename clients" }).tap();
+    await expect(section(page).getByLabel("Profile name")).toHaveValue("clients");
+    expect(mocks.renames).toEqual([]);
+  });
+
+  test("a rename while wide retitles the phone's Profile page it was opened from", async ({ page }) => {
+    const mocks = await installProfilesPageMocks(page, { profiles: ["main", "work"] });
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await section(page).getByRole("button", { name: "Rename work" }).click();
+    await section(page).getByLabel("Profile name").fill("w2");
+    await section(page).getByLabel("Profile name").press("Enter");
+    await expect(section(page).getByRole("button", { name: "Rename w2" })).toBeVisible();
+    expect(mocks.renames).toEqual([{ from: "work", new_name: "w2" }]);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(header(page).getByRole("heading", { name: "w2" })).toBeVisible();
+    await expect(section(page).getByRole("button", { name: "Rename w2" })).toBeVisible();
+  });
+
   test("a Profile's page leaves the explainer to the list", async ({ page }) => {
     await installProfilesPageMocks(page, { profiles: ["main", "work"] });
     await openProfiles(page);

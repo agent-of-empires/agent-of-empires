@@ -7,18 +7,22 @@ export const DESCRIPTION_SAVE_DELAY_MS = 600;
 
 type Status = { kind: "idle" | "saving" | "saved" } | { kind: "error"; outcome: Exclude<SaveOutcome, "committed"> };
 
+/** Where the field's text stands: typed and not yet saved, or refused; a committed save with nothing newer clears it. */
+export type DraftState = "typed" | "refused" | "committed";
+
 interface Props {
   profile: string;
   /** The stored description, or null while it loads. */
   stored: string | null;
   readOnly?: boolean;
-  /** Set to a function that sends any unsaved text now, or awaits the save in flight, and resolves to its outcome; the
-   *  parent awaits it before renaming, deleting or leaving. */
-  flushRef: RefObject<(() => Promise<SaveOutcome>) | null>;
+  onDraft: (state: DraftState) => void;
+  /** Where the field files, under its Profile, a function that sends any unsaved text now, or awaits the save in flight,
+   *  and resolves to its outcome; the parent awaits it before renaming, deleting or leaving. */
+  flushers: RefObject<Map<string, () => Promise<SaveOutcome>>>;
 }
 
 /** Keyed by profile, so a switch remounts it and every save names the profile it was typed for. */
-export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }: Props) {
+export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, flushers }: Props) {
   const id = useId();
   // What the user typed; until they type, the field shows the stored text, so a late load never replaces an edit.
   const [edited, setEdited] = useState<string | null>(null);
@@ -42,6 +46,8 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
     const request = updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
       if (mine !== seq.current) return outcome;
       unsaved.current = outcome === "committed" ? null : text;
+      if (outcome !== "committed") onDraft("refused");
+      else if (waiting.current === null) onDraft("committed");
       // A save shows its outcome only while the field still holds the text it sent.
       if (mounted.current && latest.current === text) {
         setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });
@@ -62,9 +68,10 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
   };
 
   useEffect(() => {
-    flushRef.current = flush;
+    const all = flushers.current;
+    all.set(profile, flush);
     return () => {
-      if (flushRef.current === flush) flushRef.current = null;
+      if (all.get(profile) === flush) all.delete(profile);
     };
   });
 
@@ -83,6 +90,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
     setStatus({ kind: "idle" });
     latest.current = text;
     waiting.current = text;
+    onDraft("typed");
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), DESCRIPTION_SAVE_DELAY_MS);
   };

@@ -2,7 +2,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { useEffect } from "react";
+import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from "react-router-dom";
 import { ProfilesSection } from "../ProfilesSection";
 import { DESCRIPTION_SAVE_DELAY_MS } from "../ProfileDescriptionField";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
@@ -103,11 +104,26 @@ function LocationProbe() {
   return <div data-testid="loc">{loc.pathname + loc.search}</div>;
 }
 
+let navigateTo: NavigateFunction = () => {};
+function Navigator() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    navigateTo = navigate;
+  }, [navigate]);
+  return null;
+}
+
+/** The history entry a phone pushes for a Profile's page; it names the Profile shown at any width. */
+const profileEntry = (profile: string) => ({
+  state: { settingsSubPage: { label: profile, back: "Profiles", profile } },
+});
+
 function mount(readOnly?: boolean, onRenamed: () => void = () => {}, editTabs: readonly TabId[] = EDIT_TABS) {
   return render(
     <MemoryRouter initialEntries={["/settings/profiles"]}>
       <ProfilesSection readOnly={readOnly} onRenamed={onRenamed} editTabs={editTabs} />
       <LocationProbe />
+      <Navigator />
     </MemoryRouter>,
   );
 }
@@ -129,7 +145,8 @@ async function mountAndSelectWork(readOnly?: boolean, onRenamed?: () => void) {
   return api;
 }
 
-const description = (api: Api) => api.getByLabelText("Description") as HTMLInputElement;
+// The shown Profile's field; one kept for a Profile no longer shown is hidden.
+const description = (api: Api) => api.getByRole("textbox", { name: "Description" }) as HTMLInputElement;
 
 function renameTo(api: Api, name: string) {
   fireEvent.click(api.getByRole("button", { name: "Rename work" }));
@@ -597,6 +614,81 @@ describe("ProfilesSection", () => {
     const save = callIndex("/api/profiles/work/settings", "PATCH");
     expect(save).toBeGreaterThanOrEqual(0);
     expect(save).toBeLessThan(callIndex(url, method));
+  });
+
+  it("keeps a description refused after a history move showed another Profile, with Try again on return", async () => {
+    let commitFirst: () => void = () => {};
+    let refuse: () => void = () => {};
+    patchWith(
+      (body) =>
+        new Promise((resolve) => {
+          if (body.description === "client") commitFirst = () => resolve(jsonResponse({ ok: true }));
+          else refuse = () => resolve(jsonResponse({ error: "invalid" }, 400));
+        }),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client" } });
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client" });
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    act(() => void navigateTo("/settings/profiles", profileEntry("main")));
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    // The earlier save committing while newer text waits keeps work's field.
+    commitFirst();
+    await waitFor(() => expect(sentDescriptions()).toEqual(["client", "client repos"]), { timeout: 3000 });
+    refuse();
+    await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."));
+    act(() => void navigateTo(-1));
+    await waitFor(() => api.getByRole("button", { name: "Rename work" }));
+    expect(description(api).value).toBe("client repos");
+    expect(api.getByText("Couldn't save")).toBeTruthy();
+    expect(api.queryByText("The description for work didn't save. Open work to try again.")).toBeNull();
+    fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(sentDescriptions()).toEqual(["client", "client repos", "client repos"]));
+  });
+
+  it("waits on the shown Profile's description when leaving it for another, not on one kept hidden", async () => {
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    act(() => void navigateTo("/settings/profiles", profileEntry("main")));
+    await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."), {
+      timeout: 3000,
+    });
+    fireEvent.change(description(api), { target: { value: "personal" } });
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    const input = api.getByLabelText("New Profile name");
+    fireEvent.change(input, { target: { value: "qa" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await expectBody("/api/profiles", "POST", { name: "qa" });
+    expect(calls("/api/profiles/main/settings", "PATCH")).toHaveLength(1);
+    expect(sentDescriptions(), "work's refused text isn't sent for main's check").toEqual(["client repos"]);
+  });
+
+  it("stays on the page for Edit configuration while a Profile not shown holds a refused description", async () => {
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    act(() => void navigateTo("/settings/profiles", profileEntry("main")));
+    await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."), {
+      timeout: 3000,
+    });
+    fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
+    await waitFor(() => expect(description(api).disabled, "the check has started").toBe(true));
+    await waitFor(() => expect(description(api).disabled, "the check has settled").toBe(false));
+    expect(sentDescriptions(), "work's text is sent again before leaving").toEqual(["client repos", "client repos"]);
+    expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
+    expect(api.getByText("The description for work didn't save. Open work to try again.")).toBeTruthy();
+  });
+
+  it("closes a rename form once another Profile is shown, and a new one names that Profile", async () => {
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Rename work" }));
+    fireEvent.change(api.getByLabelText("Profile name"), { target: { value: "clients" } });
+    act(() => void navigateTo("/settings/profiles", profileEntry("main")));
+    await waitFor(() => expect(api.queryByLabelText("Profile name")).toBeNull());
+    fireEvent.click(api.getByRole("button", { name: "Rename main" }));
+    expect((api.getByLabelText("Profile name") as HTMLInputElement).value).toBe("main");
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).endsWith("/rename"))).toEqual([]);
   });
 
   it("keeps a description typed while the Profile still loads", async () => {
