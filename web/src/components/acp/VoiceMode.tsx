@@ -341,10 +341,12 @@ export function VoiceMode({
     if (stateRef.current.phase === "listening") {
       if (!wantListeningRef.current) runActionRef.current({ kind: "start-listening" });
       // Suspending canceled the quiet timer, so a phrase already heard would wait
-      // for words that may never come. Settle it again now that it is on screen.
+      // for words that may never come. Settle it again now that it is on screen,
+      // unless a provisional suffix is showing: the finalized prefix alone is not
+      // the phrase the user saw.
       if (stateRef.current.candidate) {
-        if (autoSendRef.current) armQuietTimer();
-        else applyRef.current({ kind: "settle" });
+        if (!autoSendRef.current) applyRef.current({ kind: "settle" });
+        else if (stateRef.current.heard === stateRef.current.candidate) armQuietTimer();
       }
       return;
     }

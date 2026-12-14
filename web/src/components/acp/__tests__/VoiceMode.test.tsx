@@ -520,6 +520,28 @@ describe("VoiceMode", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("does not send a finalized prefix after a covered panel resumes with an interim suffix", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active />);
+
+    speakResult("restart the worker", true);
+    speakParts([
+      { text: "restart the worker", final: true },
+      { text: " after the backup", final: false },
+    ]);
+    rerender(<VoiceMode {...base} active={false} />);
+    act(() => recognition?.onend?.());
+    rerender(<VoiceMode {...base} active />);
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("reads a turn that finished before the send id arrived", async () => {
     let answer: (outcome: PromptSendOutcome) => void = () => {};
     const onSend = vi.fn(
