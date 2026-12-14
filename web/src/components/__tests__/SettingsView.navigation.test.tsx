@@ -76,7 +76,7 @@ afterEach(() => {
 function renderView(
   tab: string | null,
   field?: string,
-  mode: { readOnly?: boolean; cityhall?: boolean; historyKey?: string } = {},
+  mode: { readOnly?: boolean; cityhall?: boolean; historyKey?: string; daemonPlatform?: string } = {},
 ) {
   const onSelectTab = vi.fn();
   const onShowList = vi.fn();
@@ -92,6 +92,7 @@ function renderView(
       historyKey={key}
       readOnly={mode.readOnly}
       cityhall={mode.cityhall}
+      daemonPlatform={mode.daemonPlatform}
     />
   );
   const { rerender } = render(view(tab));
@@ -300,12 +301,19 @@ describe("SettingsView navigation", () => {
       expect(screen.queryByText("smart_rename")).toBeNull();
     });
 
-    it("tags Idle & sleep's Daemon service section as Linux only", async () => {
-      renderView("idle-and-sleep");
+    it("shows Idle & sleep's Keep Sessions running section for a Linux Daemon, with no Linux only tag", async () => {
+      renderView("idle-and-sleep", undefined, { daemonPlatform: "linux" });
       await screen.findByText("enabled");
-      // The section carries the tag; each systemd row also keeps its own Linux only chip.
-      const heading = screen.getByText("Keep Sessions running");
-      expect(within(heading.parentElement!).getByText("Linux only")).toBeTruthy();
+      expect(screen.getByText("Keep Sessions running")).toBeTruthy();
+      expect(screen.queryByText("Linux only")).toBeNull();
+    });
+
+    it.each([["macos"], [undefined]])("opens no Idle & sleep page for a Daemon on %s", async (daemonPlatform) => {
+      renderView("idle-and-sleep", undefined, { daemonPlatform });
+      // The tab isn't offered, so the view falls back as for any page its sidebar lacks.
+      await screen.findAllByText("Trash");
+      expect(screen.queryAllByText("Idle & sleep")).toHaveLength(0);
+      expect(screen.queryByText("Keep Sessions running")).toBeNull();
     });
 
     it.each([
