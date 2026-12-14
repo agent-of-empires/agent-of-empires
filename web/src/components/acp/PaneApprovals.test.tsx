@@ -2,8 +2,9 @@
 // A pane Session's approval has no control stream behind it: the row publishes it and
 // the endpoint answers it through the agent's plugin, so the POST body is the pin.
 
+import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { PaneApprovals } from "./PaneApprovals";
 import type { PendingApprovalSummary } from "../../lib/types";
@@ -27,6 +28,21 @@ afterEach(() => {
 // A 204 carries no body, which is exactly what the endpoint answers on success.
 function jsonResponse(status: number, body = "", headers: Record<string, string> = {}): Response {
   return new Response(status === 204 ? null : body, { status, headers });
+}
+
+/** One published card, with this Session's transcript beside a kept-but-hidden other. */
+function renderCardWithTranscripts() {
+  const own = createRef<HTMLDivElement>();
+  // The stack keeps another Session's view mounted, invisible: the reason a document-wide
+  // lookup for the fallback need not be this Session's.
+  render(
+    <>
+      <div data-focus-fallback="transcript" tabIndex={0} data-testid="other-transcript" />
+      <PaneApprovals sessionId="s-1" approvals={[makeApproval()]} focusFallback={own} />
+      <div ref={own} data-testid="own-transcript" tabIndex={0} />
+    </>,
+  );
+  return own;
 }
 
 describe("PaneApprovals", () => {
@@ -134,5 +150,59 @@ describe("PaneApprovals", () => {
   it("renders nothing without a published approval", () => {
     const { container } = render(<PaneApprovals sessionId="s-1" approvals={[]} />);
     expect(container.firstChild).toBeNull();
+  });
+
+  it("draws no card for a choice approval, whose options are answers", () => {
+    render(
+      <PaneApprovals
+        sessionId="s-1"
+        approvals={[makeApproval({ nonce: "pane-choice", tool_name: "Which database?", choice: true }), makeApproval()]}
+      />,
+    );
+
+    expect(screen.getAllByTestId("pane-approval")).toHaveLength(1);
+    expect(screen.queryByText("Which database?")).toBeNull();
+    expect(screen.getByText("Allow edit?")).toBeTruthy();
+  });
+
+  it("hands focus to this Session's transcript, not another Session's", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(204));
+    const own = renderCardWithTranscripts();
+
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    fireEvent.click(allow);
+
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
+    expect(document.activeElement).toBe(own.current);
+    expect(document.activeElement).not.toBe(screen.getByTestId("other-transcript"));
+  });
+
+  it("leaves focus where the user moved it when the answer lands late", async () => {
+    let settle!: (response: Response) => void;
+    fetchMock.mockReturnValue(new Promise<Response>((resolve) => (settle = resolve)));
+    const transcript = createRef<HTMLDivElement>();
+    render(
+      <>
+        <PaneApprovals
+          sessionId="s-1"
+          approvals={[makeApproval(), makeApproval({ nonce: "pane-def", tool_name: "Run command?" })]}
+          focusFallback={transcript}
+        />
+        <div ref={transcript} data-testid="transcript" tabIndex={0} />
+      </>,
+    );
+
+    const allow = screen.getAllByRole("button", { name: /Allow/ })[0];
+    allow.focus();
+    fireEvent.click(allow);
+    // The user gives up on the card and reads the transcript while the answer is in flight.
+    const moved = screen.getByTestId("transcript");
+    moved.focus();
+
+    await act(async () => settle(jsonResponse(204)));
+
+    await waitFor(() => expect(screen.getAllByTestId("pane-approval")).toHaveLength(1));
+    expect(document.activeElement).toBe(moved);
   });
 });

@@ -5,9 +5,12 @@
       "id": "acp.pane-approval",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/PaneApprovals.test.tsx"],
+      "specs": [
+        "src/components/acp/PaneApprovals.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx"
+      ],
       "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, and refuses to answer on a read-only server, wired from StructuredView's own read-only state rather than only the row's. A settled prompt (`pending_target_gone`) drops the card instead of offering a retry, a refusal shows the API's `message` rather than its JSON body, an unconfirmed answer re-enables the controls, and focus moves to the next card when the answered one leaves. What it does not establish is a rendered round trip against a live pane or a real 20 s timeout: the fixtures answer fetch, not a plugin, and the timeout is only observed through a rejected fetch."
+      "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, draws no card for a choice approval whose options are answers, and draws only on the pane's own fed surface: a worker row carries the same list, choices included, and its cards come from the control stream instead. A settled prompt (`pending_target_gone`) drops the card instead of offering a retry, a refusal shows the API's `message` rather than its JSON body, an unconfirmed answer re-enables the controls, and focus moves to the next card, or to this Session's own transcript when none survives rather than to a kept-but-hidden view of another Session, while a user who moved on elsewhere keeps their place. What it does not establish is a rendered round trip against a live pane or a real 20 s timeout: the fixtures answer fetch, not a plugin, and the timeout is only observed through a rejected fetch."
     },
     {
       "id": "agent.per-device-surface",

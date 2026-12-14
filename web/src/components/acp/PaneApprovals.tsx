@@ -7,7 +7,7 @@
 // No "Always" here: the row says an approval is pending, not whether the agent
 // offered to remember this one.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { AlertTriangle, Check, Shield, X } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/acpTypes";
 import { PaneApprovalError, resolvePaneApproval } from "../../lib/paneApproval";
@@ -19,9 +19,14 @@ interface Props {
   approvals: PendingApprovalSummary[];
   /** A read-only server refuses the write, so the card says so instead of failing. */
   readOnly?: boolean;
+  /**
+   * This Session's own transcript, where focus lands when the last card leaves. A
+   * document-wide lookup can reach a kept-but-hidden view of another Session.
+   */
+  focusFallback?: RefObject<HTMLElement | null>;
 }
 
-export function PaneApprovals({ sessionId, approvals, readOnly }: Props) {
+export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }: Props) {
   const [inflight, setInflight] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ nonce: string; message: string } | null>(null);
   // The row keeps publishing until the plugin clears its prompt, so an answer hides
@@ -31,26 +36,23 @@ export function PaneApprovals({ sessionId, approvals, readOnly }: Props) {
   const cards = useRef(new Map<string, HTMLDivElement>());
   /** The card that last held focus, so its removal can pick the next one. */
   const focused = useRef<string | null>(null);
-  /** Set when this card's own answer removed the card the user was in. */
-  const answeredInPlace = useRef(false);
 
-  const pending = approvals.filter((approval) => !answered.includes(approval.nonce));
+  // A choice's options are answers, not allow and deny, and the endpoint answers with
+  // the plugin's keys alone, so this card draws none of them.
+  const pending = approvals.filter((approval) => !approval.choice && !answered.includes(approval.nonce));
 
-  // A card can leave under the user twice: their own answer, or a row poll that stops
-  // publishing it. Continue from a surviving control, or the transcript fallback the
-  // surface marks, and only when focus was in the card rather than moved elsewhere.
+  // A card leaves under the user twice: their own answer, or a row poll that stops
+  // publishing it. Removing the card that held focus drops focus to the body, which
+  // is the one case to continue from; a user who moved on keeps where they went.
   useEffect(() => {
     const tracked = focused.current;
     if (!tracked || cards.current.has(tracked)) return;
     focused.current = null;
     const active = document.activeElement;
-    const onBody = !active || active === document.body;
-    if (!answeredInPlace.current && !onBody) return;
-    answeredInPlace.current = false;
+    if (active && active !== document.body) return;
     const next = container.current?.querySelector<HTMLElement>("button:not([disabled])");
-    const fallback = document.querySelector<HTMLElement>("[data-focus-fallback]");
-    (next ?? fallback)?.focus();
-  }, [approvals, answered]);
+    (next ?? focusFallback?.current)?.focus();
+  }, [approvals, answered, focusFallback]);
 
   if (pending.length === 0) return null;
 
@@ -58,7 +60,6 @@ export function PaneApprovals({ sessionId, approvals, readOnly }: Props) {
     if (readOnly || inflight) return;
     setInflight(nonce);
     setFailed(null);
-    if (cards.current.get(nonce)?.contains(document.activeElement)) answeredInPlace.current = true;
     try {
       await resolvePaneApproval(sessionId, nonce, decision);
       setAnswered((seen) => [...seen, nonce]);

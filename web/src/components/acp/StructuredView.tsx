@@ -104,11 +104,11 @@ interface Props {
   feedOnly?: boolean;
   /**
    * A pane Session's approval, which the Daemon publishes on the row and answers
-   * through the agent's plugin. A pane has no control stream, so this is the only
-   * place its card can be drawn.
+   * through the agent's plugin. A pane has no control stream, so only its own fed
+   * surface draws the card; a worker's row carries the same list for the cards the
+   * stream answers.
    */
   paneApprovals?: PendingApprovalSummary[];
-  /** The card's own answer landed, before the row stops publishing it. */
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -403,11 +403,15 @@ function AcpChrome({
                 ) : null}
               </ThreadPrimitive.If>
 
-              {view.paneApprovals && view.paneApprovals.length > 0 ? (
+              {/* A pane's own fed surface draws its published approval; a worker's row
+                  carries the same list for the cards the control stream answers. Kept
+                  mounted with nothing pending so the last card can hand focus on. */}
+              {feedOnly ? (
                 <PaneApprovals
                   sessionId={view.sessionId}
-                  approvals={view.paneApprovals}
+                  approvals={view.paneApprovals ?? []}
                   readOnly={readOnly || !!view.serverReadOnly}
+                  focusFallback={viewportRef}
                 />
               ) : null}
 
