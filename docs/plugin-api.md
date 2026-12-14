@@ -107,7 +107,7 @@ EXAMPLE_HOME = "/state"
 
 [agent_integrations.launch.env]
 EXAMPLE_STATE = "{home}/.example/state"
-EXAMPLE_ID_FILE = "{instance_dir}/session_id"
+EXAMPLE_ID_FILE = "{instance_dir}/session_id.{launch_id}"
 
 [agent_integrations.launch.yolo]
 kind = "flag"
