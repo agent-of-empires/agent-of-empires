@@ -151,3 +151,10 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 [plugins."agent-of-empires.reminders"]
 source = "gh:agent-of-empires/plugin-reminders"
 versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
+
+# 0.1.0 declares `api_version = 36` and an `aoe_version` floor of `>=1.28.0`.
+#
+# plugin-grok v0.1.0 @ https://github.com/agent-of-empires/plugin-grok/tree/v0.1.0
+[plugins."agent-of-empires.grok"]
+source = "gh:agent-of-empires/plugin-grok"
+versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd666918ece4cba10a47"}

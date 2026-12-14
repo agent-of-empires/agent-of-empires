@@ -1006,15 +1006,6 @@ pub fn find_by_canonical_path_strict(profile: &str, path: &Path) -> Result<Optio
         .find(|p| canonical_key(&p.path) == target))
 }
 
-/// The agent new sessions started in `repo_path` default to: the registered
-/// project's `default_tool`, if it sets one, else `None` for the caller's
-/// profile default. An unreadable registry is an error, so a broken file never
-/// silently drops a project's agent.
-pub fn default_tool_override(profile: &str, repo_path: &Path) -> Result<Option<String>> {
-    Ok(find_by_canonical_path_strict(profile, repo_path)?
-        .and_then(|project| project.overrides.default_tool))
-}
-
 /// Resolve the effective `smart_rename` override for a session: `session_cfg`'s resolved
 /// `scratch_smart_rename` for scratch sessions (which have no stable path to key a registry entry
 /// on, so the setting lives on `Config` instead), otherwise the registered project's override at
