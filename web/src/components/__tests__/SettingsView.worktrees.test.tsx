@@ -166,31 +166,44 @@ describe("Worktrees", () => {
     expect(preview().textContent).toBe("For my-app on fix-login → ../my-app-worktrees/fix-login");
   });
 
-  it("keeps the preview on the field's text when it is focused again before a rejected save settles", async () => {
-    // Shows the store's saved value, so the test can wait for the rollback the focused field hides.
-    function SavedPath() {
-      const settings = useProfileSettings("main").settings as { worktree?: { path_template?: string } } | null;
-      return <span data-testid="saved-path">{settings?.worktree?.path_template}</span>;
-    }
-    render(
-      <>
-        <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
-        <SavedPath />
-      </>,
-    );
-    await screen.findByText("Where worktrees go");
-    let settle!: (outcome: "rejected") => void;
-    vi.mocked(api.updateSettings).mockImplementationOnce(() => new Promise((r) => (settle = r)));
-    fireEvent.focus(pathInput());
-    fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
-    fireEvent.blur(pathInput());
-    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
-    fireEvent.focus(pathInput());
-    settle("rejected");
-    await waitFor(() => expect(screen.getByTestId("saved-path").textContent).toBe("../{repo-name}-worktrees/{branch}"));
-    expect(pathInput().value).toBe("~/wt/{branch}");
-    expect(preview().textContent).toBe("For my-app on fix-login → ~/wt/fix-login");
-  });
+  it.each([
+    ["it is focused again", "~/wt/{branch}", () => fireEvent.blur(pathInput()), () => fireEvent.focus(pathInput())],
+    [
+      "typing goes on after Enter",
+      "~/wt/more/{branch}",
+      () => fireEvent.keyDown(pathInput(), { key: "Enter" }),
+      () => fireEvent.change(pathInput(), { target: { value: "~/wt/more/{branch}" } }),
+    ],
+  ])(
+    "keeps the preview on the field's text when %s before a rejected save settles",
+    async (_when, shown, save, resume) => {
+      // Shows the store's saved value, so the test can wait for the rollback the focused field hides.
+      function SavedPath() {
+        const settings = useProfileSettings("main").settings as { worktree?: { path_template?: string } } | null;
+        return <span data-testid="saved-path">{settings?.worktree?.path_template}</span>;
+      }
+      render(
+        <>
+          <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+          <SavedPath />
+        </>,
+      );
+      await screen.findByText("Where worktrees go");
+      let settle!: (outcome: "rejected") => void;
+      vi.mocked(api.updateSettings).mockImplementationOnce(() => new Promise((r) => (settle = r)));
+      fireEvent.focus(pathInput());
+      fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
+      save();
+      await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
+      resume();
+      settle("rejected");
+      await waitFor(() =>
+        expect(screen.getByTestId("saved-path").textContent).toBe("../{repo-name}-worktrees/{branch}"),
+      );
+      expect(pathInput().value).toBe(shown);
+      expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(shown)}`);
+    },
+  );
 
   it("keeps the preview on the text the field shows after Enter, and on what is typed next", async () => {
     renderTab("worktrees");
