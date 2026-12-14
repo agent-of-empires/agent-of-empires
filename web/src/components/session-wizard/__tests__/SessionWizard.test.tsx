@@ -2156,12 +2156,14 @@ describe("SessionWizard Yolo mode", () => {
     vi.mocked(fetchProfileAgents).mockImplementation((profile) =>
       Promise.resolve(profile === "gone" ? "profile_not_found" : AGENTS),
     );
+    keepFolded();
     renderWizard({ path: "/tmp/proj", tool: "pi" }, "gone");
     await screen.findByText(/The profile "gone" no longer exists/);
-    fireEvent.click(await screen.findByText("Profile"));
+    const profileRow = await screen.findByRole("button", { name: /^Profile:/ });
+    expect(screen.getByTestId("wizard-more-options").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(profileRow);
     fireEvent.click(await screen.findByRole("radio", { name: /^default/ }));
-    await waitFor(() => expect(yoloRow()).toContain("always on for pi"));
-    expect(screen.queryByText(/no longer exists/)).toBeNull();
+    await waitFor(() => expect(screen.queryByText(/no longer exists/)).toBeNull());
     await waitFor(() => expect(launchButton().disabled).toBe(false));
   });
 
@@ -3847,21 +3849,42 @@ describe("SessionWizard More options", () => {
     expect(payload()).toMatchObject({ tool: "aoe-agent", view: "structured", initial_prompt: "hello" });
   });
 
+  it("never names a picked Profile in the folded More options summary", async () => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce([
+      { name: "default", is_default: true },
+      { name: "work", is_default: false },
+    ]);
+    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "work" });
+    await screen.findByRole("button", { name: "Profile: work" });
+    expect(unfolded()).toBe(false);
+    expect(toggle().textContent).not.toContain("profile");
+  });
+
   it.each([
-    [[], false],
-    [
+    [1, "work", ["Project: proj", "Agent: claude"]],
+    [1, "", ["Project: proj", "Agent: claude"]],
+    [2, "work", ["Project: proj", "Profile: Server default (work)", "Agent: claude"]],
+    [2, "", ["Project: proj", "Profile: Server default", "Agent: claude"]],
+  ])("with %i Profile(s) and served Profile %j, the folded form lists %j", async (count, served, rows) => {
+    vi.mocked(fetchProfiles).mockResolvedValueOnce(
       [
         { name: "default", is_default: true },
         { name: "work", is_default: false },
-      ],
-      true,
-    ],
-  ])("names a prefilled Profile beside the toggle only when there is a Profile row (%#)", async (profiles, named) => {
-    vi.mocked(fetchProfiles).mockResolvedValueOnce(profiles);
-    renderWizard({ path: "/tmp/proj", tool: "claude", profile: "default" });
+      ].slice(0, count),
+    );
+    renderWizard({ path: "/tmp/proj", tool: "claude" }, served);
     await waitFor(() => expect(fetchProfiles).toHaveBeenCalled());
     await act(async () => {});
-    expect(toggle().textContent?.includes("profile default")).toBe(named);
+    const names: string[] = [];
+    screen.queryAllByRole("button", {
+      name: (name) => {
+        const isRow = /^(Project|Profile|Agent):/.test(name);
+        if (isRow) names.push(name);
+        return isRow;
+      },
+    });
+    expect(unfolded()).toBe(false);
+    expect(names).toEqual(rows);
   });
 
   it.each<[string, WizardPrefill, boolean]>([
