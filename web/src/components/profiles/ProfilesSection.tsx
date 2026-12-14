@@ -26,6 +26,7 @@ import {
 } from "../../lib/surfaces";
 import { HooksReadOnlyPanel } from "./HooksReadOnlyPanel";
 import { ProfileDescriptionField, type DraftState } from "./ProfileDescriptionField";
+import { forgetDeletedProfile, profileNamed, useRefusedDrafts } from "./refusedDrafts";
 import { McpToggles } from "../McpToggles";
 import { validateProfileName } from "./profileName";
 import { isImeComposing } from "../../lib/ime";
@@ -86,14 +87,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // A rename form closes once another Profile is shown, by a click, Back, Forward or a resize.
   if (nameInput?.mode === "rename" && nameInput.profile !== selected) setNameInput(null);
   // Profiles whose description holds text not yet saved. Their fields stay mounted, hidden, while another Profile is
-  // shown, so the text, its save and a refusal outlive a Back, Forward or resize that no gate can hold.
+  // shown, so the text and its save outlive a Back, Forward or resize that no gate can hold.
   const [drafts, setDrafts] = useState<Record<string, Exclude<DraftState, "committed">>>({});
-  // A draft goes with its Profile, even when a save settles after (a deleted Profile's field resends on unmount), so a
-  // later Profile of the same name starts clean.
-  const listedNames = profiles?.map((p) => p.name);
-  if (listedNames && Object.keys(drafts).some((name) => !listedNames.includes(name))) {
-    setDrafts(Object.fromEntries(Object.entries(drafts).filter(([name]) => listedNames.includes(name))));
-  }
+  // Refused descriptions outlive the page, so one refused on the way out of Settings is reported when it comes back.
+  const refused = useRefusedDrafts();
   const noteDraft = (name: string, state: DraftState) =>
     setDrafts((all) => {
       if (state !== "committed") return all[name] === state ? all : { ...all, [name]: state };
@@ -238,6 +235,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
         return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
       }
+      profileNamed(trimmed);
       if (from !== null) await onRenamed();
       closeInput();
       await reload();
@@ -256,6 +254,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
         return setError(`Couldn't delete ${name}.`);
       }
       setError(null);
+      forgetDeletedProfile(name);
       const list = await fetchProfiles();
       setProfiles(list);
       selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
@@ -269,7 +268,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     else setError(`Couldn't make ${name} the default.`);
   };
 
-  const refusedElsewhere = (profiles ?? []).filter((p) => p.name !== selected && drafts[p.name] === "refused");
+  const refusedElsewhere = (profiles ?? []).filter((p) => p.name !== selected && refused[p.name]);
   const errorBanner = (error || refusedElsewhere.length > 0) && (
     <div role="alert" className="px-3 py-2 bg-status-error/10 border border-status-error/30 rounded-lg">
       {error && <p className="text-[15px] md:text-body text-status-error">{error}</p>}
@@ -351,7 +350,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const isDefault = selectedInfo?.is_default ?? false;
   // Description fields sit at one place in the tree in every layout, so no layout change remounts one holding text
   // not yet saved. With one Profile, only a field holding such text shows, for its Try again.
-  const fields = profiles.filter((p) => drafts[p.name] || (!single && p.name === selected));
+  const fields = profiles.filter((p) => drafts[p.name] || refused[p.name] || (!single && p.name === selected));
 
   const renameButton = selectedInfo && !readOnly && (
     <button

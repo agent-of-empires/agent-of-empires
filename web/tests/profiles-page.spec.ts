@@ -1,9 +1,10 @@
 // Settings > Sessions > Profiles (/settings/profiles) against a stateful in-route store: the list and its default
-// tag, New Profile, Make default, the in-page delete confirm, the description saving as you type, one-Profile mode,
+// tag, New Profile, Make default, the in-page delete confirm, the description saving as you type (and a refusal
+// outliving a move to another Settings page), one-Profile mode,
 // the phone's list then detail (titled by the header, with no explainer or second name, Rename grouped with Make
 // default and Delete, renaming retitles it) with one back (header and browser) stepping detail, list, Settings, the
 // retired /profiles redirect, and read-only mode.
-// The save error and the save ordering are pinned in ProfilesSection.test.tsx.
+// The save ordering is pinned in ProfilesSection.test.tsx.
 
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -23,6 +24,8 @@ interface ProfilesPageMockHandle {
   renames: Array<{ from: string; new_name?: string }>;
   descriptionPatches: Array<{ profile: string; description?: string | null }>;
   readOnly: boolean;
+  /** Refuse every description save with a 400. */
+  refuseDescriptions: boolean;
 }
 
 const nameOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[3] ?? "");
@@ -40,6 +43,7 @@ async function installProfilesPageMocks(
     renames: [],
     descriptionPatches: [],
     readOnly: !!opts.readOnly,
+    refuseDescriptions: false,
   };
 
   await mockSettingsApis(page, { about: () => ({ read_only: handle.readOnly }) });
@@ -76,6 +80,7 @@ async function installProfilesPageMocks(
       if (route.request().method() === "PATCH") {
         const body = route.request().postDataJSON() as { description?: string | null };
         handle.descriptionPatches.push({ profile: name, ...body });
+        if (handle.refuseDescriptions) return route.fulfill({ status: 400, json: { error: "invalid" } });
         if (profile) profile.description = body.description ?? "";
         return route.fulfill({ json: { ok: true } });
       }
@@ -169,6 +174,33 @@ test("the description saves once typing pauses and says so", async ({ page }) =>
   await section(page).getByLabel("Description").pressSequentially("Client repos", { delay: 20 });
   await expect(section(page).getByRole("status").getByText("Saved")).toBeVisible();
   expect(handle.descriptionPatches).toEqual([{ profile: "work", description: "Client repos" }]);
+});
+
+test("a description refused as Settings moves to another page comes back on return, with Try again", async ({
+  page,
+}) => {
+  const mocks = await installProfilesPageMocks(page, { profiles: ["main", "work"] });
+  mocks.refuseDescriptions = true;
+  await openProfiles(page);
+  await list(page).getByRole("button", { name: "work", exact: true }).click();
+  await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
+  // Leaving before the save delay, so the page's unmount sends the text and the refusal lands with no page to show it.
+  await section(page).getByRole("textbox", { name: "Description" }).fill("client repos");
+  await page.locator("nav").getByRole("button", { name: "Theme", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/theme$/);
+  await expect.poll(() => mocks.descriptionPatches).toEqual([{ profile: "work", description: "client repos" }]);
+
+  await page.goBack();
+  await expect(section(page).getByRole("alert")).toHaveText(
+    "The description for work didn't save. Open work to try again.",
+  );
+  mocks.refuseDescriptions = false;
+  await list(page).getByRole("button", { name: "work", exact: true }).click();
+  await expect(section(page).getByRole("textbox", { name: "Description" })).toHaveValue("client repos");
+  await section(page).getByRole("button", { name: "Try again" }).click();
+  await expect(section(page).getByText("Saved")).toBeVisible();
+  expect(mocks.profiles.find((p) => p.name === "work")?.description).toBe("client repos");
+  await expect(section(page).getByRole("alert")).toHaveCount(0);
 });
 
 test("on a wide screen the explainer and the picked Profile's name show beside the list", async ({ page }) => {

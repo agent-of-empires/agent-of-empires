@@ -1,14 +1,16 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { updateProfileSettings, type SaveOutcome } from "../../lib/api";
 import { FIELD_HINT, INPUT } from "../../lib/surfaces";
+import { refusedDraft, setRefusedDraft } from "./refusedDrafts";
 
 /** How long typing must pause before the description saves. */
 export const DESCRIPTION_SAVE_DELAY_MS = 600;
 
 type Status = { kind: "idle" | "saving" | "saved" } | { kind: "error"; outcome: Exclude<SaveOutcome, "committed"> };
 
-/** Where the field's text stands: typed and not yet saved, or refused; a committed save with nothing newer clears it. */
-export type DraftState = "typed" | "refused" | "committed";
+/** Where the field's text stands: typed and not yet committed, or committed with nothing newer. A refusal goes to
+ *  the refused-drafts store. */
+export type DraftState = "typed" | "committed";
 
 interface Props {
   profile: string;
@@ -24,17 +26,19 @@ interface Props {
 /** Keyed by profile, so a switch remounts it and every save names the profile it was typed for. */
 export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, flushers }: Props) {
   const id = useId();
+  // Text refused while the page was away comes back with its error, and the next flush resends it.
+  const [seed] = useState(() => refusedDraft(profile));
   // What the user typed; until they type, the field shows the stored text, so a late load never replaces an edit.
-  const [edited, setEdited] = useState<string | null>(null);
+  const [edited, setEdited] = useState<string | null>(seed?.text ?? null);
   const value = edited ?? stored ?? "";
-  const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const [status, setStatus] = useState<Status>(seed ? { kind: "error", outcome: seed.outcome } : { kind: "idle" });
   const inputRef = useRef<HTMLInputElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waiting = useRef<string | null>(null);
   // Text whose newest save didn't commit; the next flush resends it. A newer save replaces it.
-  const unsaved = useRef<string | null>(null);
+  const unsaved = useRef<string | null>(seed?.text ?? null);
   const inFlight = useRef<Promise<SaveOutcome> | null>(null);
-  const latest = useRef<string | null>(null);
+  const latest = useRef<string | null>(seed?.text ?? null);
   const seq = useRef(0);
   const mounted = useRef(true);
 
@@ -46,8 +50,8 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
     const request = updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
       if (mine !== seq.current) return outcome;
       unsaved.current = outcome === "committed" ? null : text;
-      if (outcome !== "committed") onDraft("refused");
-      else if (waiting.current === null) onDraft("committed");
+      setRefusedDraft(profile, outcome === "committed" ? null : { text, outcome });
+      if (outcome === "committed" && waiting.current === null) onDraft("committed");
       // A save shows its outcome only while the field still holds the text it sent.
       if (mounted.current && latest.current === text) {
         setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });

@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from "react-router-dom";
 import { ProfilesSection } from "../ProfilesSection";
 import { DESCRIPTION_SAVE_DELAY_MS } from "../ProfileDescriptionField";
+import { profileNamed, refusedDraft } from "../refusedDrafts";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
 import { onSettingsChanged } from "../../../lib/settingsEvents";
 
@@ -68,6 +69,9 @@ async function expectBody(url: string, method: string, body?: unknown) {
 }
 
 beforeEach(() => {
+  // The refused-drafts store outlives the page on purpose, and the last test's unmount can resend into it, so each
+  // test starts it empty.
+  for (const name of ["main", "work", "qa", "clients"]) profileNamed(name);
   profileList = TWO_PROFILES;
   fetchSpy.mockReset();
   fetchSpy.mockImplementation((input, init) => Promise.resolve(route(String(input), init)));
@@ -788,6 +792,7 @@ describe("ProfilesSection", () => {
     await waitFor(() => api.getByRole("button", { name: "Rename work" }));
     expect(description(api).value).toBe("client repos");
     expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(sentDescriptions(), "the kept field stayed mounted, so nothing resent its text").toEqual(["client repos"]);
   });
 
   it("drops a deleted Profile's refused description, so a new one of the same name shows no stale banner", async () => {
@@ -808,6 +813,62 @@ describe("ProfilesSection", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => api.getByRole("button", { name: "Rename work" }));
     fireEvent.click(within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: /^main/ }));
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    expect(api.queryByRole("alert")).toBeNull();
+    // The new work keeps a refusal of its own.
+    await selectWork(api);
+    fireEvent.change(description(api), { target: { value: "fresh" } });
+    await waitFor(() => expect(refusedDraft("work")?.text).toBe("fresh"), { timeout: 3000 });
+  });
+
+  it("brings back a description refused as the page unmounted: the banner, a resend before Edit configuration, and Try again", async () => {
+    let refuse = true;
+    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "client repos" } });
+    first.unmount();
+    await waitFor(() => expect(refusedDraft("work")).not.toBeNull());
+    expect(sentDescriptions(), "the unmount sends the waiting text").toEqual(["client repos"]);
+    const api = mount();
+    await waitFor(() => api.getByText("The description for work didn't save. Open work to try again."));
+    fireEvent.click(api.getByRole("button", { name: `${settingsPage("theme").label} \u2192` }));
+    await waitFor(() => expect(sentDescriptions(), "work's text is sent again first").toHaveLength(2));
+    await waitFor(() => expect(description(api).disabled, "the check has settled").toBe(false));
+    expect(api.getByTestId("loc").textContent).toBe("/settings/profiles");
+    await selectWork(api);
+    expect(description(api).value).toBe("client repos");
+    expect(api.getByText("Couldn't save")).toBeTruthy();
+    refuse = false;
+    fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    await waitFor(() => api.getByText("Saved"));
+    expect(sentDescriptions()).toEqual(["client repos", "client repos", "client repos"]);
+  });
+
+  it.each<[string, boolean, (api: Api) => void]>([
+    ["a later save commits", false, (api) => fireEvent.click(api.getByRole("button", { name: "Try again" }))],
+    [
+      "its Profile is deleted, though the delete's resend is refused too",
+      true,
+      (api) => {
+        profileList = [TWO_PROFILES[0]];
+        fireEvent.click(api.getByRole("button", { name: "Delete" }));
+        fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+      },
+    ],
+  ])("forgets a description refused as the page unmounted once %s", async (_, refuseLater, clear) => {
+    let refuse = true;
+    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "client repos" } });
+    first.unmount();
+    await waitFor(() => expect(refusedDraft("work")).not.toBeNull());
+    refuse = refuseLater;
+    const second = await mountAndSelectWork();
+    clear(second);
+    await waitFor(() => expect(refusedDraft("work")).toBeNull());
+    second.unmount();
+    profileList = TWO_PROFILES;
+    const api = mount();
     await waitFor(() => api.getByRole("button", { name: "Rename main" }));
     expect(api.queryByRole("alert")).toBeNull();
   });
