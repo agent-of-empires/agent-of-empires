@@ -2460,7 +2460,8 @@ describe("server queue", () => {
   it.each([
     {
       change: "edits",
-      run: (acp: ReturnType<typeof useAcpSession>, rowId: string) => acp.editQueuedPrompt(rowId, "second edited"),
+      run: async (acp: ReturnType<typeof useAcpSession>, rowId: string) =>
+        expect(await acp.editQueuedPrompt(rowId, "second edited")).toBe(true),
       shown: ["second edited"],
       posted: ["first", "second edited", "third"],
     },
@@ -2614,7 +2615,7 @@ describe("server queue", () => {
   });
 
   it.each(["page reload", "leave and reopen"])(
-    "re-sends a released prompt whose /queue fallback failed after a %s, under the same id",
+    "re-sends an edited waiting prompt whose /queue fallback failed after a %s, under the same id",
     async (how) => {
       serverBusy = true;
       const id = `sess-waiting-fallback-${how.replaceAll(" ", "-")}`;
@@ -2623,6 +2624,8 @@ describe("server queue", () => {
       const fallback = Promise.withResolvers<void>();
       let closeReopened = () => {};
       try {
+        const rowId = hook.result.current.state.queuedPrompts[0]!.id;
+        await act(async () => void (await hook.result.current.editQueuedPrompt(rowId, "second edited")));
         workerDown = true;
         queuePostUncommitted = fallback.promise;
         await answerFirst();
@@ -2642,9 +2645,12 @@ describe("server queue", () => {
         closeReopened = reopened.unmount;
         await flushAsync();
         lastSocket().open();
-        await waitFor(() => expect(textsOnServer()).toEqual(["first", "second"]));
+        await waitFor(() => expect(textsOnServer()).toEqual(["first", "second edited"]));
         const promptId = JSON.parse(posts("/acp/prompt")[1]!.body!).prompt_id;
-        expect(posts("/queue").map((call) => JSON.parse(call.body!).id)).toEqual([promptId, promptId]);
+        expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+          { id: promptId, text: "second edited" },
+          { id: promptId, text: "second edited" },
+        ]);
       } finally {
         closeReopened();
         await finish();
@@ -2653,24 +2659,30 @@ describe("server queue", () => {
   );
 
   it.each([
-    { outcome: "queued", queued: ["second", "first"] },
-    { outcome: "delivered", queued: ["first"] },
-  ])("shows a waiting prompt another tab already $outcome once in the reopened view", async ({ outcome, queued }) => {
+    { outcome: "queued", queued: ["first", "second"], error: null },
+    { outcome: "delivered", queued: ["first"], error: null },
+    { outcome: "delivery_unknown", queued: ["first"], error: expect.stringContaining("could not confirm delivery") },
+  ])("shows a waiting prompt the Daemon answers as already $outcome in the reopened view", async (replay) => {
     serverBusy = true;
-    const id = `sess-waiting-other-tab-${outcome}`;
+    const id = `sess-waiting-replay-${replay.outcome}`;
     const hook = await openSession(id);
     const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
     try {
       hook.unmount();
       const reopened = await openSession(id);
+      lastSocket().message({ session_id: id, seq: 1, event: { UserPromptSent: { text: "kick" } } });
+      await flushAsync();
       const rowId = reopened.result.current.state.queuedPrompts.find((prompt) => prompt.waiting)!.id;
-      if (outcome === "queued") serverQueue.set(rowId, row(rowId, "second", { seq: 0 }));
-      admitted.set(rowId, outcome);
+      admitted.set(rowId, replay.outcome);
       await answerFirst();
       await finish();
       expect(promptTexts()).toEqual(["first", "second"]);
-      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(queued);
-      expect(reopened.result.current.state).toMatchObject({ optimisticRows: [], turnActive: false, lastError: null });
+      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(replay.queued);
+      expect(reopened.result.current.state).toMatchObject({
+        optimisticRows: [],
+        turnActive: true,
+        lastError: replay.error,
+      });
     } finally {
       await finish();
     }

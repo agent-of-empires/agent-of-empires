@@ -187,6 +187,14 @@ describe("QueuedPromptsStrip", () => {
       [mk("a", "hello"), { ...mk("b", "later"), pending: true, waiting: true }],
       "A message isn't sent yet. This browser sends it after your earlier message.",
     ],
+    [
+      "a strip with a held row and a waiting row",
+      [
+        { ...mk("a", "hello"), held: true },
+        { ...mk("b", "later"), pending: true, waiting: true },
+      ],
+      "Delivery unconfirmed. Remove all held prompts to continue.",
+    ],
   ])("explains %s in a tooltip that opens on keyboard focus", (_label, queued, tip) => {
     renderWithProfile("codex", queued, { agent: "Codex" });
     const header = screen.getByTestId("queued-strip-header");
@@ -369,7 +377,7 @@ describe("QueuedPromptsStrip", () => {
     const { queryByTestId } = renderWithProfile(
       "claude",
       [{ ...mk("w", "wait for it"), pending: true, waiting: true }],
-      { blockedReason, onEdit: (id, text) => edits.push([id, text]), onRemove: (id) => drops.push(id) },
+      { blockedReason, onEdit: async (id, text) => edits.push([id, text]) > 0, onRemove: (id) => drops.push(id) },
     );
     expect(queryByTestId("queued-send-now")).toBeNull();
 

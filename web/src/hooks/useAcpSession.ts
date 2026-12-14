@@ -728,7 +728,11 @@ export function useAcpSession(
               message: "The Daemon could not confirm delivery of this prompt.",
             });
           }
-          if (body.outcome === "queued" || unconfirmed) {
+          if (body.outcome === "queued") {
+            refreshQueue();
+            return { kind: "queued", queuedId: promptId };
+          }
+          if (unconfirmed) {
             refreshQueue();
           } else {
             dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: promptId });
