@@ -167,7 +167,7 @@ argon2 = "0.6"
 subtle = "2"
 # Passkey (WebAuthn) sign-in for the web dashboard. Links OpenSSL: vendored by the default
 # `vendored` feature, from the system otherwise.
-webauthn-rs = "0.5"
+webauthn-rs = "0.6"
 
 # TUI OSC 52 clipboard writes and Web Push payload encoding.
 base64 = "0.23"
