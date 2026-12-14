@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
-import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
+import { mockStaticApis, mockSessionShellApis } from "./helpers/apiMocks";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import type { Page } from "@playwright/test";
 
@@ -243,7 +243,6 @@ test.describe("Plugin pages (#4460)", () => {
     const header = page.getByRole("banner");
     await expect(header.getByText(title)).toBeVisible();
     for (const control of [
-      header.getByRole("button", { name: "Split view" }),
       header.getByRole("button", { name: title, exact: true }),
       header.getByRole("button", { name: "More options" }),
     ]) {
@@ -258,7 +257,6 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await expect(page.getByRole("heading", { level: 1, name: "Board" })).toBeVisible();
     await expect(page.getByRole("banner")).toBeHidden();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
     // A deep link has no in-app history, so Back lands on the dashboard.
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL("/");
@@ -330,9 +328,8 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/session/sess-a");
   });
 
-  test("openSession with newTab opens the session page in a new tab, also in split view", async ({ page }) => {
+  test("openSession with newTab opens the session page in a new tab, leaving the page where it is", async ({ page }) => {
     await mockApis(page, [PAGE]);
-    await openPanelsByDefault(page);
     await page.route(`**${PAGE.url}`, (r) =>
       r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
     );
@@ -340,95 +337,11 @@ test.describe("Plugin pages (#4460)", () => {
 
     await page.goto("/plugins/acme.kit/board");
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    await page.getByRole("button", { name: "Split view" }).click();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
-
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     const popup = page.waitForEvent("popup");
     await frame.locator("#tab").click();
     expect(new URL((await popup).url()).pathname).toBe("/session/sess-a");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
-    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
-  });
-
-  test("split view shows the opened session below the page and tells the page", async ({ page }) => {
-    await mockApis(page, [PAGE]);
-    await openPanelsByDefault(page);
-    await page.route(`**${PAGE.url}`, (r) =>
-      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
-    );
-    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
-
-    await page.goto("/plugins/acme.kit/board");
-    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
-    const selections = () => frame.evaluate("pushes.filter((m) => m.event === 'selection').map((m) => m.data)");
-    await expect.poll(selections).toEqual([{ sessionId: null }]);
-
-    await page.getByRole("button", { name: "Split view" }).click();
-    await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
-
-    await frame.evaluate("call('openSession', { id: 'sess-a' })");
-    const pane = page.getByTestId("plugin-page-split-session");
-    await expect(pane.getByTestId("plugin-page-split-title")).toHaveText("Ethiopians");
-    // The pane is the session's full view, docks included.
-    await expect(pane.getByTestId("pane-tab-diff")).toBeVisible();
-    await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
-    await expect.poll(selections).toEqual([{ sessionId: null }, { sessionId: "sess-a" }]);
-
-    // Maximized, the page hides without reloading.
-    await page.getByRole("button", { name: "Maximize session" }).click();
-    await expect(page.getByTestId("plugin-page-frame")).toBeHidden();
-    await page.getByRole("button", { name: "Restore split" }).click();
-    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    expect(await frame.evaluate("pushes.filter((m) => m.event === 'selection').length")).toBe(2);
-
-    await page.getByRole("button", { name: "Open full" }).click();
-    await expect(page).toHaveURL("/session/sess-a");
-  });
-
-  test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {
-    await mockApis(page, [PAGE]);
-    const trashed = sessionResponse({
-      id: "sess-trashed",
-      title: "story-trashed",
-      project_path: "/tmp/story",
-      group_path: "/tmp",
-      status: "Stopped",
-      trashed_at: new Date().toISOString(),
-    });
-    const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
-    let trashFails = true;
-    await page.route(/\/api\/sessions\?state=untrashed$/, (r) =>
-      r.fulfill({ headers, json: { sessions: [], workspace_ordering: [], trashed_count: 1 } }),
-    );
-    await page.route(/\/api\/sessions\?state=trashed$/, (r) =>
-      trashFails
-        ? r.fulfill({ status: 500, body: "boom" })
-        : r.fulfill({ headers, json: { sessions: [trashed], workspace_ordering: [], trashed_count: 1 } }),
-    );
-
-    await page.route(`**${PAGE.url}`, (r) =>
-      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
-    );
-    await page.route("**/api/plugins/acme.kit/sessions", (r) =>
-      r.fulfill({ json: { sessions: [{ id: "sess-trashed" }] } }),
-    );
-
-    await page.goto("/plugins/acme.kit/board");
-    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
-    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
-    await page.getByRole("button", { name: "Split view" }).click();
-    await frame.evaluate("call('openSession', { id: 'sess-trashed' })");
-    const pane = page.getByTestId("plugin-page-split-session");
-    const failed = pane.getByTestId("trash-read-failed");
-    await expect(failed).toBeVisible({ timeout: 10_000 });
-    await expect(pane).not.toContainText("Session not found");
-
-    trashFails = false;
-    await failed.getByRole("button", { name: "Retry" }).click();
-    await expect(failed).toHaveCount(0, { timeout: 10_000 });
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {

@@ -573,33 +573,13 @@ function AppContent({
   const focusMode = focusSessionId !== null;
   useDashboardPresence(focusSessionId);
   const suggestionsMatch = useMatch("/suggestions");
-  // A plugin page's split pane shows `?session=` as the routed session, docks and all.
-  const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? searchParams.get("session") : null);
+  const activeSessionId = sessionMatch?.params.sessionId ?? null;
   // Subscribed, so a create that ends before the list has its row re-renders the main pane.
   const activeCreating = useCreatingSession(activeSessionId ?? "");
-  const selectPluginPageSession = useCallback(
-    (id: string | null) => {
-      if (!confirmFileEditNavigation()) return;
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          if (id) next.set("session", id);
-          else next.delete("session");
-          return next;
-        },
-        { replace: true },
-      );
-    },
-    [setSearchParams],
-  );
-  // Off a removed session: back to the dashboard, or on a plugin page just out of its split pane. A focus window
-  // stays and reports that its session is gone.
-  const onPluginPage = pluginPageMatch !== null;
+  // Off a removed session: back to the dashboard. A focus window stays and reports that its session is gone.
   const leaveActiveSession = useCallback(() => {
-    if (focusMode) return;
-    if (onPluginPage) selectPluginPageSession(null);
-    else navigate("/");
-  }, [focusMode, onPluginPage, selectPluginPageSession, navigate]);
+    if (!focusMode) navigate("/");
+  }, [focusMode, navigate]);
   const showSettings = settingsRootMatch !== null || settingsTabMatch !== null;
   // Settings and plugin pages take the full width, sidebar and session panels hidden.
   const fullPageView = showSettings || pluginPageMatch !== null || suggestionsMatch !== null;
@@ -2460,7 +2440,7 @@ function AppContent({
     [conversationHits, sessions, activeSessionId, handleSelectSession, focusMode],
   );
 
-  /** The routed session with its docks: the session route, or a plugin page's split pane. */
+  /** The routed session with its docks. */
   const renderSessionLayout = () => {
     // Render a pane body by id. Passed to the docks as a callback (rather than
     // building an array of {icon, body} objects here) so the per-session JSX is
@@ -2745,13 +2725,6 @@ function AppContent({
           cityhall={caps.cityhall}
           theme={resolvedTheme}
           link={searchParams.get("link")}
-          selectedSessionId={activeSessionId}
-          onSelectSession={selectPluginPageSession}
-          renderSession={() => {
-            if (!sessionsLoaded) return { title: "", view: <MainPaneSkeleton /> };
-            if (openedSessionUnread) return { title: "", view: <TrashReadFailed onRetry={loadTrash} /> };
-            return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
-          }}
           renderSessionMenu={renderSessionMenu}
           banner={singlePane ? bannerStack : undefined}
         />
