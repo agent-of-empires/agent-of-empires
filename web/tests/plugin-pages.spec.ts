@@ -245,11 +245,15 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
 
-    // The open page hides the sidebar, so the header lists it as the current page.
-    await sidebarRow.click();
+    // The open page hides the sidebar, so the header lists it as the current page, and keyboard focus moves there
+    // from the row that unmounted.
+    await sidebarRow.focus();
+    await page.keyboard.press("Enter");
     await expect(page).toHaveURL("/plugins/acme.kit/stats");
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveAttribute("aria-current", "page");
+    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
+    await expect(headerStats).toHaveAttribute("aria-current", "page");
+    await expect(headerStats).toBeFocused();
 
     await page.goBack();
     await expect(sidebarRow).toBeVisible();

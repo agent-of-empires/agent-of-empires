@@ -7,6 +7,16 @@ import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
 
 const inSidebar = (page: PluginPage) => page.placement === "sidebar";
 
+// Opening a page unmounts the sidebar row that opened it, and the page's TopBar button mounts in its place.
+let focusHandoff: string | null = null;
+
+function takeHandoff(path: string, current: boolean, el: HTMLButtonElement | null) {
+  if (!el || !current || focusHandoff !== path) return;
+  focusHandoff = null;
+  // Only fills focus the unmounted row lost; never takes it from where the user has since put it.
+  if (document.activeElement === document.body || document.activeElement === null) el.focus();
+}
+
 /** One TopBar button per header page, beside the palette pill. Sidebar pages join them while the sidebar is hidden,
  *  so none is left only in the palette. */
 export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean }) {
@@ -23,6 +33,7 @@ export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean 
         return (
           <button
             key={path}
+            ref={(el) => takeHandoff(path, current, el)}
             onClick={() => requestNavigate(path)}
             className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
               current
@@ -52,7 +63,10 @@ export function PluginPageSidebarRows({ compact, rowClass }: { compact: boolean;
       <button
         key={path}
         type="button"
-        onClick={() => requestNavigate(path)}
+        onClick={() => {
+          focusHandoff = path;
+          requestNavigate(path);
+        }}
         className={`${rowClass} ${compact ? "justify-center" : ""}`}
         aria-label={compact ? page.title : undefined}
         title={compact ? page.title : undefined}
