@@ -94,6 +94,7 @@ pub(super) async fn resolve_cli_creation(
         .map(|effort| effort.trim().to_owned());
     let profile = body.profile.as_deref().unwrap_or(default_profile);
     let mut inherited_tool = None;
+    let mut inherited_sandbox: Option<Option<String>> = None;
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
             body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
@@ -105,6 +106,7 @@ pub(super) async fn resolve_cli_creation(
                 && body.worktree_branch.is_none()
                 && !body.create_new_branch
                 && !body.sandbox
+                && !options.no_sandbox
                 && body.command_override.is_empty(),
             "--fork-from cannot use scratch, worktrees, sandbox or --cmd-override"
         );
@@ -113,6 +115,17 @@ pub(super) async fn resolve_cli_creation(
         body.path = source.project_path.clone();
         body.fork_session_id = Some(source.id.clone());
         inherited_tool = Some(source.tool.clone());
+        inherited_sandbox = Some(if source.is_sandboxed() {
+            Some(
+                source
+                    .sandbox_info
+                    .as_ref()
+                    .map(|info| info.image.clone())
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        });
     }
     if let Some(selector) = options.parent.as_deref() {
         let rows = state.instances.read().await;
@@ -128,7 +141,13 @@ pub(super) async fn resolve_cli_creation(
     let profile = profile.to_owned();
     let parent = options.parent.clone();
     let (body, warnings) = tokio::task::spawn_blocking(move || {
-        resolve_host_creation(body, options, inherited_tool, &default_profile)
+        resolve_host_creation(
+            body,
+            options,
+            inherited_tool,
+            inherited_sandbox,
+            &default_profile,
+        )
     })
     .await
     .map_err(|error| {
@@ -147,6 +166,7 @@ fn resolve_host_creation(
     mut body: CreateSessionBody,
     options: crate::daemon::CliCreationOptions,
     inherited_tool: Option<String>,
+    inherited_sandbox: Option<Option<String>>,
     default_profile: &str,
 ) -> Result<(CreateSessionBody, Vec<String>)> {
     let profile = body.profile.as_deref().unwrap_or(default_profile);
@@ -446,15 +466,29 @@ fn resolve_host_creation(
         }
     }
     body.yolo_mode |= config.session.yolo_mode_default;
-    body.sandbox |= !options.no_sandbox
-        && config.sandbox.enabled_by_default
-        && crate::containers::get_container_runtime().is_available();
-    if body.sandbox {
-        body.sandbox_image = Some(
-            config
-                .sandbox
-                .resolve_image(body.sandbox_image.take().as_deref()),
-        );
+    if let Some(source_sandbox_image) = inherited_sandbox {
+        match source_sandbox_image {
+            Some(image) => {
+                body.sandbox = true;
+                let explicit = (!image.trim().is_empty()).then_some(image.as_str());
+                body.sandbox_image = Some(config.sandbox.resolve_image(explicit));
+            }
+            None => {
+                body.sandbox = false;
+                body.sandbox_image = None;
+            }
+        }
+    } else {
+        body.sandbox |= !options.no_sandbox
+            && config.sandbox.enabled_by_default
+            && crate::containers::get_container_runtime().is_available();
+        if body.sandbox {
+            body.sandbox_image = Some(
+                config
+                    .sandbox
+                    .resolve_image(body.sandbox_image.take().as_deref()),
+            );
+        }
     }
     if body.view == Some(crate::session::View::Structured) {
         use crate::session::builder::structured::{
@@ -607,7 +641,7 @@ provider_versions = ["^18"]
                     "path": home.path(), "tool": tool, "command_override": "false"
                 }))
                 .unwrap();
-                let result = resolve_host_creation(body, Default::default(), None, "default");
+                let result = resolve_host_creation(body, Default::default(), None, None, "default");
                 if configured.trim().is_empty() {
                     assert!(result
                         .err()
@@ -650,7 +684,7 @@ provider_versions = ["^18"]
         let created = |path: &std::path::Path| {
             let body: CreateSessionBody =
                 serde_json::from_value(serde_json::json!({ "path": path, "tool": "" })).unwrap();
-            resolve_host_creation(body, Default::default(), None, "default")
+            resolve_host_creation(body, Default::default(), None, None, "default")
                 .expect("an implicit tool creation resolves")
                 .0
                 .tool
@@ -680,7 +714,7 @@ provider_versions = ["^18"]
 
         let body: CreateSessionBody =
             serde_json::from_value(serde_json::json!({ "path": repo, "tool": "" })).unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
+        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
             .expect("a project default of the bundled agent resolves");
         assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
         assert_eq!(body.view, Some(crate::session::View::Structured));
@@ -689,7 +723,7 @@ provider_versions = ["^18"]
             serde_json::json!({ "path": repo, "tool": crate::acp::quickstart::BUNDLED_AGENT }),
         )
         .unwrap();
-        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
+        let (body, _) = resolve_host_creation(body, Default::default(), None, None, "default")
             .expect("an explicit bundled agent resolves");
         assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
         assert_eq!(body.view, Some(crate::session::View::Structured));
@@ -698,7 +732,7 @@ provider_versions = ["^18"]
             serde_json::json!({ "path": repo, "tool": "definitely-unknown-tool" }),
         )
         .unwrap();
-        let refused = match resolve_host_creation(body, Default::default(), None, "default") {
+        let refused = match resolve_host_creation(body, Default::default(), None, None, "default") {
             Ok(_) => panic!("an unknown tool is refused"),
             Err(error) => format!("{error:#}"),
         };
@@ -744,8 +778,14 @@ provider_versions = ["^18"]
             ..Default::default()
         };
         let body = serde_json::from_value(request).unwrap();
-        resolve_host_creation(body, options, inherited_tool.map(str::to_owned), "default")
-            .map(|(body, _)| body.sandbox)
+        resolve_host_creation(
+            body,
+            options,
+            inherited_tool.map(str::to_owned),
+            None,
+            "default",
+        )
+        .map(|(body, _)| body.sandbox)
     }
 
     /// Everything but a plain session in the project itself keeps the default.
@@ -898,7 +938,7 @@ provider_versions = ["^18"]
                     "command_override": override_command
                 }))
                 .unwrap();
-                resolve_host_creation(body, Default::default(), None, "default")
+                resolve_host_creation(body, Default::default(), None, None, "default")
             };
 
             let refused = match resolve("false") {
@@ -973,7 +1013,7 @@ provider_versions = ["^18"]
                 "path": home.path(), "scratch": true, "tool": "work-omp"
             }))
             .unwrap();
-            resolve_host_creation(body, Default::default(), None, "default")
+            resolve_host_creation(body, Default::default(), None, None, "default")
         };
         let accepted = || {
             resolve()
