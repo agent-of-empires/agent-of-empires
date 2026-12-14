@@ -14,6 +14,30 @@ use crate::events;
 /// A background agent silent this long without completing no longer holds a turn open.
 const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
 
+const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
+     SELECT aid, MAX(created_at) AS last_at FROM (
+         SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
+                created_at
+           FROM acp_events WHERE session_id = ?1
+             AND discriminant = 'BackgroundAgentLaunched'
+             AND created_at >= ?2
+         UNION ALL
+         SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
+                created_at
+           FROM acp_events WHERE session_id = ?1
+             AND discriminant = 'BackgroundAgentProgress'
+             AND created_at >= ?2
+     )
+     WHERE aid IS NOT NULL
+     GROUP BY aid
+ ) started
+ WHERE started.last_at >= ?2
+   AND started.aid NOT IN (
+     SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
+       FROM acp_events WHERE session_id = ?1
+         AND discriminant = 'BackgroundAgentCompleted'
+ )";
+
 /// What the terminal-repair pass needs to decide, and to publish safely.
 pub struct TerminalRepairProbe {
     /// Newest seq of any kind, for the seq-conditional publish.
@@ -789,29 +813,7 @@ impl EventStore {
             crate::time::Timestamp::now().as_millis() - BACKGROUND_AGENT_STALE_AFTER_MS;
         let bg_in_flight: i64 = logged(
             conn.query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT aid, MAX(created_at) AS last_at FROM (
-                         SELECT json_extract(event_json, '$.BackgroundAgentLaunched.agent_id') AS aid,
-                                created_at
-                           FROM acp_events WHERE session_id = ?1
-                             AND discriminant = 'BackgroundAgentLaunched'
-                             AND created_at >= ?2
-                         UNION ALL
-                         SELECT json_extract(event_json, '$.BackgroundAgentProgress.agent_id'),
-                                created_at
-                           FROM acp_events WHERE session_id = ?1
-                             AND discriminant = 'BackgroundAgentProgress'
-                             AND created_at >= ?2
-                     )
-                     WHERE aid IS NOT NULL
-                     GROUP BY aid
-                 ) started
-                 WHERE started.last_at >= ?2
-                   AND started.aid NOT IN (
-                     SELECT json_extract(event_json, '$.BackgroundAgentCompleted.agent_id')
-                       FROM acp_events WHERE session_id = ?1
-                         AND discriminant = 'BackgroundAgentCompleted'
-                   )",
+                IN_FLIGHT_BACKGROUND_AGENT_SQL,
                 params![session_id, stale_cutoff],
                 |row| row.get(0),
             ),
@@ -1057,8 +1059,8 @@ mod tests {
     #[test]
     fn has_in_flight_turn_follows_the_latest_prompt_and_background_agents() {
         let (_tmp, store) = open_store(1000);
-        let progress = || Event::BackgroundAgentProgress {
-            agent_id: "bg-1".into(),
+        let progress = |agent_id: &str| Event::BackgroundAgentProgress {
+            agent_id: agent_id.into(),
             status: BackgroundAgentStatus::Running,
             tool_count: 1,
             tools: Vec::new(),
@@ -1090,7 +1092,11 @@ mod tests {
                 true,
             ),
             (
-                vec![user_prompt("go"), stopped("prompt_complete"), progress()],
+                vec![
+                    user_prompt("go"),
+                    stopped("prompt_complete"),
+                    progress("bg-1"),
+                ],
                 true,
             ),
         ];
@@ -1122,7 +1128,9 @@ mod tests {
         );
         let stale_at =
             crate::time::Timestamp::now().as_millis() - (BACKGROUND_AGENT_STALE_AFTER_MS + 60_000);
-        store.record_at("stale", 3, &progress(), stale_at).unwrap();
+        store
+            .record_at("stale", 3, &progress("bg-1"), stale_at)
+            .unwrap();
         assert!(
             !store.has_in_flight_turn("stale"),
             "a silent background agent is gone"
@@ -1167,13 +1175,60 @@ mod tests {
             .record_at(
                 "recent-progress",
                 4,
-                &progress(),
+                &progress("bg-recent"),
                 crate::time::Timestamp::now().as_millis(),
             )
             .unwrap();
         assert!(
             store.has_in_flight_turn("recent-progress"),
             "recent progress keeps an old launch in flight"
+        );
+    }
+
+    #[test]
+    fn existing_event_log_uses_composite_index_for_both_probe_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("acp.db");
+        let old_conn = rusqlite::Connection::open(&path).unwrap();
+        old_conn
+            .execute_batch(
+                "CREATE TABLE acp_events (
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    discriminant TEXT,
+                    PRIMARY KEY (session_id, seq)
+                 );
+                 CREATE INDEX idx_acp_events_session_discriminant_seq
+                    ON acp_events(session_id, discriminant, seq);
+                 CREATE INDEX idx_acp_events_session_created_at
+                    ON acp_events(session_id, created_at);",
+            )
+            .unwrap();
+        drop(old_conn);
+
+        let store = EventStore::open(&path, 1000).unwrap();
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {IN_FLIGHT_BACKGROUND_AGENT_SQL}"
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params!["session", 1], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        let composite_index_scans = plan
+            .iter()
+            .filter(|detail| detail.contains("idx_acp_events_session_discriminant_created_at"))
+            .count();
+        assert!(
+            composite_index_scans >= 2,
+            "expected both background-agent branches to use the composite index, got: {plan:?}"
         );
     }
 
