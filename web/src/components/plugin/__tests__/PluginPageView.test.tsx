@@ -55,10 +55,10 @@ function Host({
   onBack = () => {},
   initial = null,
 }: {
-  initial?: string | null;
   readOnly?: boolean;
   link?: string | null;
   onBack?: () => void;
+  initial?: string | null;
 }) {
   const [selected, setSelected] = useState<string | null>(initial);
   return (
