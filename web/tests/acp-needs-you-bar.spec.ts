@@ -6,6 +6,7 @@
 import { devices, type Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
+import { openMobileSidebar } from "./helpers/sidebar";
 
 const { defaultBrowserType: _ignored, ...iphone } = devices["iPhone 13"];
 test.use({ ...iphone, viewport: { width: 390, height: 844 } });
@@ -203,6 +204,33 @@ test("Escape folds the sheet back to the bar", async ({ page }) => {
   await page.keyboard.press("Escape");
   await expect(sheet(page)).toHaveCount(0);
   await expect(bar(page).getByRole("button", { name: "Answer" })).toBeFocused();
+});
+
+test("Tab and Escape with focus on the page reach the aoe tools dialog opened over a folded sheet", async ({
+  page,
+}) => {
+  await openWith(page, [approval("a1", "Bash", 5)]);
+  // The folded sheet and the closed More picker stay mounted under the dialog.
+  await expect(page.locator("[data-needs-you-sheet] [role=dialog]")).toHaveCount(1);
+  await expect(page.getByTestId("mobile-right-panel-picker")).toHaveCount(1);
+  await openMobileSidebar(page);
+  await page.getByTestId("sidebar-session-row").first().click({ button: "right" });
+  // aoe tools reach sits under the menu's More section.
+  await page.getByTestId("sidebar-context-menu-more").click();
+  await page.getByTestId("sidebar-context-menu-edit-mcp-access").click();
+  const dialog = page.getByTestId("session-mcp-access-modal");
+  await expect(dialog).toBeVisible();
+  // A tapped button doesn't take focus on iOS, so focus is often on the page.
+  const looseFocus = async () => {
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  };
+  await looseFocus();
+  await page.keyboard.press("Tab");
+  await expect.poll(() => dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await looseFocus();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
 });
 
 test("a destructive request in the sheet still needs the hold: a tap sends nothing", async ({ page }) => {
