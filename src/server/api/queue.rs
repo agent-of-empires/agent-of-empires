@@ -59,6 +59,8 @@ pub struct ClearRequest {
 
 const QUEUE_SAVE_FAILED: &str = "the queue change could not be saved; try again";
 const MAX_PROMPT_ID_BYTES: usize = 256;
+// Leave room for local pending rows alongside a full server queue.
+const MAX_CLEAR_IDS: usize = 2 * MAX_QUEUED_PROMPTS_PER_SESSION;
 
 pub(super) fn validate_new_prompt_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > MAX_PROMPT_ID_BYTES {
@@ -412,6 +414,13 @@ pub async fn queue_clear(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
+    if ids.len() > MAX_CLEAR_IDS || ids.iter().any(String::is_empty) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("expected at most {MAX_CLEAR_IDS} non-empty prompt IDs"),
+        )
+            .into_response();
+    }
     match tokio::spawn(async move { state.session_service.clear_queued_prompts(&id, ids).await })
         .await
         .unwrap_or(Err(QueuePersistFailed::Unconfirmed))
@@ -525,12 +534,21 @@ mod tests {
         assert_eq!(probe.status(), StatusCode::OK);
         assert_eq!(probe.headers().get(header).unwrap(), scope);
 
+        let mut ids = vec!["unknown"; MAX_CLEAR_IDS];
+        let at_limit = serde_json::json!({ "ids": ids }).to_string();
+        ids.push("a");
+        let oversized = serde_json::json!({ "ids": ids }).to_string();
         for (body, expected) in [
             (None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
             (Some(""), StatusCode::BAD_REQUEST),
             (Some("{}"), StatusCode::UNPROCESSABLE_ENTITY),
             (Some(r#"{"ids":null}"#), StatusCode::UNPROCESSABLE_ENTITY),
             (Some(r#"{"ids":["a",2]}"#), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                Some(r#"{"ids":["a",""]}"#),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (Some(oversized.as_str()), StatusCode::UNPROCESSABLE_ENTITY),
         ] {
             assert_eq!(
                 request(Method::DELETE, "target", body)
@@ -541,7 +559,12 @@ mod tests {
                 "{body:?}"
             );
         }
-        for body in [r#"{"ids":[]}"#, r#"{"ids":["unknown"]}"#] {
+        assert!(state
+            .session_service
+            .prompt_admission("target", "unknown")
+            .await
+            .is_none());
+        for body in [r#"{"ids":[]}"#, &at_limit] {
             assert_eq!(
                 request(Method::DELETE, "target", Some(body))
                     .await

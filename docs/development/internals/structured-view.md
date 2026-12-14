@@ -287,8 +287,10 @@ Raw event frames still stream for what the daemon does not model (worker lifecyc
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
 `DELETE /api/sessions/{id}/queue` requires a JSON body such as `{"ids":["prompt-id"]}`.
-Send the IDs shown at the time of Clear, including pending messages. An
-empty list is a no-op. Missing or malformed scopes return a client error.
+Send the IDs shown at the time of Clear, including pending messages.
+The Daemon rejects the entire request with `422` if the list contains
+an empty ID or more than 200 entries, counting duplicates. An empty list
+is a no-op. Missing or malformed scopes return a client error.
 A `204` confirms that the Daemon removed matching rows and saved cancellation
 receipts for selected IDs, including those still in transit from another tab.
 Duplicate IDs have no additional effect. Attachment cleanup is best-effort.
