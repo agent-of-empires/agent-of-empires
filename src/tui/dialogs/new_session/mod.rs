@@ -647,7 +647,7 @@ impl NewSessionDialog {
             )
         };
 
-        let available_tools = tools.for_session(&config.session).available_list().to_vec();
+        let available_tools = tools.for_session(&config.session).into_list();
 
         let (initial_overrides, overrides_unresolved, overrides_resolved_for) = if path_required {
             (None, false, None)
@@ -1538,11 +1538,7 @@ impl NewSessionDialog {
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
-        self.available_tools = self
-            .tools
-            .for_session(&config.session)
-            .available_list()
-            .to_vec();
+        self.available_tools = self.tools.for_session(&config.session).into_list();
 
         // Each profile has its own registry, so an earlier resolution says nothing about this one. A
         // scratch session belongs to no project, so a retained path's overrides do not apply.

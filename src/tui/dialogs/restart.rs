@@ -176,9 +176,7 @@ impl RestartDialog {
             .map(String::as_str)
     }
 
-    /// Relist the agents for the selected profile and pick one: the session's
-    /// agent in the profile the dialog opened on, else the profile's `default_tool`, else the
-    /// agent selected before, else the first.
+    /// Relist the selected profile's agents and select one.
     fn reload_tools_for_profile(&mut self) {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
@@ -190,7 +188,7 @@ impl RestartDialog {
         if on_opening_profile {
             tools = tools.with_tool(&self.current_tool);
         }
-        self.available_tools = tools.available_list().to_vec();
+        self.available_tools = tools.into_list();
         let position = |tool: &str| self.available_tools.iter().position(|t| t == tool);
         self.tool_index = on_opening_profile
             .then(|| position(&self.current_tool))
@@ -265,6 +263,7 @@ impl RestartDialog {
         if key.code == KeyCode::Char('p')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.is_tool_field()
+            && self.selected_tool().is_some()
         {
             self.tool_config_mode = true;
             self.tool_config_focused_field = 0;
@@ -446,13 +445,7 @@ impl RestartDialog {
             paint_hover_bg(frame, rect, theme.selection);
         }
 
-        if self.tool_config_mode {
-            let selected_tool = self
-                .available_tools
-                .get(self.tool_index)
-                .or_else(|| self.available_tools.first())
-                .map(String::as_str)
-                .unwrap_or("claude");
+        if let (true, Some(selected_tool)) = (self.tool_config_mode, self.selected_tool()) {
             self.tool_config_rects = render_tool_config_overlay(
                 frame,
                 area,
@@ -487,28 +480,26 @@ impl RestartDialog {
     /// digit hotkeys, so it keeps the `[n/m]` badge; the "(configured)" summary
     /// and Ctrl+P hint make the tool-config overlay discoverable inline.
     fn render_tool_selector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let value = self
-            .available_tools
-            .get(self.tool_index)
-            .map(String::as_str)
-            .unwrap_or("(none)");
+        let selected_tool = self.selected_tool();
         let mut spans = tool_cycler_spans(
             "Tool:",
-            value,
+            selected_tool.unwrap_or("(none)"),
             self.tool_index,
             self.available_tools.len(),
             false,
             self.is_tool_field(),
             theme,
         );
-        let has_config =
-            !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
-        spans.extend(tool_row_suffix_spans(
-            value,
-            has_config,
-            self.is_tool_field(),
-            theme,
-        ));
+        if let Some(tool) = selected_tool {
+            let has_config =
+                !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
+            spans.extend(tool_row_suffix_spans(
+                tool,
+                has_config,
+                self.is_tool_field(),
+                theme,
+            ));
+        }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -1056,13 +1047,19 @@ mod tests {
             d.handle_key(key(KeyCode::Enter)),
             DialogResult::Continue
         ));
+        d.handle_key(key(KeyCode::Tab));
+        d.handle_key(ctrl_key(KeyCode::Char('p')));
+        assert!(!d.tool_config_mode);
         let screen = text(&draw(80, 20, |f, theme| d.render(f, f.area(), theme)));
         assert!(
             screen.contains("No agent is available in profile \"bare\"."),
             "{screen}"
         );
-        assert!(!screen.contains("(configured)"), "{screen}");
+        for suffix in ["(configured)", "Ctrl+P"] {
+            assert!(!screen.contains(suffix), "{screen}");
+        }
 
+        d.handle_key(key(KeyCode::Tab));
         d.handle_key(key(KeyCode::Left));
         let back = submitted(d.handle_key(key(KeyCode::Enter)));
         assert_eq!((back.profile, back.tool), (None, None));

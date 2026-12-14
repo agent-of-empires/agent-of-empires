@@ -6962,14 +6962,15 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn an_agent_declared_in_another_profile_keeps_the_no_agents_message_closed() {
-        for already_open in [false, true] {
+        for (agents, already_open, open_after) in [
+            (&["elsewhere-agent"][..], false, false),
+            (&["elsewhere-agent"], true, false),
+            (&[], false, true),
+            (&[], true, true),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             crate::session::get_profile_dir("test").unwrap();
-            crate::session::test_support::declare_profile_agents(
-                "elsewhere",
-                &["elsewhere-agent"],
-                None,
-            );
+            crate::session::test_support::declare_profile_agents("elsewhere", agents, None);
             crate::session::config::update_config(|config| {
                 config.acp.structured_view = crate::session::config::StructuredView::Off;
             })
@@ -6995,9 +6996,10 @@ mod tests {
 
             assert!(app.poll_tool_detection());
 
-            assert!(
-                app.home.no_agents_dialog.is_none(),
-                "message open after detection, already open before: {already_open}"
+            assert_eq!(
+                app.home.no_agents_dialog.is_some(),
+                open_after,
+                "agents {agents:?}, already open before: {already_open}"
             );
         }
     }

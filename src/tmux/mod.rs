@@ -3745,6 +3745,10 @@ impl AvailableTools {
     pub fn available_list(&self) -> &[String] {
         &self.available
     }
+
+    pub(crate) fn into_list(self) -> Vec<String> {
+        self.available
+    }
 }
 
 fn unlisted_custom_names(
@@ -4542,6 +4546,14 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        let removed_since_the_probe = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            cached
+                .for_session(&removed_since_the_probe)
+                .available_list(),
+            ["claude", "codex", "plugin-agent"]
+        );
     }
 
     #[test]
@@ -4557,6 +4569,9 @@ mod tests {
 
         declare_profile_agents("beta", &["beta-agent"], None);
         assert!(cached.any_in_profiles());
+
+        let _fail = crate::session::FailNextListProfilesGuard::new();
+        assert!(!cached.any_in_profiles());
     }
 
     // Session names embed `SESSION_PREFIX`, which differs between release

@@ -642,39 +642,9 @@ fn new_session_agents(view: &mut HomeView) -> Vec<String> {
 }
 
 fn project_form_agents(view: &mut HomeView) -> Vec<String> {
-    use crate::tui::dialogs::test_render::{draw, text};
-
     view.open_project_session_picker();
-    for code in [
-        KeyCode::Tab,
-        KeyCode::Tab,
-        KeyCode::Tab,
-        KeyCode::Right,
-        KeyCode::Tab,
-        KeyCode::Tab,
-        KeyCode::Tab,
-        KeyCode::Tab,
-        KeyCode::Tab,
-    ] {
-        view.handle_key(key(code), None);
-    }
-    let mut agents = Vec::new();
-    for _ in 0..8 {
-        view.handle_key(key(KeyCode::Right), None);
-        let dialog = view.projects_dialog.as_mut().expect("add form opens");
-        let screen = text(&draw(100, 40, |f, theme| dialog.render(f, f.area(), theme)));
-        let row = screen
-            .lines()
-            .find_map(|line| line.split_once("Default agent: < "))
-            .expect("default agent row is drawn");
-        let agent = row.1.split(" >").next().unwrap().to_string();
-        if agent == "(use profile default)" {
-            break;
-        }
-        agents.push(agent);
-    }
-    view.projects_dialog = None;
-    agents
+    let dialog = view.projects_dialog.take().expect("add form opens");
+    dialog.default_agents().to_vec()
 }
 
 #[test]

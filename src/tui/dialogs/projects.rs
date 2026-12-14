@@ -145,8 +145,13 @@ impl ProjectsDialog {
     }
 
     pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
-        self.tools = tools.for_profile(&self.profile).available_list().to_vec();
+        self.tools = tools.for_profile(&self.profile).into_list();
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_agents(&self) -> &[String] {
+        &self.tools
     }
 
     fn reload(&mut self) {

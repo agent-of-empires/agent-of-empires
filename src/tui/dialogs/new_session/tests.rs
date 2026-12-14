@@ -1398,12 +1398,15 @@ fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
         dialog.set_path(repo_path.clone());
         assert!(screen_of(&mut dialog, 100, 40).contains("Agent: (none)"));
 
+        dialog.more_options = false;
+        dialog.focused_field = dialog.path_field();
         let result = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(result, DialogResult::Continue));
         assert_eq!(
             dialog.error_message.as_deref(),
             Some("No agent is available in profile \"bare\".")
         );
+        assert_eq!(focused_row(&dialog), "profile");
 
         dialog.handle_key(key(KeyCode::Left));
         assert_eq!(dialog.selected_tool(), "staffed-agent");
