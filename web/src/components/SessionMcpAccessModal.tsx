@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { McpAccessChoice } from "../lib/types";
 import { INPUT, FIELD_HINT } from "../lib/surfaces";
 import { MCP_ACCESS_HINT, MCP_ACCESS_OPTIONS } from "../lib/mcpAccess";
@@ -32,7 +32,8 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
     };
   }, []);
   useFocusTrap(() => dialogRef.current);
-  useEffect(() => {
+  // Layout effect: a passive effect can run after the failure is already on screen.
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || saving) return;
       const root = dialogRef.current;

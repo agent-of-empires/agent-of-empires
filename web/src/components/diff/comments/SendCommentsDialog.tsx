@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Tooltip } from "../../Tooltip";
 import { CommentMarkdown } from "./CommentMarkdown";
 import { buildCommentsMarkdown, buildDiffCommentsPrompt } from "./buildPrompt";
@@ -123,7 +123,8 @@ export function SendCommentsDialog({
   }, [busy, comments, introDraft, outroDraft, isMultiRepo, sendEnabled, sessionId, delivery, onSent]);
 
   // Document-level so textareas do not swallow the hotkeys; Esc is ignored mid-send.
-  useEffect(() => {
+  // Layout effect: a passive effect can run after the failure is already on screen.
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (busy) return;

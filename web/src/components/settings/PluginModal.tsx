@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, type ReactNode, type Ref } from "react";
 import { CAPTION } from "../../lib/surfaces";
 import { CancelButton, CloseButton, ConfirmButton, ModalFrame } from "../Dialog";
 import { DIALOG_BODY, DIALOG_FOOTER } from "../../lib/surfaces";
@@ -45,7 +45,8 @@ export function PluginModal({
     if (!busy) onClose();
   };
 
-  useEffect(() => {
+  // Layout effect: a passive effect can run after the failure is already on screen.
+  useLayoutEffect(() => {
     if (!closeOnEscape) return;
     const onKey = (e: KeyboardEvent) => {
       if (!busy && e.key === "Escape") onClose();

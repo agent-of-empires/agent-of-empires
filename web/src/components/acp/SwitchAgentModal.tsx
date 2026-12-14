@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchAcpAgents, fetchContextPrimer, switchAcpAgent, type AcpAgentInfo } from "../../lib/api";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
@@ -77,7 +77,8 @@ export function SwitchAgentModal({
   }, [open, currentAgent, rateLimited, depKey, eligible]);
 
   // No dismissal mid-switch, so a half-done handoff can finish.
-  useEffect(() => {
+  // Layout effect: a passive effect can run after the failure is already on screen.
+  useLayoutEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting) onClose();

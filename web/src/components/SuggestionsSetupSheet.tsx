@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuggestions,
   refreshSuggestions,
@@ -62,7 +62,8 @@ export function SuggestionsSetupSheet({ sources, onClose, onFinished, onOpenMark
   // Once a plugin is installed, closing finishes the sheet so the hint does not offer the same install again.
   const close = step === "pick" ? onClose : finished;
 
-  useEffect(() => {
+  // Layout effect: a passive effect can run after the failure is already on screen.
+  useLayoutEffect(() => {
     if (step === "done") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !installing) close();
