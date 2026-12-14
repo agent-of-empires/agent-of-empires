@@ -181,8 +181,8 @@ fn resolve_host_creation(
             profile,
             std::path::Path::new(&body.path),
         )? {
-            if project.overrides.default_tool.is_some() {
-                config.session.default_tool = project.overrides.default_tool;
+            if let Some(tool) = project.overrides.default_tool {
+                config.session.default_tool = Some(tool);
             }
             if let Some(enabled) = project.overrides.sandbox_enabled {
                 config.sandbox.enabled_by_default = enabled;
