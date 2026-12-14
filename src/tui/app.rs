@@ -3712,12 +3712,8 @@ impl App {
             None => return Ok(()),
         };
         // Undo manual preview sizing so the attaching client gets the full
-        // terminal, and re-assert preview geometry afterwards. A pinned Live
-        // Send window carries its own manual option, so reset that one too.
+        // terminal, and re-assert preview geometry afterwards.
         tmux_session.reset_size_to_latest_client();
-        if let Some(pane) = crate::tmux::utils::first_pane_id(&tmux_session.name()) {
-            tmux_session.reset_pane_window_size_to_latest(&pane);
-        }
         self.home.clear_preview_pane_sync(session_id);
         let attach_result = self.with_raw_mode_disabled(terminal, || tmux_session.attach())?;
 
@@ -3792,13 +3788,8 @@ impl App {
             terminal,
             Box::new(move || {
                 anyhow::ensure!(lease.is_valid(), "Native interaction permission revoked");
-                match ready.recovery {
-                    Some(recovery) => target.attach_agent_pane(&recovery.identity),
-                    None => {
-                        target.reset_size_to_latest_client();
-                        target.attach()
-                    }
-                }
+                target.reset_size_to_latest_client();
+                target.attach()
             }),
         )?;
         self.needs_redraw = true;

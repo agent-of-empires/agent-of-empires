@@ -826,27 +826,10 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
-        self.attach_target(None)
-    }
-
-    pub(crate) fn attach_agent_pane(&self, pane: &AgentPaneIdentity) -> Result<()> {
-        self.attach_target(Some(pane))
-    }
-
-    fn attach_target(&self, pinned: Option<&AgentPaneIdentity>) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
-        let target = match pinned {
-            Some(pane) => {
-                let deadline = crate::tmux::TmuxCommandDeadline::new();
-                let window = self.confirmed_agent_window(pane, &deadline)?;
-                let target = format!("={}:@{window}", self.name);
-                Self::reset_window_size(&target, &deadline);
-                format!("{target}.{}", pane.pane_id)
-            }
-            None => format!("={}:", self.name),
-        };
+        let target = format!("={}:", self.name);
 
         let switch_existing = if crate::tmux::utils::inside_tmux() {
             match crate::tmux::current_session_for_current_pane()? {
@@ -2110,21 +2093,6 @@ impl Session {
         );
     }
 
-    /// Restore automatic sizing for the window holding `pane`, if it differs from
-    /// the session-level option. A pinned Live Send window was set manually.
-    pub(crate) fn reset_pane_window_size_to_latest(&self, pane: &str) {
-        let deadline = crate::tmux::TmuxCommandDeadline::new();
-        let mut probe = crate::tmux::tmux_command();
-        probe.args(["display-message", "-p", "-t", pane, "-F", "#{window_id}"]);
-        let Ok(output) = deadline.run(&mut probe) else {
-            return;
-        };
-        let window = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if output.status.success() && window.starts_with('@') {
-            Self::reset_window_size(&format!("={}:{window}", self.name), &deadline);
-        }
-    }
-
     /// Restore automatic sizing for `windows`, except the session's current
     /// window: a surface that took over sizes that one and must keep it.
     pub(crate) fn restore_automatic_size_except(&self, windows: &[u32]) {
@@ -3257,9 +3225,10 @@ fn sanitize_session_name(name: &str) -> String {
 
 /// Max bytes per `send-keys -H` fork. Each byte becomes one two-char
 /// argv entry, so a bound well under ARG_MAX keeps the spawn safe on
-/// every platform (macOS caps argv+envp at 256KB). Matches the TUI
-/// live-send chunking bound.
-const MAX_RAW_BYTES_PER_SEND: usize = 4096;
+/// every platform (macOS caps argv+envp at 256KB). A guarded write also
+/// serializes the batch into one `if-shell` command, which tmux caps at
+/// 16 KiB; 3000 quoted hex words stay under it.
+const MAX_RAW_BYTES_PER_SEND: usize = 3000;
 
 /// Split a raw byte payload into per-fork hex argument batches for
 /// [`Session::send_raw_bytes`]. Pure so the chunk bound and byte order
@@ -4579,6 +4548,27 @@ mod tests {
     #[test]
     #[serial_test::serial]
     #[cfg(unix)]
+    fn guarded_receipt_write_accepts_a_payload_over_four_kib() {
+        super::super::test_helpers::require_tmux!();
+        super::super::test_helpers::settle_server();
+        let fixture = TmuxTestSession::new("aoe_test_input_batch");
+        let session = start_composite_session(fixture.name(), 80, 24, "exec cat");
+        let pane = only_pane_id(fixture.name());
+        wait_for_pane_command(&pane, "cat");
+        let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+
+        super::InputPane::Agent(&session, &identity)
+            .send_literal(&"A".repeat(4500))
+            .expect("a guarded batch must stay under tmux's command limit");
+        super::InputPane::Resolved(&pane)
+            .send_literal("\n")
+            .unwrap();
+        wait_for_pane_text(&session, "AAAA");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
     fn guarded_receipt_write_refuses_a_pane_respawned_after_the_probe() {
         super::super::test_helpers::require_tmux!();
         super::super::test_helpers::settle_server();
@@ -4694,9 +4684,6 @@ mod tests {
             .success());
         session.restore_automatic_size_except(&[moved_window]);
         assert_eq!(pane_field(&moved, "#{window-size}"), "manual");
-
-        session.reset_pane_window_size_to_latest(&moved);
-        assert_eq!(pane_field(&moved, "#{window-size}"), "latest");
     }
 
     #[test]
