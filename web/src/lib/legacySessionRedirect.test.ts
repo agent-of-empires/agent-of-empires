@@ -19,6 +19,11 @@ it("rewrites a legacy ?session= on the root path to /session/<id>, keeping other
   expect(window.location.pathname + window.location.search + window.location.hash).toBe("/session/a%20b?x=1#h");
 });
 
+it("leaves ?session= alone off the root path", async () => {
+  const replace = await boot("/plugins/p/pg?session=a");
+  expect(replace).not.toHaveBeenCalled();
+});
+
 it("does not touch history when there is no session param", async () => {
   const replace = await boot("/?x=1");
   expect(replace).not.toHaveBeenCalled();

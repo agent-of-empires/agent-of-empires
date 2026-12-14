@@ -346,6 +346,27 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/board");
   });
 
+  test("openSession for a session the dashboard has not loaded, one in Trash, opens its route", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
+    await page.route(/\/api\/sessions\?state=untrashed$/, (r) =>
+      r.fulfill({ headers, json: { sessions: [], workspace_ordering: [], trashed_count: 1 } }),
+    );
+    // Failing the Trash read shows that the route ran its own lookup for the session.
+    await page.route(/\/api\/sessions\?state=trashed$/, (r) => r.fulfill({ status: 500, body: "boom" }));
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    await frame.evaluate("call('openSession', { id: 'sess-trashed' })");
+    await expect(page).toHaveURL("/session/sess-trashed");
+    await expect(page.getByTestId("trash-read-failed")).toBeVisible({ timeout: 10_000 });
+  });
+
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await page.route(`**${PAGE.url}`, (r) =>

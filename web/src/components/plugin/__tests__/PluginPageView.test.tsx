@@ -22,7 +22,7 @@ const h = vi.hoisted(() => ({
   renderSessionMenu: vi.fn<(request: SessionMenuRequest) => ReactNode>(),
 }));
 vi.mock("../../../lib/sessionRoute", () => ({
-  requestOpenSession: (id: string) => h.openSession(id),
+  requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
 vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
@@ -439,12 +439,15 @@ describe("PluginPageView", () => {
   it("navigates on openSession, or opens a new tab on newTab, leaving the page where it is", async () => {
     const { port, request } = await readyFrame();
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
-    expect(h.openSession.mock.calls).toEqual([["s"]]);
+    expect(h.openSession.mock.calls).toEqual([["s", "/session/s"]]);
     await request({ aoeBridge: 1, id: 3, method: "openSession", params: { id: "t", newTab: true } });
     expect(h.openTab.mock.calls).toEqual([["t"]]);
     expect(h.openSession).toHaveBeenCalledTimes(1);
-    await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "u", newTab: false } });
-    expect(h.openSession.mock.calls).toEqual([["s"], ["u"]]);
+    await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "u/v", newTab: false } });
+    expect(h.openSession.mock.calls).toEqual([
+      ["s", "/session/s"],
+      ["u/v", "/session/u%2Fv"],
+    ]);
     expect(pushes(port, "selection")).toEqual([]);
   });
 

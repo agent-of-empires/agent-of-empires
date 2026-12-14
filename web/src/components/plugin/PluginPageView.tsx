@@ -185,7 +185,9 @@ export function PluginPageView({
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
-    openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : requestOpenSession(id)),
+    // The route, not just the id: a session the dashboard has not loaded, such as one in Trash, still opens.
+    openSession: (id: string, newTab: boolean) =>
+      newTab ? openSessionTab(id) : requestOpenSession(id, `/session/${encodeURIComponent(id)}`),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
       const rect = frameRef.current?.getBoundingClientRect();
