@@ -1665,6 +1665,7 @@ export function SessionWizard({
           <NavRow
             label="Profile"
             value={`${d.profile || (servedProfile ? `Server default (${servedProfile})` : "Server default")}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+            wrapValue
             onOpen={openPanel("profile")}
           />
         )}
