@@ -773,6 +773,8 @@ A pane session's agent writes to its terminal, so the Daemon sees no ACP events 
 
 Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
 
+Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool, the same ownership that decides who reports the session's captured id. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
+
 **Request.** `{ session_id, turn_id, entries }`.
 
 | Field | Meaning |
@@ -786,6 +788,7 @@ An entry is one of:
 
 | Entry | Fields |
 |---|---|
+| `{ "kind": "user" }` | `text`, 1 to 64 KiB. The prompt that opened the turn, recorded as its `UserPromptSent` so a card shows the question before its answer. It must be the first entry; one later in the list is refused with `invalid_user_entry`. |
 | `{ "kind": "agent" }` | `text`, 1 to 64 KiB, recorded as its own assistant message of the turn. Two agent entries therefore read back as two messages, not one run of text. |
 | `{ "kind": "tool" }` | `id` and `name` (1 to 256 bytes each), plus optional `args_preview` (at most 16 KiB), `content` (at most 64 KiB) and `failed`. The call is recorded as finished, with `failed` choosing an error result. |
 
@@ -799,12 +802,13 @@ A turn is recorded whole or not at all: one call appends its entries and the tur
 |---|---|
 | `session_not_found` | No such session. |
 | `worker_runtime` | The session runs a worker, which records its own transcript. |
-| `invalid_turn_id`, `invalid_entries`, `invalid_text`, `invalid_tool`, `invalid_size` | A field is empty, too large or malformed, or the entries hold more than 1 MiB together; nothing was written. |
+| `plugin_not_declaring` | This plugin does not provide the session's agent, so it may not record its transcript. |
+| `invalid_turn_id`, `invalid_entries`, `invalid_user_entry`, `invalid_text`, `invalid_tool`, `invalid_size` | A field is empty, too large or malformed, the entries hold more than 1 MiB together, or a user entry is not the first one; nothing was written. |
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.transcript.provide`. |
 
 Every error above carries a `kind`. Two other failures do not: params that do not deserialize into a request, including an unknown entry kind or a field the request does not declare, are refused as `invalid_params` before validation runs, and a store or task failure is an internal error. Dispatch on `kind` only after checking `code`, or treat a missing `kind` as a failure worth retrying.
 
-The feed carries the agent's side of a turn. It does not carry the user's prompt into a pane, which still needs the pane's own input path.
+A prompt recorded as a `user` entry is the turn's question only. Sending input to a pane still needs the pane's own path (`sessions.message.send`).
 
 ## Plugin storage
 

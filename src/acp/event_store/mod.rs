@@ -446,10 +446,14 @@ impl EventStore {
     /// Record a provider-pushed pane turn as one contiguous seq block in a single transaction,
     /// so a Client folding the log sees a whole turn or none of it. A `turn_id` the log already
     /// holds is refused instead of appended twice.
+    /// Record a provider-pushed block at `allocated_first`, the seq the supervisor's allocator
+    /// reserved for it. A stored seq beyond that reservation wins, so a counter that is behind
+    /// the log never overwrites a row.
     pub fn append_provider_turn(
         &self,
         session_id: &str,
         turn_id: &str,
+        allocated_first: u64,
         events: &[Event],
     ) -> Result<TurnAppend> {
         if events.is_empty() {
@@ -469,7 +473,7 @@ impl EventStore {
             rusqlite::params![session_id],
             |row| row.get(0),
         )?;
-        let mut last_seq = u64::try_from(highest)?;
+        let mut last_seq = u64::try_from(highest)?.max(allocated_first.saturating_sub(1));
         let first_seq = last_seq + 1;
         for event in events {
             last_seq += 1;
@@ -1485,7 +1489,7 @@ mod tests {
         };
         assert_eq!(
             store
-                .append_provider_turn("s", "t1", &turn("t1", "a"))
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
                 .unwrap(),
             TurnAppend::Appended {
                 first_seq: 2,
@@ -1496,7 +1500,7 @@ mod tests {
         // A re-pushed turn writes nothing, so its seqs never move.
         assert_eq!(
             store
-                .append_provider_turn("s", "t1", &turn("t1", "a"))
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
                 .unwrap(),
             TurnAppend::Duplicate
         );
@@ -1504,7 +1508,7 @@ mod tests {
         // A later turn continues after the one before it.
         assert_eq!(
             store
-                .append_provider_turn("s", "t2", &turn("t2", "b"))
+                .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2", "b"))
                 .unwrap(),
             TurnAppend::Appended {
                 first_seq: 4,
@@ -1513,7 +1517,9 @@ mod tests {
         );
         assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
         assert!(
-            store.append_provider_turn("s", "t3", &[]).is_err(),
+            store
+                .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
+                .is_err(),
             "an empty turn is not a turn"
         );
     }
@@ -1540,10 +1546,14 @@ mod tests {
                 },
             ]
         };
-        let first = store.append_provider_turn("s", "t1", &tool("c1")).unwrap();
+        let first = store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+            .unwrap();
         assert!(matches!(first, TurnAppend::Appended { .. }));
         assert_eq!(
-            store.append_provider_turn("s", "t1", &tool("c1")).unwrap(),
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+                .unwrap(),
             TurnAppend::Duplicate,
             "a turn with no agent text is still one turn"
         );
@@ -1564,15 +1574,21 @@ mod tests {
                 },
             ]
         };
-        store.append_provider_turn("s", "t1", &turn("t1")).unwrap();
-        store.append_provider_turn("s", "t2", &turn("t2")).unwrap();
+        store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+            .unwrap();
+        store
+            .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2"))
+            .unwrap();
         assert_eq!(
             seqs(&store.replay_from("s", 0)),
             vec![4],
             "retention dropped the first turn's rows"
         );
         assert_eq!(
-            store.append_provider_turn("s", "t1", &turn("t1")).unwrap(),
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+                .unwrap(),
             TurnAppend::Duplicate,
             "the identity outlives the rows it was recorded with"
         );

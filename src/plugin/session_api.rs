@@ -1028,7 +1028,7 @@ async fn sessions_transcript_append(
     let req: TranscriptAppendRequest = serde_json::from_value(params.clone()).map_err(|e| {
         DispatchError::invalid_params(format!("sessions.transcript.append params: {e}"))
     })?;
-    let result = append_transcript(deps, &req).await;
+    let result = append_transcript(deps, &ctx.plugin_id, &req).await;
     deps.policy.audit(
         &ctx.plugin_id,
         serde_json::json!({
@@ -1046,6 +1046,7 @@ async fn sessions_transcript_append(
 
 async fn append_transcript(
     deps: &Arc<SessionRpcDeps>,
+    plugin_id: &str,
     req: &TranscriptAppendRequest,
 ) -> Result<TranscriptAppendResponse, DispatchError> {
     validate_transcript(&req.turn_id, &req.entries)?;
@@ -1055,13 +1056,19 @@ async fn append_transcript(
     // could write rows the purge had already swept.
     let fence = deps.session_service.instance_lock(&req.session_id).await;
     let _fence = fence.lock().await;
-    let pane = {
+    // The switch that retires a pane takes this same instance lock before it writes the new
+    // runtime, so a row read under it is not changing runtime under this append.
+    let (pane, owner) = {
         let instances = deps.session_service.instances.read().await;
-        !instances
+        let inst = instances
             .iter()
             .find(|i| i.id == req.session_id)
-            .ok_or_else(session_not_found)?
-            .is_structured()
+            .ok_or_else(session_not_found)?;
+        (
+            !inst.is_structured(),
+            inst.declared_agent()
+                .map(|agent| agent.plugin_id().to_string()),
+        )
     };
     if !pane {
         return Err(DispatchError::with_kind(
@@ -1070,15 +1077,36 @@ async fn append_transcript(
             "the Daemon records a worker runtime's transcript from the worker's own events",
         ));
     }
+    // Only the plugin that declares this row's tool may write its transcript: a turn recorded
+    // by another holder of the grant could take the turn id the integrating plugin's own turn
+    // then finds already used.
+    if owner.as_deref() != Some(plugin_id) {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "plugin_not_declaring",
+            "only the plugin whose agent integration provides this session's agent may record its transcript",
+        ));
+    }
     let events = transcript_events(req);
     let store = Arc::clone(&deps.session_service.acp_event_store);
+    let supervisor = Arc::clone(&deps.session_service.acp_supervisor);
     let (id, turn) = (req.session_id.clone(), req.turn_id.clone());
     let block = events.clone();
-    let appended =
-        tokio::task::spawn_blocking(move || store.append_provider_turn(&id, &turn, &block))
-            .await
-            .map_err(|e| DispatchError::internal(format!("transcript append failed: {e}")))?
-            .map_err(|e| DispatchError::internal(format!("transcript append failed: {e:#}")))?;
+    let appended = tokio::task::spawn_blocking(move || {
+        // Under the shared seq allocator, so a worker publish cannot take a seq inside this
+        // block and then have its own event dropped as a duplicate.
+        supervisor.append_block(&id, block.len(), |first_seq| {
+            let appended = store.append_provider_turn(&id, &turn, first_seq, &block);
+            let wrote = matches!(
+                appended,
+                Ok(crate::acp::event_store::TurnAppend::Appended { .. })
+            );
+            (appended, wrote)
+        })
+    })
+    .await
+    .map_err(|e| DispatchError::internal(format!("transcript append failed: {e}")))?
+    .map_err(|e| DispatchError::internal(format!("transcript append failed: {e:#}")))?;
     let crate::acp::event_store::TurnAppend::Appended {
         first_seq,
         last_seq,
@@ -1129,8 +1157,25 @@ fn validate_transcript(turn_id: &str, entries: &[TranscriptEntry]) -> Result<(),
         ));
     }
     let mut bytes = 0usize;
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         match entry {
+            // The prompt opens the turn, so a later prompt would fold as an answer with no
+            // question before it.
+            TranscriptEntry::User { text } => {
+                if index != 0 {
+                    return Err(invalid(
+                        "invalid_user_entry",
+                        "a user entry opens the turn, so it must be the first entry".to_string(),
+                    ));
+                }
+                if text.trim().is_empty() || text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
+                    return Err(invalid(
+                        "invalid_text",
+                        format!("user text must be 1 to {MAX_TRANSCRIPT_TEXT_BYTES} bytes"),
+                    ));
+                }
+                bytes += text.len();
+            }
             TranscriptEntry::Agent { text } => {
                 if text.trim().is_empty() || text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
                     return Err(invalid(
@@ -1185,6 +1230,17 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     let mut events = Vec::with_capacity(req.entries.len() + 1);
     for (index, entry) in req.entries.iter().enumerate() {
         match entry {
+            // The prompt that opened the turn, so the surface pairs the answer with its question.
+            TranscriptEntry::User { text } => events.push(Event::UserPromptSent {
+                text: text.clone(),
+                attachments: Vec::new(),
+                prompt_id: None,
+                merged_prompt_ids: Vec::new(),
+                synthesized: false,
+                origin_plugin: None,
+                origin_session: None,
+                origin: crate::daemon::PromptOrigin::Plugin,
+            }),
             // One assistant message per entry, so a reader keeps the boundary the provider drew
             // instead of folding two entries into one run of text.
             TranscriptEntry::Agent { text } => events.push(Event::AgentMessageChunk {
@@ -3978,9 +4034,46 @@ mod tests {
     }
 
     fn pane(id: &str) -> Instance {
-        let mut inst = Instance::new("pane", "/tmp/aoe-last-turn-project");
+        // An existing directory, because resolving a declared agent reads the row's config.
+        static PROJECT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let project = PROJECT.get_or_init(|| tempfile::tempdir().expect("project dir"));
+        let mut inst = Instance::new("pane", &project.path().to_string_lossy());
         inst.id = id.to_string();
         inst
+    }
+
+    /// A pane row whose tool the declaring plugin provides, so that plugin owns its transcript.
+    fn declared_pane(id: &str) -> Instance {
+        let mut inst = pane(id);
+        inst.tool = "pane".to_string();
+        inst
+    }
+
+    /// The plugin these tests act as, declaring the tool a `declared_pane()` row uses, so it
+    /// owns the row's transcript.
+    fn declaring_registry() -> crate::plugin::TestRegistryGuard {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(
+            r#"
+id = "cron"
+name = "Cron"
+version = "1.0.0"
+api_version = 41
+[[agent_integrations]]
+tool = "pane"
+command = "pane-cli"
+"#,
+        )
+        .unwrap();
+        crate::plugin::install_test_registry(vec![crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }])
     }
 
     fn append_params(session: &str, turn: &str, entries: serde_json::Value) -> Value {
@@ -4012,9 +4105,85 @@ mod tests {
         }
     }
 
+    /// A turn belongs to the plugin that provides the row's agent. Another holder of the grant
+    /// must not take the turn id the integrating plugin's own turn would use.
+    #[tokio::test]
+    async fn transcript_append_refuses_a_plugin_that_does_not_provide_the_agent() {
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            ),
+        )
+        .await
+        .expect_err("only the declaring plugin may append");
+        assert_eq!(kind(&err), "plugin_not_declaring");
+        assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    /// The prompt opens the turn, so a card pairs the question with its answer.
+    #[tokio::test]
+    async fn a_user_entry_opens_the_recorded_turn() {
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([
+                    {"kind": "user", "text": "what changed?"},
+                    {"kind": "agent", "text": "two files"},
+                ]),
+            ),
+        )
+        .await
+        .expect("append");
+        assert_eq!(appended["appended"], true, "{appended}");
+        let events: Vec<Event> = deps
+            .session_service
+            .acp_event_store
+            .replay_from("pane", 0)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        assert!(
+            matches!(&events[0], Event::UserPromptSent { text, .. } if text == "what changed?"),
+            "the prompt opens the turn: {events:?}"
+        );
+
+        // A prompt after the turn opened has no question before it.
+        let err = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-2",
+                serde_json::json!([
+                    {"kind": "agent", "text": "two files"},
+                    {"kind": "user", "text": "and now?"},
+                ]),
+            ),
+        )
+        .await
+        .expect_err("a user entry must open the turn");
+        assert_eq!(kind(&err), "invalid_user_entry");
+    }
+
     #[tokio::test]
     async fn transcript_append_rejects_a_turn_it_cannot_record() {
-        let (deps, _state, _dir) = test_deps(vec![pane("pane")]);
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
         let ctx = ctx_with(&["session.transcript.provide"]);
         let cases = [
             (
@@ -4096,7 +4265,8 @@ mod tests {
 
     #[tokio::test]
     async fn transcript_append_records_a_pane_turn_once() {
-        let (deps, state, _dir) = test_deps(vec![pane("pane"), structured("worker")]);
+        let _registry = declaring_registry();
+        let (deps, state, _dir) = test_deps(vec![declared_pane("pane"), structured("worker")]);
         let ctx = ctx_with(&["session.transcript.provide"]);
         // Subscribed before the append, as a Client streaming the session is.
         let mut frames = state.acp_events_tx.subscribe();
@@ -4183,7 +4353,8 @@ mod tests {
     /// two turns reporting tool `1` must stay two cards.
     #[tokio::test]
     async fn a_tool_id_a_later_turn_reuses_does_not_patch_an_earlier_card() {
-        let (deps, state, _dir) = test_deps(vec![pane("pane")]);
+        let _registry = declaring_registry();
+        let (deps, state, _dir) = test_deps(vec![declared_pane("pane")]);
         let ctx = ctx_with(&["session.transcript.provide"]);
         let mut frames = state.acp_events_tx.subscribe();
         for turn in ["turn-1", "turn-2"] {

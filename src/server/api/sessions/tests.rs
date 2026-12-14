@@ -3309,9 +3309,12 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
     ];
     assert!(
         matches!(
-            state
-                .acp_event_store
-                .append_provider_turn(&id, "turn-1", &turn)?,
+            state.acp_event_store.append_provider_turn(
+                &id,
+                "turn-1",
+                state.acp_event_store.highest_seq(&id) + 1,
+                &turn
+            )?,
             crate::acp::event_store::TurnAppend::Appended { .. }
         ),
         "the pane turn must be recorded before the purge"
@@ -3362,9 +3365,12 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
     ];
     assert!(
         matches!(
-            state
-                .acp_event_store
-                .append_provider_turn(&id, "turn-1", &turn)?,
+            state.acp_event_store.append_provider_turn(
+                &id,
+                "turn-1",
+                state.acp_event_store.highest_seq(&id) + 1,
+                &turn
+            )?,
             crate::acp::event_store::TurnAppend::Appended { .. }
         ),
         "the pane turn must be recorded before the purge"

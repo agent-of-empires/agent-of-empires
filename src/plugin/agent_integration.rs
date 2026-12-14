@@ -449,7 +449,7 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
-    fn plugin_id(&self) -> &str {
+    pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
 }

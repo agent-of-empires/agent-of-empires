@@ -129,6 +129,9 @@ pub struct TranscriptAppendRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TranscriptEntry {
+    /// The user's prompt that opened the turn. Recorded as the turn's `UserPromptSent`, so the
+    /// structured surface pairs the answer with the question that asked for it.
+    User { text: String },
     /// Assistant prose. One entry becomes one assistant message of the turn.
     Agent { text: String },
     /// A tool the agent called and finished.
