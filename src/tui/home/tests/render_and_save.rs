@@ -258,14 +258,22 @@ fn profile_tag_leads_the_title_when_every_initial_differs() {
 #[serial]
 fn profile_tag_keeps_today_codes_when_initials_collide_or_are_wide() {
     use crate::session::config::RowTagMode;
-    let cases: [(&str, &str, &str, &str); 2] = [
+    let rested = |title: &str, path: &str| {
+        let mut inst = Instance::new(title, path);
+        inst.status = Status::Idle;
+        inst.idle_entered_at =
+            Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+        inst
+    };
+    let cases: [(&str, &str, &str, &str); 3] = [
         ("work", "web", "[wor ] plain-first", "[web ] plain-second"),
         ("work", "界面", "[wor ] plain-first", "[界面] plain-second"),
+        ("work", "ｶﾞｻﾞ", "[wor ] plain-first", "[ｶﾞｻﾞ] plain-second"),
     ];
     for (first, second, first_row, second_row) in cases {
         let (_temp, _guard) = test_home();
-        seed_profile(first, &[Instance::new("plain-first", "/tmp/a")]);
-        seed_profile("staged", &[Instance::new("plain-second", "/tmp/b")]);
+        seed_profile(first, &[rested("plain-first", "/tmp/a")]);
+        seed_profile("staged", &[rested("plain-second", "/tmp/b")]);
         let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
         std::fs::rename(profiles_dir.join("staged"), profiles_dir.join(second)).unwrap();
         let view = tagged_view(None, RowTagMode::Auto);
@@ -273,7 +281,36 @@ fn profile_tag_keeps_today_codes_when_initials_collide_or_are_wide() {
             let text = row_text_for_title(&view, title, 80);
             assert!(text.contains(expected), "{second}: {text:?}");
             assert!(!text.contains("[ ]"), "{second}: {text:?}");
+            for width in [40u16, 24] {
+                let text = row_text_for_title(&view, title, width);
+                assert!(text.contains("5m"), "{second} {width}: {text:?}");
+                assert!(
+                    crate::tui::components::rendered_width(&text) <= usize::from(width),
+                    "{second} {width}: {text:?}"
+                );
+            }
         }
+    }
+}
+
+#[test]
+#[serial]
+fn halfwidth_kana_branch_tag_leaves_the_age_whole_at_every_width() {
+    let (_temp, _guard) = test_home();
+    let mut inst = worktree_instance("wt-session");
+    inst.worktree_info.as_mut().unwrap().branch = "fix/ﾊﾞｯｸﾞ".into();
+    inst.status = Status::Idle;
+    inst.idle_entered_at = Some(crate::time::Timestamp::now() - crate::time::Duration::minutes(5));
+    seed_profile("work", &[inst]);
+    let view = tagged_view(None, crate::session::config::RowTagMode::Branch);
+    assert!(row_text_for_title(&view, "wt-session", 80).contains("[ﾊﾞｯｸﾞ"));
+    for width in 24u16..=60 {
+        let text = row_text_for_title(&view, "wt-session", width);
+        assert!(text.contains("5m"), "{width}: {text:?}");
+        assert!(
+            crate::tui::components::rendered_width(&text) <= usize::from(width),
+            "{width}: {text:?}"
+        );
     }
 }
 

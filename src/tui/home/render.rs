@@ -2324,7 +2324,7 @@ impl HomeView {
         if leads_title {
             line_spans.extend(tag_span.take());
         }
-        let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let prefix_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
         let room = (list_width as usize).saturating_sub(prefix_width);
         let text_width = rendered_width(&text);
 
@@ -2368,7 +2368,9 @@ impl HomeView {
             0
         };
 
-        let tag_width = tag_span.as_ref().map_or(0, |span| span.width());
+        let tag_width = tag_span
+            .as_ref()
+            .map_or(0, |span| rendered_width(&span.content));
         let mut fixed_trailing = slot_width + badge_width + LAST_ACTIVITY_RIGHT_MARGIN;
         let status_budget = room
             .saturating_sub(tag_width + fixed_trailing + text_width.min(MIN_TITLE_CELLS))
@@ -2399,7 +2401,7 @@ impl HomeView {
         ));
         line_spans.extend(tag_span.filter(|_| keep_tag));
 
-        let used_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let used_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
         let column_pad = activity_column_padding(
             used_width + plugin_status_width,
             list_width,
