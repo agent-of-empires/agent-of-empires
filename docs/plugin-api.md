@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `38`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `39`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 38
+api_version = 39
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `38`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `39`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -548,7 +548,7 @@ With `api_version >= 9` a worker can discover ACP capabilities and create host-o
 
 **Busy sessions.** A turn aimed at an agent already running a non-steerable turn (or cancelling, or compacting) is refused with a retryable `agent_busy` rather than dropped. So is a `/compact` or `/clear` aimed at any running turn, steerable or not, since such a command runs on its own turn. A stopped or dormant session is not busy: the host wakes it the way a user prompt does, closes any turn the previous worker left open, resumes the worker, and waits. An archived or trashed session is never woken; the turn fails with `session_archived` or `session_trashed`. An ignored session fails with `ignored` and keeps its marker.
 
-**Idempotency.** `sessions.create` takes a plugin-scoped `idempotency_key`: retrying with the same key and payload returns the existing session (`created: false`), while a different payload under that key is a conflict.
+**Idempotency.** `sessions.create` takes a plugin-scoped `idempotency_key`: retrying with the same key and payload returns the existing session (`created: false`), while a different payload under that key is a conflict. `sessions.message.send` takes one too (`api_version >= 39`); see [Messaging any session](#messaging-any-session).
 
 **Limits.** Per plugin: 20 creates per hour, 5 active plugin-created sessions, 120 turns per hour, 600 messages per hour, reported as `rate_limited` or `concurrency_limited`. Disabling the plugin stops all of its automation.
 A pending revival occupies an active slot until a real counted or terminal
@@ -564,13 +564,15 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ## Messaging any session
 
-`sessions.message.send` takes `{ session_id, message }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions, and there is no idempotency key. To read a session's output, see [Reading the last turn](#reading-the-last-turn).
+`sessions.message.send` takes `{ session_id, message, idempotency_key? }` and delivers `message` to the session. For a structured session the message is marked as sent by the plugin, never as typed by the user: the transcript row and a queued message carry the plugin id, and the web and TUI show it. A terminal session receives the message as plain terminal input, with no attribution. It is for pings such as a PR notification, not for driving a session: it cannot create sessions. To read a session's output, see [Reading the last turn](#reading-the-last-turn).
 
 **Result.** `{ disposition, revived }`. `disposition` is `sent`, `steered` or `queued`. A structured session takes the same path as the web composer: a running agent that accepts steering takes the message mid-turn (`steered`), one that does not has it parked on the session's queue until the turn ends (`queued`), and an idle one starts a turn (`sent`). A busy agent is never refused. A terminal session always reports `sent`. `revived` is `true` when the host had to start something to take the message. For a structured session that is a stopped, dormant or snoozed worker, which is resumed and given the message immediately rather than queued, unless it is a sandbox waiting on its agent's sandbox login (`sandbox_login_required` below). For a terminal session it is a stopped or dead pane that was started or respawned. A snoozed terminal keeps its live pane, so it reports `revived: false`; the message still clears the snooze.
 
 **Targets.** Any session, with no ownership check: the `session.message` grant is the gate. A structured session still runs the message under its persisted permission mode, as it does for turns from the plugin that created it. A woken session does not count toward the plugin's active-session limit, which only covers sessions the plugin created. Terminal (tmux) sessions are supported and a dead pane is revived first. In CityHall mode (`AOE_CITYHALL_MODE`) terminal sessions refuse plugin input with `terminal_unavailable`; this deliberately differs from `aoe send`, which does not check CityHall.
 
-**Validation.** An empty or whitespace-only message is `invalid_params` (`message_empty`); one over 64 KiB is `invalid_params` (`message_too_long`).
+**Idempotency (`api_version >= 39`).** An optional `idempotency_key`, scoped to the calling plugin, makes a retry safe after `delivery_timeout` or a lost response: a message is delivered at most once per key. A repeat with the same key, session and message delivers nothing and answers with the first call's result, marked `replayed: true` (on an error, in `data.replayed`); a repeat is not charged against the message rate. While the first delivery is still running, a repeat waits for it within its own deadline and may answer `delivery_timeout` again. The same key with another session or message is `idempotency_conflict`. The host keeps a key for 24 hours after its delivery finished, across daemon restarts, when the session took the message: delivered, kept on the queue (`data.queued_id`), or already in the transcript or typed into the pane when a later step failed. Such an error is replayed like a success. A refusal before that point, such as `rate_limited` or a worker that did not come up, does not keep the key, so a repeat tries again. If the daemon stops during a delivery, the key is not kept and a repeat delivers again.
+
+**Validation.** An empty or whitespace-only message is `invalid_params` (`message_empty`); one over 64 KiB is `invalid_params` (`message_too_long`). An `idempotency_key` that is empty, over 200 bytes or holds a control character is `invalid_params` (`idempotency_key_invalid`).
 
 **Errors.** All carry a stable `data.kind`:
 
@@ -585,11 +587,12 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 | `session_not_running` | A terminal pane vanished between the revive and the send. |
 | `session_transient` | A terminal session is mid-start or mid-stop; retry when it settles. |
 | `input_line_busy` | A terminal session's input box held text a person had not sent for the whole 3 s wait; nothing was typed. Retry once they send or clear it. |
-| `worker_not_ready` | A structured session's worker did not come up, or could not be resumed. Retryable. |
+| `worker_not_ready` | A structured session's worker did not come up, could not be resumed, or was lost after the message reached the transcript. Retryable; under an `idempotency_key` the last case is replayed rather than sent again. |
 | `sandbox_login_required` | Resuming a sandbox needs the sandbox login of its agent (`aoe sandbox login --tool <tool>`, with `-p <profile>` when the session runs under a non-default profile and `--command <command>` when it runs its own command, as the message says). A structured session keeps the message in its queue (`data.queued_id`) and gets it after the login: do not retry. A terminal session has no queue: send again after the login. `sessions.turn.send` keeps a refused turn the same way. |
 | `before_start_hook_failed` | The `host_hooks.before_start` hook of a sandbox session failed, timed out, could not be started or is still running for that session while its launch was being admitted. The message is kept (`data.queued_id`) and goes out with the next revival; no hold is registered, so nothing revives the session when the hook is fixed, and no plugin session cap reservation is left behind. The error text is fixed (it never carries the hook's command or output). |
 | `terminal_unavailable` | CityHall mode refuses terminal targets. |
-| `delivery_timeout` | The call did not finish within its deadline. The outcome is unknown: the message may still have been delivered. |
+| `delivery_timeout` | The call did not finish within its deadline. The outcome is unknown: the message may still have been delivered. Retry with the same `idempotency_key` to learn the outcome without a second delivery. |
+| `idempotency_conflict` | The `idempotency_key` was already used for another session or message. |
 | `capability_missing` | The manifest lacks, or the user has not approved, `session.message`. |
 
 **Timing.** The call is synchronous. It returns, or fails with `delivery_timeout`, within 25 seconds (a 10 second worker-ready wait plus 15 seconds for a terminal resume), so a worker may call it from a scheduler loop.
