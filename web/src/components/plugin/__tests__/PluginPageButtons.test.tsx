@@ -86,17 +86,26 @@ it("hands focus from a sidebar row to the page's header button only after the na
         <PluginPageButtons sidebarVisible={false} />
       </MemoryRouter>,
     );
-  const openFromRow = (navigates: boolean) => {
+  const openFromRow = (navigates: boolean, focused = true) => {
     h.navigate.mockImplementationOnce((path: string) => navigates && window.history.pushState({}, "", path));
     const { unmount } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
-    fireEvent.click(screen.getByRole("button", { name: "Stats" }));
+    const row = screen.getByRole("button", { name: "Stats" });
+    if (focused) row.focus();
+    fireEvent.click(row);
     unmount();
   };
+
+  // A row that never held focus owes none.
+  window.history.pushState({}, "", "/");
+  openFromRow(true, false);
+  let view = header();
+  expect(document.activeElement).toBe(document.body);
+  view.unmount();
 
   // Refused (unsaved edits): a later visit to the page leaves focus alone.
   window.history.pushState({}, "", "/");
   openFromRow(false);
-  let view = header();
+  view = header();
   expect(document.activeElement).toBe(document.body);
   view.unmount();
 

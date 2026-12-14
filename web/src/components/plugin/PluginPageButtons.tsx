@@ -63,11 +63,11 @@ export function PluginPageSidebarRows({ compact, rowClass }: { compact: boolean;
       <button
         key={path}
         type="button"
-        onClick={() => {
-          focusHandoff = path;
+        onClick={(event) => {
+          // Owed only when the row held focus: a mouse click in Safari never focuses it.
+          focusHandoff = document.activeElement === event.currentTarget ? path : null;
           requestNavigate(path);
-          // The router moves the URL synchronously, so an unchanged one means the navigation was refused (unsaved
-          // edits) or went to a new window; a later visit must not take this handoff.
+          // The router moves the URL synchronously, so an unchanged one means the navigation was refused.
           if (window.location.pathname !== path) focusHandoff = null;
         }}
         className={`${rowClass} ${compact ? "justify-center" : ""}`}
