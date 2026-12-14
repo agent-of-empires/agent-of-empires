@@ -26,6 +26,12 @@ import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
 import { applyEdit, EditError, type EditResult } from "./editTool.ts";
 import {
+  discoverSkills,
+  readSkill,
+  skillRoots,
+  type SkillEntry,
+} from "./skills.ts";
+import {
   assistantMessage,
   completedToolRound,
   toolMessage,
@@ -38,6 +44,10 @@ interface SessionState {
   modelId: string;
   /** Conversation history accumulated across turns within this session. */
   messages: ModelMessage[];
+  /** Skills found at session start, keyed by their frontmatter name. */
+  skills: Map<string, SkillEntry>;
+  /** The skills catalog as a system prompt, or `null` when there are none. */
+  instructions: string | null;
 }
 
 // ponytail: one Node process serves exactly one ACP connection, so a
@@ -65,12 +75,15 @@ async function handlePrompt(
 
   session.messages.push({ role: "user", content: userText });
 
-  const tools = buildTools(params.sessionId, client);
+  const tools = buildTools(params.sessionId, client, session.skills);
 
   try {
     const model = pickModel(session.modelId);
     const result = streamText({
       model,
+      // A system message is not a valid entry in `messages`, so the catalog
+      // goes here.
+      instructions: session.instructions ?? undefined,
       messages: session.messages,
       tools,
       // Allow up to ~16 tool-call rounds in a single user turn so the
@@ -219,11 +232,16 @@ async function handlePrompt(
 }
 
 /**
- * Tool palette: Read, Write, Edit, Bash. Each tool's execute() body issues
- * an ACP request back to aoe and returns the result. The model never
- * sees the file system or shell directly.
+ * Tool palette: Read, Write, Edit, Bash, Skill. Each tool's execute() body
+ * issues an ACP request back to aoe and returns the result, except `Skill`: it
+ * reads the skill file itself, because the ACP `fs/*` requests are scoped to
+ * the session worktree and skills live outside it.
  */
-function buildTools(sessionId: string, client: acp.AgentContext) {
+function buildTools(
+  sessionId: string,
+  client: acp.AgentContext,
+  skills: Map<string, SkillEntry>,
+) {
   return {
     Read: tool({
       description: "Read a text file from the session's working directory.",
@@ -329,6 +347,20 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
         }
       },
     }),
+    Skill: tool({
+      description:
+        "Read a skill's full instructions. Use the name listed in the skills message at the start of the conversation.",
+      inputSchema: z.object({
+        name: z.string().describe("Name of the skill to read."),
+      }),
+      execute: async ({ name }) => {
+        const entry = skills.get(name);
+        if (!entry) {
+          return { error: "unknown skill", available: [...skills.keys()] };
+        }
+        return { content: readSkill(entry) };
+      },
+    }),
   };
 }
 
@@ -340,11 +372,32 @@ function serialiseToolOutput(output: unknown): Record<string, unknown> {
 }
 
 function startSession(sessionId: string, messages: ModelMessage[]): void {
+  // Discovered once per session: a skill added mid-session is picked up by the
+  // next session, not by every prompt. The catalog lives in this one message so
+  // the tool descriptions stay free of it.
+  const skills = discoverSkills(skillRoots(process.env));
+  const catalog = new Map<string, SkillEntry>();
+  for (const skill of skills) {
+    if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
+  }
   sessions.set(sessionId, {
     pendingPrompt: null,
     modelId: process.env.AOE_AGENT_MODEL ?? DEFAULT_MODEL,
     messages,
+    skills: catalog,
+    instructions: catalog.size ? skillPreamble(catalog) : null,
   });
+}
+
+/** The catalog message, kept short: it is paid for on every request. */
+function skillPreamble(skills: Map<string, SkillEntry>): string {
+  const lines = [...skills.values()].map(
+    (skill) => `- ${skill.name}: ${skill.description}`,
+  );
+  return [
+    "Skills are available. When a task matches one, call the Skill tool with its name to read the full instructions.",
+    ...lines,
+  ].join("\n");
 }
 
 function randomHexId(): string {
