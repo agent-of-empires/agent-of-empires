@@ -287,17 +287,15 @@ Raw event frames still stream for what the daemon does not model (worker lifecyc
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
 `DELETE /api/sessions/{id}/queue` requires a JSON body such as `{"ids":["prompt-id"]}`.
-Select IDs from the rows shown at the time of Clear. The dashboard excludes
-an unconfirmed POST only if a successful queue read omits its ID. If that
-read fails, the dashboard sends no DELETE. An empty list is a no-op.
-Missing or malformed scopes return a client error. Duplicate and
-absent IDs are ignored. A `204` confirms persisted removal of matching rows.
-Attachment cleanup is best-effort.
+Send the IDs shown at the time of Clear, including pending messages. An
+empty list is a no-op. Missing or malformed scopes return a client error.
+A `204` confirms that the Daemon removed matching rows and saved cancellation
+receipts for selected IDs, including those still in transit from another tab.
+Duplicate IDs have no additional effect. Attachment cleanup is best-effort.
 
-The Daemon saves cancellation receipts with the queue, so a late enqueue
-cannot restore a removed row even after a restart. Bulk Clear records only
-rows it removes. A single DELETE also cancels a pending enqueue that has
-not arrived yet and still returns `404`. Existing delivery outcomes are preserved.
+A late enqueue cannot restore a cancelled ID even after a restart.
+Single DELETE also cancels an enqueue that has not arrived yet and still
+returns `404`. Both operations preserve existing delivery outcomes.
 See [prompt retries](../../api.md#retrying-a-structured-view-prompt) for replay responses.
 
 A failed write with a completed rollback returns `500` with

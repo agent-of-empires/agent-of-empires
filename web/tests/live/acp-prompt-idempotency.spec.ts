@@ -190,10 +190,11 @@ test("drop and Clear retire queue IDs across restart while a new ID can still qu
     });
   }
   expect((await api.enqueue("new", "same text")).status).toBe(200);
-  expect((await api.clear(["new"])).status).toBe(204);
+  expect((await api.clear(["new", "late", "start"])).status).toBe(204);
   expect((await api.remove("pending")).status).toBe(404);
   await serve.restart();
-  for (const id of ["dropped", "cleared", "new", "pending"]) {
+  expect(await (await api.enqueue("start", "start held clear turn")).json()).toEqual({ id: "start", delivered: true });
+  for (const id of ["dropped", "cleared", "new", "pending", "late"]) {
     expect(await (await api.enqueue(id, "same text")).json()).toEqual({ id, cleared: true });
   }
   expect(await api.queue()).toEqual([]);

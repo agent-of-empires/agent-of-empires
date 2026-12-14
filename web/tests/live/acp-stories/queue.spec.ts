@@ -59,6 +59,45 @@ test("delete a queued follow-up before it fires", async ({ page, spawnServe }) =
   await expect(queuedRow).toHaveCount(0, { timeout: 5_000 });
 });
 
+test("Clear cancels a pending replay already in flight from another tab", async ({ page, request, spawnServe }) => {
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-clear-replay");
+  await queue("already queued");
+  await expect(page.getByRole("button", { name: "already queued", exact: true })).toBeVisible();
+  const session = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
+  const url = `${session}/queue`;
+  await page.route(`${session}/acp/prompt`, (route) => route.fulfill({ status: 503, body: "worker_not_ready" }));
+  await page.route(url, (route) =>
+    route.request().method() === "POST" ? route.fulfill({ status: 503 }) : route.continue(),
+  );
+  await queue("pending in both tabs");
+  await expect(page.getByRole("button", { name: "pending in both tabs", exact: true })).toBeVisible();
+
+  const other = await page.context().newPage();
+  const release = Promise.withResolvers<void>();
+  try {
+    await other.route(url, async (route) => {
+      if (route.request().method() === "POST") await release.promise;
+      await route.continue();
+    });
+    const replay = other.waitForRequest((r) => r.url() === url && r.method() === "POST");
+    await openStructuredView(other, serve, sessionId);
+    const post = await replay;
+    const { id } = post.postDataJSON() as { id: string };
+    const cleared = page.waitForResponse((r) => r.url() === url && r.request().method() === "DELETE");
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    const response = await cleared;
+    expect(response.request().postDataJSON().ids).toContain(id);
+    expect(response.status()).toBe(204);
+    release.resolve();
+    expect(await (await post.response())?.json()).toEqual({ id, cleared: true });
+    expect(await (await request.get(url)).json()).toEqual([]);
+    await expect(other.getByTestId("queued-strip")).toHaveCount(0);
+  } finally {
+    release.resolve();
+    await other.close();
+  }
+});
+
 test.describe("collapsed phone queue", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } });
 

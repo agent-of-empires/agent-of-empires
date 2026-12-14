@@ -182,7 +182,6 @@ interface QueuePosts {
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, { text: string; confirm: () => void }>;
-  unconfirmed: Set<string>;
 }
 const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
@@ -190,7 +189,7 @@ const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 
 type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
-  pending: Map<string, Promise<void>>;
+  pending: Set<string>;
   clear?: {
     ids: ReadonlySet<string>;
     deferred: Set<string>;
@@ -215,7 +214,7 @@ function notifyQueueClears(): void {
 
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
   let order = queueAdmissionOrder.get(sessionId);
-  if (!order) queueAdmissionOrder.set(sessionId, (order = { pending: new Map(), waiting: new Map() }));
+  if (!order) queueAdmissionOrder.set(sessionId, (order = { pending: new Set(), waiting: new Map() }));
   return order;
 }
 
@@ -233,7 +232,7 @@ function orderQueueAdmission(sessionId: string, task: (promptId: string) => Prom
         reportError("Clear is unconfirmed. Your message was not sent.");
       })
     : task(promptId);
-  order.pending.set(promptId, run);
+  order.pending.add(promptId);
   const settle = () => {
     if (order.pending.delete(promptId)) forgetSettledOrder(sessionId, order);
   };
@@ -323,7 +322,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
     if (order.waiting.delete(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
   }
   const deferred = new Set<string>();
-  const admissions = Promise.allSettled([...order.pending.values(), queuePosts.get(sessionId)?.tail]);
   let release!: (allow: boolean) => void;
   const allowAdmission = new Promise<boolean>((resolve) => (release = resolve));
   const finish = () => {
@@ -354,13 +352,18 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
     resumeDeferredPosts(sessionId, deferred);
   };
   const run = async () => {
-    const scope = await beforeDeadline(
-      Promise.all([admissions, clearableQueueIds(sessionId, ids)]).then(([, selected]) => selected),
-      WRITE_RECEIPT_DEADLINE_MS,
-    );
-    if (scope === undefined) return refuse("Clear timed out waiting for earlier messages. Try again.");
-    if (scope === null) return refuse("Could not refresh the queue. Try again.");
-    if (!scope.size) return refuse("Could not confirm the selected messages. Remove them individually.");
+    const posting = queuePosts.get(sessionId)?.posting;
+    if (posting && ids.has(posting.id)) {
+      // A fresh ID in the queue confirms this write even if its reply is stalled.
+      if (posting.fresh) {
+        void listServerQueue(sessionId).then((rows) => {
+          const row = rows?.find((row) => row.id === posting.id);
+          if (row) posting.confirm(row);
+        });
+      }
+      if ((await beforeDeadline(posting.response, WRITE_RECEIPT_DEADLINE_MS)) === undefined)
+        return refuse("Clear timed out waiting for the selected message. Try again.");
+    }
 
     const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
     const storedIds = pending.filter((q) => !q.attachments?.length).map((q) => q.id);
@@ -377,8 +380,8 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
       if (outcome === "unconfirmed") {
         pause("resumable");
       } else if (outcome === "accepted") {
-        markQueuedRemoved(sessionId, scope);
-        flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids: scope }));
+        markQueuedRemoved(sessionId, ids);
+        flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
       } else {
         releasePause?.();
@@ -390,7 +393,7 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
         );
       }
     };
-    const deletion = clearServerQueue(sessionId, [...scope]);
+    const deletion = clearServerQueue(sessionId, [...ids]);
     const result = await beforeDeadline(deletion, WRITE_RECEIPT_DEADLINE_MS);
     if (result !== undefined) return settle(result);
     pause("unconfirmed");
@@ -436,24 +439,18 @@ function showServerQueued(
   dispatchQueueAction(sessionId, { kind: "confirm_queued_prompt", id });
 }
 
-function forgetSettledPosts(sessionId: string, entry: QueuePosts): void {
-  if (!entry.tail && !entry.unconfirmed.size) queuePosts.delete(sessionId);
-}
-
 function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Promise<T>): Promise<T> {
   const entry: QueuePosts = queuePosts.get(sessionId) ?? {
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map(),
-    unconfirmed: new Set<string>(),
   };
   const run = (entry.tail ?? Promise.resolve()).then(() => task(entry));
   entry.tail = run;
   queuePosts.set(sessionId, entry);
   const settle = () => {
     if (entry.tail !== run) return;
-    entry.tail = undefined;
-    forgetSettledPosts(sessionId, entry);
+    queuePosts.delete(sessionId);
   };
   run.then(settle, settle);
   return run;
@@ -486,11 +483,7 @@ async function postQueuedRow(
   entry.posting = { id: row.id, fresh, response, confirm };
   const saved = await response;
   entry.posting = undefined;
-  if (saved === "refused" || saved === "unconfirmed") {
-    if (saved === "unconfirmed" && !entry.removed.has(row.id)) entry.unconfirmed.add(row.id);
-    return "post_failed";
-  }
-  entry.unconfirmed.delete(row.id);
+  if (saved === "refused" || saved === "unconfirmed") return "post_failed";
   entry.posted.add(row.id);
   if ("delivered" in saved || "cleared" in saved || "delivery_unknown" in saved) {
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
@@ -536,36 +529,6 @@ async function postQueuedRow(
   return "confirmed";
 }
 
-async function clearableQueueIds(sessionId: string, ids: ReadonlySet<string>): Promise<ReadonlySet<string> | null> {
-  const entry = queuePosts.get(sessionId);
-  if (!entry) return ids;
-  const posting = entry.posting;
-  if (posting && ids.has(posting.id)) {
-    if (posting.fresh) {
-      // Seeing a newly minted id confirms this POST, even while its reply is stalled.
-      // A replay may already have an older row with the same id.
-      const observed = listServerQueue(sessionId).then((rows) => {
-        const row = rows?.find((row) => row.id === posting.id);
-        if (row) posting.confirm(row);
-        return posting.response;
-      });
-      await Promise.race([posting.response, observed]);
-    } else {
-      await posting.response;
-    }
-  }
-  const unconfirmed = [...entry.unconfirmed].filter((id) => ids.has(id));
-  if (!unconfirmed.length) return ids;
-  const rows = await listServerQueue(sessionId);
-  if (rows === null) return null;
-  // A missing POST can still arrive after DELETE.
-  const scope = new Set(ids);
-  for (const id of unconfirmed) {
-    if (!rows.some((row) => row.id === id)) scope.delete(id);
-  }
-  return scope;
-}
-
 function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<void> {
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
   for (const { id } of pending) {
@@ -602,9 +565,7 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
   for (const id of ids) {
     clearing?.deferred.delete(id);
     entry?.removed.add(id);
-    entry?.unconfirmed.delete(id);
   }
-  if (entry) forgetSettledPosts(sessionId, entry);
 }
 
 async function markQueuedEdited(sessionId: string, id: string, text: string): Promise<boolean> {
@@ -982,13 +943,10 @@ export function useAcpSession(
         if (rows !== null) {
           const order = queueAdmissionOrder.get(sessionId);
           if (order?.clear && order.clear.state !== "resumable") return;
-          const posts = queuePosts.get(sessionId);
-          for (const row of rows) {
-            order?.pending.delete(row.id);
-            posts?.unconfirmed.delete(row.id);
+          if (order) {
+            for (const row of rows) order.pending.delete(row.id);
+            forgetSettledOrder(sessionId, order);
           }
-          if (order) forgetSettledOrder(sessionId, order);
-          if (posts) forgetSettledPosts(sessionId, posts);
           queueListedRef.current = true;
           dispatch({ kind: "hydrate_server_queue", rows });
           return;

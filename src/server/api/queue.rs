@@ -558,7 +558,7 @@ mod tests {
         let single = queue_remove(State(state.clone()), Path(("target".into(), "b".into())))
             .await
             .into_response();
-        let bulk = request(Method::DELETE, "target", Some(r#"{"ids":["a"]}"#))
+        let bulk = request(Method::DELETE, "target", Some(r#"{"ids":["a","late"]}"#))
             .await
             .unwrap();
         drop(fail_writes);
@@ -579,6 +579,12 @@ mod tests {
             ));
         }
         assert_eq!(list_ids("target").await, ["a", "b"]);
+
+        assert!(state
+            .session_service
+            .prompt_admission("target", "late")
+            .await
+            .is_none());
 
         // A replay can still be in transit when GET lists the original row.
         let replay = request(Method::POST, "target", Some(r#"{"id":"a","text":"a"}"#));
@@ -611,11 +617,13 @@ mod tests {
                 .load_pending_attachments_for_ref(session, prompt)
         };
         assert!(pending("target", "a").is_empty());
-        assert!(state
-            .session_service
-            .prompt_admission("target", "unknown")
-            .await
-            .is_none());
+        assert!(matches!(
+            state
+                .session_service
+                .prompt_admission("target", "unknown")
+                .await,
+            Some(PromptAdmission::Recorded(PromptReceipt::Cleared))
+        ));
         for (session, prompt) in [("target", "b"), ("target", "unknown"), ("other", "a")] {
             assert_eq!(pending(session, prompt)[0].data, blob(prompt).data);
         }

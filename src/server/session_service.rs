@@ -8,7 +8,7 @@
 //! same underlying state, so both views stay consistent; neither owns the
 //! other, which avoids an `AppState`/`PluginHost` reference cycle.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -2630,7 +2630,7 @@ impl SessionService {
         Ok(present)
     }
 
-    /// Clear only selected rows still queued under the submission guard.
+    /// A selected enqueue from another tab may still be in transit.
     pub(crate) async fn clear_queued_prompts(
         self: &Arc<Self>,
         id: &str,
@@ -2643,14 +2643,6 @@ impl SessionService {
             return Ok(());
         };
         self.flush_prompt_outcome(id).await?;
-        let selected: HashSet<_> = ids.into_iter().collect();
-        let ids: Vec<String> = self
-            .queued_prompts_snapshot(id)
-            .await
-            .into_iter()
-            .filter(|row| selected.contains(&row.id))
-            .map(|row| row.id)
-            .collect();
         self.clear_prompt_ids(id, &ids).await
     }
 
@@ -2785,12 +2777,8 @@ impl SessionService {
                 for id in ids {
                     let key = prompt_receipt_key(id);
                     let previous = match receipt {
-                        // Removing a held row does not establish its delivery outcome.
-                        Some(PromptReceipt::Cleared)
-                            if receipts.get(&key) == Some(&PromptReceipt::DeliveryUnknown) =>
-                        {
-                            continue
-                        }
+                        // Clear may retire a held row, but cannot change an earlier outcome.
+                        Some(PromptReceipt::Cleared) if receipts.contains_key(&key) => continue,
                         Some(receipt) => receipts.insert(key.clone(), receipt),
                         None => receipts.remove(&key),
                     };

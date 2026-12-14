@@ -105,7 +105,7 @@ The daemon owns the queue, so any client reads the same entries and they survive
 
 In a collapsed dashboard queue, the Clear button counts the messages on screen. **Clear 1 shown** targets only the first message. Expand the queue to use **Clear all**. In the TUI, **Ctrl+X** covers the rows counted in the queue strip when you press it. Prompts queued after either action stay queued.
 
-The dashboard waits for earlier sends before clearing the selected rows. If a send receipt is missing, the dashboard refreshes the queue. If the refresh fails, nothing is cleared and you can try again. If the refreshed queue omits the message, Clear skips it and clears the other selected messages. You can remove the skipped message individually.
+The dashboard waits only for an in-progress queue write for a selected message. A hidden message can keep sending while Clear finishes. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
 
 If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return.
 

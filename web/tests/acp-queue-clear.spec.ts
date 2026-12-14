@@ -165,52 +165,37 @@ test("reload restores the editable draft and requires a new Send", async ({ page
     .toMatchObject([{ text: "recover me", attachments: [{ name: "notes.txt", data: bytes.toString("base64") }] }]);
 });
 
-test("an older admission cannot expose queue editors or recall while Clear waits for a second admission", async ({
-  page,
-}) => {
-  await page.clock.install();
+test("a late admission cannot expose queue editors or recall during Clear", async ({ page }) => {
   const { composer, started, release } = await openQueue(page);
-  const old = ["first in flight", "second in flight"].map((text) => ({
-    text,
-    posted: Promise.withResolvers<void>(),
-    reply: Promise.withResolvers<void>(),
-  }));
+  const text = "in flight";
+  const reply = Promise.withResolvers<void>();
+  const posted = Promise.withResolvers<void>();
   await page.route("**/api/sessions/*/acp/prompt", async (route) => {
-    const { text, prompt_id: id } = route.request().postDataJSON() as { text: string; prompt_id: string };
-    const admission = old.find((candidate) => candidate.text === text);
-    if (!admission) return route.fallback();
-    admission.posted.resolve();
-    await admission.reply.promise;
-    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: id } });
+    const { prompt_id } = route.request().postDataJSON() as { prompt_id: string };
+    posted.resolve();
+    await reply.promise;
+    await route.fulfill({ status: 202, json: { disposition: "queued", queued_id: prompt_id } });
   });
   const strip = page.getByTestId("queued-strip");
-  const firstBubble = page.getByTestId("user-message-bubble").filter({ hasText: old[0]!.text });
+  const bubble = page.getByTestId("user-message-bubble").filter({ hasText: text });
   try {
-    for (const admission of old) {
-      await composer.fill(admission.text);
-      await composer.press("Enter");
-      if (admission === old[1]) {
-        await expect(strip.getByRole("button", { name: "Show 1 more" })).toBeVisible();
-        await page.clock.fastForward(15_000);
-      }
-      await admission.posted.promise;
-    }
-    await expect(firstBubble).toBeVisible();
+    await composer.fill(text);
+    await composer.press("Enter");
+    await posted.promise;
+    await expect(bubble).toBeVisible();
     await page.getByRole("button", { name: "Clear all" }).click();
     await expect(strip).toHaveCount(0);
 
-    old[0]!.reply.resolve();
-    await expect(firstBubble).toHaveCount(0);
-    await expect(strip.getByRole("button", { name: old[0]!.text, exact: true })).toBeDisabled();
+    await started.promise;
+    reply.resolve();
+    await expect(bubble).toHaveCount(0);
+    await expect(strip.getByRole("button", { name: text, exact: true })).toBeDisabled();
     await expect(strip.getByTitle("Drop this queued message")).toBeDisabled();
     await expect(strip.getByTestId("queued-send-now")).toHaveCount(0);
     await composer.press("ArrowUp");
     await expect(composer).toHaveValue("");
-
-    old[1]!.reply.resolve();
-    await started.promise;
   } finally {
-    for (const admission of old) admission.reply.resolve();
+    reply.resolve();
     release.resolve();
   }
   await expect(composer).toBeFocused();
