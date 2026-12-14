@@ -297,6 +297,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -374,6 +375,17 @@ pub async fn accept_runtime_read_cache_for_test(state: &Arc<AppState>) {
         Default::default(),
     )
     .await;
+}
+
+/// Wait for work the daemon deferred, such as a dropped handoff's lifecycle release, so a
+/// following disk read and its epoch describe settled state.
+pub async fn drain_runtime_work_for_test(state: &Arc<AppState>) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.runtime.work.drain(),
+    )
+    .await
+    .expect("deferred runtime work did not settle within 10 seconds");
 }
 
 pub async fn drain_session_id_updates_for_test(state: &Arc<AppState>) {

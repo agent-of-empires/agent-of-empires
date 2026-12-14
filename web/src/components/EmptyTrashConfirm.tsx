@@ -37,7 +37,7 @@ export function EmptyTrashConfirm({
         </>
       }
     >
-      <p className="text-[13px] text-text-secondary">
+      <p className="text-[13px] md:text-body text-text-secondary">
         Permanently delete {sessionCount} trashed {sessionCount === 1 ? "session" : "sessions"}? This cannot be undone.
       </p>
     </Dialog>

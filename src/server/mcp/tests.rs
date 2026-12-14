@@ -1358,6 +1358,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     let turn = row.pending_initial_turn.unwrap();
     assert_eq!(turn.text, "review the diff");
     assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
+    assert_eq!(turn.origin_session, None);
 
     // A caller that names no parent becomes it where the new session is in its profile; a group only places it.
     // (caller, extra arguments, parent, group)
@@ -1375,6 +1376,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     for (n, (caller, extra, parent, group)) in cases.into_iter().enumerate() {
         let mut arguments = json!({
             "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "prompt": "go",
         });
         arguments
             .as_object_mut()
@@ -1390,6 +1392,12 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         let row = rows.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
+        let turn = row.pending_initial_turn.as_ref().unwrap();
+        assert_eq!(
+            turn.origin_session.as_deref(),
+            Some(caller),
+            "{caller} {extra}"
+        );
     }
 }
 
@@ -2402,6 +2410,84 @@ async fn wait_for_returns_on_a_status_broadcast_or_times_out() {
         .await;
         assert_eq!(error_code(&named), Some("not_found"), "{named}");
     }
+}
+
+/// `wait_for` matches the status HTTP reports: a live session whose agent cannot report
+/// status is Running, on the first read and on a broadcast of its stored Unknown.
+#[tokio::test]
+#[serial_test::serial]
+async fn wait_for_sees_a_session_without_detection_as_running() {
+    use crate::session::Status;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-wait-shell";
+    let mut session = structured_session(id);
+    session.view = crate::session::View::Terminal;
+    session.tool = "my-shell".into();
+    session.status = Status::Unknown;
+    let (app, state) = seeded_app(vec![session], false).await;
+    let args = json!({"session_id": id, "states": ["Running"], "timeout_s": 0});
+    let first = call(&app, "wait_for", args).await;
+    assert_eq!(first["status"], "Running", "{first}");
+    assert_eq!(first["timed_out"], false);
+
+    // Polling reads a pane it has no detector for as Unknown or Idle; both wake the wait.
+    for polled in [Status::Unknown, Status::Idle] {
+        move_status(&state, id, Status::Stopped).await;
+        let subscribers = state.status_tx.receiver_count();
+        let waiter = tokio::spawn({
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    "wait_for",
+                    json!({"session_id": id, "states": ["Running"], "timeout_s": 300}),
+                )
+                .await
+            }
+        });
+        await_subscriber(&state, subscribers).await;
+        move_status(&state, id, polled).await;
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("wait_for returned on the broadcast")
+            .unwrap();
+        assert_eq!(woke["status"], "Running", "{polled:?} {woke}");
+        assert_eq!(woke["timed_out"], false);
+    }
+}
+
+/// A notified Idle ends a wait for Idle even when the next turn has started by the time the
+/// waiter runs: both changes are committed before it reads either.
+#[tokio::test]
+#[serial_test::serial]
+async fn wait_for_keeps_an_idle_notification_that_running_already_followed() {
+    use crate::session::Status;
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-wait-idle-then-running";
+    let mut session = structured_session(id);
+    session.status = Status::Running;
+    let (app, state) = seeded_app(vec![session], false).await;
+    let subscribers = state.status_tx.receiver_count();
+    let waiter = tokio::spawn({
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "wait_for",
+                json!({"session_id": id, "states": ["Idle"], "timeout_s": 300}),
+            )
+            .await
+        }
+    });
+    await_subscriber(&state, subscribers).await;
+    move_status(&state, id, Status::Idle).await;
+    move_status(&state, id, Status::Running).await;
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("wait_for returned on the Idle broadcast")
+        .unwrap();
+    assert_eq!(woke["status"], "Idle", "{woke}");
+    assert_eq!(woke["timed_out"], false);
 }
 
 /// With `after_seq`, an `Idle` read before that turn ended is the previous turn's, so the

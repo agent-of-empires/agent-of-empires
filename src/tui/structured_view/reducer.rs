@@ -34,8 +34,8 @@ use crate::acp::state::{
     PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
-    merge_transcript_rows, patch_transcript_row, upsert_transcript_row, TranscriptDelta,
-    TranscriptRow, TranscriptRowKind,
+    merge_transcript_rows, patch_transcript_row, prepend_transcript_rows, upsert_transcript_row,
+    TranscriptDelta, TranscriptRow, TranscriptRowKind,
 };
 
 #[derive(Debug, Clone)]
@@ -135,12 +135,17 @@ pub struct AcpTranscript {
     /// repeated progress updates render as one sticky summary instead of a
     /// growing stack of near-identical checklists.
     pub current_plan: Vec<PlanLine>,
-    /// Set when the WS layer reports `{"kind":"lagged"}`; the view layer
-    /// rebuilds the rows via `?view=rows`. See [`Self::drop_rows`].
-    pub lagged: bool,
+    /// Seq to pass as `before` for the next older page of rows; 0 when no
+    /// page has been loaded. Meaningful with [`Self::has_more_older`].
+    pub oldest_seq: u64,
+    /// Older history remains to page in over `?view=rows&before=`.
+    pub has_more_older: bool,
     /// Highest seq applied from a `reduced_state` or `transcript_delta` frame.
     /// Used as the `since` cursor for reconnect and to drop stale frames.
     pub last_seq: u64,
+    /// Highest seq the held rows are known to include. Unlike `last_seq`, a
+    /// connect's `reduced_state` does not advance it ahead of the rows.
+    pub rows_seq: u64,
 }
 
 /// A tool card the renderer builds from a server `tool_start` row (plus its
@@ -267,8 +272,10 @@ impl AcpTranscript {
             subagents: Vec::new(),
             usage: None,
             current_plan: Vec::new(),
-            lagged: false,
+            oldest_seq: 0,
+            has_more_older: false,
             last_seq: 0,
+            rows_seq: 0,
         }
     }
 
@@ -278,6 +285,12 @@ impl AcpTranscript {
     /// replay is a no-op. See [`upsert_transcript_row`].
     pub fn merge_server_rows(&mut self, rows: Vec<TranscriptRow>) {
         merge_transcript_rows(&mut self.server_rows, rows);
+        self.projection_revision += 1;
+    }
+
+    /// Insert older rows in front of the ones held; see [`prepend_transcript_rows`].
+    pub fn prepend_older_rows(&mut self, rows: Vec<TranscriptRow>) {
+        prepend_transcript_rows(&mut self.server_rows, rows);
         self.projection_revision += 1;
     }
 
@@ -321,6 +334,7 @@ impl AcpTranscript {
     /// back.
     pub fn apply_transcript_delta(&mut self, seq: u64, delta: TranscriptDelta) {
         self.last_seq = self.last_seq.max(seq);
+        self.rows_seq = self.rows_seq.max(seq);
         match delta {
             TranscriptDelta::Append(row) => upsert_transcript_row(&mut self.server_rows, row),
             TranscriptDelta::Patch { row, .. } => patch_transcript_row(&mut self.server_rows, row),
@@ -336,6 +350,9 @@ impl AcpTranscript {
     /// pushes a corrected `reduced_state`, so the next frame is authoritative.
     pub fn drop_rows(&mut self) {
         self.server_rows.clear();
+        self.oldest_seq = 0;
+        self.rows_seq = 0;
+        self.has_more_older = false;
         self.projection_revision += 1;
     }
 
@@ -362,13 +379,6 @@ impl AcpTranscript {
     pub fn resolve_elicitation_locally(&mut self, nonce: &str) {
         self.pending_elicitations.retain(|p| p.nonce != nonce);
         self.locally_resolved.push(nonce.to_string());
-    }
-
-    /// Mark `lagged = true`. The view layer notices this (the status line
-    /// shows a "broadcast lagged" banner) and triggers a /replay refetch,
-    /// which reseeds `server_rows` via `?view=rows`.
-    pub fn set_lagged(&mut self) {
-        self.lagged = true;
     }
 
     /// The newest running subagent that accepts `session/cancel`.
@@ -418,7 +428,8 @@ impl AcpTranscript {
                 .background_tasks
                 .iter()
                 .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
-            || !state.lifecycle_runs.is_empty();
+            || !state.lifecycle_runs.is_empty()
+            || state.subagents.iter().any(|s| s.state.is_active());
         self.background_task_count = state
             .background_tasks
             .iter()
@@ -989,6 +1000,31 @@ mod tests {
         );
     }
 
+    /// A child running again after the cap dropped its background agent record
+    /// still counts, as the daemon's activity check does.
+    #[test]
+    fn an_active_subagent_counts_as_background_activity() {
+        let mut busy = reduced(&[]);
+        busy.subagents.push(crate::acp::state::SubagentRecord {
+            session_id: "child".into(),
+            parent_session_id: "s-1".into(),
+            parent_tool_call_id: None,
+            title: None,
+            description: None,
+            state: crate::acp::state::SubagentState::Running,
+            stop_reason: None,
+            error: None,
+            cancel_capable: false,
+            model: None,
+            background: true,
+            runs: 2,
+        });
+        assert!(busy.has_active_background_agent());
+        let mut t = AcpTranscript::new("s-1");
+        t.apply_reduced_state(1, busy, &[]);
+        assert!(t.background_agent_active);
+    }
+
     #[test]
     fn stoppable_subagent_is_the_newest_running_cancel_capable() {
         use crate::acp::state::{SubagentRecord, SubagentState::*};
@@ -1144,10 +1180,10 @@ mod tests {
         }]));
         assert!(!t.server_rows.is_empty());
 
-        t.set_lagged();
-        assert!(t.lagged);
-        assert!(!t.server_rows.is_empty(), "flagging a lag keeps the rows");
+        t.oldest_seq = 7;
+        t.has_more_older = true;
         t.drop_rows();
+        assert_eq!((t.oldest_seq, t.has_more_older), (0, false));
         assert!(t.server_rows.is_empty());
         assert!(t.turn_active, "a lag does not end the running turn");
         assert_eq!(t.pending_approvals.len(), 1, "the shelf survives a lag");
@@ -1223,6 +1259,56 @@ mod tests {
             r#"{"x":1}"#,
             "richer args survive the merge"
         );
+    }
+
+    /// A resume after a reset sends only the terminal of a tool whose start sat
+    /// below the reset's rows. The merge gives it a start so it renders, and a
+    /// client that holds the start keeps exactly that one.
+    #[test]
+    fn a_resumed_terminal_without_a_held_start_gets_a_placeholder() {
+        use crate::acp::state::test_support::stopped;
+        let start = Event::ToolCallStarted {
+            tool_call: tool("t", "Read"),
+        };
+        let completed = Event::ToolCallCompleted {
+            tool_call_id: "t".into(),
+            is_error: false,
+            content: "ok".into(),
+            output: Vec::new(),
+            completed_at: Timestamp::from_unix_secs(200).unwrap(),
+            async_subagent: false,
+        };
+        for end in [completed, stopped("end_turn")] {
+            let mut resume = TranscriptModel::new();
+            resume.observe_prior(1, &start);
+            resume.apply_event(2, &end);
+            let terminal: Vec<_> = resume
+                .rows()
+                .iter()
+                .filter(|r| r.tool_call_id.as_deref() == Some("t"))
+                .cloned()
+                .collect();
+            assert!(matches!(
+                terminal.as_slice(),
+                [r] if r.kind != TranscriptRowKind::ToolStart
+            ));
+            for (held_start, delta) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut t = AcpTranscript::new("s-1");
+                if held_start {
+                    t.merge_server_rows(server_rows(std::slice::from_ref(&start)));
+                }
+                if delta {
+                    t.apply_transcript_delta(2, TranscriptDelta::Append(terminal[0].clone()));
+                } else {
+                    t.merge_server_rows(terminal.clone());
+                }
+                let ids: Vec<_> = t.rows().iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["start-t", terminal[0].id.as_str()], "{end:?} {delta}");
+                let name = &t.rows()[0].tool.as_ref().unwrap().name;
+                assert_eq!(name, if held_start { "Read" } else { "tool call" });
+            }
+        }
     }
 
     #[test]

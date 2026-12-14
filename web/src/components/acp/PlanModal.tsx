@@ -172,7 +172,9 @@ export function PlanModal({ plan, submitting, offline, options, onDecide, onClos
             </TextMessagePartProvider>
           </AcpFileRefContext.Provider>
         ) : (
-          <pre className="whitespace-pre-wrap break-words font-mono text-xs text-text-secondary">{plan}</pre>
+          <pre className="whitespace-pre-wrap break-words font-mono text-xs md:text-meta text-text-secondary">
+            {plan}
+          </pre>
         )}
       </div>
     </Dialog>

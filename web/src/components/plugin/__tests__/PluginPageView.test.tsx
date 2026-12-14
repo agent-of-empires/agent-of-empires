@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
+import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
@@ -47,13 +48,21 @@ const board: PluginPage = {
 };
 
 /** The dashboard's side: it keeps the split pane's selection, as App does in `?session=`. */
-function Host({ readOnly = false, link = null }: { readOnly?: boolean; link?: string | null }) {
+function Host({
+  readOnly = false,
+  link = null,
+  onBack = () => {},
+}: {
+  readOnly?: boolean;
+  link?: string | null;
+  onBack?: () => void;
+}) {
   const [selected, setSelected] = useState<string | null>(null);
   return (
     <PluginPageView
       pluginId="acme.kit"
       pageId="board"
-      onBack={() => {}}
+      onBack={onBack}
       readOnly={readOnly}
       cityhall={false}
       theme={null}
@@ -112,7 +121,18 @@ beforeEach(() => {
   h.renderSession.mockReset().mockImplementation((id) => ({ title: `Title ${id}`, view: <p>session {id}</p> }));
   h.renderSessionMenu.mockReset().mockReturnValue(null);
   localStorage.clear();
+  // A wide screen's app header, whose middle the page fills.
+  headerSlot = document.createElement("div");
+  document.body.appendChild(headerSlot);
+  setHeaderPageSlot(headerSlot);
 });
+
+afterEach(() => {
+  act(() => setHeaderPageSlot(null));
+  headerSlot.remove();
+});
+
+let headerSlot: HTMLElement;
 
 async function readyFrame() {
   const opened = await openFrame();
@@ -150,6 +170,30 @@ describe("PluginPageView", () => {
     view();
     expect(await screen.findByText(text)).toBeTruthy();
     expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+  });
+
+  it("on a wide screen draws no row of its own and puts the split toggle in the app header", async () => {
+    await openFrame();
+    expect(screen.queryByTestId("plugin-page-header")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    const toggle = screen.getByRole("button", { name: "Split view" });
+    expect(headerSlot.contains(toggle)).toBe(true);
+    // The frame is the view's only child above the split, so it takes the full height.
+    const root = screen.getByTestId("plugin-page-view");
+    expect(root.firstElementChild!.contains(screen.getByTestId("plugin-page-frame"))).toBe(true);
+  });
+
+  it("on a phone heads the page with a back button and its title, without a split toggle", async () => {
+    act(() => setHeaderPageSlot(null));
+    h.wide = false;
+    const onBack = vi.fn();
+    h.mint.mockResolvedValue(true);
+    render(<Host onBack={onBack} />);
+    await screen.findByTestId("plugin-page-frame");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Board");
+    expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 
   it("waits for the first poll instead of reporting a deep-linked page missing", () => {
@@ -301,6 +345,46 @@ describe("PluginPageView", () => {
     // A fresh frame's first load is not a reload.
     fireEvent.load(reopened);
     expect(screen.getByTestId("plugin-page-frame")).toBe(reopened);
+  });
+
+  it("keeps the frame invisible until its first load, and a reopened one until its own", async () => {
+    const { frame } = await openFrame();
+    expect(frame.classList).toContain("invisible");
+    fireEvent.load(frame);
+    expect(frame.classList).not.toContain("invisible");
+    fireEvent.load(frame);
+    fireEvent.click(screen.getByText("Reopen"));
+    const reopened = await screen.findByTestId("plugin-page-frame");
+    expect(reopened.classList).toContain("invisible");
+    fireEvent.load(reopened);
+    expect(reopened.classList).not.toContain("invisible");
+  });
+
+  it("gives up on a frame that never loads, and Retry opens a fresh hidden one", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(true);
+      view();
+      // Resolves the mint and commits the frame with its effects.
+      await act(async () => {});
+      const frame = screen.getByTestId("plugin-page-frame");
+      act(() => vi.advanceTimersByTime(14_999));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+      expect(screen.getByText("This page did not load")).toBeTruthy();
+      fireEvent.click(screen.getByText("Retry"));
+      await act(async () => {});
+      expect(h.mint).toHaveBeenCalledTimes(2);
+      const retried = screen.getByTestId("plugin-page-frame");
+      expect(retried.classList).toContain("invisible");
+      fireEvent.load(retried);
+      act(() => vi.advanceTimersByTime(15_000));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(retried);
+      expect(retried.classList).not.toContain("invisible");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the frame and its ticket when a poll replaces the page object", async () => {

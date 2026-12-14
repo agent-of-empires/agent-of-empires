@@ -133,7 +133,9 @@ impl HomeView {
             self.cursor = pos;
             self.update_selected();
         }
-        self.new_dialog = None;
+        if let Some(dialog) = self.new_dialog.take() {
+            dialog.remember_choices();
+        }
 
         // The dialog owns the tool, so the ACP agent is the one it submitted.
         // The wizard's agent only seeded that dialog's initial default.
@@ -530,6 +532,10 @@ impl HomeView {
             CreationConfirmation::Receipt(receipt) => &receipt.outcome,
             CreationConfirmation::Canonical(row) => row,
         };
+        crate::tui::dialogs::remember_launch(
+            &pending.request.data.tool,
+            &pending.request.data.path,
+        );
         let loaded = if self
             .active_profile
             .as_deref()

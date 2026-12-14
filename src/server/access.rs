@@ -445,7 +445,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/app-state/dismiss-update"),
     ("POST", "/api/app-state/tip-seen"),
     ("POST", "/api/app-state/volume-ignores-globs-acknowledged"),
-    ("POST", "/api/app-state/web-tour-seen"),
     ("POST", "/api/tips/show"),
     ("POST", "/api/client-log"),
     // Notifications (owner-scoped) + auth / session (must stay open).
@@ -467,7 +466,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
 /// Mutating routes deliberately unavailable in CityHall.
 #[cfg(test)]
 pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
-    // The setup wizard never shows in CityHall mode.
+    // First run never applies in CityHall mode.
     ("PATCH", "/api/setup"),
     ("POST", "/api/acp/quickstart"),
     ("POST", "/api/hooks/approve"),
@@ -484,17 +483,17 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),
+    ("POST", "/api/sessions/{id}/stop-terminal"),
     ("POST", "/api/sessions/{id}/terminal"),
     ("DELETE", "/api/sessions/{id}/terminal"),
     ("POST", "/api/sessions/{id}/container-terminal"),
     // Files pane editor.
     ("PUT", "/api/sessions/{id}/file"),
     // Git / project / profile management.
-    ("POST", "/api/git/clone"),
     ("POST", "/api/cityhall/apply"),
     ("POST", "/api/projects"),
     // Attaching a repo to a session takes an arbitrary host path, so it is denied for the
-    // same reason `git/clone` and `POST /api/projects` are.
+    // same reason `POST /api/projects` is.
     ("POST", "/api/sessions/{id}/projects"),
     ("PATCH", "/api/projects/{name}"),
     ("DELETE", "/api/projects/{name}"),
@@ -570,6 +569,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/disable"),
     ("POST", "/api/sessions/{id}/acp/enable"),
     ("POST", "/api/sessions/{id}/acp/install-agent"),
+    ("POST", "/api/acp/agents/{agent}/install"),
     ("POST", "/api/sessions/{id}/acp/mode"),
     ("POST", "/api/sessions/{id}/acp/spawn"),
     ("POST", "/api/sessions/{id}/acp/restart"),
@@ -1259,6 +1259,44 @@ mod tests {
             failures.is_empty(),
             "CityHall route classification is not exhaustive:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_blocks_terminal_stop_before_body_extraction() {
+        use tower::ServiceExt;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.cityhall_mode = true,
+        );
+        let response = test_support::build_router_for_test(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/missing/stop-terminal")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .extension(axum::extract::ConnectInfo(
+                        crate::server::peer::ConnectionPeer::UnixOwner {
+                            uid: nix::unistd::geteuid().as_raw(),
+                        },
+                    ))
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "cityhall_mode"
         );
     }
 
@@ -2165,12 +2203,10 @@ mod tests {
         ("POST", "/api/app-state/dismiss-update", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/tip-seen", Elevation::NotElevated, "{}"),
         ("POST", "/api/app-state/volume-ignores-globs-acknowledged", Elevation::NotElevated, "{}"),
-        ("POST", "/api/app-state/web-tour-seen", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/app-state/web-ui-state", Elevation::NotElevated, "{}"),
         ("POST", "/api/cityhall/apply", Elevation::Elevated, "{}"),
         ("POST", "/api/client-log", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/default-profile", Elevation::Elevated, "{}"),
-        ("POST", "/api/git/clone", Elevation::NotElevated, "{}"),
         ("POST", "/api/hooks/approve", Elevation::Elevated, "{}"),
         ("DELETE", "/mcp", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
         ("DELETE", "/mcp/plugins/{plugin}/{server}", Elevation::Unexercised(MCP_PROTOCOL), "{}"),
@@ -2263,6 +2299,7 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/enable", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/force_end_turn", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/install-agent", Elevation::NotElevated, "{}"),
+        ("POST", "/api/acp/agents/{agent}/install", Elevation::Elevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/mode", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
@@ -2300,6 +2337,7 @@ mod tests {
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
@@ -2399,6 +2437,15 @@ mod tests {
             None,
             |state| state.login_manager = login_manager.clone(),
         );
+        let epoch = state
+            .runtime
+            .publish(&state)
+            .await
+            .unwrap()
+            .value
+            .cursor
+            .epoch
+            .clone();
         let app = test_support::build_router_for_test(state);
 
         let mut failures = Vec::new();
@@ -2429,6 +2476,7 @@ mod tests {
                 .uri(&uri)
                 .header("host", "localhost")
                 .header("origin", "http://localhost:8080")
+                .header(crate::daemon::RUNTIME_EPOCH_HEADER, &epoch)
                 .header("content-type", "application/json")
                 .header("cookie", format!("aoe_session={session}"))
                 .header("x-aoe-device-binding", &binding_header)

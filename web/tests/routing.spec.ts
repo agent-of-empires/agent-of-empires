@@ -42,6 +42,15 @@ test.describe("URL routing", () => {
     await expect(page).toHaveURL("/settings");
   });
 
+  test("an earlier settings tab URL, and Back from where it lands, skip the old URL", async ({ page }) => {
+    await page.goto("/");
+    await page.goto("/settings/diff?profile=default");
+    await expect(page).toHaveURL("/settings/layout?profile=default");
+    await expect(page.getByRole("heading", { name: "Layout", level: 2 })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL("/");
+  });
+
   test("an unknown or legacy '?session=' session URL keeps its '/session/<id>' path over the dashboard", async ({
     page,
   }) => {
@@ -49,7 +58,7 @@ test.describe("URL routing", () => {
     // the resolver finds no session and the dashboard renders. Importantly
     // the URL stays put so a real backend can later resolve it.
     await page.goto("/session/does-not-exist");
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
     await expect(page).toHaveURL("/session/does-not-exist");
 
     // A legacy '?session=X' URL is rewritten to '/session/X'.
@@ -78,11 +87,11 @@ test.describe("URL routing", () => {
       await expect.poll(() => requested).toBe(true);
       // The shell must have passed the separate /about gate before this negative assertion.
       await expect(page.locator("header")).toBeVisible();
-      await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).not.toBeVisible();
+      await expect(page.getByTestId("dashboard-new-session")).not.toBeVisible();
     } finally {
       releaseSessions();
     }
-    await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+    await expect(page.getByTestId("dashboard-new-session")).toBeVisible();
     await expect(page).toHaveURL("/session/loading-window");
   });
 

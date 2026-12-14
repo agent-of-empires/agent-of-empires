@@ -38,6 +38,8 @@ const StructuredView = lazyView(() => import("./acp/StructuredView").then((m) =>
 interface Props {
   /** Start a Session, for a queued row's "Start and send". */
   onStartSession?: (sessionId: string) => void;
+  /** Opens the delete confirmation, for a Session whose create's outcome is unknown. */
+  onDeleteSession?: (sessionIds: string[]) => void;
   onRestoreTrashed?: (sessionId: string) => Promise<boolean> | void;
   readOnly: boolean;
   view: RightPanelView;
@@ -102,6 +104,7 @@ function layerClass(active: boolean): string {
  *  surface owns keyboard input. */
 export function MobileMainPane({
   onStartSession,
+  onDeleteSession,
   onRestoreTrashed,
   readOnly,
   view,
@@ -156,7 +159,7 @@ export function MobileMainPane({
           data-testid="mobile-paired-bar"
           className="flex items-center gap-2 h-8 px-3 border-b border-surface-700/40 bg-surface-900 shrink-0"
         >
-          <span className="text-xs text-text-dim truncate">
+          <span className="text-meta text-text-secondary truncate">
             {pairedShell.session ? `${pairedShell.session.title} · ${pairedShell.index + 1}` : "Paired terminal"}
           </span>
           {pairedShell.session?.is_sandboxed && (
@@ -174,6 +177,7 @@ export function MobileMainPane({
         <div className={layerClass(view === "agent")} inert={view !== "agent"}>
           {activeSession?.view === "structured" ? (
             <StructuredSessionStack
+              onDeleteCreating={onDeleteSession}
               active={view === "agent"}
               activeSessionId={activeSessionId!}
               sessions={sessions.filter((session) => session.view === "structured")}
@@ -218,6 +222,7 @@ export function MobileMainPane({
             <div className="home-indicator-clearance flex-1 flex flex-col min-h-0 overflow-hidden">
               <TerminalSessionStack
                 readOnly={readOnly}
+                onDeleteCreating={onDeleteSession}
                 active={view === "agent"}
                 activeSessionId={activeSessionId!}
                 sessions={sessions.filter((session) => session.view !== "structured")}

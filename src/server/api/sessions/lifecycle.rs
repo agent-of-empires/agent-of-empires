@@ -2,6 +2,7 @@
 //! stop/start/snooze/unread endpoints.
 
 use super::*;
+use crate::daemon::{ApiErrorCode, StopTerminalBody, StopTerminalOutcome};
 
 pub async fn update_session_pin(
     State(state): State<Arc<AppState>>,
@@ -944,6 +945,7 @@ pub async fn trash_session(
             if body.expected_generation.is_some_and(|generation| generation != row.lifecycle_generation) {
                 return Err(crate::session::LifecycleReservationError::Superseded.into());
             }
+            super::delete::release_orphaned_launch(&worker_state, row);
             let retrying = row.is_trashed();
             if retrying {
                 if row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
@@ -1526,6 +1528,8 @@ pub(super) enum LifecycleTargetError {
     Busy,
     #[error("session is not in structured view")]
     NotStructured,
+    #[error("the selected Terminal session changed")]
+    TerminalStopStale,
     /// A requested account swap that would not keep the conversation.
     #[error("{0}")]
     AccountSwapRefused(String),
@@ -1560,6 +1564,12 @@ pub(crate) fn lifecycle_rejection(
                 StatusCode::CONFLICT,
                 "not_structured",
                 "Switch the session to structured view before stopping an ACP worker",
+            ))
+        }
+        Some(LifecycleTargetError::TerminalStopStale) => {
+            return Some(crate::server::api::api_error_with_code_header(
+                ApiErrorCode::StaleTarget,
+                "The selected Terminal session changed",
             ))
         }
         Some(LifecycleTargetError::AccountSwapRefused(message)) => {
@@ -1705,7 +1715,7 @@ fn structured_lifecycle_error(state: &AppState, error: anyhow::Error) -> axum::r
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
+pub(crate) fn reserve_structured_user_stop(row: &mut Instance) -> anyhow::Result<u64> {
     if !row.is_structured() {
         return Err(LifecycleTargetError::NotStructured.into());
     }
@@ -2043,15 +2053,19 @@ async fn stop_with_commit(
     profile: String,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
-) -> Result<(), axum::response::Response> {
-    if state
-        .instances
-        .read()
-        .await
-        .iter()
-        .any(|row| row.id == id && row.is_structured())
+    expected: Option<StopTerminalBody>,
+) -> Result<StopTerminalOutcome, axum::response::Response> {
+    if expected.is_none()
+        && state
+            .instances
+            .read()
+            .await
+            .iter()
+            .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id, turn).await;
+        return stop_structured_with_commit(state, profile, id, turn)
+            .await
+            .map(|()| StopTerminalOutcome::Stopped);
     }
     let stop_profile = profile.clone();
     let stop_id = id.to_owned();
@@ -2105,6 +2119,9 @@ async fn stop_with_commit(
             if cityhall && !row.is_structured() {
                 return Err(LifecycleTargetError::CityHall.into());
             }
+            if let Some(expected) = &expected {
+                check_terminal_stop_target(row, storage.profile(), expected)?;
+            }
             // A peer changed the view after the caller selected the terminal stop path.
             if row.is_structured() {
                 return Err(LifecycleTargetError::Busy.into());
@@ -2139,7 +2156,7 @@ async fn stop_with_commit(
     drop(transition);
     drop(reload);
     let Some(generation) = generation else {
-        return Ok(());
+        return Ok(StopTerminalOutcome::AlreadyStopped);
     };
     let instance = state
         .instances
@@ -2150,8 +2167,13 @@ async fn stop_with_commit(
         .cloned()
         .ok_or_else(crate::server::api::session_gone_after_persist)?;
 
+    let storage = Arc::new(storage);
+    let capture_storage = Arc::clone(&storage);
     let (effect, pi_update) = match tokio::task::spawn_blocking(move || {
-        let result = instance.stop_resources_locked();
+        // Pi may publish during sandbox shutdown.
+        let publication_store = (!instance.uses_pi_session_sidecar())
+            .then_some(capture_storage.as_ref() as &dyn crate::session::SessionStore);
+        let result = instance.stop_resources_locked(publication_store);
         let pi = if result.is_ok() {
             instance.read_pi_sidecar_update()
         } else {
@@ -2280,6 +2302,18 @@ async fn stop_with_commit(
             tracing::warn!(target: "http.api.sessions", session = %id, "stop cleanup failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         })?;
+    Ok(StopTerminalOutcome::Stopped)
+}
+
+fn check_terminal_stop_target(
+    row: &Instance,
+    profile: &str,
+    expected: &StopTerminalBody,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !row.is_structured() && profile == expected.expected_profile,
+        LifecycleTargetError::TerminalStopStale
+    );
     Ok(())
 }
 
@@ -2301,6 +2335,35 @@ pub async fn stop_session(
         Ok(condition) => condition,
         Err(response) => return response,
     };
+    stop_session_request(state, id, condition.if_turn_seq, None).await
+}
+
+pub async fn stop_terminal_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(expected): Json<StopTerminalBody>,
+) -> axum::response::Response {
+    if let Some(response) = crate::server::api::read_only_block(&state)
+        .or_else(|| crate::server::api::cityhall_block(&state))
+    {
+        return response;
+    }
+    if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "A runtime epoch is required to stop the selected Terminal session",
+        );
+    }
+    stop_session_request(state, id, None, Some(expected)).await
+}
+
+async fn stop_session_request(
+    state: Arc<AppState>,
+    id: String,
+    if_turn_seq: Option<u64>,
+    expected: Option<StopTerminalBody>,
+) -> axum::response::Response {
     let namespace = state.profile_namespace.read().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2319,6 +2382,11 @@ pub async fn stop_session(
         let Some(row) = rows.iter().find(|row| row.id == id) else {
             return crate::server::api::session_not_found();
         };
+        if let Some(expected) = &expected {
+            if let Err(error) = check_terminal_stop_target(row, &row.source_profile, expected) {
+                return lifecycle_rejection(&state, &error).expect("known Terminal stop refusal");
+            }
+        }
         let view = if row.is_structured() {
             "structured"
         } else {
@@ -2326,26 +2394,32 @@ pub async fn stop_session(
         };
         (row.source_profile.clone(), view)
     };
-    let stop_claim = match crate::server::api::acp::claim_turn_for_stop(
-        &state,
-        &id,
-        condition.if_turn_seq,
-    )
-    .await
-    {
-        Ok(claim) => claim,
-        Err(response) => return response,
-    };
-    if let Err(response) = stop_with_commit(&state, profile.clone(), &id, stop_claim.probe()).await
-    {
-        return response;
-    }
+    let stop_claim =
+        match crate::server::api::acp::claim_turn_for_stop(&state, &id, if_turn_seq).await {
+            Ok(claim) => claim,
+            Err(response) => return response,
+        };
+    let guarded = expected.is_some();
+    let outcome =
+        match stop_with_commit(&state, profile.clone(), &id, stop_claim.probe(), expected).await {
+            Ok(outcome) => outcome,
+            Err(response) => return response,
+        };
     stop_claim.keep();
     tracing::info!(target: "session.stop", session = %id, %profile, view, "session stopped");
     drop(guard);
     drop(submission);
     drop(namespace);
-    crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+    let response =
+        crate::server::runtime::session_mutation_response(&state, &id, guarded.then_some(outcome))
+            .await;
+    if guarded && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::OutcomeUnconfirmed,
+            "Stop may have taken effect, but the final state is unconfirmed. Check canonical state before retrying.",
+        );
+    }
+    response
 }
 
 /// Resume a stopped session; structured workers restart through reconciliation.
@@ -2383,13 +2457,15 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
-    prepare_agent_session(
+    // Boxed so callers do not inline this future: it is large enough to overflow a 2 MiB
+    // thread stack in a debug build.
+    Box::pin(prepare_agent_session(
         state,
         id,
         Ok(None),
         AgentPreparation::Restart,
         Some(Arc::new(body)),
-    )
+    ))
     .await
 }
 
@@ -2608,6 +2684,162 @@ pub(super) fn account_swap_refusal(
     }
 }
 
+/// One argument string a restart replaced, as the value the restart admitted and the one
+/// it superseded.
+struct ReplacedArgument {
+    admitted: String,
+    previous: String,
+}
+
+/// The startup turns a restart's conversation already received, and what to put back if its
+/// launch stops before its pane.
+#[derive(Default)]
+struct ReplacedLaunch {
+    /// The leading positional words of each half the outgoing launch already delivered.
+    /// `None` strips every positional word of the half; `Some` drops only those.
+    delivered_extra_args: Option<Vec<String>>,
+    delivered_command: Option<Vec<String>>,
+    /// The values to put back if the launch never creates a pane, for the supplied halves
+    /// that changed. A command edit can make an unchanged argument positional, and only
+    /// restoring the edit lets a retry owe that turn again.
+    previous_extra_args: Option<String>,
+    previous_command: Option<String>,
+}
+
+/// The leading turns of each half a restart's conversation already received, and what to
+/// restore if that launch stops before its pane.
+///
+/// The two launches are compared whole, so moving the same turn between the command and the
+/// extra arguments is not a replacement, and an option one half leaves pending still owns the
+/// first word of the other. `outgoing.0` is the effective command, so a row that stores none
+/// is read as the agent's default one rather than as unreadable text, and a cleared override
+/// reads as `default_command`, the launch it actually runs. `stored_command` is what a
+/// rollback puts back, so a row that stored no override does not adopt the default one.
+fn replaced_launch_fields(
+    outgoing: (&str, &str),
+    stored_command: &str,
+    default_command: &str,
+    body: &crate::daemon::RestartSessionBody,
+) -> ReplacedLaunch {
+    if body.command_override.is_none() && body.extra_args.is_none() {
+        return ReplacedLaunch::default();
+    }
+    let command = match body.command_override.as_deref() {
+        None => outgoing.0,
+        Some("") => default_command,
+        Some(command) => command,
+    };
+    let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
+    if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
+        return ReplacedLaunch::default();
+    }
+    let (delivered_extra_args, delivered_command) =
+        crate::session::capture::delivered_startup_turns(outgoing, candidate);
+    ReplacedLaunch {
+        delivered_extra_args,
+        delivered_command,
+        previous_extra_args: body.extra_args.is_some().then(|| outgoing.1.to_owned()),
+        previous_command: body
+            .command_override
+            .is_some()
+            .then(|| stored_command.to_owned()),
+    }
+}
+
+/// Record which words of the launch its conversation already received, so
+/// `launch_extra_args` and `launch_base_command` drop only those, and remember the superseded
+/// values for a launch that stops before it creates its pane.
+fn record_replaced_arguments(started: &mut Instance, replaced: &ReplacedLaunch) {
+    started.extra_args_delivered_turns = replaced.delivered_extra_args.clone();
+    started.replaced_extra_args = replaced.previous_extra_args.clone();
+    started.command_delivered_turns = replaced.delivered_command.clone();
+    started.replaced_command = replaced.previous_command.clone();
+}
+
+/// Put back the arguments a restart replaced when that restart's launch fails before it
+/// creates a pane, taking the admitted values from the row as the restart left it.
+fn restore_replaced_arguments(
+    started: &mut Instance,
+    generation: u64,
+    store: &dyn crate::session::SessionStore,
+) {
+    let replaced_extra_args = started
+        .replaced_extra_args
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.extra_args.clone(),
+            previous,
+        });
+    let replaced_command = started
+        .replaced_command
+        .take()
+        .map(|previous| ReplacedArgument {
+            admitted: started.command.clone(),
+            previous,
+        });
+    restore_undelivered_arguments(
+        started,
+        replaced_extra_args,
+        replaced_command,
+        generation,
+        store,
+    );
+}
+
+/// Put back the arguments a restart replaced when the launch it admitted never created a pane.
+///
+/// Nothing delivered that prompt, so the row keeps describing the launch its conversation
+/// last ran with and a retry of the same restart still owes it. The writes are conditional on
+/// `generation` owning the row and the row still carrying `admitted`, because hooks run
+/// without the lifecycle lock: a superseded launch must not overwrite a newer restart's
+/// arguments.
+fn restore_undelivered_arguments(
+    started: &mut Instance,
+    replaced_extra_args: Option<ReplacedArgument>,
+    replaced_command: Option<ReplacedArgument>,
+    generation: u64,
+    store: &dyn crate::session::SessionStore,
+) {
+    if replaced_extra_args.is_none() && replaced_command.is_none() {
+        return;
+    }
+    if let Some(replaced) = &replaced_extra_args {
+        started.extra_args.clone_from(&replaced.previous);
+    }
+    if let Some(replaced) = &replaced_command {
+        started.command.clone_from(&replaced.previous);
+    }
+    started.extra_args_delivered_turns = None;
+    started.command_delivered_turns = None;
+    let restored_extra_args = started.extra_args.clone();
+    let restored_command = started.command.clone();
+    let id = started.id.clone();
+    if let Err(error) = store.update(|rows, _| {
+        let row = rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .ok_or_else(|| anyhow::anyhow!("the restarted session is gone"))?;
+        if row.lifecycle_generation != generation {
+            return Ok(());
+        }
+        if replaced_extra_args
+            .as_ref()
+            .is_some_and(|replaced| row.extra_args == replaced.admitted)
+        {
+            row.extra_args.clone_from(&restored_extra_args);
+        }
+        if replaced_command
+            .as_ref()
+            .is_some_and(|replaced| row.command == replaced.admitted)
+        {
+            row.command.clone_from(&restored_command);
+        }
+        Ok(())
+    }) {
+        tracing::warn!(target: "session.restart", session = %id, %error, "could not restore the arguments a failed launch never delivered");
+    }
+}
+
 fn admit_restart(
     row: &mut Instance,
     body: &crate::daemon::RestartSessionBody,
@@ -2646,7 +2878,7 @@ fn admit_restart(
     }
     row.touch_last_accessed();
     row.idle_dormant_since = None;
-    row.idle_entered_at = None;
+    row.set_idle_entry(None);
     row.last_error.clear();
     row.last_error_check = None;
     row.status = Status::Starting;
@@ -3841,6 +4073,7 @@ async fn prepare_agent_session_inner(
                 return Err(LifecycleTargetError::AccountSwapRefused(park_refusal(tool)).into());
             }
         }
+        let mut replaced = ReplacedLaunch::default();
         if let Some(body) = &worker_restart {
             let mut probe = outgoing.clone();
             if let Some(target) = target {
@@ -3863,6 +4096,23 @@ async fn prepare_agent_session_inner(
                 }
             }
             admit_restart(&mut probe, body, account_swap, launched)?;
+            // A restart that substitutes a startup turn supplies one the conversation has not
+            // received, so this launch must still deliver it. An edit that keeps the same turn
+            // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
+            // supplies nothing new: the relaunch still drops the turn it already delivered. The
+            // launches are compared whole, so moving that turn between the two fields is not a
+            // replacement either. Only an OMP launch reads a positional word as a turn, so only
+            // it records one: another agent's option values are not startup turns.
+            if probe.launches_omp_argv() {
+                let outgoing_command = outgoing.get_tool_command();
+                let default_command = outgoing.get_default_tool_command();
+                replaced = replaced_launch_fields(
+                    (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
+                    &outgoing.command,
+                    default_command.as_ref(),
+                    body,
+                );
+            }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
                 // before them), and before anything below stops the agent or discards its
@@ -3911,9 +4161,24 @@ async fn prepare_agent_session_inner(
                     Ok(())
                 },
             )?;
-            lifecycle_lock = target_native
+            let destination_lock = target_native
                 .storage()
-                .acquire_instance_lifecycle_lock(&instance.id)?;
+                .acquire_instance_lifecycle_lock(&instance.id);
+            let destination_lock = match destination_lock {
+                Ok(lock) => lock,
+                Err(error) => {
+                    // The move recorded the replacement above and nothing launched yet, so
+                    // put the previous values back: this restart delivered no turn.
+                    if let Some(mut admitted) = moved.take() {
+                        record_replaced_arguments(&mut admitted, &replaced);
+                        let generation = admitted.lifecycle_generation;
+                        let store: &dyn crate::session::SessionStore = &target_native;
+                        restore_replaced_arguments(&mut admitted, generation, store);
+                    }
+                    return Err(error);
+                }
+            };
+            lifecycle_lock = destination_lock;
             native = target_native;
             moved
         } else {
@@ -3966,7 +4231,7 @@ async fn prepare_agent_session_inner(
                     now,
                 )?;
                 row.idle_dormant_since = None;
-                row.idle_entered_at = None;
+                row.set_idle_entry(None);
                 row.last_error.clear();
                 if row.is_structured() {
                     row.status = Status::Idle;
@@ -3997,8 +4262,15 @@ async fn prepare_agent_session_inner(
         }
         started.source_profile = native.storage().profile().to_owned();
         started.file_watch = Some(worker_state.file_watch.clone());
+        // Only a launch that creates its pane settles that it delivered the replacement: one
+        // that fails before that puts the superseded fields back.
         crate::server::reload::merge_runtime_fields(outgoing, &mut started);
+        record_replaced_arguments(&mut started, &replaced);
         let store: &dyn crate::session::SessionStore = &native;
+        let reservation_generation = started.lifecycle_generation;
+        // Everything from here to the pane runs after the row recorded the replaced arguments,
+        // so a failure must put them back: nothing delivered that prompt and a retry of the
+        // same restart still owes it.
         if worker_restart.as_ref().is_some_and(|body| {
             body.discard_sandbox_container
                 || body
@@ -4006,17 +4278,28 @@ async fn prepare_agent_session_inner(
                     .as_ref()
                     .is_some_and(|tool| *tool != instance.tool)
         }) {
-            started.discard_reserved_restart_container(store, started.lifecycle_generation)?;
+            if let Err(error) =
+                started.discard_reserved_restart_container(store, reservation_generation)
+            {
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
         }
-        let generation = started.prepare_reserved_launch_hooks(
+        let generation = match started.prepare_reserved_launch_hooks(
             store,
             worker_restart.is_none(),
             crate::session::LaunchReservation {
-                generation: started.lifecycle_generation,
+                generation: reservation_generation,
                 title_lock,
                 lifecycle_lock,
             },
-        )?;
+        ) {
+            Ok(generation) => generation,
+            Err(error) => {
+                restore_replaced_arguments(&mut started, reservation_generation, store);
+                return Err(error);
+            }
+        };
         drop(identity);
         Ok(Some((
             generation,
@@ -4091,6 +4374,8 @@ async fn prepare_agent_session_inner(
         Ok(Ok(Some((generation, mut started, native, hooks, conversation_carry)))) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 use crate::session::SessionStore;
+                let admitted_extra_args = started.extra_args.clone();
+                let admitted_command = started.command.clone();
                 let outcome = started.finish_reserved_launch(
                     &native,
                     size,
@@ -4106,6 +4391,32 @@ async fn prepare_agent_session_inner(
                     generation,
                     hooks,
                 );
+                if outcome.is_err() && !started.launch_created_pane {
+                    let replaced_extra_args = started
+                        .replaced_extra_args
+                        .take()
+                        .map(|previous| ReplacedArgument {
+                            admitted: admitted_extra_args,
+                            previous,
+                        });
+                    let replaced_command =
+                        started.replaced_command.take().map(|previous| ReplacedArgument {
+                            admitted: admitted_command,
+                            previous,
+                        });
+                    restore_undelivered_arguments(
+                        &mut started,
+                        replaced_extra_args,
+                        replaced_command,
+                        generation,
+                        &native,
+                    );
+                } else {
+                    started.extra_args_delivered_turns = None;
+                    started.command_delivered_turns = None;
+                    started.replaced_extra_args = None;
+                    started.replaced_command = None;
+                }
                 let title = crate::session::acquire_session_title_lock(&started.id)?;
                 let lifecycle = native.storage().acquire_instance_lifecycle_lock(&started.id)?;
                 let panes = match crate::tmux::batch_pane_metadata() {
@@ -5693,4 +6004,211 @@ pub async fn update_session_unread(
     drop(_guard);
     drop(namespace);
     crate::server::runtime::session_mutation_response(&state, &id, None::<()>).await
+}
+
+/// Hooks run without the lifecycle lock, so a launch whose reservation a newer restart took
+/// over reaches the restore after that restart wrote its own arguments. The stale launch must
+/// leave the newer owner's row alone; the owner still puts back what its own failed launch
+/// never delivered.
+#[cfg(test)]
+mod restore_replaced_tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn a_superseded_launch_leaves_a_newer_restarts_arguments() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let profile = crate::session::config::effective_profile("");
+        let mut row = Instance::new("superseded", "/tmp/restore-superseded");
+        row.id = "restore-superseded".into();
+        row.source_profile = profile.clone();
+        row.tool = "omp".into();
+        row.command = "omp --model haiku".into();
+        row.extra_args = "--model haiku 'first'".into();
+        row.status = Status::Stopped;
+        crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![row.clone()]);
+        let store = crate::session::Storage::new_unwatched(&profile)?;
+        let stale_generation = row.lifecycle_generation;
+
+        // The newer restart admitted a turn of its own and owns the row now.
+        store.update(|rows, _| {
+            rows[0].lifecycle_generation = stale_generation + 1;
+            rows[0].extra_args = "--model haiku 'first' 'newer turn'".into();
+            Ok(())
+        })?;
+
+        let mut stale = row.clone();
+        stale.extra_args = "--model haiku 'stale turn'".into();
+        stale.replaced_extra_args = Some("--model haiku 'first'".into());
+        stale.extra_args_delivered_turns = Some(vec!["first".into()]);
+        restore_replaced_arguments(&mut stale, stale_generation, &store);
+        let stored = store.load()?;
+        assert_eq!(
+            stored[0].extra_args, "--model haiku 'first' 'newer turn'",
+            "a superseded launch wrote over the newer restart's arguments"
+        );
+
+        // The launch that still owns the row puts its own undelivered turn back.
+        let mut owner = row.clone();
+        owner.lifecycle_generation = stale_generation + 1;
+        owner.extra_args = "--model haiku 'first' 'newer turn'".into();
+        owner.replaced_extra_args = Some("--model haiku 'first'".into());
+        owner.extra_args_delivered_turns = Some(vec!["first".into()]);
+        owner.command_delivered_turns = Some(Vec::new());
+        restore_replaced_arguments(&mut owner, stale_generation + 1, &store);
+        let stored = store.load()?;
+        assert_eq!(stored[0].extra_args, "--model haiku 'first'");
+        assert_eq!(owner.extra_args_delivered_turns, None);
+        assert_eq!(owner.command_delivered_turns, None);
+
+        let retry = replaced_launch_fields(
+            (&owner.command, &stored[0].extra_args),
+            &owner.command,
+            "omp",
+            &crate::daemon::RestartSessionBody {
+                extra_args: Some("--model haiku 'first' 'newer turn'".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
+        Ok(())
+    }
+}
+
+/// Only a turn the conversation has not received makes a restart a replacement, whatever field
+/// the restart carries it in.
+#[cfg(test)]
+mod replaced_launch_tests {
+    use super::*;
+
+    fn restart(
+        command_override: Option<&str>,
+        extra_args: Option<&str>,
+    ) -> crate::daemon::RestartSessionBody {
+        crate::daemon::RestartSessionBody {
+            command_override: command_override.map(Into::into),
+            extra_args: extra_args.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    fn delivered(
+        outgoing: (&str, &str),
+        default_command: &str,
+        body: &crate::daemon::RestartSessionBody,
+    ) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        // The delivered words do not depend on what a rollback would restore, so the stored
+        // command here is the effective one.
+        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
+        (replaced.delivered_extra_args, replaced.delivered_command)
+    }
+
+    #[test]
+    fn only_a_changed_startup_turn_is_a_replacement() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        for (body, expected, label) in [
+            (
+                restart(Some("omp --model haiku 'fix the parser'"), Some("")),
+                (None, None),
+                "the same turn moved into the command",
+            ),
+            (
+                restart(None, Some("--model sonnet 'fix the parser'")),
+                (None, None),
+                "a flag-only edit",
+            ),
+            (
+                restart(Some("omp --model haiku 'fix the lexer'"), None),
+                (None, Some(Vec::new())),
+                "a new turn in the command",
+            ),
+            (
+                restart(None, Some("--model haiku 'fix the lexer'")),
+                (Some(Vec::new()), None),
+                "a new turn in the arguments",
+            ),
+        ] {
+            assert_eq!(delivered(outgoing, "omp", &body), expected, "{label}");
+        }
+        // A row that stores no command launches the agent's default one, so its turn still
+        // reads as a turn rather than as unreadable text.
+        assert_eq!(
+            delivered(
+                ("omp", "--model haiku 'fix it'"),
+                "omp",
+                &restart(None, Some("--model haiku 'fix it'")),
+            ),
+            (None, None),
+            "a flag-only edit on the default command"
+        );
+        assert_eq!(
+            delivered(
+                ("omp", "--model haiku 'fix it'"),
+                "omp",
+                &restart(Some("omp 'fix it'"), Some("")),
+            ),
+            (None, None),
+            "the default command's turn moved into the command"
+        );
+    }
+
+    /// A cleared TUI Command field stores an empty override and the launch runs the agent's
+    /// default command, so the turn the conversation received is not re-sent.
+    #[test]
+    fn a_cleared_command_override_reads_as_the_default_command() {
+        let outgoing = ("omp --model haiku", "'fix the parser'");
+        let replaced = replaced_launch_fields(
+            outgoing,
+            outgoing.0,
+            "omp",
+            &restart(Some(""), Some("--model haiku 'fix the parser'")),
+        );
+        assert_eq!(
+            (replaced.delivered_extra_args, replaced.delivered_command),
+            (None, None)
+        );
+        assert!(replaced.previous_extra_args.is_none());
+        assert!(replaced.previous_command.is_none());
+    }
+
+    /// A command edit can turn an unchanged argument into a turn. The arguments must keep
+    /// their text, and only the edited command is restored so a retry still owes that turn.
+    #[test]
+    fn a_command_edit_that_makes_an_unchanged_argument_positional_sends_it() {
+        let replaced = replaced_launch_fields(
+            ("omp --model", "haiku"),
+            "omp --model",
+            "omp",
+            &restart(Some("omp --model sonnet"), None),
+        );
+        assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
+        assert_eq!(replaced.delivered_command, None);
+        assert!(replaced.previous_extra_args.is_none());
+        assert_eq!(replaced.previous_command.as_deref(), Some("omp --model"));
+    }
+
+    /// A rollback puts back the command the row stored, not the default one its empty column
+    /// launches: restoring the effective command would leave an override behind.
+    #[test]
+    fn a_replaced_command_restores_the_stored_command() {
+        let replaced = replaced_launch_fields(
+            ("omp", "--yolo"),
+            "",
+            "omp",
+            &restart(Some("omp 'fix the parser'"), None),
+        );
+        assert_eq!(replaced.delivered_command, Some(Vec::new()));
+        assert_eq!(replaced.previous_command.as_deref(), Some(""));
+
+        let stored = replaced_launch_fields(
+            ("omp --model haiku", "--yolo"),
+            "omp --model haiku",
+            "omp",
+            &restart(Some("omp --model haiku 'fix the parser'"), None),
+        );
+        assert_eq!(
+            stored.previous_command.as_deref(),
+            Some("omp --model haiku")
+        );
+    }
 }

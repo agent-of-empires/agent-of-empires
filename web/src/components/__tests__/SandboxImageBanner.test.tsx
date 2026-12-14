@@ -572,10 +572,10 @@ describe("SandboxImageBanner", () => {
     const failed = bar() as HTMLElement;
     expect(failed.className).toContain("text-text-primary");
     expect(failed.className).not.toMatch(/\btext-status-error/);
-    // Secondary text and the close button use the token lifted for small text on these tints.
+    // The image name reads as secondary text; the close button uses the token lifted for small text on these tints.
     cleanup();
     await mount(status());
-    expect(screen.getByText(`· ${IMAGE}`).className).toContain("text-text-subtle");
+    expect(screen.getByText(`· ${IMAGE}`).className).toContain("text-text-secondary");
     expect(screen.getByRole("button", { name: "Dismiss sandbox image notice" }).className).toContain(
       "text-text-subtle",
     );

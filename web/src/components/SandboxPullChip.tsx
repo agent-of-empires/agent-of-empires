@@ -20,7 +20,7 @@ export function SandboxPullChip() {
       aria-disabled={!canShow}
       aria-label={canShow ? `${what}. Show details` : what}
       data-testid="sandbox-pull-chip"
-      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-surface-700 font-mono text-xs text-text-secondary ${
+      className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-surface-700 font-mono text-xs md:text-meta text-text-secondary ${
         canShow ? "cursor-pointer hover:text-text-primary hover:bg-surface-700/50" : "cursor-default"
       }`}
     >

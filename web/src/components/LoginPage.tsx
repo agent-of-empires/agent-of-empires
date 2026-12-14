@@ -70,7 +70,7 @@ export function LoginPage({ onSuccess }: Props) {
 
           {/* Passphrase input */}
           <div className="mb-4">
-            <label htmlFor="passphrase" className="block text-xs text-text-muted mb-2 font-medium">
+            <label htmlFor="passphrase" className="block text-xs md:text-meta text-text-muted mb-2 font-medium">
               Passphrase
             </label>
             <div className="relative">
@@ -110,13 +110,13 @@ export function LoginPage({ onSuccess }: Props) {
           </div>
 
           {/* Error message */}
-          {error && <p className="text-status-error text-xs mb-4">{error}</p>}
+          {error && <p className="text-status-error text-xs md:text-meta mb-4">{error}</p>}
 
           {/* Submit button */}
           <button
             type="submit"
             disabled={loading || !passphrase.trim()}
-            className="w-full py-2.5 bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
+            className="w-full py-2.5 bg-brand-600 hover:bg-brand-hover text-text-on-brand text-sm font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-2"
           >
             {loading ? (
               <>

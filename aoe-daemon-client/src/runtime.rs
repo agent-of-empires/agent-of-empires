@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 6;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 7;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -146,6 +146,9 @@ pub struct RuntimeInfo {
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Honours `cli.no_sandbox`.
+    #[serde(default)]
+    pub cli_no_sandbox: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

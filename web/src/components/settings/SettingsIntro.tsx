@@ -5,8 +5,7 @@ import { BUTTON_INLINE, CARD } from "../../lib/surfaces";
 // Copy explains what a tab is for and never states a setting's current value.
 const INTROS: Record<SettingsIntroId, { summary: ReactNode; details: string }> = {
   worktree: {
-    summary:
-      "Worktrees give each session its own copy of the branch, so two agents in the same repository never overwrite each other's files.",
+    summary: "Give each Session its own copy of the branch, so two Agents never overwrite each other's files.",
     details:
       "One git worktree per session. The path template expands {repo-name}, {branch} and {session-id}. The bare-repo template is under Advanced.",
   },
@@ -37,7 +36,7 @@ export function SettingsIntro({ id, onFold }: { id: SettingsIntroId; onFold: () 
       <p
         id={detailsId}
         hidden={!open}
-        className="mt-3 border-t border-surface-700/60 pt-3 font-mono text-xs text-text-subtle"
+        className="mt-3 border-t border-surface-700/60 pt-3 text-meta text-text-secondary"
       >
         {details}
       </p>
@@ -65,7 +64,7 @@ export function SettingsIntroReopen({ onReopen }: { onReopen: () => void }) {
       type="button"
       onClick={onReopen}
       aria-label="About this tab"
-      className="inline-flex min-h-8 cursor-pointer items-center gap-1 text-xs text-text-subtle hover:text-text-primary"
+      className="inline-flex min-h-8 cursor-pointer items-center gap-1 text-meta text-text-secondary hover:text-text-primary"
     >
       <span aria-hidden="true">ⓘ</span>
       About

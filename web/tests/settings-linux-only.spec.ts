@@ -1,0 +1,95 @@
+// Settings › Sessions › Idle & sleep holds Keep Sessions running (the systemd section), which applies only where
+// the Daemon runs on Linux. The page, its fields and their search hits show only when /api/about reports Linux.
+
+import { test, expect } from "./helpers/mockedTest";
+import { mockSettingsApis } from "./helpers/apiMocks";
+import type { Page } from "@playwright/test";
+
+const SCHEMA = [
+  { section: "systemd", field: "enabled", label: "Run Sessions in systemd scopes", widget: { kind: "toggle" } },
+  { section: "tmux", field: "mouse", label: "Mouse support", widget: { kind: "toggle" } },
+].map((d) => ({
+  category: d.section,
+  description: "",
+  advanced: false,
+  profile_overridable: false,
+  validation: { rule: "none" },
+  web_write: { policy: "allow" },
+  ...d,
+}));
+
+async function openSettings(page: Page, platform: string) {
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, {
+    schema: SCHEMA,
+    settings: () => ({ systemd: {}, tmux: {} }),
+    about: () => ({ platform }),
+  });
+  await page.goto("/settings/tmux");
+  await expect(page.getByText("Mouse support")).toBeVisible();
+}
+
+const idleAndSleep = (page: Page) => page.getByRole("button", { name: "Idle & sleep", exact: true });
+
+test("a Linux Daemon gets Idle & sleep, untagged, and search finds it and its fields", async ({ page }) => {
+  await openSettings(page, "linux");
+
+  await idleAndSleep(page).click();
+  await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toBeVisible();
+  await expect(page.getByText("Keep Sessions running")).toBeVisible();
+  await expect(page.getByText("Run Sessions in systemd scopes")).toBeVisible();
+  await expect(page.getByText("Linux only")).toHaveCount(0);
+
+  await page.getByPlaceholder("Search settings...").fill("systemd");
+  await expect(page.getByTestId("settings-search-hit-page-idle-and-sleep")).toBeVisible();
+  await expect(page.getByTestId("settings-search-hit-systemd-enabled")).toBeVisible();
+});
+
+test("with /api/about slow, a Linux Daemon's Idle & sleep link opens straight onto the page", async ({ page }) => {
+  // Every page heading shown, in order, so a fallback page drawn before the answer would show up here.
+  await page.addInitScript(() => {
+    const seen: string[] = [];
+    (window as typeof window & { __headings: string[] }).__headings = seen;
+    new MutationObserver(() => {
+      const h = document.querySelector("h2")?.textContent ?? "";
+      if (h && seen.at(-1) !== h) seen.push(h);
+    }).observe(document, { subtree: true, childList: true, characterData: true });
+  });
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema: SCHEMA, settings: () => ({ systemd: {}, tmux: {} }) });
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/about", async (r) => {
+    await held;
+    await r.fulfill({ json: { read_only: false, profile: "main", platform: "linux" } });
+  });
+
+  const asked = page.waitForRequest((r) => new URL(r.url()).pathname === "/api/about");
+  await page.goto("/settings/idle-and-sleep");
+  await asked;
+  release();
+
+  await expect(page.getByText("Run Sessions in systemd scopes")).toBeVisible();
+  expect(await page.evaluate(() => (window as typeof window & { __headings: string[] }).__headings)).toEqual([
+    "Idle & sleep",
+  ]);
+});
+
+test("a macOS Daemon gets no Idle & sleep page, no search hits for it, and its URL opens another page", async ({
+  page,
+}) => {
+  await openSettings(page, "macos");
+
+  await expect(idleAndSleep(page)).toHaveCount(0);
+  // Search answers for a field that applies before the absent hits are checked.
+  await page.getByPlaceholder("Search settings...").fill("mouse");
+  await expect(page.getByTestId("settings-search-hit-tmux-mouse")).toBeVisible();
+  await page.getByPlaceholder("Search settings...").fill("systemd");
+  await expect(page.getByTestId("settings-search-hit-page-idle-and-sleep")).toHaveCount(0);
+  await expect(page.getByTestId("settings-search-hit-systemd-enabled")).toHaveCount(0);
+
+  await page.goto("/settings/idle-and-sleep");
+  await expect(page.getByRole("heading", { level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toHaveCount(0);
+  await expect(page.getByText("Keep Sessions running")).toHaveCount(0);
+});

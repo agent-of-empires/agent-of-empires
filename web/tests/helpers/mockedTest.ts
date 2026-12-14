@@ -34,6 +34,16 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
   await inert("/api/push/status", { enabled: false });
+  // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.
+  await page.route(
+    (url) => url.pathname.startsWith("/api/sessions/create-progress/"),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 404, body: "" }) : r.fallback()),
+  );
+  // A Creating row with no key asks whether its create is still running; it is, until a spec says not.
+  await page.route(
+    (url) => /^\/api\/sessions\/[^/]+\/creation$/.test(url.pathname),
+    (r) => (r.request().method() === "GET" ? r.fulfill({ status: 204, body: "" }) : r.fallback()),
+  );
   await inert("/api/tips", { enabled: false, tips: [] });
   await inert("/api/projects", []);
   await inert("/api/suggestions/presets", { presets: [] });
@@ -57,11 +67,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/setup", {
     finished: true,
     deferred: false,
-    banner_dismissed: true,
-    steps: [],
-    tmux: true,
-    git: true,
-    access: { serve_mode: "local" },
+    agent_installed: true,
   });
   await inert("/api/sandbox/image-status", {
     state: "unknown",

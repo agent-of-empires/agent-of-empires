@@ -1715,6 +1715,29 @@ fn publish_canonical_snapshot(
 
 #[test]
 #[serial]
+fn canonical_projection_carries_last_idle_at_forward_only() {
+    let mut env = create_test_env_empty();
+    let row = local_row(&mut env, "live", "/tmp/live");
+    let id = row.id.clone();
+    seed_profile("test", std::slice::from_ref(&row));
+    let late = crate::time::Timestamp::now();
+    let early = late - crate::time::Duration::hours(1);
+    for (revision, at, want) in [(1, late, late), (2, early, late)] {
+        publish_canonical_snapshot(
+            &mut env,
+            vec![canonical_row(
+                &row,
+                serde_json::json!({ "last_idle_at": at.to_rfc3339() }),
+            )],
+            vec![],
+            revision,
+        );
+        assert_eq!(env.view.instances[&id].last_idle_at, Some(want));
+    }
+}
+
+#[test]
+#[serial]
 fn canonical_trash_disarms_live_input_without_revoking_peer_authority() {
     for trashed in [false, true] {
         let mut env = create_test_env_empty();
@@ -3485,7 +3508,16 @@ fn projects_home_dispatch_reads_current_policy_for_keyboard_mouse_and_auto_add()
                         for character in repo.to_string_lossy().chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }
-                        env.view.handle_key(key(KeyCode::Tab), None);
+                        // Scope, Override, More options; → opens it; Tab to Base branch.
+                        for code in [
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Tab,
+                            KeyCode::Right,
+                            KeyCode::Tab,
+                        ] {
+                            env.view.handle_key(key(code), None);
+                        }
                         for character in "retained-base".chars() {
                             env.view.handle_key(key(KeyCode::Char(character)), None);
                         }

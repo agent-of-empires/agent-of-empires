@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { McpAccessChoice } from "../lib/types";
 import { INPUT, FIELD_HINT } from "../lib/surfaces";
 import { MCP_ACCESS_HINT, MCP_ACCESS_OPTIONS } from "../lib/mcpAccess";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useDialogFocus } from "./dialogHooks";
 
@@ -38,7 +38,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
       const root = dialogRef.current;
       const holder = document.activeElement;
       const loose = !holder || holder === document.body;
-      const owns = root?.contains(holder) || (loose && document.querySelectorAll('[aria-modal="true"]').length === 1);
+      const owns = root?.contains(holder) || (loose && shownModals().length === 1);
       if (!owns) return;
       e.preventDefault();
       onClose();
@@ -75,7 +75,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
         </>
       }
     >
-      <p id={PROMPT_ID} className="text-[13px] text-text-secondary">
+      <p id={PROMPT_ID} className="text-[13px] md:text-body text-text-secondary">
         How far the aoe tools of <span className="text-text-primary">{sessionTitle}</span> reach.
       </p>
       <label htmlFor={`${DIALOG_ID}-field`} className="sr-only">
@@ -101,7 +101,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
       </select>
       <p className={FIELD_HINT}>{MCP_ACCESS_HINT}</p>
       {error && (
-        <p role="alert" data-testid={`${DIALOG_ID}-error`} className="text-[13px] text-status-error">
+        <p role="alert" data-testid={`${DIALOG_ID}-error`} className="text-[13px] md:text-body text-status-error">
           {error}
         </p>
       )}
