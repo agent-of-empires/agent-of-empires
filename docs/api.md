@@ -1702,7 +1702,9 @@ If a write commits but canonical publication fails, the stop remains durable and
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
-the Daemon's default profile if no profile was specified. It sends `POST
+the Daemon's default profile if no profile was specified. If `/api/runtime`
+does not advertise `cli_terminal_stop: true`, the CLI asks the user to upgrade
+the Daemon instead of sending a stop request. Otherwise it sends `POST
 /api/sessions/{id}/stop-terminal` with the runtime epoch and
 `{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
 profile or view. The CLI does not fall back to a local stop or an unguarded

@@ -1302,6 +1302,93 @@ fn cli_stop_trap_redirects_and_capture_reports_a_stopped_session() {
         .is_empty());
 }
 
+#[tokio::test]
+#[parallel]
+async fn cli_terminal_stop_requires_a_daemon_that_advertises_support() {
+    use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+    use axum::{
+        extract::Request,
+        http::{Method, StatusCode},
+        middleware::{self, Next},
+        routing::get,
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let posted = Arc::new(AtomicBool::new(false));
+    let observed_post = posted.clone();
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { StatusCode::OK }))
+        .route(
+            "/api/runtime",
+            get(|| async {
+                Json(json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION,
+                    "epoch": "epoch",
+                    "namespace": "fixture",
+                    "local_owner": false,
+                    "profiles": ["default"],
+                    "read_only": false,
+                    "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                }))
+            }),
+        )
+        .route(
+            "/api/runtime/snapshot",
+            get(|| async {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1},
+                    "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "sessions": [{
+                        "id": "session-id", "title": "Running session", "profile": "default",
+                        "view": "terminal", "status": "Running",
+                    }],
+                    "profiles": [{"name": "default", "groups": [], "projects": []}],
+                    "workspace_ordering": [],
+                    "global_projects": [],
+                }))
+            }),
+        )
+        .fallback(get(|| async { StatusCode::OK }))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let posted = observed_post.clone();
+            async move {
+                if request.method() == Method::POST {
+                    posted.store(true, Ordering::Relaxed);
+                }
+                next.run(request).await
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let error = tokio::task::spawn_blocking(move || {
+        TuiTestHarness::new_in_tmp("cli_terminal_stop_old_daemon").run_cli_err(&[
+            "--daemon-url",
+            &url,
+            "session",
+            "stop",
+            "session-id",
+        ])
+    })
+    .await
+    .unwrap();
+    server.abort();
+
+    assert!(
+        error.contains("Daemon does not support CLI Terminal stop; upgrade the Daemon"),
+        "{error}"
+    );
+    assert!(!posted.load(Ordering::Relaxed), "CLI sent a POST: {error}");
+}
+
 #[test]
 #[parallel]
 fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {

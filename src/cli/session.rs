@@ -1060,6 +1060,10 @@ async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         row.view == crate::daemon::View::Terminal,
         "`aoe session stop` only stops Terminal sessions; use `aoe acp stop` for Structured sessions"
     );
+    anyhow::ensure!(
+        info.cli_terminal_stop,
+        "Daemon does not support CLI Terminal stop; upgrade the Daemon"
+    );
     if local {
         let socket = info
             .tmux_socket
