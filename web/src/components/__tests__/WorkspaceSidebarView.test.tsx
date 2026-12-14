@@ -89,7 +89,7 @@ describe("the sidebar view button", () => {
     expect([toggle().getAttribute("data-group-by"), toggle().getAttribute("data-sort")]).toEqual([groupBy, sort]);
   });
 
-  it("offers both groupings and the three sorts as radios and reports a pick", () => {
+  it("offers both groupings and the four sorts as radios and reports a pick", () => {
     const onGroupByChange = vi.fn();
     const onSortChange = vi.fn();
     renderSidebar([ws("a")], { groupBy: "project", sort: "custom", onGroupByChange, onSortChange });
@@ -103,6 +103,7 @@ describe("the sidebar view button", () => {
     expect(sort.map((r) => [r.textContent, r.getAttribute("aria-checked")])).toEqual([
       ["Custom · drag to reorder", "true"],
       ["Newest first", "false"],
+      ["Last activity", "false"],
       ["Name", "false"],
     ]);
     // Focus starts on the checked grouping, for the arrow keys.

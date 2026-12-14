@@ -207,7 +207,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -349,7 +349,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -761,10 +761,20 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
     }).then((s) => {
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -986,6 +996,9 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
@@ -1035,6 +1048,12 @@ export interface PluginAcpDeclaration {
   failure_policy: "neutral_boot" | "refuse";
 }
 
+export interface PluginAgentPaneRule {
+  status: "running" | "waiting" | "idle" | "error";
+  contains?: string;
+  regex?: string;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1042,7 +1061,7 @@ export interface PluginAgentIntegration {
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
-  detection?: { mode: "native_only" };
+  detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
@@ -2244,6 +2263,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2261,10 +2281,7 @@ export interface QueueAttachmentUpload {
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2273,8 +2290,8 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
+): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
+  return fetchJson(
     queuePath(sessionId),
     jsonInit(
       "POST",
@@ -2302,8 +2319,19 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
@@ -2312,8 +2340,15 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
 }
 
 /** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
+  try {
+    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
+    if (res.status === 204) return "cleared";
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
+  } catch {
+    // The request may have reached the daemon.
+  }
+  return "uncertain";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---

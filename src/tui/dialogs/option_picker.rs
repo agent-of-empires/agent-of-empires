@@ -51,7 +51,12 @@ impl SortPickerDialog {
     pub fn new(current: SortOrder, locked: Option<&'static str>) -> Self {
         Self::with_options(
             " Sort Order ",
-            &[SortOrder::Custom, SortOrder::Newest, SortOrder::Name],
+            &[
+                SortOrder::Custom,
+                SortOrder::Newest,
+                SortOrder::LastActivity,
+                SortOrder::Name,
+            ],
             SortOrder::label,
             SortOrder::mnemonic,
             current,
@@ -277,7 +282,7 @@ mod tests {
 
     #[test]
     fn selects_current_and_submits_navigated_option() {
-        assert_eq!(SortPickerDialog::new(SortOrder::Name, None).selected, 2);
+        assert_eq!(SortPickerDialog::new(SortOrder::Name, None).selected, 3);
         assert_eq!(
             GroupPickerDialog::new(GroupByMode::Group, None, true).selected,
             1
@@ -397,6 +402,7 @@ mod tests {
             ('c', SortOrder::Custom),
             ('a', SortOrder::Name),
             ('n', SortOrder::Newest),
+            ('l', SortOrder::LastActivity),
             ('C', SortOrder::Custom),
         ] {
             let mut dialog = SortPickerDialog::new(SortOrder::Name, None);

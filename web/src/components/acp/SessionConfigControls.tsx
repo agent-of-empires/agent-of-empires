@@ -16,7 +16,7 @@ export interface ModelDefaultTarget {
   sessionId: string;
   /** The Agent the Session runs as now, so a switch reloads the default. */
   agent: string;
-  /** Opens Settings › Structured view at the Agent defaults row. */
+  /** Opens Settings › Defaults at the Agent defaults row. */
   open: () => void;
 }
 
@@ -107,7 +107,7 @@ export function SessionConfigControls({
   if (!model && !effort && toggles.length === 0 && !onSetProvider) return null;
 
   return (
-    <div data-testid="session-config-controls" className="flex flex-wrap items-center gap-1.5">
+    <div data-testid="session-config-controls" className="contents">
       {model && (
         <ModelDropdown
           option={model}

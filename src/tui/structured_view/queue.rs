@@ -1,12 +1,12 @@
 //! TUI mirror of the daemon-owned prompt queue. Snapshots refresh at turn
 //! boundaries and on reconnect; optimistic edits reconcile on the next refresh.
 
-use crate::daemon::QueuedPromptEntry;
+use crate::daemon::QueuedPromptView;
 
 /// Local mirror of the daemon-owned prompt queue, ordered by ascending `seq`.
 #[derive(Debug, Default)]
 pub struct QueueMirror {
-    items: Vec<QueuedPromptEntry>,
+    items: Vec<QueuedPromptView>,
 }
 
 impl QueueMirror {
@@ -18,36 +18,40 @@ impl QueueMirror {
         self.items.len()
     }
 
+    pub fn has_held_prompt(&self) -> bool {
+        self.items.iter().any(|row| row.held)
+    }
+
     /// Text of the entry at `index` (0 = oldest / front), or `None` when out
     /// of range. Used by the composer's ArrowUp/ArrowDown recall to load a
     /// queued prompt back for editing.
     pub fn text_at(&self, index: usize) -> Option<&str> {
-        self.items.get(index).map(|e| e.text.as_str())
+        self.items.get(index).map(|row| row.entry.text.as_str())
     }
 
     /// Stable server id of the entry at `index`, for edit-by-id, or `None`
     /// when out of range.
     pub fn id_at(&self, index: usize) -> Option<&str> {
-        self.items.get(index).map(|e| e.id.as_str())
+        self.items.get(index).map(|row| row.entry.id.as_str())
     }
 
     /// Position of the entry with `id`, or `None` if it is not in the mirror.
     pub fn index_of(&self, id: &str) -> Option<usize> {
-        self.items.iter().position(|e| e.id == id)
+        self.items.iter().position(|row| row.entry.id == id)
     }
 
     /// Replace the whole mirror with a fresh daemon snapshot, keeping the
     /// ascending-`seq` order the queue drains in.
-    pub fn set_snapshot(&mut self, mut entries: Vec<QueuedPromptEntry>) {
-        entries.sort_by_key(|e| e.seq);
+    pub fn set_snapshot(&mut self, mut entries: Vec<QueuedPromptView>) {
+        entries.sort_by_key(|row| row.entry.seq);
         self.items = entries;
     }
 
     /// Optimistically replace a queued entry's text after an edit POST; a
     /// no-op if the id already drained out of the mirror.
     pub fn set_text(&mut self, id: &str, text: &str) {
-        if let Some(slot) = self.items.iter_mut().find(|e| e.id == id) {
-            slot.text = text.to_string();
+        if let Some(row) = self.items.iter_mut().find(|row| row.entry.id == id) {
+            row.entry.text = text.to_string();
         }
     }
 
@@ -57,7 +61,7 @@ impl QueueMirror {
     }
 
     #[cfg(test)]
-    pub fn entries(&self) -> &[QueuedPromptEntry] {
+    pub fn entries(&self) -> &[QueuedPromptView] {
         &self.items
     }
 
@@ -67,8 +71,15 @@ impl QueueMirror {
     #[cfg(test)]
     pub fn push(&mut self, text: String) {
         let seq = self.items.len() as u64;
-        self.items.push(QueuedPromptEntry {
-            id: format!("test-{seq}"),
+        self.items.push(test_row(format!("test-{seq}"), seq, text));
+    }
+}
+
+#[cfg(test)]
+fn test_row(id: String, seq: u64, text: String) -> QueuedPromptView {
+    QueuedPromptView {
+        entry: crate::daemon::QueuedPromptEntry {
+            id,
             seq,
             text,
             attachments: Vec::new(),
@@ -77,7 +88,8 @@ impl QueueMirror {
             origin_plugin: None,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
-        });
+        },
+        held: false,
     }
 }
 
@@ -116,18 +128,10 @@ mod tests {
     #[test]
     fn set_snapshot_sorts_by_seq() {
         let mut q = QueueMirror::default();
-        let entry = |id: &str, seq: u64, text: &str| QueuedPromptEntry {
-            id: id.into(),
-            seq,
-            text: text.into(),
-            attachments: Vec::new(),
-            created_at: String::new(),
-            origin_device: None,
-            origin_plugin: None,
-            origin_session: None,
-            origin: crate::daemon::PromptOrigin::Unknown,
-        };
-        q.set_snapshot(vec![entry("b", 5, "second"), entry("a", 2, "first")]);
+        q.set_snapshot(vec![
+            test_row("b".into(), 5, "second".into()),
+            test_row("a".into(), 2, "first".into()),
+        ]);
         assert_eq!(q.text_at(0), Some("first"));
         assert_eq!(q.text_at(1), Some("second"));
     }
