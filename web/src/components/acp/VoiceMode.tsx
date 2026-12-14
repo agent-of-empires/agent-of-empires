@@ -568,7 +568,7 @@ export function VoiceMode({
             <button
               type="button"
               onClick={() => applyRef.current({ kind: "confirm" })}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-white hover:bg-brand-500"
+              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-hover"
             >
               <Check className="h-3.5 w-3.5" />
               Send
