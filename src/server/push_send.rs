@@ -347,6 +347,7 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".to_string(),
+            login_session: None,
         };
 
         let body = encrypt_aes128gcm(&subscription, b"hello").expect("encrypt");

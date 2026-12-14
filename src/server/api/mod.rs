@@ -741,7 +741,12 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &["push::subscribe", "push::test", "push::unsubscribe"],
+            &[
+                "push::action",
+                "push::subscribe",
+                "push::test",
+                "push::unsubscribe",
+            ],
         ),
         (
             "telemetry.rs",

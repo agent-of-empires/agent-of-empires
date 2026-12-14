@@ -240,21 +240,14 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         if let crate::acp::state::Event::ApprovalRequested { approval } = frame.event.as_ref() {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let approval_title = approval.tool_call.name.clone();
-            let destructive = approval.destructive;
+            let approval = approval.clone();
             let seq = frame.seq;
             state
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_approval_push(
-                        &state_for_push,
-                        &session_id,
-                        &approval_title,
-                        destructive,
-                        seq,
-                    )
-                    .await;
+                    acp_ws::trigger_approval_push(&state_for_push, &session_id, &approval, seq)
+                        .await;
                 });
         }
 
@@ -277,13 +270,13 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
         {
             let state_for_push = state.clone();
             let session_id = frame.session_id.clone();
-            let question = elicitation.message.clone();
+            let elicitation = elicitation.clone();
             let seq = frame.seq;
             state
                 .runtime
                 .work
                 .spawn("server.acp_event_effect", async move {
-                    acp_ws::trigger_question_push(&state_for_push, &session_id, &question, seq)
+                    acp_ws::trigger_question_push(&state_for_push, &session_id, &elicitation, seq)
                         .await;
                 });
         }

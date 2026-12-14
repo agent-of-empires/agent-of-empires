@@ -154,6 +154,10 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path.starts_with("/plugins/")
         || path == "/api/login"
         || path == "/api/login/status"
+        // The signed token in the body is the credential: a service worker cannot present
+        // a device binding, so the handler binds the token to the device's stored
+        // subscription and to the login session that subscription belongs to.
+        || path == "/api/push/action"
         || path == "/api/login/passkey/start"
         || path == "/api/login/passkey/finish"
         || path == "/api/logout"
@@ -163,6 +167,14 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path == "/sw.js"
         || path.starts_with("/icon-")
         || path.starts_with("/fonts/")
+}
+
+/// Whether the request presents a notification action's signed capability instead of a
+/// dashboard token. A service worker cannot renew a token cookie, so the capability, which
+/// the handler verifies against this daemon's key, its device and its login session, is the
+/// credential.
+fn is_signed_capability_route(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && normalize_path(path) == "/api/push/action"
 }
 
 /// Whether to append a sliding-window refresh of the `aoe_session` cookie on the response
@@ -1075,6 +1087,9 @@ pub async fn auth_middleware(
     let Some(source) = matched_source else {
         // No valid token and no valid session.
         let path = request.uri().path();
+        if is_signed_capability_route(request.method(), path) {
+            return next.run(request).await;
+        }
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
@@ -1591,6 +1606,8 @@ mod tests {
             "/api/login/passkey/start",
             "/api/login/passkey/finish",
             "/api/logout",
+            // A service worker action carries its signed capability, not a binding.
+            "/api/push/action",
             // Static assets: pre-load the SPA shell before any auth.
             "/theme-bootstrap.js",
             "/assets/index.css",
@@ -1742,6 +1759,49 @@ mod tests {
         for (method, path) in ungated {
             assert!(!requires_elevation(&method, path), "{method} {path}");
         }
+    }
+
+    /// A service worker cannot renew the dashboard token cookie, so a notification button
+    /// has to reach its handler in token mode on the signed capability alone.
+    #[tokio::test]
+    async fn a_signed_capability_reaches_the_action_route_without_a_token() {
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let dir = tempfile::tempdir().unwrap();
+        let push = crate::server::push::PushState::init(dir.path()).unwrap();
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".to_string()],
+            Vec::new(),
+            Some("secret-token".to_string()),
+            |state| {
+                state.push = Some(Arc::new(push));
+                state.push_enabled = true;
+                // The action handler refuses a read-only daemon before it looks at the
+                // capability, so its 403 (not the gate's 401) proves the request arrived.
+                state.read_only = true;
+            },
+        );
+        let post = |uri: &'static str| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"token":"stale"}"#))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "203.0.113.7:5555".parse::<SocketAddr>().unwrap(),
+            ));
+            let app = crate::server::test_support::build_router_for_test(state.clone());
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+
+        assert_eq!(post("/api/push/action").await, StatusCode::FORBIDDEN);
+        // Every other push route still needs the token.
+        assert_eq!(post("/api/push/subscribe").await, StatusCode::UNAUTHORIZED);
     }
 
     /// Plugin page deep links and plugin icon `<img>` loads cannot carry a device binding

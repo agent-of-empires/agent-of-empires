@@ -1188,7 +1188,7 @@ mod tests {
         let mut previous_session = None;
         for (index, revoke) in [false, false, true].into_iter().enumerate() {
             if revoke {
-                assert_eq!(state.login_manager.logout_all().await, 1);
+                assert_eq!(state.login_manager.logout_all().await.len(), 1);
             }
             let outcome = attempt(classify(cli.command.as_ref()).unwrap(), &source).await;
             assert_eq!(outcome.exit, 0, "read {index}: {:?}", outcome.stderr);
