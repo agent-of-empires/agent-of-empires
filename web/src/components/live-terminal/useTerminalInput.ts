@@ -18,8 +18,9 @@ import {
 } from "./keySequences";
 
 const textareaOf = (e: Event) => (e.target instanceof HTMLTextAreaElement ? e.target : null);
+const isImage = (f: { type: string }) => f.type.startsWith("image/");
 
-/** Keyboard, IME, and paste handling for the hidden terminal input and App's persistent keyboard proxy. */
+/** Keyboard, IME, paste, and file drop handling for the hidden terminal input and App's persistent keyboard proxy. */
 export function useTerminalInput({
   active,
   inputRef,
@@ -171,6 +172,23 @@ export function useTerminalInput({
     [sendData],
   );
 
+  /** Uploads images, which cannot be typed into the pane, and pastes the paths the agent can read. */
+  const pasteImages = useCallback(
+    async (text: string, imageFiles: File[], canWrite: () => boolean) => {
+      const paths = (await Promise.all(imageFiles.map((f) => uploadPastedImage(f, canWrite)))).filter(
+        (p): p is string => p != null,
+      );
+      const parts = [text.trim(), ...paths.map(escapePastePath)].filter((s) => s.length > 0);
+      const target = inputRef.current;
+      if (!canWrite() || parts.length === 0 || !target) return;
+      // A background session may finish its paste but must not invalidate the foreground proxy.
+      if (activeRef.current) invalidateRetainedImeContext(target);
+      else resetHiddenInput(target);
+      sendPaste(` ${parts.join(" ")} `, false);
+    },
+    [inputRef, sendPaste, uploadPastedImage],
+  );
+
   const onPaste = useCallback(
     (e: ClipboardEvent) => {
       const canWrite = captureWriteAdmission();
@@ -183,29 +201,43 @@ export function useTerminalInput({
       const imageFiles = Array.from(e.clipboardData?.items ?? [])
         .filter((it) => it.kind === "file")
         .map((it) => it.getAsFile())
-        .filter((f): f is File => f != null && f.type.startsWith("image/"));
+        .filter((f): f is File => f != null && isImage(f));
       e.preventDefault();
       invalidateRetainedImeContext(textareaOf(e));
       if (imageFiles.length === 0) {
         if (text) sendPaste(text, false);
         return;
       }
-      // Images cannot be typed into the pane: upload them and paste the paths the agent can read.
-      void (async () => {
-        const paths = (await Promise.all(imageFiles.map((f) => uploadPastedImage(f, canWrite)))).filter(
-          (p): p is string => p != null,
-        );
-        const parts = [text.trim(), ...paths.map(escapePastePath)].filter((s) => s.length > 0);
-        const target = inputRef.current;
-        if (!canWrite() || parts.length === 0 || !target) return;
-        // A background session may finish its paste but must not invalidate the foreground proxy.
-        if (activeRef.current) invalidateRetainedImeContext(target);
-        else resetHiddenInput(target);
-        const pasted = ` ${parts.join(" ")} `;
-        sendPaste(pasted, false);
-      })();
+      void pasteImages(text, imageFiles, canWrite);
     },
-    [inputRef, sendPaste, uploadPastedImage, captureWriteAdmission],
+    [sendPaste, pasteImages, captureWriteAdmission],
+  );
+
+  // Taking every file drag keeps a stray drop from navigating the tab to the file.
+  const onDragOver = useCallback(
+    (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      // Safari lists no items during a file drag, so only a listing without an image refuses it.
+      const items = Array.from(e.dataTransfer.items);
+      const images = items.length === 0 || items.some(isImage);
+      e.dataTransfer.dropEffect = images && captureWriteAdmission()() ? "copy" : "none";
+    },
+    [captureWriteAdmission],
+  );
+
+  /** Types the uploaded images' paths, as a native terminal types a dropped file's path; true when it took any. */
+  const onDrop = useCallback(
+    (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes("Files")) return false;
+      e.preventDefault();
+      const canWrite = captureWriteAdmission();
+      const imageFiles = Array.from(e.dataTransfer.files).filter(isImage);
+      if (!canWrite() || imageFiles.length === 0) return false;
+      void pasteImages("", imageFiles, canWrite);
+      return true;
+    },
+    [pasteImages, captureWriteAdmission],
   );
 
   // Composition text is sent by the hidden input's diff at compositionend; this only gates key handling.
@@ -241,5 +273,5 @@ export function useTerminalInput({
     };
   }, [active, onKeyDownCapture, onKeyDown, handleProxyInput, onPaste, onCompositionStart, onCompositionEnd]);
 
-  return { onKeyDown, onKeyDownCapture, onPaste, onCompositionStart, onCompositionEnd };
+  return { onKeyDown, onKeyDownCapture, onPaste, onDragOver, onDrop, onCompositionStart, onCompositionEnd };
 }

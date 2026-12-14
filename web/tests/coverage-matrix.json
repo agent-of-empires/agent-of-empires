@@ -620,6 +620,22 @@
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
+      "id": "terminal.live-image-drop",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/live-terminal-input.spec.ts",
+        "src/components/__tests__/MobileLiveTerminal.paste.test.tsx",
+        "src/components/__tests__/LiveTerminalView.restart.test.tsx"
+      ],
+      "components": [
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/useTerminalInput.ts"
+      ],
+      "notes": "Dropping an image on the desktop terminal uploads it through paste-image, types the returned path into the pane and focuses it (#6979); one the Daemon refuses as too large shows an error toast and types nothing. LiveTerminalView.restart.test.tsx covers the too-large, unsupported-format and failed-upload notices through the real hook and API client. Vitest covers the drop cursor refusing a drag listing no image but taking Safari's empty listing, non-image files skipped, the escaped path, and a read-only drop or non-file drag uploading nothing."
+    },
+    {
       "id": "terminal.live-glyph-cell-width",
       "kind": "mocked-playwright",
       "risk": "high",

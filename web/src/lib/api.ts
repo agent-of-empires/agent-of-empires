@@ -529,25 +529,41 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
+const PASTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+/** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
+export class PasteImageError extends Error {
+  readonly reason: "too_large" | "unsupported" | "failed";
+  constructor(reason: PasteImageError["reason"]) {
+    super(`image upload ${reason}`);
+    this.reason = reason;
+  }
+}
+
 /**
- * Upload a clipboard image pasted into the live terminal. The host writes it
+ * Upload an image pasted or dropped into the live terminal. The host writes it
  * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Returns null on any failure.
- * See #2678.
+ * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
+ * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
+ * when it fails. See #2678.
  */
 export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+  if (!canUpload()) return null;
+  // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
+  if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
+  let reply: Reply;
   try {
-    if (!canUpload()) return null;
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    const body = await fetchJson<Payload>(
-      `/api/sessions/${id}/paste-image`,
-      jsonInit("POST", { mime_type: file.type, data }),
-    );
-    return stringField(body, "path") ?? null;
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
   } catch {
-    return null;
+    throw new PasteImageError("failed");
   }
+  const path = reply.ok ? stringField(reply.payload, "path") : undefined;
+  if (path !== undefined) return path;
+  if (reply.status === 413) throw new PasteImageError("too_large");
+  // The Daemon's 400s for an encoded file are an empty one or bytes that are not an accepted image.
+  throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
