@@ -1046,6 +1046,23 @@
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
+      "id": "ui.primary-label-on-brand",
+      "kind": "deferred",
+      "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/6854",
+      "risk": "low",
+      "reason": "Styling only: labels on a hand-written solid brand-600 button use the text-on-brand token and hover to brand-hover. brandLabels.test.ts checks the classes, resolved.rs the contrast, and ConfirmCreateDialogs.test.tsx the label-less checkbox checkmark.",
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/LoginPage.tsx",
+        "web/src/components/TokenEntryPage.tsx",
+        "web/src/components/SuggestionsView.tsx",
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/sidebar/SnoozeModal.tsx",
+        "web/src/components/session-wizard/VolumeIgnoresGlobDialog.tsx"
+      ]
+    },
+    {
       "id": "sessions.startup-recovery",
       "kind": "live-playwright",
       "risk": "high",
