@@ -542,7 +542,7 @@ mod tests {
     }
 
     fn tools() -> Vec<String> {
-        ["claude", "codex", "settl"]
+        ["claude", "codex", "pi"]
             .iter()
             .map(|s| s.to_string())
             .collect()

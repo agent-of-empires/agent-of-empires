@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { pageForTabId, resolveSettingsRoute } from "../settingsRoutes";
+import { fieldShownOn, pageForTabId, pageShownOn, resolveSettingsRoute } from "../settingsRoutes";
 import { descriptor } from "./fixtures";
 
 const field = (key: string, web_tab?: string) => {
@@ -16,6 +16,8 @@ const SCHEMA = [
   ),
   field("web.auto_open_diff_pane", "panels"),
   field("web.mobile_key_bar", "terminal"),
+  field("session.tie_workdir_to_name", "worktrees"),
+  field("session.pre_trust_agent_folders", "worktrees"),
 ];
 
 describe("resolveSettingsRoute", () => {
@@ -47,6 +49,8 @@ describe("resolveSettingsRoute", () => {
     ["session", "session.smart_rename", false, "defaults"],
     [null, "web.auto_open_diff_pane", false, "layout"],
     [null, "web.mobile_key_bar", false, "web-terminal"],
+    ["session", "session.tie_workdir_to_name", false, "worktrees"],
+    [null, "session.pre_trust_agent_folders", false, "worktrees"],
     [null, "web.notify_on_idle", false, "notifications"],
     [null, "sound.enabled", false, "notifications"],
     [null, "systemd.enabled", false, "idle-and-sleep"],
@@ -74,5 +78,22 @@ describe("pageForTabId", () => {
     expect(pageForTabId("session", true)).toBe("trash");
     expect(pageForTabId("trash", false)).toBe("trash");
     expect(pageForTabId("nope", false)).toBeUndefined();
+  });
+});
+
+describe("pageShownOn and fieldShownOn", () => {
+  it.each([
+    ["idle-and-sleep", "systemd.enabled", "linux", true],
+    ["idle-and-sleep", "systemd.enabled", "macos", false],
+    ["idle-and-sleep", "systemd.enabled", undefined, false],
+    ["tmux", "tmux.mouse", "macos", true],
+    ["tmux", "tmux.mouse", undefined, true],
+  ] as const)("%s and %s for a Daemon on %s: %s", (page, key, platform, shown) => {
+    expect(pageShownOn(page, platform)).toBe(shown);
+    expect(fieldShownOn(field(key), platform)).toBe(shown);
+  });
+
+  it("keeps a field with no page, which the palette still toggles directly", () => {
+    expect(fieldShownOn(field("status_hooks.enabled"), "macos")).toBe(true);
   });
 });

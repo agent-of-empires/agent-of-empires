@@ -10,6 +10,7 @@ Docker is the default. Podman and Apple Container are alternatives.
 aoe add --sandbox .
 aoe add --sandbox-image myregistry/custom:v1 .
 aoe add --sandbox -l .
+aoe add --no-sandbox .  # host session even with enabled_by_default on
 aoe remove <session>
 aoe remove <session> --keep-container
 ```
@@ -42,7 +43,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions. Overridable per project. `aoe add --no-sandbox` skips it for one session. If the sandbox is on this way but no container runtime is available, `aoe add` creates a host session without a warning. |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |

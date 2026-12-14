@@ -251,7 +251,7 @@ async fn commit_structured_view(
             // structured rows, so a Running/Waiting status would never settle.
             slot.status = Status::Idle;
             slot.idle_dormant_since = None;
-            slot.idle_entered_at = None;
+            slot.set_idle_entry(None);
             slot.last_error.clear();
             slot.lifecycle_generation = generation;
             slot.acp_load_session_capable = None;
@@ -7473,13 +7473,29 @@ mod tests {
     /// was already refused, and a restart without the selector launches. A pane an earlier attempt
     /// kept is adopted instead.
     #[cfg(unix)]
-    #[tokio::test]
+    #[test]
     #[serial_test::serial]
-    async fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
+    fn an_owed_switch_the_command_selector_refuses_ends_and_a_restart_launches(
     ) -> anyhow::Result<()> {
         if std::env::var_os("AOE_FROZEN_NATIVE_TEST_CHILD").is_some() {
             return crate::process::exec_frozen_environment();
         }
+        // The debug restart chain can overflow nextest's default test stack.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(owed_switch_restart_body())
+            })
+            .expect("spawn the test thread")
+            .join()
+            .expect("the test thread runs to completion")
+    }
+
+    #[cfg(unix)]
+    async fn owed_switch_restart_body() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let _native_helper = crate::session::frozen_test_helper(

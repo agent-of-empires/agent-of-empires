@@ -1731,6 +1731,87 @@ async fn child_cancel_targets_the_child_and_requires_the_capability() {
     let _ = tokio::join!(agent, connection);
 }
 
+#[tokio::test]
+async fn agent_update_after_failed_reset_starts_a_new_turn() {
+    const SESSION_ID: &str = "s-reset-autonomous";
+
+    async fn agent_update(fake: &mut FakeConnection, text: &str) -> Option<TurnIdentity> {
+        let update = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": text },
+                },
+            },
+        });
+        write_line(&fake.agent_write, &update.to_string()).await;
+
+        let mut started = None;
+        loop {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::TurnStarted {
+                    generation,
+                    ordinal,
+                } => {
+                    started = Some(TurnIdentity {
+                        generation,
+                        ordinal,
+                    });
+                }
+                Event::AgentMessageChunk { text: chunk, .. } if chunk == text => return started,
+                _ => {}
+            }
+        }
+    }
+
+    let mut fake = spawn_fake_connection(SESSION_ID, |_| panic!("unexpected prompt")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::time::timeout_at(deadline, async {
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::AcpSessionAssigned { .. }
+        ) {}
+        let old = agent_update(&mut fake, "original work")
+            .await
+            .expect("the first agent update starts a turn");
+        assert_eq!(fake.state.turns.current(), Some(old));
+
+        let (respond_to, outcome) = oneshot::channel();
+        fake.cmd_tx
+            .send(ClientCmd::ResetSession {
+                text: "/clear".into(),
+                deadline,
+                respond_to,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome.await.unwrap(),
+            ResetSessionOutcome::Failed { .. }
+        ));
+        while !matches!(
+            fake.event_rx.recv().await.expect("connection remains open"),
+            Event::Stopped { reason } if reason == "session_reset_failed"
+        ) {}
+        assert_eq!(fake.state.turns.current(), None);
+
+        let newer = agent_update(&mut fake, "continued work")
+            .await
+            .expect("the first agent update after a failed reset publishes TurnStarted");
+        assert_ne!(newer, old);
+        assert_eq!(fake.state.turns.current(), Some(newer));
+    })
+    .await
+    .expect("failed reset and both agent updates are processed");
+
+    fake.agent.abort();
+    fake.connection.abort();
+    let _ = tokio::join!(fake.agent, fake.connection);
+}
+
 /// A reset is refused while a child runs, since it would orphan the child's
 /// routes, and goes through once the child reports idle.
 #[tokio::test]

@@ -4261,14 +4261,9 @@ mod tests {
             ("my-pi", "pi --profile work"),
             ("own-pi", "pi"),
             ("my-claude", "claude"),
-            ("my-settl", "settl"),
         ]);
-        let detect_as = custom_agents(&[
-            ("my-pi", "pi"),
-            ("own-pi", "pi"),
-            ("my-claude", "claude"),
-            ("my-settl", "settl"),
-        ]);
+        let detect_as =
+            custom_agents(&[("my-pi", "pi"), ("own-pi", "pi"), ("my-claude", "claude")]);
         let acp = custom_agents(&[("own-pi", "own-pi-acp")]);
         let entries = build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted());
         // (terminal, structured): a terminal session runs the base CLI, a structured one its adapter.
@@ -4276,7 +4271,6 @@ mod tests {
             ("my-pi", (true, true)),
             ("own-pi", (true, false)),
             ("my-claude", (false, false)),
-            ("my-settl", (true, false)),
         ] {
             let entry = entries.iter().find(|e| e.name == name).unwrap();
             assert_eq!(

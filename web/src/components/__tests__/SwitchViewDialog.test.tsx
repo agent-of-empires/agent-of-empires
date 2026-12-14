@@ -270,8 +270,10 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onCancel).not.toHaveBeenCalled();
 
     resolveDisable(new Response("nope", { status: 409 }));
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("nope"));
-    await waitFor(() => expect(confirm.disabled).toBe(false));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toBe("nope");
+      expect(confirm.disabled).toBe(false);
+    });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
   });

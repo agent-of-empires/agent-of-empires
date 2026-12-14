@@ -2878,7 +2878,7 @@ fn admit_restart(
     }
     row.touch_last_accessed();
     row.idle_dormant_since = None;
-    row.idle_entered_at = None;
+    row.set_idle_entry(None);
     row.last_error.clear();
     row.last_error_check = None;
     row.status = Status::Starting;
@@ -4313,7 +4313,7 @@ async fn prepare_agent_session_inner(
                     now,
                 )?;
                 row.idle_dormant_since = None;
-                row.idle_entered_at = None;
+                row.set_idle_entry(None);
                 row.last_error.clear();
                 if row.is_structured() {
                     row.status = Status::Idle;

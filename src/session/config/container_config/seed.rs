@@ -2595,7 +2595,7 @@ mod tests {
         let codex = home.join("private-codex");
         let wrapped = home.join("private-wrapped-codex");
         let unverified = home.join("private-remote-codex");
-        let host_only = home.join("private-settl");
+        let unmounted = home.join("private-unmounted");
         for path in [&source, &active] {
             fs::create_dir_all(path).unwrap();
         }
@@ -2608,10 +2608,10 @@ mod tests {
             fs::write(root.join("sessions/other.jsonl"), b"OTHER_PROFILE_HISTORY").unwrap();
             symlink(root.join("sessions"), source.join(resource)).unwrap();
         }
-        fs::create_dir_all(host_only.join("sessions")).unwrap();
-        fs::write(host_only.join("sessions/other.jsonl"), b"HOST_ONLY_HISTORY").unwrap();
+        fs::create_dir_all(unmounted.join("sessions")).unwrap();
+        fs::write(unmounted.join("sessions/other.jsonl"), b"UNMOUNTED_HISTORY").unwrap();
         symlink(
-            host_only.join("sessions/other.jsonl"),
+            unmounted.join("sessions/other.jsonl"),
             source.join("settings.json"),
         )
         .unwrap();
@@ -2620,11 +2620,11 @@ mod tests {
         fs::write(
             profile.join("config.toml"),
             format!(
-                "[session]\nagent_detect_as = {{ codex = \"claude\", \"wrapped-codex\" = \"claude\", \"remote-codex\" = \"claude\" }}\nagent_execution_as = {{ \"wrapped-codex\" = \"codex\" }}\ncustom_agents = {{ \"wrapped-codex\" = \"wrapper --serve\", \"remote-codex\" = \"ssh remote codex\" }}\nagent_config_dir = {{ codex = {:?}, \"wrapped-codex\" = {:?}, \"remote-codex\" = {:?}, settl = {:?} }}\n",
+                "[session]\nagent_detect_as = {{ codex = \"claude\", \"wrapped-codex\" = \"claude\", \"remote-codex\" = \"claude\" }}\nagent_execution_as = {{ \"wrapped-codex\" = \"codex\" }}\ncustom_agents = {{ \"wrapped-codex\" = \"wrapper --serve\", \"remote-codex\" = \"ssh remote codex\" }}\nagent_config_dir = {{ codex = {:?}, \"wrapped-codex\" = {:?}, \"remote-codex\" = {:?}, \"unmounted-agent\" = {:?} }}\n",
                 codex.display().to_string(),
                 wrapped.display().to_string(),
                 unverified.display().to_string(),
-                host_only.display().to_string(),
+                unmounted.display().to_string(),
             ),
         )
         .unwrap();
