@@ -1370,6 +1370,7 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
         PromptSubmitError::StopFenced
         | PromptSubmitError::RevivalRefused
         | PromptSubmitError::Turn(SendTurnError::RevivalRefused)
+        | PromptSubmitError::Turn(SendTurnError::ContainerMissing)
         | PromptSubmitError::Turn(SendTurnError::NotOwner)
         | PromptSubmitError::Turn(SendTurnError::LoginRequired(_))
         | PromptSubmitError::Turn(SendTurnError::HookFailed(_))

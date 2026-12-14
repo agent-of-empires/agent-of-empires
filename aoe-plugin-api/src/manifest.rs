@@ -664,9 +664,32 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: where the desktop dashboard lists the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PagePlacement>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
+}
+
+/// Where the desktop dashboard lists a page; a phone lists every page in its drawer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagePlacement {
+    /// An icon button in the top bar.
+    #[default]
+    Header,
+    /// A row in the sidebar (API v41).
+    Sidebar,
+}
+
+impl PagePlacement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PagePlacement::Header => "header",
+            PagePlacement::Sidebar => "sidebar",
+        }
+    }
 }
 
 /// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
@@ -2601,13 +2624,13 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
-        if self.api_version < 41 {
+        if self.api_version < 44 {
             check(
                 !self
                     .capabilities
                     .iter()
                     .any(|c| c.as_str() == "session.transcript.provide"),
-                "the session.transcript.provide capability requires api_version >= 41".into(),
+                "the session.transcript.provide capability requires api_version >= 44".into(),
             );
         }
         if self.api_version < 20 {
@@ -2775,13 +2798,21 @@ impl PluginManifest {
             );
             if u.slot != UiSlot::Page {
                 check(
-                    u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
+                    u.title.is_none()
+                        && u.icon.is_none()
+                        && u.entry.is_none()
+                        && !u.deep_link
+                        && u.placement.is_none(),
                     format!(
-                        "ui[{i}]: title, icon, entry and deep_link are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link and placement are only valid on a page slot"
                     ),
                 );
                 continue;
             }
+            check(
+                self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
+                format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
+            );
             // The id is a URL path segment of the page route.
             check(
                 u.id.bytes()
@@ -3454,6 +3485,49 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn page_placement_is_page_only_and_sidebar_needs_api_41() {
+        let page = |api: u32, extra: &str| {
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        for (extra, want) in [
+            ("", None),
+            ("placement = \"header\"\n", Some(PagePlacement::Header)),
+            ("placement = \"sidebar\"\n", Some(PagePlacement::Sidebar)),
+        ] {
+            let m = PluginManifest::from_toml_str(&page(41, extra)).expect("parses");
+            assert_eq!(m.ui[0].placement, want, "{extra:?}");
+        }
+        rejects(&[
+            (
+                "sidebar before api_version 41",
+                page(40, "placement = \"sidebar\"\n"),
+                "placement = \"sidebar\" requires api_version >= 41",
+            ),
+            (
+                "placement on another slot",
+                format!(
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"sidebar\"\n"
+                ),
+                "only valid on a page slot",
+            ),
+            (
+                "the default placement on another slot",
+                format!(
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"header\"\n"
+                ),
+                "only valid on a page slot",
+            ),
+            (
+                "unknown placement",
+                page(41, "placement = \"footer\"\n"),
+                "unknown variant",
+            ),
+        ]);
     }
 
     #[test]

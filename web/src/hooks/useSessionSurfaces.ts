@@ -24,6 +24,9 @@ import type { SessionResponse } from "../lib/types";
 const RETRY_MS = 1_000;
 const MAX_ATTEMPTS = 3;
 
+/** The ids reported while this device's preference names the runtime's own surface. */
+const EMPTY_SESSIONS: ReadonlySet<string> = new Set();
+
 interface SurfaceReadState {
   identity: string;
   read: SurfaceRead;
@@ -64,7 +67,11 @@ export function useSessionSurfaces(session: SessionResponse | null): {
       : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
   const trigger = `${pluginKey(plugins)}\u0000${generation}`;
   const id = session?.id ?? null;
-  const [cursor, setCursor] = useState<ReadCursor>({ identity, trigger, attempt: 0 });
+  const [cursor, setCursor] = useState<ReadCursor>({
+    identity,
+    trigger,
+    attempt: 0,
+  });
   // A new identity or plugin set starts its own retries.
   if (cursor.identity !== identity || cursor.trigger !== trigger) setCursor({ identity, trigger, attempt: 0 });
   const [state, setState] = useState<SurfaceReadState | null>(null);
@@ -82,7 +89,14 @@ export function useSessionSurfaces(session: SessionResponse | null): {
             : { identity, read: "failed", document: null },
       );
       if (!document && cursor.attempt + 1 < MAX_ATTEMPTS) {
-        retry = setTimeout(() => setCursor((current) => ({ ...current, attempt: current.attempt + 1 })), RETRY_MS);
+        retry = setTimeout(
+          () =>
+            setCursor((current) => ({
+              ...current,
+              attempt: current.attempt + 1,
+            })),
+          RETRY_MS,
+        );
       }
     });
     return () => {
@@ -141,7 +155,10 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // What this device last drew, so a re-read keeps the panel instead of swapping it while
   // the document is in flight. Keyed by Session and runtime: another Session's surface says
   // nothing, and a Session that changed runtime has not been drawn in its new one.
-  const [drawn, setDrawn] = useState<{ key: string | null; surface: Surface } | null>(null);
+  const [drawn, setDrawn] = useState<{
+    key: string | null;
+    surface: Surface;
+  } | null>(null);
   const sessionId = session?.id ?? null;
   const drawnKey = sessionId === null ? null : `${sessionId}\u0000${view}`;
   // Remembered from what was drawn, so the choice outlives this render's document.
@@ -162,11 +179,24 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // the remembered set never lags the panel this device is actually showing.
   const remembered = cardSessionIds(cardSessions, session, resolved, read === "ready");
   if (remembered !== cardSessions) setCardSessions(remembered);
+  // What the rest of the dashboard may predict from. A pane's cards are only what this
+  // preference names, so a device that has chosen the terminal keeps the ids but predicts
+  // and keeps no feed for them: a tap then opens the terminal it will actually draw.
+  const drawnAsCards = useMemo(
+    () => (preferredSurface(preference, view) === "structured" ? cardSessions : EMPTY_SESSIONS),
+    [preference, view, cardSessions],
+  );
   if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved)) {
     setDrawn({ key: drawnKey, surface: resolved });
   }
   // Both surfaces exist only on a pane runtime whose plugin feeds a transcript.
   const canChoose = !!document && document.terminal !== null && hasStructuredSurface(document);
   const choose = useCallback((surface: Surface) => setPreference(preferenceFor(surface, view)), [setPreference, view]);
-  return { surface: resolved, preference, canChoose, cardSessions, choose };
+  return {
+    surface: resolved,
+    preference,
+    canChoose,
+    cardSessions: drawnAsCards,
+    choose,
+  };
 }

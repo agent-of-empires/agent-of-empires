@@ -70,7 +70,6 @@ describe("MobileTerminalToolbar keys", () => {
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
       "Escape",
       "Tab",
-      "Ctrl",
       "Paste from clipboard",
     ]);
     cleanup();

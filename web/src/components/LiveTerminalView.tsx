@@ -82,7 +82,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const { focusTarget, dataTerm } = base;
   // Two docks can each show a paired terminal, so paired focus intents name the one they mean.
   const focusIndex = surface === "agent" ? undefined : terminalIndex;
-  const focusSession = surface === "agent" ? undefined : session.id;
+  const focusSession = session.id;
   // Paired terminals carry their instance index as a query param so the
   // server attaches the right tmux session; the agent surface ignores it.
   const wsPath = surface === "agent" ? base.wsPath : `${base.wsPath}?index=${terminalIndex}`;
@@ -519,15 +519,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     retryEnsure,
   ]);
 
-  // Drain a pending focus latch once the pane is mounted.
+  // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || ensureState !== "ready") return;
+    if (readOnly || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Cmd+` shortcut focuses this terminal when it is the dispatched target.
+  // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {
+    if (!active) return;
     const onFocusEvent = (e: Event) => {
       const detail = (e as CustomEvent<FocusTerminalDetail>).detail;
       if (policyRef.current.readOnly || !focusIntentMatches(detail, focusTarget, focusIndex, focusSession)) return;
@@ -538,7 +539,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     };
     window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
-  }, [focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   // Stop then Start leaves a dead pane's closed socket behind. Latch the Start edge until the 4001 close
   // arrives (either order), consume it once so a crash-looping agent cannot retrigger it, and drop it
