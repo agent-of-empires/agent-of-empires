@@ -462,20 +462,19 @@ test.describe("Plugin pages (#4460)", () => {
   }) => {
     const plain = { ...PAGE, split_view: false };
     await mockApis(page, [plain]);
-    let listServed!: () => void;
-    const served = new Promise<void>((resolve) => (listServed = resolve));
-    await page.route(/\/api\/sessions(\?.*)?$/, async (r) => {
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
       if (r.request().method() !== "GET") return r.fallback();
       const unread = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", unread: true };
-      await r.fulfill({
+      return r.fulfill({
         headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
         json: { sessions: [sessionResponse(unread)], workspace_ordering: [] },
       });
-      listServed();
     });
     // Pages land after the list: the order in which `?session=` alone used to mark the session read.
+    let releasePages!: () => void;
+    const pagesReleased = new Promise<void>((resolve) => (releasePages = resolve));
     await page.route("**/api/plugins/ui-state", async (r) => {
-      await served;
+      await pagesReleased;
       await r.fulfill({ json: { entries: [], notifications: [], pages: [plain] } });
     });
     const writes: string[] = [];
@@ -490,6 +489,9 @@ test.describe("Plugin pages (#4460)", () => {
     });
 
     await page.goto("/plugins/acme.kit/board?session=sess-a");
+    // The unread session counts as needing you once the list has rendered.
+    await expect(page.getByTestId("topbar-attention-live-region")).toHaveText("1 needs you");
+    releasePages();
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
