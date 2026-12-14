@@ -222,16 +222,24 @@ pub struct CliCreationOptions {
     /// `None` follows `worktree.workspace_by_default` on the Daemon host.
     #[serde(default)]
     pub workspace: Option<bool>,
+    /// Skip `sandbox.enabled_by_default` on the Daemon host.
+    #[serde(default)]
+    pub no_sandbox: bool,
     pub worktree_path_id: Option<String>,
 }
 
-/// Published suggestion that started a session. The server sets the profile.
+/// Published suggestion that started a session. The server sets the profile,
+/// and stamps `source_url` from the published item rather than taking it from
+/// the request, so a Session remembers what it was started for even after the
+/// item is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionOrigin {
     pub provider_id: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1654,6 +1662,16 @@ pub struct QueuedPromptEntry {
     /// Where it was queued from, assigned by the daemon.
     #[serde(default, skip_serializing_if = "PromptOrigin::is_unknown")]
     pub origin: PromptOrigin,
+}
+
+/// A row returned by GET /queue, with its delivery state derived by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedPromptView {
+    #[serde(flatten)]
+    pub entry: QueuedPromptEntry,
+    /// Delivery is unconfirmed. Removing this row lets the queue continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// Ephemeral worker lifecycle; never persisted to the event log.

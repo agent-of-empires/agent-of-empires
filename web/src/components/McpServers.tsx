@@ -366,7 +366,6 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     toggle: rowFor(toggles.list, entry.s),
     ownToggle: rowFor(ownList, entry.s),
   }));
-  const repeated = new Set(servers.map(({ s }) => s.name)).size !== servers.length;
 
   return (
     <div data-testid="mcp-panel" className="space-y-6">
@@ -439,7 +438,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
               const owned = !readOnly && s.provenance === "global";
               return (
                 <ServerRow
-                  key={repeated ? `${off ? "off" : "on"}:${s.name}` : s.name}
+                  key={`${s.provenance}\0${s.name}`}
                   s={s}
                   off={off}
                   busy={busy || toggles.busy}

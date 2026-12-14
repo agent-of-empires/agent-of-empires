@@ -1,5 +1,5 @@
 {
-  "current_version": 79,
+  "current_version": 80,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -26,7 +26,7 @@
       "project_group_collapsed": [
         "string"
       ],
-      "projects_more_options_open": "boolean",
+      "projects_more_options": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
       "setup_deferred": "boolean",
@@ -585,6 +585,9 @@
         }
       },
       "project_path": "string",
+      "prompt_receipts": {
+        "prompt-id": "string"
+      },
       "queued_prompt_next_seq": "number",
       "queued_prompts": [
         {
@@ -785,7 +788,8 @@
       "suggestion": {
         "id": "string",
         "profile": "string",
-        "provider_id": "string"
+        "provider_id": "string",
+        "source_url": "string"
       },
       "terminal_handoff": {
         "context": {
