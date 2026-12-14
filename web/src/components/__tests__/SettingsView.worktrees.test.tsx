@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import * as api from "../../lib/api";
-import { resetSettingsStore } from "../../lib/settingsStore";
+import { resetSettingsStore, useProfileSettings } from "../../lib/settingsStore";
 import { previewWorktreePath } from "../../lib/worktreePathPreview";
 
 const PROFILES = [{ name: "main", is_default: true }];
@@ -164,6 +164,32 @@ describe("Worktrees", () => {
     await waitFor(() => expect(api.fetchSettings).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(pathInput().value).toBe("../{repo-name}-worktrees/{branch}"));
     expect(preview().textContent).toBe("For my-app on fix-login → ../my-app-worktrees/fix-login");
+  });
+
+  it("keeps the preview on the field's text when it is focused again before a rejected save settles", async () => {
+    // Shows the store's saved value, so the test can wait for the rollback the focused field hides.
+    function SavedPath() {
+      const settings = useProfileSettings("main").settings as { worktree?: { path_template?: string } } | null;
+      return <span data-testid="saved-path">{settings?.worktree?.path_template}</span>;
+    }
+    render(
+      <>
+        <SettingsView onClose={() => {}} tab="worktrees" onSelectTab={() => {}} onServerAboutRefresh={() => {}} />
+        <SavedPath />
+      </>,
+    );
+    await screen.findByText("Where worktrees go");
+    let settle!: (outcome: "rejected") => void;
+    vi.mocked(api.updateSettings).mockImplementationOnce(() => new Promise((r) => (settle = r)));
+    fireEvent.focus(pathInput());
+    fireEvent.change(pathInput(), { target: { value: "~/wt/{branch}" } });
+    fireEvent.blur(pathInput());
+    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
+    fireEvent.focus(pathInput());
+    settle("rejected");
+    await waitFor(() => expect(screen.getByTestId("saved-path").textContent).toBe("../{repo-name}-worktrees/{branch}"));
+    expect(pathInput().value).toBe("~/wt/{branch}");
+    expect(preview().textContent).toBe("For my-app on fix-login → ~/wt/fix-login");
   });
 
   it("keeps the preview on the text the field shows after Enter", async () => {

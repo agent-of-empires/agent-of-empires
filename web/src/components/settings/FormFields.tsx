@@ -212,6 +212,10 @@ export function TextField({
           draft.props.onChange(e);
           onDraft(draft.editing ? e.target.value : null);
         },
+        onFocus: () => {
+          draft.props.onFocus();
+          onDraft(draft.props.value);
+        },
       }
     : draft.props;
 
