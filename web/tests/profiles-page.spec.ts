@@ -267,6 +267,39 @@ test.describe("phone", () => {
     await expect(section(page).getByRole("button", { name: "Rename clients" })).toBeVisible();
   });
 
+  test("a Profile's page reached by Forward after a wide pick edits the Profile it names", async ({ page }) => {
+    await installProfilesPageMocks(page, { profiles: ["main", "work", "clients"] });
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await page.goBack();
+    await expect(list(page)).toBeVisible();
+
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await list(page).getByRole("button", { name: "clients", exact: true }).click();
+    await expect(section(page).getByRole("button", { name: "Rename clients" })).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goForward();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
+  });
+
+  test("a Profile's page reloaded on a wide screen edits the Profile it names after narrowing", async ({ page }) => {
+    await installProfilesPageMocks(page, { profiles: ["main", "work", "clients"] });
+    await openProfiles(page);
+    await list(page).getByRole("button", { name: "work", exact: true }).tap();
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await page.reload();
+    await expect(section(page).getByRole("button", { name: "Rename main" })).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(header(page).getByRole("heading", { name: "work" })).toBeVisible();
+    await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
+  });
+
   test("a Profile's page leaves the explainer to the list", async ({ page }) => {
     await installProfilesPageMocks(page, { profiles: ["main", "work"] });
     await openProfiles(page);

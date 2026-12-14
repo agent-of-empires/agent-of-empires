@@ -27,7 +27,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
   const inputRef = useRef<HTMLInputElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waiting = useRef<string | null>(null);
-  // Text whose newest save didn't commit; the next flush resends it.
+  // Text whose newest save didn't commit; the next flush resends it. A newer save replaces it.
   const unsaved = useRef<string | null>(null);
   const inFlight = useRef<Promise<SaveOutcome> | null>(null);
   const latest = useRef<string | null>(null);
@@ -36,6 +36,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
 
   const save = (text: string): Promise<SaveOutcome> => {
     const mine = ++seq.current;
+    unsaved.current = null;
     if (mounted.current) setStatus({ kind: "saving" });
     const trimmed = text.trim();
     const request = updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {

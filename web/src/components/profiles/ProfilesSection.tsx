@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { SETTINGS_TITLE_ID, settingsSubPageOf } from "../settings/settingsSubPage";
@@ -57,43 +57,68 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const location = useLocation();
   const wide = useIsWideViewport();
   const [profiles, setProfiles] = useState<ProfileInfo[] | null>(null);
-  const [selected, setSelected] = useState("");
+  const [picked, setPicked] = useState("");
   // A phone shows the list, then the picked Profile in its place, as its own history entry so Back returns to the list.
   const detailName = wide ? null : (settingsSubPageOf(location.state)?.profile ?? null);
   const phoneDetail = detailName !== null && !!profiles?.some((p) => p.name === detailName);
+  // The Profile every control edits: the one the phone's Profile page names, however that entry was reached.
+  const selected = (phoneDetail && detailName) || picked;
+  // The detail a phone showed last, so leaving it returns focus to that row.
+  const shownDetail = useRef<string | null>(null);
   const sectionRef = useRef<HTMLDivElement>(null);
   const wasDetail = useRef(false);
   // The Profile a reload or Forward reopens on, read once by the first load.
   const reopenDetail = useRef(detailName);
-  const [profileSettings, setProfileSettings] = useState<ProfileSettingsResponse | null>(null);
-  const [globalHooks, setGlobalHooks] = useState<HooksOverride | undefined>(undefined);
+  // Settings load per selection; a result counts only for the selection that asked for it.
+  const selection = useMemo(() => ({ name: selected }), [selected]);
+  const [loaded, setLoaded] = useState<{
+    selection: { name: string };
+    profile: ProfileSettingsResponse | null;
+    hooks: HooksOverride | undefined;
+  } | null>(null);
+  const current = loaded?.selection === selection ? loaded : null;
+  const profileSettings = current?.profile ?? null;
+  const globalHooks = current?.hooks;
   const [error, setError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState<NameInput | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // A rename replaces the description field, so the field takes no edits until the rename settles.
+  const [renaming, setRenaming] = useState(false);
   const flushDescription = useRef<(() => Promise<SaveOutcome>) | null>(null);
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
   const [refocusDelete, setRefocusDelete] = useState(false);
-  // Drops a slow load for a previously selected profile.
-  const loadSeq = useRef(0);
+  useEffect(() => {
+    if (!selection.name) return;
+    let stale = false;
+    Promise.all([getProfileSettings(selection.name), fetchMachineSettings()])
+      .then(([profile, global]) => {
+        if (!stale) setLoaded({ selection, profile, hooks: global?.hooks });
+      })
+      .catch(() => {
+        if (!stale) setError("Couldn't load this Profile's settings.");
+      });
+    return () => {
+      stale = true;
+    };
+  }, [selection]);
 
   const selectProfile = (name: string) => {
     void flushDescription.current?.();
-    setSelected(name);
+    setPicked(name);
     setConfirmingDelete(false);
     setRefocusDelete(false);
-    setProfileSettings(null);
-    setGlobalHooks(undefined);
-    const seq = ++loadSeq.current;
-    if (!name) return;
-    Promise.all([getProfileSettings(name), fetchMachineSettings()])
-      .then(([profile, global]) => {
-        if (seq !== loadSeq.current) return;
-        setProfileSettings(profile);
-        setGlobalHooks(global?.hooks);
-      })
-      .catch(() => {
-        if (seq === loadSeq.current) setError("Couldn't load this Profile's settings.");
-      });
+  };
+
+  // A row click waits for the description to save and stays on this Profile unless it did, as a rename does.
+  const pickProfile = async (name: string) => {
+    if (name !== selected) {
+      if (((await flushDescription.current?.()) ?? "committed") !== "committed") {
+        return setError(`The description didn't save, so ${selected} is still open.`);
+      }
+      setError(null);
+      selectProfile(name);
+    }
+    openDetail(name);
   };
 
   const reload = async () => setProfiles(await fetchProfiles());
@@ -125,11 +150,13 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // Entering the detail focuses the header's title (the Profile's name); leaving it returns focus to the row it was
   // opened from.
   useEffect(() => {
-    if (phoneDetail) document.getElementById(SETTINGS_TITLE_ID)?.focus();
-    else if (wasDetail.current) {
+    if (phoneDetail) {
+      shownDetail.current = selected;
+      document.getElementById(SETTINGS_TITLE_ID)?.focus();
+    } else if (wasDetail.current) {
       const rows = sectionRef.current?.querySelectorAll<HTMLElement>("[data-profile]") ?? [];
       Array.from(rows)
-        .find((row) => row.dataset.profile === selected)
+        .find((row) => row.dataset.profile === shownDetail.current)
         ?.focus();
     }
     wasDetail.current = phoneDetail;
@@ -168,16 +195,21 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     if (mode === "rename" && trimmed === selected) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    // A rename replaces the description field, so it waits for the description to save and stops if it didn't.
-    if (mode === "rename" && ((await flushDescription.current?.()) ?? "committed") !== "committed") {
-      return setError(`The description didn't save, so ${selected} wasn't renamed.`);
-    }
-    const ok = mode === "create" ? await createProfile(trimmed) : await renameProfile(selected, trimmed);
-    if (!ok) return setError(mode === "create" ? `Couldn't create ${trimmed}.` : `Couldn't rename ${selected}.`);
+    if (mode === "rename") {
+      setRenaming(true);
+      const refused = ((await flushDescription.current?.()) ?? "committed") !== "committed";
+      if (refused || !(await renameProfile(selected, trimmed))) {
+        setRenaming(false);
+        return setError(
+          refused ? `The description didn't save, so ${selected} wasn't renamed.` : `Couldn't rename ${selected}.`,
+        );
+      }
+    } else if (!(await createProfile(trimmed))) return setError(`Couldn't create ${trimmed}.`);
     if (mode === "rename") await onRenamed();
     closeInput();
     await reload();
     selectProfile(trimmed);
+    setRenaming(false);
     if (mode === "create") openDetail(trimmed);
     else if (phoneDetail) openDetail(trimmed, true);
   };
@@ -326,10 +358,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 data-profile={p.name}
                 type="button"
                 aria-current={p.name === selected ? "true" : undefined}
-                onClick={() => {
-                  if (p.name !== selected) selectProfile(p.name);
-                  openDetail(p.name);
-                }}
+                onClick={() => void pickProfile(p.name)}
                 className={`flex items-center gap-2 text-left cursor-pointer md:min-h-8 md:px-3 md:rounded-md md:text-body max-md:min-h-12 max-md:px-4 max-md:text-[16px] max-md:[&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)] max-md:active:bg-surface-700/60 ${
                   p.name === selected
                     ? "md:bg-surface-700/70 text-text-primary"
@@ -432,7 +461,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 key={`description:${selectedInfo.name}`}
                 profile={selectedInfo.name}
                 stored={profileSettings ? (profileSettings.description ?? "") : null}
-                readOnly={readOnly}
+                readOnly={readOnly || renaming}
                 flushRef={flushDescription}
               />
 

@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { ProfilesSection } from "../ProfilesSection";
 import { DESCRIPTION_SAVE_DELAY_MS } from "../ProfileDescriptionField";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
+import { onSettingsChanged } from "../../../lib/settingsEvents";
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -115,7 +116,10 @@ type Api = ReturnType<typeof mount>;
 
 async function selectWork(api: Api) {
   const list = await api.findByRole("group", { name: "Profiles" });
-  fireEvent.click(within(list).getByRole("button", { name: "work" }));
+  const work = within(list).getByRole("button", { name: "work" });
+  fireEvent.click(work);
+  // A click first waits for the description save, so the switch lands a tick later.
+  await waitFor(() => expect(work.getAttribute("aria-current")).toBe("true"));
   await waitFor(() => api.getByText("echo global"));
 }
 
@@ -134,8 +138,19 @@ function renameTo(api: Api, name: string) {
   fireEvent.keyDown(input, { key: "Enter" });
 }
 
-// Lets every queued promise settle, so a request the code would send without waiting has been sent.
-const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const sentDescriptions = () =>
+  calls("/api/profiles/work/settings", "PATCH").map(([, init]) => JSON.parse(init!.body as string).description);
+
+/** Records, for each request to `url`, whether `released()` held when it was sent. */
+function watchRequests(url: string, released: () => boolean) {
+  const sentAfter: boolean[] = [];
+  const others = fetchSpy.getMockImplementation()!;
+  fetchSpy.mockImplementation((input, init) => {
+    if (String(input) === url) sentAfter.push(released());
+    return others(input, init);
+  });
+  return sentAfter;
+}
 
 /** Routes the description PATCH through `patch`, everything else as usual. */
 function patchWith(patch: (body: { description: string | null }) => Promise<Response>) {
@@ -296,6 +311,8 @@ describe("ProfilesSection", () => {
   it("clears Saved on the next edit, and an earlier save finishing doesn't bring it back", async () => {
     const releases: Array<() => void> = [];
     patchWith(() => new Promise((resolve) => releases.push(() => resolve(jsonResponse({ ok: true })))));
+    let commits = 0;
+    const stop = onSettingsChanged(() => commits++);
     const api = await mountAndSelectWork();
     fireEvent.change(description(api), { target: { value: "client repos" } });
     await waitFor(() => expect(releases).toHaveLength(1), { timeout: 3000 });
@@ -307,8 +324,10 @@ describe("ProfilesSection", () => {
     await waitFor(() => expect(releases).toHaveLength(2), { timeout: 3000 });
     fireEvent.change(description(api), { target: { value: "client repos, docs" } });
     releases[1]!();
-    await settle();
+    await waitFor(() => expect(commits, "the older save committed").toBe(2));
+    await act(async () => {});
     expect(api.queryByText("Saved"), "that save was of older text").toBeNull();
+    stop();
     await waitFor(() => expect(releases).toHaveLength(3), { timeout: 3000 });
     releases[2]!();
     await waitFor(() => api.getByText("Saved"));
@@ -316,18 +335,21 @@ describe("ProfilesSection", () => {
 
   it("waits for a description save already sent before it renames", async () => {
     let release: () => void = () => {};
+    let released = false;
     const sent = new Promise<void>((resolve) => {
       release = resolve;
     });
     patchWith(() => sent.then(() => jsonResponse({ ok: true })));
+    const renames = watchRequests("/api/profiles/work/rename", () => released);
     const api = await mountAndSelectWork();
     fireEvent.change(description(api), { target: { value: "client repos" } });
     await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
     renameTo(api, "clients");
-    await settle();
-    expect(calls("/api/profiles/work/rename", "PATCH"), "renamed while the save was in flight").toHaveLength(0);
+    await waitFor(() => expect(description(api).disabled, "the rename has started").toBe(true));
+    released = true;
     release();
     await expectBody("/api/profiles/work/rename", "PATCH", { new_name: "clients" });
+    expect(renames, "renamed only once the save came back").toEqual([true]);
   });
 
   it.each([
@@ -360,6 +382,121 @@ describe("ProfilesSection", () => {
     );
     expect(saves).toHaveLength(2);
     expect(saves[1]).toBeLessThan(callIndex("/api/profiles/work/rename", "PATCH"));
+  });
+
+  it.each([
+    ["commits", true],
+    ["is refused", false],
+  ])("renames on a newer description save, not an earlier refused one, when that save %s", async (_, commits) => {
+    const refused = () => Promise.resolve(jsonResponse({ error: "invalid" }, 400));
+    let finish: (ok: boolean) => void = () => {};
+    let finished = false;
+    patchWith((body) =>
+      body.description === "client repos"
+        ? refused()
+        : new Promise((resolve) => {
+            finish = (ok) => void (ok ? resolve(jsonResponse({ ok: true })) : refused().then(resolve));
+          }),
+    );
+    const renames = watchRequests("/api/profiles/work/rename", () => finished);
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    fireEvent.change(description(api), { target: { value: "client repos and docs" } });
+    await waitFor(() => expect(sentDescriptions()).toHaveLength(2), { timeout: 3000 });
+    renameTo(api, "clients");
+    await waitFor(() => expect(description(api).disabled, "the rename has started").toBe(true));
+    finished = true;
+    finish(commits);
+    if (commits) {
+      await expectBody("/api/profiles/work/rename", "PATCH", { new_name: "clients" });
+      expect(renames, "renamed only once the newer save came back").toEqual([true]);
+    } else {
+      await waitFor(() => api.getByText("The description didn't save, so work wasn't renamed."));
+      expect(renames).toEqual([]);
+      expect(description(api).value).toBe("client repos and docs");
+      expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+    }
+    expect(sentDescriptions(), "the refused text isn't sent again").toEqual(["client repos", "client repos and docs"]);
+  });
+
+  it.each([
+    ["commits", true],
+    ["is refused", false],
+  ])("opens another Profile only once the description save %s", async (_, commits) => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+    let finish: (ok: boolean) => void = () => {};
+    let finished = false;
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          finish = (ok) => resolve(ok ? jsonResponse({ ok: true }) : jsonResponse({ error: "invalid" }, 400));
+        }),
+    );
+    const loads = watchRequests("/api/profiles/qa/settings", () => finished);
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    const row = (name: string) => within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name });
+    fireEvent.click(row("qa"));
+    // Anything the click would do without waiting for the save happens here.
+    await act(async () => {});
+    expect(row("qa").getAttribute("aria-current"), "qa opened before the save came back").toBeNull();
+    finished = true;
+    finish(commits);
+    if (commits) {
+      await waitFor(() => expect(row("qa").getAttribute("aria-current")).toBe("true"));
+      expect(loads, "qa loaded only once the save came back").toEqual([true]);
+    } else {
+      await waitFor(() => api.getByText("The description didn't save, so work is still open."));
+      expect(row("work").getAttribute("aria-current")).toBe("true");
+      expect(loads).toEqual([]);
+      expect(description(api).value).toBe("client repos");
+      expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+    }
+  });
+
+  it("shows none of the last Profile's settings while the next one's load is out", async () => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === "/api/profiles/qa/settings" ? held.then(() => others(input, init)) : others(input, init),
+    );
+    const api = await mountAndSelectWork();
+    expect(api.getByText("echo seeded")).toBeTruthy();
+    const qa = within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: "qa" });
+    fireEvent.click(qa);
+    await waitFor(() => expect(qa.getAttribute("aria-current")).toBe("true"));
+    expect(api.queryByText("echo seeded"), "work's hooks while qa loads").toBeNull();
+    release();
+    await waitFor(() => api.getByText("echo seeded"));
+  });
+
+  it("takes no description edits while a rename waits, and takes them again when the rename fails", async () => {
+    let release: () => void = () => {};
+    const sent = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    patchWith(() => sent.then(() => jsonResponse({ ok: true })));
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === "/api/profiles/work/rename"
+        ? Promise.resolve(jsonResponse({ error: "exists" }, 409))
+        : others(input, init),
+    );
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    renameTo(api, "clients");
+    await waitFor(() => expect(description(api).disabled, "locked while the rename waits").toBe(true));
+    release();
+    await waitFor(() => api.getByText("Couldn't rename work."));
+    expect(description(api).disabled).toBe(false);
+    expect(description(api).value).toBe("client repos");
   });
 
   it.each<[string, (api: Api) => void, string, string]>([
@@ -407,7 +544,9 @@ describe("ProfilesSection", () => {
     });
     const api = mount();
     const list = await api.findByRole("group", { name: "Profiles" });
-    fireEvent.click(within(list).getByRole("button", { name: "work" }));
+    const work = within(list).getByRole("button", { name: "work" });
+    fireEvent.click(work);
+    await waitFor(() => expect(work.getAttribute("aria-current")).toBe("true"));
     fireEvent.change(description(api), { target: { value: "client repos" } });
 
     releaseLoad();
