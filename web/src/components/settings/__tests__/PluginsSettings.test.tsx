@@ -511,6 +511,23 @@ describe("updates", () => {
     expect(await screen.findByText("no published release")).toBeTruthy();
   });
 
+  it("ignores Escape while an apply is in flight, and closes as soon as the error shows", async () => {
+    let finish!: (value: { kind: "error"; message: string }) => void;
+    api.applyPluginUpdate.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    await openReview(consentPreview());
+    await click("plugin-update-approve");
+    await screen.findByText("Updating…");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("plugin-update-consent-modal")).toBeTruthy();
+
+    finish({ kind: "error", message: "changed since it was shown" });
+    await waitFor(() => {
+      expect(screen.getByTestId("plugin-update-consent-error").textContent).toContain("changed since it was shown");
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull();
+  });
+
   it("does not close while an apply is in flight", async () => {
     api.applyPluginUpdate.mockReturnValue(new Promise(() => {}));
     await openReview(consentPreview());
@@ -604,6 +621,25 @@ describe("marketplace", () => {
     await search();
     await click("plugins-install-gh:acme/widget");
     expect((await screen.findByTestId("plugins-discover-error")).textContent).toContain("no published release");
+    expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull();
+  });
+
+  it("ignores Escape while an install is starting, and closes as soon as the error shows", async () => {
+    let finish!: (value: { kind: "error"; message: string }) => void;
+    api.previewPluginInstall.mockResolvedValue(installConsent);
+    api.startPluginInstall.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    await search();
+    await click("plugins-install-gh:acme/widget");
+    await click("plugin-install-approve");
+    await screen.findByText("Starting…");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("plugin-install-consent-modal")).toBeTruthy();
+
+    finish({ kind: "error", message: "Another plugin operation is already running" });
+    await waitFor(() => {
+      expect(screen.getByTestId("plugin-install-consent-error").textContent).toContain("already running");
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
     expect(screen.queryByTestId("plugin-install-consent-modal")).toBeNull();
   });
 

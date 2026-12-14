@@ -224,6 +224,8 @@ pub struct AppState {
     /// the daemon has ever seen. See #3156.
     pub idempotency_locks:
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// What sessions asked their user to raise or link, one pending request each.
+    pub(crate) access_requests: super::access_requests::AccessRequests,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
     /// The decision each pane Session's published approval has taken, so a second

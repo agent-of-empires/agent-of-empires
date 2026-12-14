@@ -117,6 +117,10 @@ _Avoid_: workspace, separate workspace
 How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
 _Avoid_: permission level, scope (for the setting), role
 
+**Access request**:
+What a Session asks its user for with `request_access` (a wider MCP access level) `request_link` (a link to another Session of its Profile) `request_adopt` (to take a Session of its Profile as a child) or `find_session` (to learn the id and title of Sessions by title). The asking tool call waits for the answer. It waits in memory, one per Session, until the user grants or denies it in the Session's transcript. A **link** the user grants is stored on both Sessions and lets each reach the other at `tree`, without making either the other's parent and without approval authority.
+_Avoid_: permission prompt, escalation (for a link)
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)

@@ -211,6 +211,9 @@ pub(super) struct SendOutcome {
     /// whose event was not recorded, in which case nothing marks where its turn began.
     #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
+    /// `send_to_parent` only: the session the prompt went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -503,9 +506,14 @@ impl McpServer {
                 "The calling session has no live parent session to send to",
             ));
         };
-        self.send_to(parent, params.message, &sender_of(&context))
+        self.send_to(parent.clone(), params.message, &sender_of(&context))
             .await
-            .map(Json)
+            .map(|outcome| {
+                Json(SendOutcome {
+                    parent_session_id: Some(parent),
+                    ..outcome
+                })
+            })
             .map_err(|e| *e)
     }
 
@@ -736,6 +744,7 @@ impl McpServer {
             reason: None,
             queued_id: None,
             seq: None,
+            parent_session_id: None,
         })
     }
 
@@ -1314,6 +1323,7 @@ fn send_outcome(submitted: PromptSubmitted) -> SendOutcome {
         reason,
         queued_id,
         seq,
+        parent_session_id: None,
     }
 }
 

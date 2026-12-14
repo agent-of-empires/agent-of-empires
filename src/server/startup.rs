@@ -1222,6 +1222,7 @@ pub(crate) async fn start_server(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
         create_progress: Default::default(),
         pane_approvals: match crate::session::get_app_dir() {
             Ok(dir) => super::api::PaneApprovals::with_store(dir.join("pane_approvals.json")),
