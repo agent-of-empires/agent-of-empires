@@ -2,12 +2,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { discoverSkills, readSkill, skillRoots } from "../src/skills.ts";
 
+const roots: string[] = [];
+
 function tempRoot(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "aoe-agent-skills-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aoe-agent-skills-"));
+  roots.push(root);
+  return root;
 }
+
+after(() => {
+  for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
+});
 
 function writeSkill(
   root: string,
@@ -113,4 +121,20 @@ test("readSkill returns the body without the frontmatter", () => {
   const [entry] = discoverSkills([root]);
   assert.ok(entry);
   assert.equal(readSkill(entry), "# Heading\n\ntext\n");
+});
+
+test("readSkill returns null when the file is gone", () => {
+  const root = tempRoot();
+  const file = writeSkill(root, "gone", "name: gone\ndescription: Goes away");
+  const [entry] = discoverSkills([root]);
+  assert.ok(entry);
+  fs.rmSync(path.dirname(file), { recursive: true });
+  assert.equal(readSkill(entry), null);
+});
+
+test("drops an inline comment from a plain value", () => {
+  const root = tempRoot();
+  writeSkill(root, "commented", "name: commented # the name\ndescription: Fine");
+  const [entry] = discoverSkills([root]);
+  assert.equal(entry?.name, "commented");
 });
