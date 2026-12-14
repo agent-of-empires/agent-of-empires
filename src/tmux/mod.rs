@@ -3722,16 +3722,15 @@ impl AvailableTools {
     }
 
     /// This set plus `tool`, for a surface that has another way to start a
-    /// session besides a terminal command.
+    /// session besides a terminal command. `tool` stays listed in a profile
+    /// that blanks its custom command.
     pub(crate) fn with_tool(&self, tool: &str) -> Self {
-        let mut available = self.available.clone();
-        if !available.iter().any(|name| name == tool) {
-            available.push(tool.to_string());
+        let mut tools = self.clone();
+        if !tools.available.iter().any(|name| name == tool) {
+            tools.available.push(tool.to_string());
         }
-        Self {
-            available,
-            global_custom: self.global_custom.clone(),
-        }
+        tools.global_custom.retain(|name| name != tool);
+        tools
     }
 
     #[cfg(test)]
@@ -4553,6 +4552,25 @@ mod tests {
                 .for_session(&removed_since_the_probe)
                 .available_list(),
             ["claude", "codex", "plugin-agent"]
+        );
+
+        let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+        let custom = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: [bundle, "other"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+        let blanked = custom("");
+        assert!(!cached.for_session(&blanked).any_available());
+        assert_eq!(
+            cached
+                .with_tool(bundle)
+                .for_session(&blanked)
+                .available_list(),
+            [bundle]
         );
     }
 
