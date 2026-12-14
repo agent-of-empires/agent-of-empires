@@ -165,6 +165,11 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;

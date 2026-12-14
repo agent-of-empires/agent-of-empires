@@ -5,7 +5,12 @@ const agent = {
   tool: "helper",
   command: "helper --serve",
   replies: false,
-  launch: { container_env: { AGENT_HOME: "/tmp\u001b[2J" }, install_hint: "install \u202enow" },
+  launch: {
+    container_env: { AGENT_HOME: "/tmp\u001b[2J" },
+    install_hint: "install \u202enow",
+    // Two spaces, so a reviewer can tell `/a  b` from `/a b` on screen.
+    env: { EXAMPLE_PATH: "/a  b" },
+  },
   detection: { mode: "native_only" },
   reply_fallback: { allow: [{ kind: "literal", value: "y" }], deny: [{ kind: "named", value: "Escape" }] },
 };
@@ -118,6 +123,11 @@ test("install and update show safe agent declarations before approval", async ({
   await expect(update).toContainText("sandbox environment: AGENT_HOME=/tmp\\u{1b}[2J");
   await expect(update).toContainText("install: install \\u{202e}now");
   await expect(update).toContainText('reply fallback: allow ["y"], deny [Escape]');
+  // `toContainText` normalizes whitespace, so the visible text is read directly:
+  // a collapsed space would hide the difference between two declared paths.
+  expect(await update.locator("div.pl-4", { hasText: "EXAMPLE_PATH" }).innerText()).toBe(
+    'launch environment: EXAMPLE_PATH="/a  b"',
+  );
   await page.getByTestId("plugin-update-consent-close").click();
   await page.getByTestId("plugins-tab-marketplace").click();
   await page.getByTestId("plugins-discover").click();
@@ -126,6 +136,9 @@ test("install and update show safe agent declarations before approval", async ({
   await expect(install).toContainText("sandbox environment: AGENT_HOME=/tmp\\u{1b}[2J");
   await expect(install).toContainText("install: install \\u{202e}now");
   await expect(install).toContainText("detection: native_only");
+  expect(await install.locator("div.pl-4", { hasText: "EXAMPLE_PATH" }).innerText()).toBe(
+    'launch environment: EXAMPLE_PATH="/a  b"',
+  );
   await expect(install).not.toContainText("\u001b");
   await expect(install).not.toContainText("\u202e");
 });
