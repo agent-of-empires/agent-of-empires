@@ -529,6 +529,8 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
+const PASTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
 /** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
 export class PasteImageError extends Error {
   readonly reason: "too_large" | "unsupported" | "failed";
@@ -547,6 +549,8 @@ export class PasteImageError extends Error {
  */
 export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
   if (!canUpload()) return null;
+  // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
+  if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
   let reply: Reply;
   try {
     const data = await fileToBase64(file);

@@ -1320,6 +1320,13 @@ it.each([
   expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
 });
 
+it("pasteImage refuses an image over 5 MiB without reading or sending it", async () => {
+  const file = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "big.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe("too_large");
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
 it("drops an image upload revoked during file decoding without replaying it", async () => {
   let finish!: () => void;
   vi.stubGlobal(
