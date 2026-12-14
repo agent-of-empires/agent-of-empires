@@ -34,6 +34,8 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
+import { composerReason } from "./composerReason";
+import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { StartupErrorScreen } from "./StartupErrorScreen";
@@ -236,6 +238,7 @@ function AcpChrome({
   const exhaustedWithoutLimit = state.rateLimitRetriesExhausted && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
+  const serverDown = useServerDown();
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const {
     viewportRef,
@@ -311,6 +314,7 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
+          canSend={!view.serverReadOnly && !serverDown}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
           recreateContainer={view.recreateContainer}
@@ -493,11 +497,28 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
-  // A send would start the Session, which rebuilds the container without Recreate's warning.
-  const blockedReason =
-    state.startupError && state.startupCause?.kind === "container_missing"
-      ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
-      : null;
+  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
+  const workerDown =
+    (state.workerStopped || acpWorkerState === "absent") &&
+    !state.workerRestarting &&
+    !state.workerIdleStopped &&
+    !state.rateLimitParked;
+  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  const serverDown = useServerDown();
+  const reason = composerReason({
+    agent,
+    // A send would start the Session, which rebuilds the container without Recreate's warning.
+    blocked:
+      state.startupError && state.startupCause?.kind === "container_missing"
+        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
+        : null,
+    readOnly: !!view.serverReadOnly,
+    serverDown,
+    waitingFor: startingAgent,
+    workerStarting,
+    workerDown,
+  });
+  const blockedReason = reason?.blocking ? reason.text : null;
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
   const focusComposer = () => {
@@ -536,10 +557,8 @@ function ComposerDock({
           rateLimitParked: state.rateLimitParked,
           rateLimit: state.rateLimit,
           rateLimitAutoResume: view.rateLimitAutoResume,
-          // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
-          workerDown:
-            (state.workerStopped || acpWorkerState === "absent") && !state.workerRestarting && !state.workerIdleStopped,
-          workerStarting: state.workerRestarting || acpWorkerState === "resuming",
+          workerDown,
+          workerStarting,
           cancelling: state.cancelling,
           compacting: state.compacting,
           turnActive: state.turnActive,
@@ -619,6 +638,8 @@ function ComposerDock({
           currentProvider={acpProvider}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
+          sendReason={reason && !reason.blocking ? reason.text : null}
+          serverDown={serverDown}
           connecting={connecting}
           availableModes={state.availableModes}
           currentModeId={state.currentModeId}
