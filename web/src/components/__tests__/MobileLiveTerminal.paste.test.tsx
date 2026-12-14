@@ -152,18 +152,26 @@ describe("MobileLiveTerminal paste", () => {
 });
 
 describe("MobileLiveTerminal file drop", () => {
-  const files = (...list: File[]) => ({ dataTransfer: { types: ["Files"], files: list, dropEffect: "none" } });
+  const files = (...list: File[]) => ({
+    dataTransfer: { types: ["Files"], files: list, items: list.map((f) => ({ type: f.type })), dropEffect: "none" },
+  });
 
   it("uploads dropped images and pastes their paths into the focused pane (#6979)", async () => {
     const upload = vi.fn(async (f: File) => `/repo/${f.name}`);
     const { input, sendPaste } = renderTerm(upload);
     const root = input.closest<HTMLElement>("[data-live-terminal]")!;
-    const over = files();
-    expect(fireEvent.dragOver(root, over)).toBe(false);
-    expect(over.dataTransfer.dropEffect).toBe("copy");
     const notes = new File(["x"], "notes.txt", { type: "text/plain" });
+    const heic = new File(["x"], "photo.heic", { type: "image/heic" });
     const [a, b] = [png("a.png"), png("my shot.png")];
-    expect(fireEvent.drop(root, files(a, notes, b))).toBe(false);
+    for (const [dragged, effect] of [
+      [[a, notes], "copy"],
+      [[notes, heic], "none"],
+    ] as const) {
+      const over = files(...dragged);
+      expect(fireEvent.dragOver(root, over)).toBe(false);
+      expect(over.dataTransfer.dropEffect).toBe(effect);
+    }
+    expect(fireEvent.drop(root, files(a, notes, heic, b))).toBe(false);
     expect(upload.mock.calls.map(([f]) => f)).toEqual([a, b]);
     expect(document.activeElement).toBe(input);
     await vi.waitFor(() => expect(sendPaste).toHaveBeenCalledWith(" /repo/a.png /repo/my\\ shot.png ", false));
@@ -173,7 +181,7 @@ describe("MobileLiveTerminal file drop", () => {
     const uploadPastedImage = vi.fn(async () => "/repo/x.png");
     const view = renderLiveTerminal({ uploadPastedImage, captureWriteAdmission: () => () => false });
     const root = view.input().closest<HTMLElement>("[data-live-terminal]")!;
-    const over = files();
+    const over = files(png());
     expect(fireEvent.dragOver(root, over)).toBe(false);
     expect(over.dataTransfer.dropEffect).toBe("none");
     expect(fireEvent.drop(root, files(png()))).toBe(false);

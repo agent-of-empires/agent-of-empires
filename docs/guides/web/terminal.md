@@ -28,12 +28,12 @@ Mouse-enabled full-screen agents copy through OSC 52 instead: AoE forwards the a
 
 Copy relies on the browser Clipboard API, which only works in a secure context: HTTPS (the remote-access tunnel modes) or `http://localhost`. On a plain-HTTP LAN/VPN origin the browser blocks clipboard writes, so the selection stays visible but is not copied. Firefox is best-effort (it lacks the async clipboard write); Chromium and Safari copy reliably.
 
-## Images
-
-Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. A sandboxed session gets the path inside its container. Dropped files that are not images are ignored.
-
 Agent capture, cursor modes, TTY identity and input stay pinned to the agent pane.
 Focusing or zooming a secondary tmux pane does not retarget them.
+
+## Images
+
+Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. A sandboxed session gets the path inside its container. PNG, JPEG, GIF and WebP images up to 5 MiB are accepted; other files are ignored.
 
 ## Paired terminal
 

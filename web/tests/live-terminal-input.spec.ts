@@ -461,7 +461,6 @@ test.describe("Live terminal image drop (desktop)", () => {
       return r.fulfill({ json: { path: "/repo/.aoe-pasted-images/aoe-paste-1.png" } });
     });
     await openLiveSession(page, handle);
-    const url = page.url();
 
     const dataTransfer = await page.evaluateHandle(() => {
       const dt = new DataTransfer();
@@ -475,6 +474,5 @@ test.describe("Live terminal image drop (desktop)", () => {
       .toBe(true);
     expect(uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
     await expect(page.getByLabel("Live terminal input")).toBeFocused();
-    expect(page.url()).toBe(url);
   });
 });

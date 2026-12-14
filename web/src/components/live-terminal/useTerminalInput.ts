@@ -18,7 +18,9 @@ import {
 } from "./keySequences";
 
 const textareaOf = (e: Event) => (e.target instanceof HTMLTextAreaElement ? e.target : null);
-const isImage = (f: File) => f.type.startsWith("image/");
+// The formats paste-image accepts.
+const UPLOADABLE_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const isUploadableImage = (f: { type: string }) => UPLOADABLE_IMAGE_TYPES.includes(f.type);
 
 /** Keyboard, IME, paste, and file drop handling for the hidden terminal input and App's persistent keyboard proxy. */
 export function useTerminalInput({
@@ -201,7 +203,7 @@ export function useTerminalInput({
       const imageFiles = Array.from(e.clipboardData?.items ?? [])
         .filter((it) => it.kind === "file")
         .map((it) => it.getAsFile())
-        .filter((f): f is File => f != null && isImage(f));
+        .filter((f): f is File => f != null && isUploadableImage(f));
       e.preventDefault();
       invalidateRetainedImeContext(textareaOf(e));
       if (imageFiles.length === 0) {
@@ -218,7 +220,8 @@ export function useTerminalInput({
     (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
-      e.dataTransfer.dropEffect = captureWriteAdmission()() ? "copy" : "none";
+      const images = Array.from(e.dataTransfer.items).some(isUploadableImage);
+      e.dataTransfer.dropEffect = images && captureWriteAdmission()() ? "copy" : "none";
     },
     [captureWriteAdmission],
   );
@@ -229,7 +232,7 @@ export function useTerminalInput({
       if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
       const canWrite = captureWriteAdmission();
-      const imageFiles = Array.from(e.dataTransfer.files).filter(isImage);
+      const imageFiles = Array.from(e.dataTransfer.files).filter(isUploadableImage);
       if (!canWrite() || imageFiles.length === 0) return;
       inputRef.current?.focus();
       void pasteImages("", imageFiles, canWrite);
