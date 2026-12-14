@@ -2368,9 +2368,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn message_send_refused_before_publish_keeps_the_pending_turn() {
-        let _home = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
         parked.view = crate::session::View::Structured;
@@ -2389,7 +2390,16 @@ mod tests {
         let (deps, state, _dir) = test_deps(vec![parked]);
         seed_native_rows(&state).await;
         for held in [false, true] {
+            let mut _runtime = None;
             if held {
+                _runtime = Some(
+                    crate::server::test_support::sandbox_without_its_container(
+                        &state,
+                        home.path(),
+                        "sess-msg-pending",
+                    )
+                    .await,
+                );
                 state.acp_supervisor.publish_startup_error_with_cause(
                     "sess-msg-pending",
                     "the container is gone".into(),

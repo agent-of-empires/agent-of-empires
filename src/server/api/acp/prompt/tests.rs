@@ -4227,6 +4227,7 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
 async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
@@ -4240,9 +4241,12 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
     ];
     let mut failures = Vec::new();
     for (name, stop_file, parked, unreadable) in rows {
-        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         let id = "sess-gone-queued";
         let (state, launches) = failing_start_state(id, false).await;
+        let _runtime =
+            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
+                .await;
         if parked {
             park_on_armed_rate_limit(&state, id);
         }
@@ -4386,12 +4390,15 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
         .is_none());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
 async fn diff_comments_do_not_start_a_session_waiting_on_a_missing_container() {
-    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let home = crate::session::test_support::isolate_app_dir();
     let id = "sess-gone-diff";
     let (state, launches) = failing_start_state(id, false).await;
+    let _runtime =
+        crate::server::test_support::sandbox_without_its_container(&state, home.path(), id).await;
     park_on_armed_rate_limit(&state, id);
     state.acp_supervisor.publish_startup_error_with_cause(
         id,

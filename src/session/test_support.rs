@@ -266,6 +266,19 @@ pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// As [`missing_container_runtime`], except an inspection answers only while a second one is
+/// running, and then leaves a `met.*` file in `root`.
+#[cfg(unix)]
+pub(crate) fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) : > '{0}'/probe.$$; i=0; while [ $(ls '{0}' | grep -c '^probe\\.') -lt 2 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done; [ $i -lt 100 ] && : > '{0}'/met.$$; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            root.display()
+        ),
+    )
+}
+
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
 /// for a minute.
 #[cfg(unix)]
