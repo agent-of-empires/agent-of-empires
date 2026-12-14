@@ -44,7 +44,7 @@ Editing is off by default. Enable **Settings > Layout > Edit project text files*
 
 ## Creating a session
 
-The **New session** wizard asks where and with what the session runs. Two labelled rows, **Project** and **Agent**, lead the form, with a **Profile** row between them when there is more than one Profile; each opens its details in a panel, and **Cmd/Ctrl+Enter** launches:
+The **New session** wizard asks where and with what the session runs. Labelled rows lead the form: **Project**, **Profile** when there is more than one, and **Agent**. Each opens its details in a panel, and **Cmd/Ctrl+Enter** launches:
 
 - **Project**: pick the working directory from the Recent tab or browse for one. **Scratch** starts in a new folder that is deleted with the session, in one click. The Recent tab lists your registered Projects under a "Projects" section above the directories of your recent sessions. The recent list keeps a project around after its last session is deleted, so you can quickly start there again; entries whose directory no longer exists are dropped.
 - **Profile**: the Profile the session uses. With none picked it names the one the Daemon runs, for example "Server default (work)". The row also shows when the selected Profile was deleted and only one is left.
@@ -64,7 +64,7 @@ Renaming a profile in either Settings surface refreshes the served-profile
 authority before an implicit wizard reads profile settings or projects. Failed
 refreshes keep Launch disabled and offer Retry server profile without discarding edits.
 
-Closing a plain New session without launching keeps what you entered (the First message, project, agent, and any More options you changed, except environment values, extra args and a command override, which can carry secrets) as a draft in this browser; the next plain New session opens with it, and launching clears it. Anything you change while a launch is still running was not sent, so it stays as the draft. The draft's own changes win over the profile's defaults; everything else opens on them. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
+Closing a plain New session without launching keeps what you entered (the First message, project, Profile, agent, and any More options you changed, except environment values, extra args and a command override, which can carry secrets) as a draft in this browser; the next plain New session opens with it, and launching clears it. Anything you change while a launch is still running was not sent, so it stays as the draft. The draft's own changes win over the profile's defaults; everything else opens on them. A suggestion's form, or one reopened from a failure, neither uses nor replaces the draft.
 
 A plain New session opens on the project you last launched from this browser, or on Scratch if that session was a scratch one. With nothing to remember it picks your only registered Project, if there is just one; otherwise the Project row reads **Choose a project**, and Launch opens the Project panel instead of creating the session.
 

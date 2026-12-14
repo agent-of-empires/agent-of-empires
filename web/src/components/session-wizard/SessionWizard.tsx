@@ -1558,9 +1558,10 @@ export function SessionWizard({
   const openPanel = (next: Panel) => () => setPanel(next);
   // A deleted Profile needs a way out even when only one other is left.
   const profileRowShown = state.profiles.length > 1 || agentsStatus === "missing";
+  const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !viewPending && !structuredOn && "terminal view",
+    d.structuredViewOffered && !viewPending && agentsStatus !== "missing" && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
@@ -1664,7 +1665,7 @@ export function SessionWizard({
         {profileRowShown && (
           <NavRow
             label="Profile"
-            value={`${d.profile || (servedProfile ? `Server default (${servedProfile})` : "Server default")}${d.profile && d.profileDirty ? " (custom)" : ""}`}
+            value={`${d.profile || serverDefault}${d.profile && d.profileDirty ? " (custom)" : ""}`}
             wrapValue
             onOpen={openPanel("profile")}
           />
