@@ -1529,13 +1529,7 @@ mod tests {
     fn add_form_default_agent_offers_a_custom_agent_declared_only_in_the_profile() {
         let temp = tempdir().unwrap();
         let _home = isolate_home(temp.path());
-        std::fs::write(
-            crate::session::get_profile_dir("test")
-                .unwrap()
-                .join("config.toml"),
-            "[session.custom_agents]\nprofile-agent = \"profile-agent-cmd\"\n",
-        )
-        .unwrap();
+        crate::session::test_support::declare_profile_agents("test", &["profile-agent"], None);
         let repo = temp.path().join("profile-agent-project");
         std::fs::create_dir_all(&repo).unwrap();
         let tools = crate::tmux::AvailableTools::with_tools(&["claude"]);

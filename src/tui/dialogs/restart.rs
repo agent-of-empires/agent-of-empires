@@ -532,6 +532,7 @@ impl RestartDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::test_support::{declare_profile_agents, isolate_app_dir};
     use crate::tui::dialogs::test_keys::{ctrl_key, key, shift_key};
 
     fn profiles() -> Vec<String> {
@@ -545,69 +546,26 @@ mod tests {
         AvailableTools::with_tools(&["claude", "codex", "pi"])
     }
 
-    struct Home {
-        _guard: crate::session::test_support::HomeGuard,
-        _dir: tempfile::TempDir,
-    }
-
-    fn home() -> Home {
-        let dir = tempfile::tempdir().expect("temp home");
-        let guard = crate::session::test_support::isolate_home(dir.path());
-        Home {
-            _guard: guard,
-            _dir: dir,
-        }
-    }
-
-    struct Isolated {
-        dialog: RestartDialog,
-        _home: Home,
-    }
-
-    impl std::ops::Deref for Isolated {
-        type Target = RestartDialog;
-
-        fn deref(&self) -> &RestartDialog {
-            &self.dialog
-        }
-    }
-
-    impl std::ops::DerefMut for Isolated {
-        fn deref_mut(&mut self) -> &mut RestartDialog {
-            &mut self.dialog
-        }
-    }
-
-    fn isolated(build: impl FnOnce() -> RestartDialog) -> Isolated {
-        let home = home();
-        Isolated {
-            dialog: build(),
-            _home: home,
-        }
-    }
-
     /// A dialog with no pre-existing command override or extra args.
-    fn dialog() -> Isolated {
-        isolated(|| RestartDialog::new("S", "default", "claude", "", "", profiles(), tools()))
+    fn dialog() -> RestartDialog {
+        RestartDialog::new("S", "default", "claude", "", "", profiles(), tools())
     }
 
     /// A dialog seeded with live overrides on its current tool.
-    fn configured() -> Isolated {
-        isolated(|| {
-            RestartDialog::new(
-                "S",
-                "default",
-                "claude",
-                "claude-wrapper",
-                "--foo",
-                profiles(),
-                tools(),
-            )
-        })
+    fn configured() -> RestartDialog {
+        RestartDialog::new(
+            "S",
+            "default",
+            "claude",
+            "claude-wrapper",
+            "--foo",
+            profiles(),
+            tools(),
+        )
     }
 
     /// Open the tool-config overlay, which only Ctrl+P on the tool field does.
-    fn with_overlay() -> Isolated {
+    fn with_overlay() -> RestartDialog {
         let mut d = dialog();
         d.focused_field = 1;
         d.handle_key(ctrl_key(KeyCode::Char('p')));
@@ -625,14 +583,11 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn new_seeds_from_the_current_session() {
-        let d = isolated(|| {
-            RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools())
-        });
+        let _home = isolate_app_dir();
+        let d = RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools());
         assert_eq!((d.profile_index, d.tool_index, d.focused_field), (1, 1, 0));
 
-        let d = isolated(|| {
-            RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools())
-        });
+        let d = RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools());
         assert_eq!(d.profile_index, 0);
         assert_eq!(d.selected_tool(), Some("ghost-tool"));
 
@@ -645,6 +600,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn submits_only_what_changed() {
+        let _home = isolate_app_dir();
         let unchanged = submitted(dialog().handle_key(key(KeyCode::Enter)));
         assert_eq!(unchanged.profile, None);
         assert_eq!(unchanged.tool, None);
@@ -674,8 +630,7 @@ mod tests {
 
         // A pathological empty profile list must not index-panic; the dialog
         // refuses to submit and leaves the decision to the caller.
-        let mut empty =
-            isolated(|| RestartDialog::new("S", "default", "claude", "", "", vec![], tools()));
+        let mut empty = RestartDialog::new("S", "default", "claude", "", "", vec![], tools());
         assert!(matches!(
             empty.handle_key(key(KeyCode::Enter)),
             DialogResult::Continue
@@ -685,6 +640,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn tab_and_arrows_move_focus_and_cycle_the_profile() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         for expected in [1, 0] {
             d.handle_key(key(KeyCode::Tab));
@@ -713,6 +669,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cycling_the_tool_leaves_the_profile_and_live_overrides_intact() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.focused_field = 1;
         for (code, expected) in [(KeyCode::Right, 1), (KeyCode::Left, 0), (KeyCode::Left, 2)] {
@@ -746,6 +703,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn tool_config_overlay_opens_only_from_the_tool_field() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.handle_key(ctrl_key(KeyCode::Char('p')));
         assert!(!d.tool_config_mode, "profile field has no overlay");
@@ -755,6 +713,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn tool_config_edits_both_fields_and_submits_them() {
+        let _home = isolate_app_dir();
         let mut d = with_overlay();
         d.handle_key(key(KeyCode::Char('z')));
         assert_eq!(d.command_override.value(), "z");
@@ -788,6 +747,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn clicks_in_the_overlay_focus_a_field_and_a_miss_changes_nothing() {
+        let _home = isolate_app_dir();
         let mut d = with_overlay();
         // Staged manually; the real rects come from render().
         d.tool_config_rects = vec![(0, Rect::new(2, 4, 60, 1)), (1, Rect::new(2, 6, 60, 1))];
@@ -807,6 +767,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn hover_highlights_a_selector_without_moving_focus() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.profile_selector_area = Rect::new(2, 4, 50, 1);
         d.tool_selector_area = Rect::new(2, 5, 50, 1);
@@ -820,23 +781,22 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn deprecated_tool_badge_survives_a_constrained_configured_row() {
+        let _home = isolate_app_dir();
         // Real geometry: 64 columns leaves a 60-column inner row. With three
         // tools, a command override and extra args, the lifecycle suffix has
         // to survive the trailing configuration metadata.
         use ratatui::{backend::TestBackend, Terminal};
 
         for (tool, deprecated) in [("gemini", true), ("claude", false)] {
-            let mut dialog = isolated(|| {
-                RestartDialog::new(
-                    "fix bug",
-                    "default",
-                    tool,
-                    "custom-wrapper",
-                    "--model long --verbose",
-                    vec!["default".to_string()],
-                    AvailableTools::with_tools(&["claude", "codex", "gemini"]),
-                )
-            });
+            let mut dialog = RestartDialog::new(
+                "fix bug",
+                "default",
+                tool,
+                "custom-wrapper",
+                "--model long --verbose",
+                vec!["default".to_string()],
+                AvailableTools::with_tools(&["claude", "codex", "gemini"]),
+            );
             dialog.focused_field = 1;
             let mut terminal = Terminal::new(TestBackend::new(64, 14)).expect("terminal");
             let theme = crate::tui::styles::Theme::default();
@@ -863,24 +823,6 @@ mod tests {
         }
     }
 
-    fn write_profile(profile: &str, agents: &[&str], default_tool: Option<&str>) {
-        let default_tool = default_tool
-            .map(|tool| format!("default_tool = \"{tool}\"\n"))
-            .unwrap_or_default();
-        let entries: String = agents
-            .iter()
-            .map(|agent| format!("{agent} = \"{agent}-cmd\"\n"))
-            .collect();
-        let path = crate::session::get_profile_dir(profile)
-            .expect("profile dir")
-            .join("config.toml");
-        std::fs::write(
-            path,
-            format!("[session]\n{default_tool}\n[session.custom_agents]\n{entries}"),
-        )
-        .expect("profile config");
-    }
-
     enum Act {
         Open,
         Press(KeyCode),
@@ -902,6 +844,7 @@ mod tests {
     const LEFT: Act = Act::Press(KeyCode::Left);
     const CACHED: &[&str] = &["claude", "codex"];
     const ALPHA_LIST: &[&str] = &["claude", "codex", "alpha-agent"];
+    const ALPHA_AND_REMOVED: &[&str] = &["claude", "codex", "alpha-agent", "removed-agent"];
     const BETA_LIST: &[&str] = &["claude", "codex", "beta-agent"];
     const ALPHA_AGENT: Profile = ("alpha", &["alpha-agent"], None);
     const PLAIN_ALPHA: Profile = ("alpha", &[], None);
@@ -938,22 +881,18 @@ mod tests {
                 session_profile: "alpha",
                 session_tool: "removed-agent",
                 profiles: &[ALPHA_AGENT, PLAIN_BETA],
-                steps: &[(
-                    Act::Open,
-                    &["claude", "codex", "alpha-agent", "removed-agent"],
-                    "removed-agent",
-                )],
+                steps: &[(Act::Open, ALPHA_AND_REMOVED, "removed-agent")],
             },
             Case {
                 name: "the agent stays when the session's profile no longer exists",
                 session_profile: "gone",
                 session_tool: "removed-agent",
                 profiles: &[ALPHA_AGENT, PLAIN_BETA],
-                steps: &[(
-                    Act::Open,
-                    &["claude", "codex", "alpha-agent", "removed-agent"],
-                    "removed-agent",
-                )],
+                steps: &[
+                    (Act::Open, ALPHA_AND_REMOVED, "removed-agent"),
+                    (RIGHT, CACHED, "claude"),
+                    (LEFT, ALPHA_AND_REMOVED, "removed-agent"),
+                ],
             },
             Case {
                 name: "a default agent declared in the profile is selected",
@@ -963,6 +902,23 @@ mod tests {
                 steps: &[
                     (Act::Open, ALPHA_LIST, "alpha-agent"),
                     (RIGHT, BETA_LIST, "beta-agent"),
+                ],
+            },
+            Case {
+                name: "the profile's default wins over the agent selected before",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[
+                    ALPHA_AGENT,
+                    ("beta", &["alpha-agent", "beta-agent"], Some("beta-agent")),
+                ],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (
+                        RIGHT,
+                        &["claude", "codex", "alpha-agent", "beta-agent"],
+                        "beta-agent",
+                    ),
                 ],
             },
             Case {
@@ -1024,9 +980,9 @@ mod tests {
 
         let mut mismatches = Vec::new();
         for case in cases {
-            let _home = home();
+            let _home = isolate_app_dir();
             for (profile, agents, default_tool) in case.profiles {
-                write_profile(profile, agents, *default_tool);
+                declare_profile_agents(profile, agents, *default_tool);
             }
             let mut d = RestartDialog::new(
                 "S",
@@ -1075,5 +1031,41 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_with_no_agent_refuses_restart() {
+        use crate::tui::dialogs::test_render::{draw, text};
+
+        let _home = isolate_app_dir();
+        declare_profile_agents("staffed", &["acct-agent"], None);
+        declare_profile_agents("bare", &[], None);
+        let mut d = RestartDialog::new(
+            "S",
+            "staffed",
+            "acct-agent",
+            "acct-agent-cmd",
+            "--foo",
+            vec!["staffed".to_string(), "bare".to_string()],
+            AvailableTools::with_tools(&[]),
+        );
+
+        d.handle_key(key(KeyCode::Right));
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Enter)),
+            DialogResult::Continue
+        ));
+        let screen = text(&draw(80, 20, |f, theme| d.render(f, f.area(), theme)));
+        assert!(
+            screen.contains("No agent is available in profile \"bare\"."),
+            "{screen}"
+        );
+        assert!(!screen.contains("(configured)"), "{screen}");
+
+        d.handle_key(key(KeyCode::Left));
+        let back = submitted(d.handle_key(key(KeyCode::Enter)));
+        assert_eq!((back.profile, back.tool), (None, None));
+        assert_eq!((back.command_override, back.extra_args), (None, None));
     }
 }

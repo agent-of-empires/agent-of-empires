@@ -684,13 +684,7 @@ fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer()
     let _guard = setup_test_home(&temp);
     for (profile, agent) in [("alpha", "alpha-agent"), ("beta", "beta-agent")] {
         crate::session::create_profile(profile).unwrap();
-        std::fs::write(
-            crate::session::get_profile_dir(profile)
-                .unwrap()
-                .join("config.toml"),
-            format!("[session.custom_agents]\n{agent} = \"{agent}-cmd\"\n"),
-        )
-        .unwrap();
+        crate::session::test_support::declare_profile_agents(profile, &[agent], None);
     }
     let _storage = Storage::new_unwatched("alpha").unwrap();
     let mut view = HomeView::new_for_test(

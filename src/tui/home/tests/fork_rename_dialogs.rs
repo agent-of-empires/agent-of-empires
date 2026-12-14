@@ -229,14 +229,7 @@ fn fork_from_selection_preselects_parent_tool() {
 #[serial]
 fn fork_from_selection_preselects_a_parent_agent_declared_only_in_its_profile() {
     let mut env = create_test_env_empty();
-    let profile_config = crate::session::get_profile_dir("test")
-        .unwrap()
-        .join("config.toml");
-    std::fs::write(
-        profile_config,
-        "[session.custom_agents]\nacct-fork = \"claude\"\n",
-    )
-    .unwrap();
+    crate::session::test_support::declare_profile_agents("test", &["acct-fork"], None);
     let mut inst = observed_fork_parent("claude");
     inst.tool = "acct-fork".into();
     let id = inst.id.clone();

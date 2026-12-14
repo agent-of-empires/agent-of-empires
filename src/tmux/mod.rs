@@ -4548,6 +4548,21 @@ mod tests {
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn any_in_profiles_needs_one_profile_that_declares_an_agent() {
+        use crate::session::test_support::declare_profile_agents;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        declare_profile_agents("alpha", &[], None);
+        declare_profile_agents("beta", &[], None);
+        let cached = AvailableTools::with_tools(&[]);
+        assert!(!cached.any_in_profiles());
+
+        declare_profile_agents("beta", &["beta-agent"], None);
+        assert!(cached.any_in_profiles());
+    }
+
     // Session names embed `SESSION_PREFIX`, which differs between release
     // (`aoe_`) and debug (`aoe_dev_`) builds. Use the constant so the same
     // test bodies cover both.

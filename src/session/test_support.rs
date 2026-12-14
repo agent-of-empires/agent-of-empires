@@ -464,6 +464,24 @@ pub(crate) fn project_dir(temp: &Path) -> String {
     dir.display().to_string()
 }
 
+/// Writes `profile`'s config with these custom agents, each running `<name>-cmd`.
+pub(crate) fn declare_profile_agents(profile: &str, agents: &[&str], default_tool: Option<&str>) {
+    let default_tool = default_tool
+        .map(|tool| format!("default_tool = \"{tool}\"\n"))
+        .unwrap_or_default();
+    let entries: String = agents
+        .iter()
+        .map(|agent| format!("{agent} = \"{agent}-cmd\"\n"))
+        .collect();
+    std::fs::write(
+        crate::session::get_profile_dir(profile)
+            .expect("profile dir")
+            .join("config.toml"),
+        format!("[session]\n{default_tool}\n[session.custom_agents]\n{entries}"),
+    )
+    .expect("profile config");
+}
+
 /// Captures every event emitted on the current thread until dropped.
 ///
 /// Scoped on purpose: a process-global capture subscriber serializes every

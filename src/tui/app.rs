@@ -6965,13 +6965,11 @@ mod tests {
         for already_open in [false, true] {
             let _home = crate::session::test_support::isolate_app_dir();
             crate::session::get_profile_dir("test").unwrap();
-            std::fs::write(
-                crate::session::get_profile_dir("elsewhere")
-                    .unwrap()
-                    .join("config.toml"),
-                "[session.custom_agents]\nelsewhere-agent = \"elsewhere-cmd\"\n",
-            )
-            .unwrap();
+            crate::session::test_support::declare_profile_agents(
+                "elsewhere",
+                &["elsewhere-agent"],
+                None,
+            );
             crate::session::config::update_config(|config| {
                 config.acp.structured_view = crate::session::config::StructuredView::Off;
             })

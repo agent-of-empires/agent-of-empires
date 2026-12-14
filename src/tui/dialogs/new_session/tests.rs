@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::test_support::declare_profile_agents;
 use crate::session::{merge_configs, Config, Instance, ProfileConfig, SandboxInfo, View};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key, shift_key};
 use crate::tui::dialogs::test_render::find;
@@ -1325,17 +1326,6 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
     );
 }
 
-fn write_profile_agents(profile: &str, agents: &[&str]) {
-    let entries: String = agents
-        .iter()
-        .map(|agent| format!("{agent} = \"{agent}-cmd\"\n"))
-        .collect();
-    let path = crate::session::get_profile_dir(profile)
-        .expect("profile dir")
-        .join("config.toml");
-    fs::write(path, format!("[session.custom_agents]\n{entries}")).expect("profile config");
-}
-
 fn dialog_on_profile(cached: &[&str], profile: &str, profiles: &[&str]) -> NewSessionDialog {
     NewSessionDialog::new(
         AvailableTools::with_tools(cached),
@@ -1350,8 +1340,8 @@ fn dialog_on_profile(cached: &[&str], profile: &str, profiles: &[&str]) -> NewSe
 fn the_agent_list_follows_the_profile_the_dialog_is_on() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
-    write_profile_agents("alpha", &["alpha-agent"]);
-    write_profile_agents("beta", &["beta-agent"]);
+    declare_profile_agents("alpha", &["alpha-agent"], None);
+    declare_profile_agents("beta", &["beta-agent"], None);
 
     let mut dialog = dialog_on_profile(&["claude"], "alpha", &["alpha", "beta"]);
     assert_eq!(dialog.available_tools, ["claude", "alpha-agent"]);
@@ -1371,8 +1361,8 @@ fn the_agent_list_follows_the_profile_the_dialog_is_on() {
 fn cycling_profile_keeps_focus_on_it_as_the_agent_row_comes_and_goes() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
-    write_profile_agents("plain", &[]);
-    write_profile_agents("many", &["many-a", "many-b"]);
+    declare_profile_agents("plain", &[], None);
+    declare_profile_agents("many", &["many-a", "many-b"], None);
 
     let mut dialog = dialog_on_profile(&["claude"], "plain", &["plain", "many"]);
     focus(&mut dialog, |f| f.profile);
@@ -1393,8 +1383,8 @@ fn cycling_profile_keeps_focus_on_it_as_the_agent_row_comes_and_goes() {
 fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
     let temp_home = tempfile::tempdir().expect("temp home");
     let _home = crate::session::test_support::isolate_home(temp_home.path());
-    write_profile_agents("staffed", &["staffed-agent"]);
-    write_profile_agents("bare", &[]);
+    declare_profile_agents("staffed", &["staffed-agent"], None);
+    declare_profile_agents("bare", &[], None);
     let repo = tempfile::tempdir().expect("temp repo");
     let repo_path = repo.path().to_string_lossy().to_string();
 
@@ -1419,6 +1409,30 @@ fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
         assert_eq!(dialog.selected_tool(), "staffed-agent");
         assert_eq!(dialog.error_message, None);
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn changing_profile_closes_the_create_directory_prompt() {
+    let home = crate::session::test_support::isolate_app_dir();
+    declare_profile_agents("staffed", &["staffed-agent"], None);
+    declare_profile_agents("bare", &[], None);
+    let missing = home.path().join("missing-project");
+
+    let mut dialog = dialog_on_profile(&[], "staffed", &["staffed", "bare"]);
+    dialog.set_path(missing.to_string_lossy().to_string());
+    dialog.more_options = true;
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.confirm_create_dir.is_some());
+
+    let profile = dialog.field_indices().profile;
+    dialog.focusable_rects = vec![(profile, ratatui::layout::Rect::new(0, 7, 30, 1))];
+    dialog.handle_click(10, 7);
+    assert_eq!(dialog.selected_profile(), "bare");
+
+    let result = dialog.handle_key(key(KeyCode::Char('y')));
+    assert!(matches!(result, DialogResult::Continue));
+    assert!(!missing.exists());
 }
 
 /// Write a global config with `sandbox.environment` under an isolated home,

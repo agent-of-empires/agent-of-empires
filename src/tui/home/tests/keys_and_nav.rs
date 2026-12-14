@@ -1644,19 +1644,19 @@ fn every_dialog_opens_when_the_only_agent_is_declared_in_another_profile() {
         ),
         (
             "suggestion",
-            |view| view.start_suggestion(start_for_test("/tmp")),
+            |view| {
+                let home = std::env::var("HOME").unwrap();
+                let project =
+                    crate::session::test_support::project_dir(std::path::Path::new(&home));
+                view.start_suggestion(start_for_test(&project));
+            },
             |view| view.new_dialog.is_some(),
         ),
     ];
 
     for (case, open, opened) in cases {
         let mut env = create_test_env_empty();
-        let elsewhere = crate::session::get_profile_dir("elsewhere").unwrap();
-        std::fs::write(
-            elsewhere.join("config.toml"),
-            "[session.custom_agents]\nacct-agent = \"acct-cmd\"\n",
-        )
-        .unwrap();
+        crate::session::test_support::declare_profile_agents("elsewhere", &["acct-agent"], None);
         env.view
             .set_available_tools(AvailableTools::with_tools(&[]));
         let parent = observed_fork_parent("claude");
