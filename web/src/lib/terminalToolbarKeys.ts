@@ -56,18 +56,23 @@ export const DEFAULT_TOOLBAR_KEYS: readonly ToolbarKeyId[] = ["esc", "tab", "pas
 
 /** Bumped with the default row. Any settings write stores the row, so a stored default is not a choice. */
 export const TOOLBAR_KEYS_REVISION = 2;
+/** The default row each earlier revision shipped, by revision; 0 is a row stored before revisions. */
 const PAST_DEFAULTS: readonly (readonly ToolbarKeyId[])[] = [
   ["esc", "tab", "ctrl", "paste", "compose"],
   ["esc", "tab", "ctrl", "paste"],
 ];
 
-/** A row stored before the current revision that equals a past default follows the current default. */
+/**
+ * A row stored before the current revision follows the current default only if it equals the default of the
+ * revision it was stored at: a row that matches another revision's default was chosen.
+ */
 export function upgradeToolbarKeys(value: unknown, revision: unknown): unknown {
-  if (typeof revision === "number" && revision >= TOOLBAR_KEYS_REVISION) return value;
-  const isPastDefault =
-    Array.isArray(value) &&
-    PAST_DEFAULTS.some((row) => row.length === value.length && row.every((id, i) => id === value[i]));
-  return isPastDefault ? [...DEFAULT_TOOLBAR_KEYS] : value;
+  const stored = typeof revision === "number" ? revision : 0;
+  if (stored >= TOOLBAR_KEYS_REVISION) return value;
+  const then = PAST_DEFAULTS[stored];
+  const isThatDefault =
+    Array.isArray(value) && !!then && then.length === value.length && then.every((id, i) => id === value[i]);
+  return isThatDefault ? [...DEFAULT_TOOLBAR_KEYS] : value;
 }
 
 /** Eight keys stay at least 40px wide on a 360px phone, so the row never scrolls. */

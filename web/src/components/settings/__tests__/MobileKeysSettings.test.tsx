@@ -50,6 +50,11 @@ describe("MobileKeysSettings", () => {
       shown: DEFAULT_TOOLBAR_KEYS,
     },
     {
+      case: "Compose added to the revision-1 default",
+      stored: { revision: 1, keys: ["esc", "tab", "ctrl", "paste", "compose"] },
+      shown: ["esc", "tab", "ctrl", "paste", "compose"],
+    },
+    {
       case: "a customised row with Ctrl saved at revision 1",
       stored: { revision: 1, keys: ["esc", "ctrl", "paste"] },
       shown: ["esc", "ctrl", "paste"],
@@ -64,7 +69,7 @@ describe("MobileKeysSettings", () => {
       stored: { revision: undefined, keys: ["esc", "compose"] },
       shown: ["esc", "compose"],
     },
-  ])("upgrades $case only if it equals a past default, and stores the revision", ({ stored: row, shown }) => {
+  ])("upgrades $case only if it equals its revision's default, and stores the revision", ({ stored: row, shown }) => {
     seed({ mobileToolbarKeys: row.keys, mobileToolbarKeysRevision: row.revision, showArrowJoystick: true });
     render(<MobileKeysSettings />);
     expect(rowLabels()).toHaveLength(shown.length);
