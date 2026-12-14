@@ -7,7 +7,9 @@ vi.mock("../../lib/api", () => ({
   fetchSessionSurfaces: (id: string, signal?: AbortSignal) => surfaces(id, signal),
 }));
 
-const { entries } = vi.hoisted(() => ({ entries: { current: [] as { plugin_id: string }[] } }));
+const { entries } = vi.hoisted(() => ({
+  entries: { current: [] as { plugin_id: string }[] },
+}));
 vi.mock("../../lib/pluginUiContext", () => ({
   usePluginUiEntries: () => entries.current,
   usePluginUiGeneration: () => 0,
@@ -16,12 +18,22 @@ vi.mock("../../lib/pluginUiContext", () => ({
 import { useDeviceSurface } from "../useSessionSurfaces";
 import type { SessionResponse } from "../../lib/types";
 
-const pane = { id: "pane-1", view: "terminal", tool: "claude" } as SessionResponse;
+const pane = {
+  id: "pane-1",
+  view: "terminal",
+  tool: "claude",
+} as SessionResponse;
 
 const paneWithFeed = {
   runtime: "pane",
   terminal: { keys: true, live_send: "single", attachment: "many" },
-  structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+  structured: {
+    transcript: "plugin",
+    prompt: "none",
+    plan: "none",
+    approvals: "none",
+    keys: false,
+  },
 };
 
 describe("useDeviceSurface", () => {
@@ -40,8 +52,12 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(result.current.surface).toBe("terminal"));
 
-    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(2), { timeout: 3000 });
-    await waitFor(() => expect(result.current.surface).toBe("structured"), { timeout: 3000 });
+    await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(2), {
+      timeout: 3000,
+    });
+    await waitFor(() => expect(result.current.surface).toBe("structured"), {
+      timeout: 3000,
+    });
     expect(result.current.canChoose).toBe(true);
   });
 
@@ -80,7 +96,13 @@ describe("useDeviceSurface", () => {
     });
     await waitFor(() => expect(result.current.surface).toBe("structured"));
 
-    rerender({ session: { ...pane, status: "running", title: "renamed" } as SessionResponse });
+    rerender({
+      session: {
+        ...pane,
+        status: "running",
+        title: "renamed",
+      } as SessionResponse,
+    });
     await waitFor(() => expect(result.current.surface).toBe("structured"));
     expect(surfaces).toHaveBeenCalledTimes(1);
   });
@@ -123,7 +145,11 @@ describe("useDeviceSurface", () => {
     // worker does not stand in for a document that has not answered yet.
     const workerDoc = { ...paneWithFeed, runtime: "worker", terminal: null };
     surfaces.mockResolvedValueOnce(workerDoc);
-    const worker = { id: "pane-1", view: "structured", tool: "claude" } as SessionResponse;
+    const worker = {
+      id: "pane-1",
+      view: "structured",
+      tool: "claude",
+    } as SessionResponse;
     const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
       initialProps: { session: worker },
     });
@@ -162,6 +188,34 @@ describe("useDeviceSurface", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: "aoe-web-surface-preference" }));
     });
     await waitFor(() => expect(result.current.surface).toBe("terminal"));
+  });
+
+  it("keeps no card id for a pane once this device defaults its panes to the terminal", async () => {
+    // A on cards, open C, choose the terminal on C, tap A with A's read still in flight: A
+    // must draw the terminal this device now asks for, and its id must not survive as a
+    // prediction that suppresses the keyboard that terminal needs.
+    const other = {
+      id: "pane-2",
+      view: "terminal",
+      tool: "claude",
+    } as SessionResponse;
+    surfaces.mockResolvedValue(paneWithFeed);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+
+    rerender({ session: other });
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+    act(() => result.current.choose("terminal"));
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([]));
+
+    surfaces.mockImplementation(() => new Promise(() => {}));
+    rerender({ session: pane });
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(2));
+    expect(result.current.surface).toBe("terminal");
+    expect([...result.current.cardSessions]).toEqual([]);
   });
 
   it("remembers a pane it drew as cards for the stack's keep-alive", async () => {
