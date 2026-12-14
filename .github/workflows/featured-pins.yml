@@ -184,17 +184,23 @@ jobs:
           def entries(path):
               try:
                   with open(path, "rb") as file:
-                      entry = tomllib.load(file)["plugins"][plugin]
-                      return {v: h for v, h in entry["versions"].items()}
+                      return dict(tomllib.load(file)["plugins"][plugin]["versions"])
               except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
-                  return {}
+                  return None
 
-          branch_map, base_map, local_map = entries(branch_path), entries(base_path), entries(local_path)
-          if branch_map == local_map:
+          branch_map, base_map, local_map = (
+              entries(path) for path in (branch_path, base_path, local_path)
+          )
+          # `carried` compares the versions with their hashes, so a tag that moved
+          # refreshes the branch under the PR body that already names its new tree.
+          if branch_map is not None and branch_map == local_map:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write("carried=true\n")
-          # A newer version or a changed hash for an existing version
-          newer = sorted([v for v, h in local_map.items() if v not in base_map or base_map[v] != h])
+          # `newer` compares version keys only, against the pins the branch gained
+          # on top of its base: a pin this snapshot lacks means the snapshot is
+          # older, while a changed hash for the same version is newer input and
+          # must publish.
+          newer = sorted((set(branch_map or ()) - set(base_map or ())) - set(local_map or ()))
           if not newer:
               raise SystemExit(0)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
