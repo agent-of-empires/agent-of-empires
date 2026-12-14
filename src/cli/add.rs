@@ -144,7 +144,8 @@ pub struct AddArgs {
     #[arg(long = "sandbox-image")]
     sandbox_image: Option<String>,
 
-    /// Create a host session even when `sandbox.enabled_by_default` is on.
+    /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
+    /// project's own sandbox setting.
     #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
     no_sandbox: bool,
 
