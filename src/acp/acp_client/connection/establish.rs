@@ -4,7 +4,7 @@
 use crate::acp::agent_compat::{self, DeclaredCompat, ExpectedAgent};
 use crate::acp::aoe_meta;
 use crate::acp::mcp_config;
-use crate::acp::state::{Event, StartupErrorDetail};
+use crate::acp::state::{Event, StartupErrorDetail, TurnIdentity};
 use crate::acp::transcript::LOAD_FAILED_PREFIX;
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, ForkSessionResponse, InitializeResponse, LoadSessionRequest,
@@ -267,9 +267,11 @@ pub(super) async fn establish(
         .adopted_turn_active
         .store(adopted_turn, Ordering::Relaxed);
     // The adopted turn's real start is gone, so it gets a fresh identity now.
-    if adopted_turn {
-        shared.start_turn().await;
-    }
+    let adopted_identity = if adopted_turn {
+        Some(shared.start_turn().await)
+    } else {
+        None
+    };
     info!(
         target: "acp.protocol",
         session = %label,
@@ -336,9 +338,10 @@ pub(super) async fn establish(
     session.apply_default_model().await;
     session.apply_default_effort().await;
     session.apply_default_model_config().await;
-    if adopted_turn && live_recovery.is_none() {
+    if let (Some(owner), None) = (adopted_identity, live_recovery) {
         spawn_resume_idle_watchdog(
             shared,
+            owner,
             session
                 .control
                 .as_ref()
@@ -364,6 +367,7 @@ fn resume_idle_expired(
 /// belongs to the between-prompt watchdog.
 fn spawn_resume_idle_watchdog(
     shared: Arc<Shared>,
+    owner: TurnIdentity,
     disconnected: Option<tokio_util::sync::CancellationToken>,
 ) {
     let grace_ms = resume_idle_grace().as_millis() as i64;
@@ -404,9 +408,7 @@ fn spawn_resume_idle_watchdog(
                         "resume-idle watchdog: synthesizing Stopped for orphaned in-flight turn"
                     );
                     shared
-                        .emit(Event::Stopped {
-                            reason: "reattach_idle".into(),
-                        })
+                        .publish_terminal(Some(owner), "reattach_idle".into(), Vec::new())
                         .await;
                 }
                 return;
