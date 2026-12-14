@@ -34,6 +34,7 @@ impl Instance {
             created_at: Timestamp::now(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             archived_at: None,
             ignored_at: None,
             snoozed_until: None,

@@ -205,12 +205,7 @@ impl Instance {
             if prev != self.status {
                 self.log_status_transition(prev);
                 // last_accessed_at is deliberately NOT restamped here.
-                let now = Timestamp::now();
-                self.idle_entered_at = if self.status == Status::Idle {
-                    Some(now)
-                } else {
-                    None
-                };
+                self.set_idle_entry((self.status == Status::Idle).then(Timestamp::now));
             }
         }
         self.live_status_baseline = Some(self.status);

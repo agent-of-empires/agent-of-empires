@@ -207,7 +207,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
