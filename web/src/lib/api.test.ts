@@ -1309,7 +1309,7 @@ it("pasteImage uploads raw base64 and returns the host path", async () => {
 it.each([
   ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), "too_large"],
   ["a refused format", () => Promise.resolve(json({ error: "not_an_image" }, 400)), "unsupported"],
-  ["another refusal", () => Promise.resolve(json({ error: "empty" }, 400)), "failed"],
+  ["another refusal", () => Promise.resolve(json({ error: "read_only" }, 403)), "failed"],
   ["an OK reply without a path", () => Promise.resolve(json({})), "failed"],
   ["a network error", () => Promise.reject(new TypeError("offline")), "failed"],
 ])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {

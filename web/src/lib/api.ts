@@ -558,7 +558,8 @@ export async function pasteImage(id: string, file: File, canUpload: () => boolea
   const path = reply.ok ? stringField(reply.payload, "path") : undefined;
   if (path !== undefined) return path;
   if (reply.status === 413) throw new PasteImageError("too_large");
-  throw new PasteImageError(stringField(reply.payload, "error") === "not_an_image" ? "unsupported" : "failed");
+  // The Daemon's 400s for an encoded file are an empty one or bytes that are not an accepted image.
+  throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
