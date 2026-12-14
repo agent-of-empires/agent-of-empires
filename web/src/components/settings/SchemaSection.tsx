@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CARD } from "../../lib/surfaces";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
 import {
@@ -29,6 +29,8 @@ interface Props {
   /** CityHall curation: an allowlist and a denylist of field names. */
   onlyFields?: readonly string[];
   hideFields?: readonly string[];
+  /** A line under a text field's summary, drawn from the text as typed, that also describes the field. */
+  notes?: Partial<Record<string, (typed: string) => ReactNode>>;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -95,6 +97,7 @@ function renderField(
   values: Record<string, unknown>,
   save: (value: unknown) => Promise<boolean>,
   row: RowLabel,
+  onDraft?: (typed: string | null) => void,
 ) {
   const raw = values[d.field];
   const widget = d.widget;
@@ -113,6 +116,7 @@ function renderField(
           onChange={(v) => save(v)}
           mono={widget.mono}
           multiline={widget.multiline}
+          onDraft={onDraft}
         />
       );
     case "optional_text":
@@ -210,7 +214,9 @@ export function SchemaSection({
   focusRequest,
   onlyFields,
   hideFields,
+  notes,
 }: Props) {
+  const [typed, setTyped] = useState<Record<string, string | null>>({});
   const fields = schema.filter(
     (d) =>
       d.section === section &&
@@ -237,6 +243,17 @@ export function SchemaSection({
     return () => cancelAnimationFrame(raf);
   }, [targetField]);
 
+  // The note follows the text the field shows: the draft while it is edited, else the saved value, so a rejected save
+  // rolls both back together.
+  const noteFor = (d: SettingsFieldDescriptor) => {
+    const note = notes?.[d.field];
+    if (!note) return undefined;
+    const saved = values[d.field];
+    return note(typed[d.field] ?? (typeof saved === "string" ? saved : ""));
+  };
+  const onDraftFor = (d: SettingsFieldDescriptor) =>
+    notes?.[d.field] ? (text: string | null) => setTyped((prev) => ({ ...prev, [d.field]: text })) : undefined;
+
   const wrap = (d: SettingsFieldDescriptor, node: (row: RowLabel) => React.ReactNode) => {
     const isTarget = d.field === targetField;
     return (
@@ -246,7 +263,7 @@ export function SchemaSection({
         data-settings-field={`${d.section}.${d.field}`}
         className={isTarget ? "animate-settings-highlight" : undefined}
       >
-        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)}>
+        <SettingRow descriptor={d} placement={placement(d)} group={isGroup(d)} note={noteFor(d)}>
           {(row) => node(row)}
         </SettingRow>
       </div>
@@ -275,14 +292,14 @@ export function SchemaSection({
         // One raised card of rows split by hairlines, as a phone groups its settings; the folds below match it.
         <div className={CARD}>
           <div className="divide-y divide-surface-700/40">
-            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {primary.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
           </div>
         </div>
       )}
       {advanced.length > 0 && (
         <CollapsibleSection title="Advanced" subtitle={advancedSubtitle} defaultOpen={targetAdvanced}>
           <div className="divide-y divide-surface-700/40">
-            {advanced.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {advanced.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
           </div>
         </CollapsibleSection>
       )}
@@ -293,7 +310,7 @@ export function SchemaSection({
           defaultOpen={targetTuiOnly}
         >
           <div className="divide-y divide-surface-700/40">
-            {tuiOnly.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row)))}
+            {tuiOnly.map((d) => wrap(d, (row) => renderField(d, values, makeSave(d), row, onDraftFor(d))))}
           </div>
         </CollapsibleSection>
       )}

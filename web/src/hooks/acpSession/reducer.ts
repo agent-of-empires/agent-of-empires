@@ -54,6 +54,8 @@ export type Action =
       text: string;
       attachments?: AcpAttachment[];
       id?: string;
+      /** Sent after an earlier prompt was answered, so an error on screen may be that prompt's. */
+      keepErrors?: boolean;
     }
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
@@ -85,7 +87,7 @@ export type Action =
   | { kind: "edit_queued_prompt"; id: string; text: string }
   | { kind: "clear_queue"; pendingOnly?: boolean }
   | { kind: "hydrate_server_queue"; rows: ServerQueuedPrompt[] }
-  | { kind: "confirm_queued_prompt"; id: string }
+  | { kind: "confirm_queued_prompt"; id: string; text?: string }
   | { kind: "dismiss_primer" }
   /** `retriedError` marks a Retry from the startup error banner, which replaces the banner with the startup line. */
   | { kind: "restart_started"; epoch: number; retriedError?: string }
@@ -201,6 +203,7 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
   const localById = new Map(state.queuedPrompts.map((q) => [q.id, q]));
   const merged: QueuedPrompt[] = rows.map((r) => {
     const local = localById.get(r.id);
+    const pendingEdit = !r.held && local?.pendingEdit && local.text !== r.text ? local.text : undefined;
     const attachments: PromptAttachmentInput[] | undefined = local?.attachments?.length
       ? local.attachments
       : r.attachments && r.attachments.length > 0
@@ -213,9 +216,11 @@ function hydrateServerQueue(state: AcpState, serverRows: ServerQueuedPrompt[]): 
         : undefined;
     return {
       id: r.id,
-      text: r.text,
+      text: pendingEdit ?? r.text,
       queuedAt: r.created_at || local?.queuedAt || new Date().toISOString(),
+      ...(r.held ? { held: true } : {}),
       ...(attachments ? { attachments } : {}),
+      ...(pendingEdit !== undefined ? { pending: true, pendingEdit: true } : {}),
     };
   });
   const stillPending = state.queuedPrompts.filter((q) => q.pending && !serverIds.has(q.id));
@@ -338,12 +343,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...state,
         optimisticRows: state.optimisticRows.concat(row),
         promptRecoveries: { ...state.promptRecoveries, [id]: state.startupRecoveries },
-        startupError: null,
-        startupCause: null,
-        // A Retry still running keeps its line.
-        retriedError: state.restartInFlight ? state.retriedError : null,
-        lastError: null,
-        restartFailure: null,
+        ...(!action.keepErrors && {
+          startupError: null,
+          startupCause: null,
+          // A Retry still running keeps its line.
+          retriedError: state.restartInFlight ? state.retriedError : null,
+          lastError: null,
+          restartFailure: null,
+        }),
         inflightPromptIds: state.inflightPromptIds.includes(id)
           ? state.inflightPromptIds
           : state.inflightPromptIds.concat(id),
@@ -382,13 +389,22 @@ export function reducer(state: AcpState, action: Action): AcpState {
         queuedPrompts: state.queuedPrompts.filter((q) => q.id !== action.id),
       };
     case "edit_queued_prompt":
-      return mapQueued(state, action.id, (q) => ({ ...q, text: action.text }));
+      return mapQueued(state, action.id, (q) => ({
+        ...q,
+        text: action.text,
+        ...(q.pending && q.text !== action.text ? { pendingEdit: true } : {}),
+      }));
     case "clear_queue":
       return { ...state, queuedPrompts: action.pendingOnly ? state.queuedPrompts.filter((q) => !q.pending) : [] };
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":
-      return mapQueued(state, action.id, (q) => ({ ...q, pending: false }));
+      return mapQueued(state, action.id, (q) => {
+        if (action.text !== undefined && (!q.pending || q.text !== action.text)) return q;
+        const confirmed = { ...q, pending: false };
+        delete confirmed.pendingEdit;
+        return confirmed;
+      });
     case "dismiss_primer":
       return { ...state, contextPrimerAvailable: null };
     case "restart_started":

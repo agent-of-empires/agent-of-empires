@@ -841,6 +841,7 @@ pub(crate) mod test_daemon {
                 cli_creation: true,
                 cli_set_base_selection: false,
                 cli_set_worktree_name: false,
+                cli_no_sandbox: false,
                 cli_terminal_stop: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),

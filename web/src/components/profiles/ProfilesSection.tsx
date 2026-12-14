@@ -24,7 +24,7 @@ interface Props {
 }
 
 // Per-section editing stays in those Settings pages, scoped via ?profile=.
-const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees"] as const satisfies readonly TabId[]).map(
+const EDIT_SECTIONS = (["defaults", "theme", "sandbox", "worktrees", "trash"] as const satisfies readonly TabId[]).map(
   (tab) => ({ tab, label: settingsPage(tab).label }),
 );
 
@@ -149,7 +149,7 @@ export function ProfilesSection({ readOnly, onRenamed }: Props) {
         <button
           type="button"
           onClick={() => openInput("create", "")}
-          className="px-3 py-1.5 text-sm bg-brand-600 hover:bg-brand-700 text-surface-900 rounded-md cursor-pointer font-medium"
+          className="px-3 py-1.5 text-sm bg-brand-600 hover:bg-brand-hover text-text-on-brand rounded-md cursor-pointer font-medium"
         >
           + New profile
         </button>

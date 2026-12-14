@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { McpAccessChoice } from "../lib/types";
 import { INPUT, FIELD_HINT } from "../lib/surfaces";
 import { MCP_ACCESS_HINT, MCP_ACCESS_OPTIONS } from "../lib/mcpAccess";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
 import { CancelButton, ConfirmButton, Dialog } from "./Dialog";
 import { useDialogFocus } from "./dialogHooks";
 
@@ -38,7 +38,7 @@ export function SessionMcpAccessModal({ sessionTitle, current, onSave, onClose, 
       const root = dialogRef.current;
       const holder = document.activeElement;
       const loose = !holder || holder === document.body;
-      const owns = root?.contains(holder) || (loose && document.querySelectorAll('[aria-modal="true"]').length === 1);
+      const owns = root?.contains(holder) || (loose && shownModals().length === 1);
       if (!owns) return;
       e.preventDefault();
       onClose();
