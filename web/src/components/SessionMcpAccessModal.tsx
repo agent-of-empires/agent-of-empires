@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { McpAccessChoice } from "../lib/types";
 import { BUTTON_DANGER_GHOST_SM, INPUT, FIELD_HINT } from "../lib/surfaces";
 import { MCP_ACCESS_HINT, MCP_ACCESS_OPTIONS } from "../lib/mcpAccess";
@@ -45,7 +45,7 @@ export function SessionMcpAccessModal({
     };
   }, []);
   useFocusTrap(() => dialogRef.current);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || saving) return;
       const root = dialogRef.current;

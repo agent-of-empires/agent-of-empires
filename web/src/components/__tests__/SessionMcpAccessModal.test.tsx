@@ -107,6 +107,26 @@ describe("SessionMcpAccessModal", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("ignores Escape while a save is in flight, and closes as soon as the error shows", async () => {
+    let finish!: (saved: boolean) => void;
+    const { field, save, onClose } = setup(
+      "inherit",
+      vi.fn(() => new Promise<boolean>((resolve) => (finish = resolve))),
+    );
+    fireEvent.change(field, { target: { value: "full" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(field.disabled).toBe(true));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    finish(false);
+    await waitFor(() => {
+      screen.getByRole("alert");
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("lists linked sessions and removes one on request", async () => {
     const onRemoveLink = vi.fn().mockResolvedValue(true);
     render(
