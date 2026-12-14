@@ -34,31 +34,6 @@ impl std::fmt::Display for HookStatus {
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
-    /// `binary` on PATH, else `alias` when it links to a file named `binary`. For an
-    /// alias another tool also installs, such as Grok Build's `agent`.
-    WhichOrLinkedAlias {
-        binary: &'a str,
-        alias: &'a str,
-    },
-}
-
-/// The name a [`DetectionMethod::WhichOrLinkedAlias`] finds on `path`.
-pub(crate) fn linked_alias_on_path<'a>(
-    binary: &'a str,
-    alias: &'a str,
-    path: &std::ffi::OsStr,
-) -> Option<&'a str> {
-    let find = |name: &str| which::which_in(name, Some(path), ".");
-    if find(binary).is_ok() {
-        return Some(binary);
-    }
-    let target = std::fs::canonicalize(find(alias).ok()?).ok()?;
-    (target.file_name() == Some(std::ffi::OsStr::new(binary))).then_some(alias)
-}
-
-/// [`linked_alias_on_path`] on AoE's own `PATH`.
-pub(crate) fn linked_alias_found<'a>(binary: &'a str, alias: &'a str) -> Option<&'a str> {
-    linked_alias_on_path(binary, alias, &std::env::var_os("PATH").unwrap_or_default())
 }
 
 pub enum YoloMode<'a> {
@@ -802,12 +777,8 @@ pub static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
             SessionCaptureContext::PaneScoped,
         ),
-        // Cursor installs `agent` and `cursor-agent`; Grok Build's installer can take `agent` over.
-        detection: DetectionMethod::WhichOrLinkedAlias {
-            binary: "cursor-agent",
-            alias: "agent",
-        },
         display_name: "Cursor",
+        // Not `agent`, which Grok Build's installer can take over.
         ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
@@ -1155,20 +1126,9 @@ impl AgentDef<'_> {
     }
 
     pub fn launch_base_command(&self) -> String {
-        let binary = self.launch_binary();
         match self.launch_subcommand {
-            Some(sub) => format!("{binary} {sub}"),
-            None => binary.to_string(),
-        }
-    }
-
-    /// The executable a launch runs: for a linked alias, the name detection found.
-    fn launch_binary(&self) -> &str {
-        match self.detection {
-            DetectionMethod::WhichOrLinkedAlias { binary, alias } => {
-                linked_alias_found(binary, alias).unwrap_or(binary)
-            }
-            _ => self.binary,
+            Some(sub) => format!("{} {}", self.binary, sub),
+            None => self.binary.to_string(),
         }
     }
 }
@@ -2765,60 +2725,6 @@ if [ "$PROBE_MODE" = legacy ]; then printf '%s\n' 'FLAGS --fork fork session'; e
         // Identity hooks are mandatory for a resume-capable agent, so turning
         // agent hooks off must not stop the install.
         assert!(hook_install_required(codex, false));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cursor_is_found_by_its_own_binary_not_any_agent() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let DetectionMethod::WhichOrLinkedAlias { binary, alias } =
-            get_agent("cursor").unwrap().detection
-        else {
-            panic!("cursor detection must follow its alias");
-        };
-        // Each layout mirrors an installer: Cursor's links both names into a
-        // versioned `cursor-agent`, Grok Build's links `agent` to `grok`.
-        let cases: [(&str, &[(&str, &str)], Option<&str>); 5] = [
-            (
-                "cursor installed",
-                &[("agent", "cursor"), ("cursor-agent", "cursor")],
-                Some("cursor-agent"),
-            ),
-            ("only cursor's agent", &[("agent", "cursor")], Some("agent")),
-            ("agent is grok", &[("agent", "grok")], None),
-            (
-                "grok replaced cursor's agent",
-                &[("agent", "grok"), ("cursor-agent", "cursor")],
-                Some("cursor-agent"),
-            ),
-            ("agent missing", &[], None),
-        ];
-        for (label, links, expected) in cases {
-            let root = tempfile::tempdir().unwrap();
-            let cursor = root
-                .path()
-                .join("cursor-agent/versions/2026.12.10/cursor-agent");
-            let grok = root.path().join("grok/bin/grok");
-            for target in [&cursor, &grok] {
-                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-                std::fs::write(target, "#!/bin/sh\n").unwrap();
-                std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let bin = root.path().join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            for (name, target) in links {
-                symlink(
-                    if *target == "cursor" { &cursor } else { &grok },
-                    bin.join(name),
-                )
-                .unwrap();
-            }
-            assert_eq!(
-                linked_alias_on_path(binary, alias, bin.as_os_str()),
-                expected,
-                "{label}"
-            );
-        }
     }
 
     #[test]
