@@ -552,7 +552,7 @@ function ComposerDock({
         reason={queuedReason({
           agent,
           online: status === "open",
-          anyPending: state.queuedPrompts.some((q) => q.pending),
+          anyPending: state.queuedPrompts.some((q) => q.pending && !q.waiting),
           waitingFor: startingAgent,
           rateLimitParked: state.rateLimitParked,
           rateLimit: state.rateLimit,
