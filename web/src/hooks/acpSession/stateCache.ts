@@ -190,6 +190,8 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       if (stored === row.text) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
       if (stored !== undefined && window.localStorage.getItem(pendingPrefix(sessionId) + row.id) === null) continue;
+      // A row sent and then queued again under its id is unfinished again.
+      if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
       writePendingRow(sessionId, row);
     }
   } catch {

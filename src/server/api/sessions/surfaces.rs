@@ -133,7 +133,7 @@ fn surfaces_for(instance: &Instance) -> SurfacesResponse {
     surfaces(runtime, pane)
 }
 
-/// What this Session's runtime serves each Client. Derived from the declaration rather than a
+/// What this Session's runtime serves each Client. Derived from the runtime rather than a
 /// report, so a read of a surface document touches no instance directory.
 pub async fn session_surfaces(
     State(state): State<Arc<AppState>>,
@@ -144,6 +144,9 @@ pub async fn session_surfaces(
     }
     match find_instance(&state, &id).await {
         Some(instance) => Json(surfaces_for(&instance)).into_response(),
+        // The guard above reads `state.instances` separately, so a Session removed in between
+        // lands here; CityHall answers 403 for an id that matches no Session.
+        None if state.cityhall_mode => crate::server::api::cityhall_response(),
         None => session_not_found(),
     }
 }

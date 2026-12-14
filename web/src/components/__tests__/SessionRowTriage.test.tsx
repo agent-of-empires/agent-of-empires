@@ -315,7 +315,7 @@ describe("SessionRow focus-mode entries", () => {
     fireEvent.contextMenu(screen.getByTestId("sidebar-session-row"));
     click("sidebar-context-menu-more");
     click("sidebar-context-menu-own-window");
-    expect(open).toHaveBeenCalledWith("/session/s%201?focus=1", "_blank");
+    expect(open).toHaveBeenCalledWith("/session/s%201?focus=1", "_blank", "noopener");
     expect(replace).toHaveBeenCalledTimes(1);
   });
 

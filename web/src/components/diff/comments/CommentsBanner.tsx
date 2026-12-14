@@ -3,7 +3,7 @@ import { Tooltip } from "../../Tooltip";
 
 // aria-disabled rather than disabled, so the BUTTON set's disabled: styles never apply.
 const SEND_BLOCKED = BUTTON_PRIMARY_SM.replace("cursor-pointer", "cursor-not-allowed opacity-40").replace(
-  " hover:bg-brand-500",
+  " hover:bg-brand-hover",
   "",
 );
 

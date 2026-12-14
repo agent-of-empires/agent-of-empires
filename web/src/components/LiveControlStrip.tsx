@@ -80,7 +80,7 @@ export function LiveControlStrip({
             type="button"
             onClick={onTakeControl}
             data-live-take-control
-            className="h-8 shrink-0 px-3 rounded-md text-xs md:text-meta font-semibold bg-brand-600 hover:bg-brand-500 text-text-on-brand cursor-pointer"
+            className="h-8 shrink-0 px-3 rounded-md text-xs md:text-meta font-semibold bg-brand-600 hover:bg-brand-hover text-text-on-brand cursor-pointer"
           >
             Take control
           </button>

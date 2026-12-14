@@ -10,37 +10,41 @@ pub(super) const SESSION_RESET_IN_TASK_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(28);
 
 #[derive(Debug)]
-pub(super) enum ResetRequestError {
-    Acp(agent_client_protocol::Error),
+pub(super) enum ResetRequestError<E> {
+    Request(E),
+    ExpiredBeforeRequest,
     TimedOut,
 }
 
-pub(super) async fn await_reset_request<T, F, Fut>(
+pub(super) async fn await_reset_request<T, E, F, Fut>(
     deadline: tokio::time::Instant,
     request: F,
-) -> Result<T, ResetRequestError>
+) -> Result<T, ResetRequestError<E>>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, agent_client_protocol::Error>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     // `send_request` enqueues synchronously, so the request is built lazily:
     // a command that expired in the queue must send nothing.
     if tokio::time::Instant::now() >= deadline {
-        return Err(ResetRequestError::TimedOut);
+        return Err(ResetRequestError::ExpiredBeforeRequest);
     }
     match tokio::time::timeout_at(deadline, request()).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(ResetRequestError::Acp(error)),
+        Ok(Err(error)) => Err(ResetRequestError::Request(error)),
         Err(_) => Err(ResetRequestError::TimedOut),
     }
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub enum ResetSessionOutcome {
     /// The connection swapped onto a fresh ACP session.
     Reset { new_acp_session_id: String },
     /// No reset happened and the conversation keeps its context.
     Failed { message: String },
+    /// A reset request may have reached the adapter.
+    Unknown { message: String },
 }
 
 #[cfg(all(test, unix))]
@@ -216,6 +220,61 @@ done
             .await
             .expect("connection task must answer the reset")
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reset_distinguishes_an_explicit_refusal_from_an_unconfirmed_reply() {
+        let cases = [
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"refused"}}\n' "$id""#,
+                "refused",
+            ),
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":false}}\n' "$id""#,
+                "unconfirmed",
+            ),
+            ("exit 0", "unconfirmed"),
+            (
+                r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sid-2","configOptions":false}}\n' "$id""#,
+                "confirmed",
+            ),
+        ];
+        for (reply, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let (path, capture) = FakeAgent::default().write(temp.path());
+            let script = std::fs::read_to_string(&path).unwrap();
+            let branch = "      count=$((count+1))";
+            let script = script.replacen(
+                branch,
+                &format!("{branch}\n      if [ \"$count\" -eq 2 ]; then {reply}; continue; fi"),
+                1,
+            );
+            std::fs::write(&path, script).unwrap();
+            let client = AcpClient::spawn(
+                reset_fake_spawn_config(&path, temp.path()),
+                AcpSessionId("reset-reply".into()),
+            )
+            .await
+            .unwrap();
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(5), client.reset_session("/new"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let actual = match outcome {
+                ResetSessionOutcome::Failed { message } if message.contains("refused") => "refused",
+                ResetSessionOutcome::Unknown { .. } => "unconfirmed",
+                ResetSessionOutcome::Reset { new_acp_session_id }
+                    if new_acp_session_id == "sid-2" =>
+                {
+                    "confirmed"
+                }
+                outcome => panic!("unexpected reset outcome: {outcome:?}"),
+            };
+            assert_eq!(actual, expected, "{reply}");
+            assert_eq!(requests(&capture, "session/new"), 2);
+            let _ = client.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -686,6 +745,9 @@ done
 
     #[tokio::test]
     async fn native_identity_rolls_back_buffered_updates_after_failed_reset() {
+        use crate::acp::acp_client::CancelClaim;
+        use crate::acp::state::TurnIdentity;
+
         for same_id in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let script = write_early_identity_agent(temp.path());
@@ -705,8 +767,19 @@ done
             )
             .await
             .unwrap();
-            client.send_prompt("before", &[]).await.unwrap();
-            identity_events_until_stop(&mut client).await;
+            let owner_before_reset = if same_id {
+                events_until(
+                    &mut client,
+                    |e| matches!(e, Event::AgentMessageChunk { text, .. } if text == "early-1"),
+                )
+                .await;
+                Some(client.turns().current().expect("agent-initiated turn"))
+            } else {
+                client.send_prompt("before", &[]).await.unwrap();
+                identity_events_until_stop(&mut client).await;
+                assert!(client.turns().current().is_none());
+                None
+            };
             assert!(matches!(
                 client.reset_session("/new").await.unwrap(),
                 ResetSessionOutcome::Failed { .. }
@@ -717,6 +790,25 @@ done
                 event,
                 Event::SessionCleared | Event::AcpSessionAssigned { .. }
             )));
+            assert!(matches!(
+                events.last(),
+                Some(Event::Stopped { reason }) if reason == "session_reset_failed"
+            ));
+            let owner = owner_before_reset
+                .or_else(|| {
+                    events.iter().find_map(|event| match event {
+                        &Event::TurnStarted {
+                            generation,
+                            ordinal,
+                        } => Some(TurnIdentity {
+                            generation,
+                            ordinal,
+                        }),
+                        _ => None,
+                    })
+                })
+                .expect("turn in the retained session");
+            assert_eq!(client.turns().claim_stop(owner).0, CancelClaim::Stale);
             client.send_prompt("after", &[]).await.unwrap();
             assert_eq!(
                 identity_texts(&identity_events_until_stop(&mut client).await),
@@ -1417,7 +1509,7 @@ done
 
             if hold_new {
                 assert!(
-                    matches!(&first, ResetSessionOutcome::Failed { .. }),
+                    matches!(&first, ResetSessionOutcome::Unknown { .. }),
                     "{first:?}"
                 );
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

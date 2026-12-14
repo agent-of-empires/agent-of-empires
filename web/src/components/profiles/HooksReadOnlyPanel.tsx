@@ -1,7 +1,7 @@
 import type { EffectiveHookGroup, HookSource } from "../../lib/profileHooks";
 
 const SOURCE_BADGE: Record<HookSource, { label: string; className: string }> = {
-  override: { label: "Profile override", className: "bg-brand-600/15 text-brand-400" },
+  override: { label: "Profile override", className: "bg-brand-600/15 text-brand-300" },
   "override-empty": { label: "Overridden: none", className: "bg-surface-700 text-text-secondary" },
   inherited: { label: "Inherited from global", className: "bg-surface-700 text-text-secondary" },
   none: { label: "None", className: "bg-surface-700 text-text-secondary" },

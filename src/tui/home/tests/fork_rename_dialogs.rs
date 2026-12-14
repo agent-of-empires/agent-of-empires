@@ -33,6 +33,7 @@ fn fork_from_selection_seeds_terminal_fork_and_inherits_parent_context() {
         .new_dialog
         .as_ref()
         .expect("fork opens the new-session dialog");
+    assert!(dialog.title_focused(), "a fork lands on Title");
     let seed = dialog.fork_seed().cloned().expect("fork seed present");
     match seed {
         crate::session::ForkSeed::Terminal {
