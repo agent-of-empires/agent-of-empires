@@ -329,6 +329,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await
     }
 
+    pub(crate) async fn test_install_attached_without_runner(&self, session_id: &str) {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.test_install_handle(session_id, client, WorkerKind::Attached, None)
+            .await;
+    }
+
     pub(super) async fn test_install_stdio(&self, session_id: &str) -> Lease {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)

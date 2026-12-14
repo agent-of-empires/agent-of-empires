@@ -259,46 +259,48 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Drops the prompts a restart is still handing to its replacement worker,
-    /// from either side of the replacement's admission. True if any remained,
-    /// which makes the caller owner of their `Stopped`. A stop captured for
+    /// from either side of the replacement's admission. A stop captured for
     /// another lease than the current one drops nothing.
     pub(super) fn drop_carried_prompts(
         &self,
         session_id: &str,
         captured: Option<&Lease>,
-        claim: impl Fn(),
-    ) -> bool {
+        take_orphan: bool,
+        claim: impl Fn(Option<&OrphanStop>),
+    ) -> (bool, Option<OrphanStop>) {
         if captured.is_some_and(|captured| {
             lock_recover(&self.lifecycle)
                 .current_lease(session_id)
                 .as_ref()
                 != Some(captured)
         }) {
-            return false;
+            return (false, None);
         }
+        let from_orphan = {
+            let mut orphans = lock_recover(&self.orphan_stops);
+            if take_orphan && orphans.get(session_id).is_some_and(|owed| !owed.in_flight) {
+                let owed = orphans.remove(session_id).expect("orphan was present");
+                claim(Some(&owed));
+                Some(owed)
+            } else {
+                None
+            }
+        };
         let from_restart = lock_recover(&self.restart_requests)
             .get(session_id)
-            .is_some_and(|(.., carried)| carried.close_and_clear_with(&claim));
+            .is_some_and(|(.., carried)| carried.close_and_clear_with(|| claim(None)));
         let from_lease = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
-            .is_some_and(|carried| carried.close_and_clear_with(&claim));
-        let from_orphan = {
-            let mut orphans = lock_recover(&self.orphan_stops);
-            let owed = orphans.get(session_id).is_some_and(|owed| !owed.in_flight);
-            if owed {
-                orphans.remove(session_id);
-            }
-            owed
-        };
-        if from_orphan {
-            claim();
-        }
+            .is_some_and(|carried| carried.close_and_clear_with(|| claim(None)));
         #[cfg(test)]
         if let Some(hook) = self.carried_cleared_hook.lock().unwrap().take() {
             hook();
         }
-        from_restart || from_lease || from_orphan
+        (
+            from_restart || from_lease || from_orphan.is_some(),
+            from_orphan,
+        )
     }
 
     /// Ends the turns of carried prompts that never reached a worker, under the
@@ -340,13 +342,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         if lock_recover(&self.lifecycle).is_live(lease) {
             return;
         }
-        if lease
+        if let Some(debt) = lease
             .pending_stop_completion()
-            .is_some_and(|debt| lease.stop_completion_done_if(&debt))
+            .filter(|debt| lease.stop_completion_done_if(debt))
         {
             lock_recover(&self.orphan_stops)
                 .entry(session_id.to_string())
-                .or_insert(OrphanStop::owed("user_stopped"));
+                .or_insert(OrphanStop::with_initiator("user_stopped", debt.initiator));
         }
     }
 
@@ -366,7 +368,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// User-initiated "Force stop".
     pub async fn force_end_turn(&self, session_id: &str) {
         debug!(target: "acp.supervisor", session = %session_id, "force stop requested");
-        let _ = self.drop_carried_prompts(session_id, None, || {});
+        let _ = self.drop_carried_prompts(session_id, None, false, |_| {});
         let delivered = match self.client_for_session(session_id).await {
             Ok(client) => {
                 client.discard_unassigned_prompts();

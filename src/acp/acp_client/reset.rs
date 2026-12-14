@@ -792,7 +792,7 @@ done
             )));
             assert!(matches!(
                 events.last(),
-                Some(Event::Stopped { reason }) if reason == "session_reset_failed"
+                Some(Event::Stopped { reason, .. }) if reason == "session_reset_failed"
             ));
             let owner = owner_before_reset
                 .or_else(|| {

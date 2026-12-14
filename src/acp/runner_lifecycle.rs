@@ -1333,6 +1333,7 @@ impl LifecycleTable {
         &mut self,
         session_id: &str,
         reason: &str,
+        initiator: Option<&str>,
         terminal: StopTerminal,
     ) -> bool {
         let Some(lease) = self.current_lease(session_id) else {
@@ -1347,7 +1348,7 @@ impl LifecycleTable {
         };
         cancel.get_or_insert_with(|| reason.to_owned());
         lease.claim_runner_ownership();
-        lease.owe_stop_completion_with(Some(reason), terminal);
+        lease.owe_stop_completion_with_initiator(Some(reason), initiator, terminal);
         lease.owe_previous_retirement();
         lease.cancellation().cancel();
         true
@@ -1973,6 +1974,28 @@ mod tests {
     use super::*;
 
     const ID: &str = "s-1";
+
+    #[test]
+    fn cancelling_construction_retains_the_winning_stop_initiator() {
+        for respawn in [false, true] {
+            let mut table = LifecycleTable::new(1);
+            let mut lease = table.admit(ID, ResumeKind::Spawn).unwrap();
+            if respawn {
+                table.install(&lease, None).unwrap();
+                lease = table.begin_respawn(&lease).unwrap().0;
+            }
+            assert!(table.request_stop(ID, "user_stopped", Some("reaper"), StopTerminal::Publish));
+            table.begin_stop_with_initiator(
+                ID,
+                "user_stopped",
+                Some("later"),
+                false,
+                StopTerminal::Publish,
+            );
+            let debt = lease.pending_stop_completion().unwrap();
+            assert_eq!(debt.initiator.as_deref(), Some("reaper"));
+        }
+    }
 
     #[test]
     fn an_inline_publish_settles_a_pending_publish_debt() {

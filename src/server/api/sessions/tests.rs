@@ -9033,28 +9033,11 @@ async fn archive_session_notifies_plugins_of_the_idle_it_settles_to() {
 #[tokio::test]
 async fn stop_session_notifies_plugins() {
     let _home = crate::session::test_support::isolate_app_dir();
-    let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
+    let mut inst = make_test_instance();
     inst.view = crate::session::View::Structured;
-    inst.status = Status::Idle;
-    inst.source_profile = "stop-if-6765".into();
+    inst.source_profile = "default".to_string();
     let id = inst.id.clone();
-    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
-    let storage = Storage::new("stop-if-6765", state.file_watch.clone()).expect("storage");
-    storage
-        .update(|rows, _| {
-            rows.push(inst);
-            Ok(())
-        })
-        .expect("seed committed row");
-    *state.canonical_metadata.write().await =
-        crate::server::reload::load_all_profiles(&state.file_watch)
-            .expect("load profiles")
-            .metadata;
-    state
-        .runtime
-        .publish(&state)
-        .await
-        .expect("publish runtime");
+    let state = crate::server::test_support::build_test_app_state(vec![inst]);
     let mut feed = PluginStatusFeed::attach(&state, "default").await;
 
     stop_session(
@@ -21387,7 +21370,24 @@ async fn stop_session_if_highest_seq_and_initiator() {
     assert_eq!(json["error"], "stale_target");
     assert_eq!(json["highest_seq"], 2);
 
-    // 4. Matching if_highest_seq + initiator -> 200 with outcome.stopped_at_seq == 2.
+    // A seq allocated but not persisted must also refuse the stop.
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 3)]);
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(storage.load().unwrap()[0].status, Status::Idle);
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 2)]);
+    state
+        .acp_supervisor
+        .test_install_attached_without_runner(&id)
+        .await;
+
+    // Matching if_highest_seq + initiator -> 200 with outcome.stopped_at_seq == 2.
     let resp = stop_session(
         State(std::sync::Arc::clone(&state)),
         Path(id.clone()),
@@ -21408,18 +21408,12 @@ async fn stop_session_if_highest_seq_and_initiator() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("parse ok json");
     assert_eq!(json["outcome"]["stopped_at_seq"], 2);
 
-    // Verify Stopped event serialization round-trip with initiator.
-    let ev = crate::acp::Event::Stopped {
-        reason: "user_stopped".into(),
-        initiator: Some("cos-reaper".into()),
-    };
-    let ser = serde_json::to_value(&ev).expect("serialize Stopped");
-    assert_eq!(ser["Stopped"]["reason"], "user_stopped");
-    assert_eq!(ser["Stopped"]["initiator"], "cos-reaper");
-    let ev_none = crate::acp::Event::Stopped {
-        reason: "user_stopped".into(),
-        initiator: None,
-    };
-    let ser_none = serde_json::to_value(&ev_none).expect("serialize Stopped none");
-    assert!(ser_none["Stopped"].get("initiator").is_none());
+    let events = state.acp_event_store.replay_from(&id, 2);
+    assert!(
+        events.iter().any(|(_, event)| {
+            matches!(event, crate::acp::Event::Stopped { reason, initiator }
+            if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
+        }),
+        "{events:?}"
+    );
 }

@@ -937,7 +937,7 @@ mod tests {
 
             assert!(matches!(
                 store.replay_from(id, last_seq).as_slice(),
-                [(seq, Event::Stopped { reason })]
+                [(seq, Event::Stopped { reason, .. })]
                     if *seq == last_seq + 1 && reason == "inferred_prompt_complete"
             ));
             assert_eq!(sup.live_turn_identity(id).await, newer);

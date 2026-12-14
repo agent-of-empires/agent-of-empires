@@ -1794,7 +1794,7 @@ async fn agent_update_after_failed_reset_starts_a_new_turn() {
         ));
         while !matches!(
             fake.event_rx.recv().await.expect("connection remains open"),
-            Event::Stopped { reason } if reason == "session_reset_failed"
+            Event::Stopped { reason, .. } if reason == "session_reset_failed"
         ) {}
         assert_eq!(fake.state.turns.current(), None);
 

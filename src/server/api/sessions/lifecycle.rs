@@ -1765,6 +1765,11 @@ impl std::fmt::Display for StaleStopTarget {
 
 impl std::error::Error for StaleStopTarget {}
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_CONDITIONAL_STOP_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The turn is still live and runs on the worker of epoch `lease_epoch`.
 fn turn_is_owned(turn: &crate::acp::acp_client::TurnProbe, lease_epoch: Option<u64>) -> bool {
     turn.is_live() && lease_epoch == Some(turn.generation())
@@ -1777,6 +1782,7 @@ fn commit_structured_user_stop(
     profile: &str,
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
+    highest_seq: Option<u64>,
 ) -> anyhow::Result<StructuredStopCommit> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(
@@ -1799,14 +1805,27 @@ fn commit_structured_user_stop(
         return Err(StaleStopTarget.into());
     }
     let mut generation = None;
-    let publication = match (&native as &dyn SessionStore).update(|rows, _| {
+    let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
+        #[cfg(test)]
+        if highest_seq.is_some() {
+            BEFORE_CONDITIONAL_STOP_WRITE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
         let row = rows
             .iter_mut()
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
         generation = Some(reserve_structured_user_stop(row)?);
         Ok(())
-    }) {
+    };
+    let result = match highest_seq {
+        Some(boundary) => native.commit_stop_if_highest_seq(id, boundary, &mut mutation),
+        None => (&native as &dyn SessionStore).commit(&mut mutation),
+    };
+    let publication = match result {
         Ok(()) => Ok(()),
         Err(error) if error.is::<crate::session::SessionCommitApplied>() => Err(error),
         Err(error) => return Err(error),
@@ -1907,18 +1926,22 @@ pub(crate) async fn stop_structured_with_commit(
     id: &str,
     turn: Option<crate::acp::acp_client::TurnProbe>,
     initiator: Option<String>,
+    highest_seq: Option<u64>,
 ) -> Result<(), axum::response::Response> {
     let worker_state = state.clone();
     let stop_id = id.to_owned();
     let committed = tokio::task::spawn_blocking(move || {
-        commit_structured_user_stop(worker_state, &profile, &stop_id, turn)
+        commit_structured_user_stop(worker_state, &profile, &stop_id, turn, highest_seq)
     })
     .await
     .map_err(anyhow::Error::from)
     .and_then(|result| result);
     let committed = match committed {
         Ok(committed) => committed,
-        Err(error) if error.is::<StaleStopTarget>() => {
+        Err(error)
+            if error.is::<StaleStopTarget>()
+                || error.is::<crate::server::session_store::StopHistoryAdvanced>() =>
+        {
             return Err(crate::server::api::acp::stale_target_response(state, id).await)
         }
         Err(error) => return Err(structured_lifecycle_error(state, error)),
@@ -2062,6 +2085,7 @@ async fn stop_with_commit(
     turn: Option<crate::acp::acp_client::TurnProbe>,
     expected: Option<StopTerminalBody>,
     initiator: Option<String>,
+    highest_seq: Option<u64>,
 ) -> Result<StopTerminalOutcome, axum::response::Response> {
     if expected.is_none()
         && state
@@ -2071,7 +2095,7 @@ async fn stop_with_commit(
             .iter()
             .any(|row| row.id == id && row.is_structured())
     {
-        return stop_structured_with_commit(state, profile, id, turn, initiator)
+        return stop_structured_with_commit(state, profile, id, turn, initiator, highest_seq)
             .await
             .map(|()| StopTerminalOutcome::Stopped);
     }
@@ -2453,10 +2477,17 @@ async fn stop_session_request(
         };
         (row.source_profile.clone(), view)
     };
+    if request.if_highest_seq.is_some() && view != "structured" {
+        return crate::server::api::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "if_highest_seq requires a structured session",
+        );
+    }
     let outcome = match request.if_highest_seq {
         Some(boundary) => match state.acp_event_store.highest_seq_checked(&id) {
             Ok(highest)
-                if highest == boundary && state.acp_supervisor.allocated_seq(&id) <= boundary =>
+                if highest == boundary && state.acp_supervisor.latest_seq(&id) <= boundary =>
             {
                 Some(StopSessionOutcome {
                     stopped_at_seq: highest,
@@ -2495,6 +2526,7 @@ async fn stop_session_request(
         stop_claim.probe(),
         expected,
         request.initiator,
+        request.if_highest_seq,
     )
     .await
     {
@@ -5500,7 +5532,7 @@ mod durable_stop_tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        stop_structured_with_commit(&state, "default".into(), &row.id, None, None)
+        stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
             .await
             .unwrap_or_else(|response| panic!("stop failed: {}", response.status()));
         let stop = Storage::open_unwatched("default")
@@ -5573,7 +5605,7 @@ mod durable_stop_tests {
             let worker_state = state.clone();
             let id = row.id.clone();
             let mut committed = tokio::task::spawn_blocking(move || {
-                commit_structured_user_stop(worker_state, "default", &id, None)
+                commit_structured_user_stop(worker_state, "default", &id, None, None)
             })
             .await
             .unwrap()
@@ -5629,9 +5661,10 @@ mod durable_stop_tests {
         let (_runner, mut record) = live_runner(&row).await;
         record.runner_identity = None;
         worker_registry::save(&record).unwrap();
-        let response = stop_structured_with_commit(&state, "default".into(), &row.id, None, None)
-            .await
-            .expect_err("unproven retirement must not report success");
+        let response =
+            stop_structured_with_commit(&state, "default".into(), &row.id, None, None, None)
+                .await
+                .expect_err("unproven retirement must not report success");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert!(
             std::fs::read_to_string(&calls)
@@ -5667,9 +5700,10 @@ mod durable_stop_tests {
         let probe = claim.probe();
         // The claimed turn is replaced between the claim and the capture.
         tracker.begin_for_test();
-        let response = stop_structured_with_commit(&state, "default".into(), &row.id, probe, None)
-            .await
-            .expect_err("a stale turn must refuse the stop");
+        let response =
+            stop_structured_with_commit(&state, "default".into(), &row.id, probe, None, None)
+                .await
+                .expect_err("a stale turn must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(
             response.headers().get("aoe-error-code").unwrap(),
@@ -5686,6 +5720,75 @@ mod durable_stop_tests {
         let live = tracker.begin_for_test();
         let (_, claim) = tracker.claim_stop(live);
         assert_stale(&state, &row.id, claim.probe()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn highest_sequence_stop_is_ordered_with_publication() {
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        // A publication before capture invalidates an earlier boundary.
+        state.acp_supervisor.test_publish_worker_attached(&row.id);
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let err = tokio::task::spawn_blocking(move || {
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(0))
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("advanced history must refuse the stop");
+        assert!(err.is::<crate::server::session_store::StopHistoryAdvanced>());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert_eq!(stored[0].status, Status::Running);
+        assert!(stored[0].lifecycle_reservation.is_none());
+
+        state.acp_supervisor.hydrate_seqs([(row.id.clone(), 2)]);
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let err = tokio::task::spawn_blocking(move || {
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+        })
+        .await
+        .unwrap()
+        .err()
+        .expect("allocated but unpersisted activity must refuse the stop");
+        assert!(err.is::<crate::server::session_store::StopHistoryAdvanced>());
+        state.acp_supervisor.hydrate_seqs([(row.id.clone(), 1)]);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let id = row.id.clone();
+        let commit = tokio::task::spawn_blocking(move || {
+            BEFORE_CONDITIONAL_STOP_WRITE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }));
+            });
+            commit_structured_user_stop(worker_state, "default", &id, None, Some(1))
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("stop reached its mutation")
+            .unwrap();
+        assert!(state.acp_supervisor.test_seq_counter_held(&row.id));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let publisher_state = state.clone();
+        let id = row.id.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            publisher_state
+                .acp_supervisor
+                .test_publish_worker_attached(&id);
+            Storage::open_unwatched("default").unwrap().load().unwrap()[0].status
+        });
+        started_rx.await.unwrap();
+        assert_eq!(state.acp_supervisor.latest_seq(&row.id), 1);
+        release_tx.send(()).unwrap();
+        commit.await.unwrap().expect("conditional stop commits");
+        assert_eq!(publisher.await.unwrap(), Status::Stopped);
     }
 
     /// A worker respawned since the claim (another epoch) does not own the turn.
@@ -5722,7 +5825,7 @@ mod durable_stop_tests {
         id: &str,
         probe: Option<crate::acp::acp_client::TurnProbe>,
     ) {
-        let response = stop_structured_with_commit(state, "default".into(), id, probe, None)
+        let response = stop_structured_with_commit(state, "default".into(), id, probe, None, None)
             .await
             .expect_err("a turn this worker does not own must refuse the stop");
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -5768,7 +5871,7 @@ mod durable_stop_tests {
                             .clear();
                     });
                 }
-                commit_structured_user_stop(worker_state, "default", &id, None)
+                commit_structured_user_stop(worker_state, "default", &id, None, None)
             })
             .await
             .unwrap();

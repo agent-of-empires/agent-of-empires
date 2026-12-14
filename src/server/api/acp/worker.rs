@@ -924,6 +924,7 @@ pub async fn shutdown_acp(
                 &id,
                 stop_claim.probe(),
                 None,
+                None,
             )
             .await
             {
