@@ -152,13 +152,7 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 source = "gh:agent-of-empires/plugin-reminders"
 versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
 
-# Released and pinned at `v0.1.0`, so an install with no `@ref` resolves that
-# tag instead of a moving default branch.
-#
 # 0.1.0 declares `api_version = 36` and an `aoe_version` floor of `>=1.28.0`.
-# Pinning it here is what lets its reserved-namespace id install; without it a
-# GitHub install is refused and only a `--dev` install works, which
-# `aoe serve --remote` holds inactive.
 #
 # plugin-grok v0.1.0 @ https://github.com/agent-of-empires/plugin-grok/tree/v0.1.0
 [plugins."agent-of-empires.grok"]
