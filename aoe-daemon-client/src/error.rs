@@ -1165,6 +1165,7 @@ mod tests {
             PendingTargetGone,
             ApprovalRefused,
             ApprovalUnverifiable,
+            ApprovalWakeFailed,
             StartFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
