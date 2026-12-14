@@ -1311,6 +1311,7 @@ fn escape_acp(acp: &mut AcpDeclaration) {
     acp.display_name = esc(&acp.display_name);
     acp.proxy.command = esc(&acp.proxy.command);
     escape_all(&mut acp.aliases);
+    escape_all(&mut acp.adapter_args);
     escape_all(&mut acp.env.allowlist);
     escape_all(&mut acp.env.host_only);
     acp.env.defaults = std::mem::take(&mut acp.env.defaults)
@@ -5077,6 +5078,7 @@ mod tests {
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
+                adapter_args: Vec::new(),
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into()],
                     ..AcpEnv::default()
