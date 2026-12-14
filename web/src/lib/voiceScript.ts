@@ -42,13 +42,28 @@ function stripIndent(line: string, limit: number): string {
   return line.slice(i);
 }
 
+/** Leading spaces or tabs, counted in characters as `stripIndent` removes them. */
+function lineIndent(line: string): number {
+  let i = 0;
+  while (line[i] === " " || line[i] === "\t") i += 1;
+  return i;
+}
+
+/** The columns a container puts before a fence: a list marker's content column, or the
+ *  indentation an enclosing item adds past the three spaces a fence may carry itself. */
+function containerIndent(line: string): number {
+  const marker = /^([ \t]*)(?:[-*+]|\d+[.)])([ \t]+)/.exec(stripQuote(line));
+  return Math.max(marker ? marker[0].length : 0, Math.max(0, lineIndent(line) - 3));
+}
+
 /** Fenced code becomes one cue, whether it is at the top level or inside a container. */
 function omitFences(text: string): string {
   const kept: string[] = [];
-  // `quote` is how deep the opener sat, so the fence ends with its blockquote;
-  // `indent` is the container that put the opener in (a list marker), which indents
-  // its content and its closer alike.
-  let open: { char: string; length: number; quote: number; indent: number } | null = null;
+  // `quote` is how deep the opener sat, so the fence ends with its blockquote.
+  // `container` is the indentation a container puts before the fence, which its closer
+  // shares; the three spaces a fence may carry on its own are not part of it, so a line
+  // indented past them stays code instead of closing the fence.
+  let open: { char: string; length: number; quote: number; container: number } | null = null;
   for (const line of text.split("\n")) {
     // Prose outside the blockquote that opened the fence is not code.
     if (open && quoteDepth(line) < open.quote && line.trim()) open = null;
@@ -57,7 +72,7 @@ function omitFences(text: string): string {
     else if (open.quote > 0) body = stripQuote(line);
     // A top-level fence keeps a `>` marker: `> ``` ` is content, not a closer. Its
     // closer sits at the opener's container indentation, plus up to three spaces.
-    else body = stripIndent(line, open.indent + 3);
+    else body = stripIndent(line, open.container + 3);
     body = body.trimEnd();
     const run = /^(`{3,}|~{3,})/.exec(body)?.[1];
     if (open) {
@@ -70,7 +85,7 @@ function omitFences(text: string): string {
         char: run[0] ?? "`",
         length: run.length,
         quote: quoteDepth(line),
-        indent: line.length - stripContainer(line).length,
+        container: containerIndent(line),
       };
       kept.push(CODE_CUE);
       continue;
@@ -204,13 +219,15 @@ export function latestAgentReply(activity: ActivityRow[], sinceIndex = 0): strin
   return reply.trim() ? reply : null;
 }
 
-/** Index of the user prompt carrying `text` at or after `fromIndex`, once it lands. */
-export function sentPromptIndex(activity: ActivityRow[], fromIndex: number, text: string): number | null {
-  const needle = text.trim();
-  if (!needle) return null;
+/** Index of the user prompt carrying `promptId` at or after `fromIndex`, once it lands. */
+export function sentPromptIndex(activity: ActivityRow[], fromIndex: number, promptId: string): number | null {
+  const id = promptId.trim();
+  if (!id) return null;
   for (let i = Math.max(0, fromIndex); i < activity.length; i += 1) {
     const row = activity[i];
-    if (row?.kind === "user_prompt" && row.text.includes(needle)) return i;
+    if (row?.kind !== "user_prompt") continue;
+    // A drain folds queued rows into one prompt, which carries their ids here.
+    if (row.id === id || (row.mergedPromptIds ?? []).includes(id)) return i;
   }
   return null;
 }

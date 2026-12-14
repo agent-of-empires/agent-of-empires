@@ -1451,6 +1451,35 @@ describe("sendPrompt outcomes", () => {
     unmount();
   });
 
+  // A caller that has to follow this one send (voice mode) waits for the row the prompt lands
+  // under, so the id has to come back with the submission rather than be matched by text.
+  it.each<[string, () => Response, (id: string | null) => void]>([
+    [
+      "an accepted prompt",
+      () => json({ disposition: "sent" }, 202),
+      (id) => {
+        const { prompt_id: sent } = JSON.parse(posts("/acp/prompt")[0]!.body!) as { prompt_id: string };
+        expect(id).toBe(sent);
+      },
+    ],
+    [
+      "a parked prompt",
+      () => json({ disposition: "queued", queued_id: "q-parked" }, 202),
+      (id) => expect(id).toBe("q-parked"),
+    ],
+    ["a refused prompt", () => new Response("no", { status: 400 }), (id) => expect(id).toBeNull()],
+    ["a failed prompt", () => new Response("boom", { status: 500 }), (id) => expect(id).toBeNull()],
+  ])("reports the id the daemon files %s under", async (_label, respond, check) => {
+    calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
+    const { result, unmount } = await openSession("s-1");
+    let submitted: string | null = "unset";
+    await act(async () => {
+      submitted = await result.current.sendPrompt("hello");
+    });
+    check(submitted);
+    unmount();
+  });
+
   // The refused-launch guard only matters while the prompt's own answer is outstanding.
   it.each([
     ["dispatched", () => json({ disposition: "sent" }, 202)],

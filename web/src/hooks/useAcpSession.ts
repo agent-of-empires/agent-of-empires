@@ -174,7 +174,7 @@ const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 
 type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
-  pending: Set<Promise<void>>;
+  pending: Set<Promise<unknown>>;
   clear?: { state: QueueClearState; allowAdmission: Promise<boolean>; resume: () => void };
 }
 const queueAdmissionOrder = new Map<string, QueueAdmissionOrder>();
@@ -199,13 +199,14 @@ function forgetSettledOrder(sessionId: string, order: QueueAdmissionOrder): void
   if (!order.clear && !order.pending.size) queueAdmissionOrder.delete(sessionId);
 }
 
-function orderQueueAdmission(sessionId: string, task: () => Promise<void>): Promise<void> {
+function orderQueueAdmission<T>(sessionId: string, task: () => Promise<T>): Promise<T | undefined> {
   const order = admissionOrder(sessionId);
   const clear = order.clear;
-  const run = clear
+  const run: Promise<T | undefined> = clear
     ? clear.allowAdmission.then((allow) => {
         if (allow) return task();
         reportError("Clear all is unconfirmed. Your message was not sent.");
+        return undefined;
       })
     : task();
   order.pending.add(run);
@@ -670,34 +671,42 @@ export function useAcpSession(
     [sessionId, lastActivityRef],
   );
 
+  // Reports the prompt id the daemon files the row under, so a caller that has to follow this
+  // one send (voice mode) can find it in the transcript; null when nothing was submitted.
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]) => {
-      if (!sessionId) return;
+    async (text: string, attachments?: PromptAttachmentInput[]): Promise<string | null> => {
+      if (!sessionId) return null;
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         dispatch({ kind: "error", message: "session is archived; unarchive it first" });
-        return;
+        return null;
       }
-      await orderQueueAdmission(sessionId, async () => {
+      const submitted = await orderQueueAdmission(sessionId, async (): Promise<string | null> => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
           dispatch({
             kind: "error",
             message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
           });
-          return;
+          return null;
         }
         const promptId = newRandomId();
         const result = await dispatchPromptNow(promptId, text, attachments);
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, text, attachments);
           reportAcpInteraction("prompt_queued");
+          // The daemon parked it under this row id, which is the id it delivers under.
+          return result.queuedId;
         }
         if (result.kind === "worker_not_ready") {
           const queued = await enqueueServer(sessionId, promptId, text, attachments);
           if (queued === "edit_failed") refreshQueue();
+          return promptId;
         }
+        // A refusal leaves nothing to follow; its banner says why.
+        return result.kind === "dispatched" ? promptId : null;
       });
+      return submitted ?? null;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
   );

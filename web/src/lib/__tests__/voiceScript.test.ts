@@ -50,6 +50,11 @@ describe("speakableText", () => {
       "Before. Code omitted. Important answer.",
     ],
     [
+      "a closer indented past the opener's own three spaces",
+      "Before.\n   ```js\n   code\n    ```\nmore code\n   ```\nImportant answer.",
+      "Before. Code omitted. Important answer.",
+    ],
+    [
       "a table without outer pipes",
       "Counts:\nName | Count\n--- | ---\nWidgets | 12\nDone.",
       "Counts: Table omitted. Done.",
@@ -149,16 +154,28 @@ describe("latestAgentReply", () => {
 describe("sentPromptIndex", () => {
   it("finds the command once it lands in the transcript", () => {
     const activity = [row("u1", "user_prompt", "run the tests")];
-    expect(sentPromptIndex(activity, 0, "run the tests")).toBe(0);
+    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
+  });
+
+  it("finds a queued command whose text was edited before it ran", () => {
+    // The daemon keeps the id when an edit rewrites a queued row, so the words no
+    // longer say what was sent while the row is still this command's.
+    const activity = [row("u1", "user_prompt", "run the tests and report the count")];
+    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
+  });
+
+  it("ignores another client's prompt carrying the same words", () => {
+    const activity = [row("u2", "user_prompt", "run the tests")];
+    expect(sentPromptIndex(activity, 0, "u1")).toBeNull();
   });
 
   it("ignores an identical prompt from an earlier turn", () => {
     const activity = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "Old.")];
-    expect(sentPromptIndex(activity, 2, "run the tests")).toBeNull();
+    expect(sentPromptIndex(activity, 2, "u1")).toBeNull();
   });
 
-  it("matches a command drained as part of a combined prompt", () => {
-    const activity = [row("u1", "user_prompt", "first ask\n\nrun the tests")];
-    expect(sentPromptIndex(activity, 0, "run the tests")).toBe(0);
+  it("matches a command drained into a combined prompt", () => {
+    const activity = [row("q1", "user_prompt", "first ask\n\nrun the tests", { mergedPromptIds: ["q2", "u1"] })];
+    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
   });
 });

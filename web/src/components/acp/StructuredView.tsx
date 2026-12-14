@@ -605,7 +605,12 @@ function ComposerDock({
                 ? "This dashboard is read-only, so it cannot send a command."
                 : blockedReason
           }
-          onSend={(text) => ctx.sendPrompt(text)}
+          onSend={(text) => {
+            // The banner on screen belongs to an earlier send, so a refusal of this one
+            // has to read as this turn's failure rather than the one already shown.
+            ctx.dismissError();
+            return ctx.sendPrompt(text);
+          }}
           onClose={() => setVoiceOpen(false)}
         />
       )}
@@ -676,7 +681,7 @@ function ComposerDock({
   );
 }
 
-function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<void>; notRunning: string | null }) {
+function EmptyState({ onPick, notRunning }: { onPick: (text: string) => Promise<unknown>; notRunning: string | null }) {
   if (notRunning)
     return (
       <div data-testid="acp-empty-not-running" className="mt-12 text-center text-sm text-text-muted">

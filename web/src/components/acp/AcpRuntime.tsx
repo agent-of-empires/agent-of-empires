@@ -63,7 +63,8 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  /** Resolves with the id the prompt was submitted under, or null when nothing was submitted. */
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<string | null>;
   queueClearState: Session["queueClearState"];
   resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;

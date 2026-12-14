@@ -98,8 +98,9 @@ interface Props {
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
-  /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks.
+   *  Its result may name the submitted prompt's id, which the composer has no use for. */
+  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;

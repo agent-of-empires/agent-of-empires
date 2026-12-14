@@ -18,6 +18,8 @@ export interface AcpSessionMockOptions {
   initialEvents?: unknown[];
   /** Events replayed after a prompt POST, standing in for the agent's turn. */
   onPrompt?: (body: AcpPromptBody) => unknown[];
+  /** Refuse every prompt POST with this status, before admission. */
+  refusePrompt?: { status: number; body?: string };
   onConfigOption?: (body: { config_id: string; value: string }) => unknown[];
   about?: Record<string, unknown>;
   /** Report the session trashed with a stopped worker (#2529). */
@@ -324,6 +326,10 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   await page.route("**/api/sessions/*/acp/prompt", async (r) => {
     const body = JSON.parse(r.request().postData() ?? "{}") as AcpPromptBody;
     handle.promptBodies.push(body);
+    if (opts.refusePrompt) {
+      // Refused before admission, so nothing is published and the client reads the failure from HTTP alone.
+      return r.fulfill({ status: opts.refusePrompt.status, body: opts.refusePrompt.body ?? "refused" });
+    }
     await r.fulfill({ json: {} });
     // The daemon echoes `UserPromptSent` before the agent replies; without it the composer stays working (#3417).
     pushEvents([{ UserPromptSent: { text: body.text, prompt_id: body.prompt_id ?? null } }]);

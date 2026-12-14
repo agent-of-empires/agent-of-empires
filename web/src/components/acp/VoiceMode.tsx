@@ -44,10 +44,12 @@ interface Props {
   disabledReason?: string | null;
   /** False while this session's view is covered or retained but not shown. */
   active?: boolean;
-  /** The session's last action error; a refused send never rejects `onSend`. */
+  /** The session's last action error; a refused send never rejects `onSend`. The caller
+   *  clears the banner before the send, so any error while waiting belongs to this one. */
   sessionError?: string | null;
-  /** Sends the confirmed command through the same path as the composer. */
-  onSend: (text: string) => void | Promise<void>;
+  /** Sends the confirmed command through the same path as the composer, resolving with
+   *  the id the prompt was submitted under, or null when nothing was submitted. */
+  onSend: (text: string) => void | Promise<string | null>;
   onClose: () => void;
 }
 
@@ -69,6 +71,7 @@ export function VoiceMode({
   onClose,
 }: Props) {
   const [state, setState] = useState(initialVoiceState);
+  const [sentId, setSentId] = useState<string | null>(null);
   const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
   const autoSendRef = useRef(autoSend);
   const activeRef = useRef(active);
@@ -78,11 +81,8 @@ export function VoiceMode({
   const speakingRef = useRef(false);
   const quietTimerRef = useRef<number | null>(null);
   const sentIndexRef = useRef(0);
-  const sentTextRef = useRef<string | null>(null);
   const promptIndexRef = useRef<number | null>(null);
   const sawTurnRef = useRef(false);
-  const sentErrorRef = useRef<string | null>(null);
-  const sessionErrorRef = useRef(sessionError);
   const settledTextRef = useRef("");
   const sessionTextRef = useRef("");
   const chunksRef = useRef<string[]>([]);
@@ -252,15 +252,21 @@ export function VoiceMode({
         return;
       case "send":
         sentIndexRef.current = activityRef.current.length;
-        sentTextRef.current = action.text;
+        setSentId(null);
         promptIndexRef.current = null;
         sawTurnRef.current = false;
-        sentErrorRef.current = sessionErrorRef.current;
         settledTextRef.current = "";
         sessionTextRef.current = "";
-        void Promise.resolve(onSend(action.text)).catch(() =>
-          applyRef.current({ kind: "error", message: "Could not send the command. Check the session and try again." }),
-        );
+        // The id is the only way to tell this command's row from another client's, so the
+        // loop waits for it rather than for the words it heard.
+        void Promise.resolve(onSend(action.text))
+          .then((promptId) => setSentId(promptId ?? null))
+          .catch(() =>
+            applyRef.current({
+              kind: "error",
+              message: "Could not send the command. Check the session and try again.",
+            }),
+          );
         return;
       case "speak":
         speak(action.chunks);
@@ -312,7 +318,6 @@ export function VoiceMode({
     resumeRef.current = resumeAudio;
     autoSendRef.current = autoSend;
     activeRef.current = active;
-    sessionErrorRef.current = sessionError;
   });
 
   useEffect(() => {
@@ -372,24 +377,18 @@ export function VoiceMode({
   /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- turn completion arrives from the daemon's transcript */
   useEffect(() => {
     if (state.phase !== "waiting") return;
-    const sentText = sentTextRef.current;
     let promptIndex = promptIndexRef.current;
     if (promptIndex === null) {
-      const landed = sentText ? sentPromptIndex(activity, sentIndexRef.current, sentText) : null;
+      const landed = sentId ? sentPromptIndex(activity, sentIndexRef.current, sentId) : null;
       // A command queued behind a running turn has not started yet, so that
       // turn ending is not this loop's turn to read.
       if (landed === null) {
-        // A refused send resolves normally and reports here instead.
-        if (sessionError && sessionError !== sentErrorRef.current) {
-          applyRef.current({ kind: "error", message: sessionError });
-        }
+        // A refused send resolves normally and reports on the banner instead.
+        if (sessionError) applyRef.current({ kind: "error", message: sessionError });
         return;
       }
       promptIndexRef.current = landed;
       promptIndex = landed;
-      // The prompt landed, so the error the panel opened with is not this turn's:
-      // a failure repeating its text still has to end the loop.
-      sentErrorRef.current = null;
     }
     if (turnActive) {
       sawTurnRef.current = true;
@@ -397,14 +396,14 @@ export function VoiceMode({
     }
     // A turn that failed after its prompt landed has no reply to read; listening
     // again as if it succeeded would hide the failure from a hands-free user.
-    if (sessionError && sessionError !== sentErrorRef.current) {
+    if (sessionError) {
       applyRef.current({ kind: "error", message: sessionError });
       return;
     }
     const reply = latestAgentReply(activity, promptIndex + 1);
     if (!sawTurnRef.current && reply === null) return;
     applyRef.current({ kind: "turn-ended", reply });
-  }, [state.phase, turnActive, activity, sessionError]);
+  }, [state.phase, sentId, turnActive, activity, sessionError]);
   /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
 
   const end = () => {
