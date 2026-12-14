@@ -43,7 +43,7 @@ import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
-import { StartupErrorScreen } from "./StartupErrorScreen";
+import { AdapterCard } from "./AdapterCard";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
@@ -302,20 +302,6 @@ function AcpChrome({
     localInflight: state.inflightPromptIds.length > 0,
   });
 
-  // An adapter that failed the compatibility check never runs, so no chat surface.
-  if (state.incompatibleAgent) {
-    return (
-      <div className="flex h-full flex-col bg-surface-900 text-text-primary">
-        <StartupErrorScreen
-          detail={state.incompatibleAgent}
-          sessionId={sessionId}
-          isSandboxed={view.isSandboxed}
-          recreateContainer={view.recreateContainer}
-          onSwitchToTerminal={view.onSwitchToTerminal}
-        />
-      </div>
-    );
-  }
   return (
     <StructuredViewRoot active={view.active}>
       {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
@@ -464,6 +450,15 @@ function AcpChrome({
                 }
               })}
 
+              {session.card === "adapter" && state.incompatibleAgent && (
+                <AdapterCard
+                  detail={state.incompatibleAgent}
+                  sessionId={sessionId}
+                  isSandboxed={view.isSandboxed}
+                  recreateContainer={view.recreateContainer}
+                  onSwitchToTerminal={view.onSwitchToTerminal}
+                />
+              )}
               {session.card === "container-gone" && state.startupError && (
                 <ContainerGoneCard
                   sessionId={sessionId}

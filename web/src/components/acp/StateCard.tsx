@@ -15,6 +15,7 @@ const TONES = {
 export function StateCard({
   kind,
   tone = "warning",
+  caption,
   title,
   actions,
   footer,
@@ -22,6 +23,8 @@ export function StateCard({
 }: {
   kind: StateCardKind;
   tone?: keyof typeof TONES;
+  /** A short line above the title naming the kind of failure. */
+  caption?: React.ReactNode;
   title: string;
   actions?: React.ReactNode;
   footer?: React.ReactNode;
@@ -36,6 +39,7 @@ export function StateCard({
       className={`${PROMPT_CARD} ${TONES[tone]}`}
     >
       <div className="flex flex-col gap-2 px-3 py-3">
+        {caption}
         <h2 id={titleId} className="font-medium text-text-primary">
           {title}
         </h2>

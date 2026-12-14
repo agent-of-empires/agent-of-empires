@@ -1,4 +1,4 @@
-// The adapter compatibility screen: the setting unlocks Update on focus, the update while it runs and when it fails,
+// The adapter compatibility card at the end of the transcript: the setting unlocks Update on focus, the update while it runs and when it fails,
 // the phone layout with Recreate container, and a newer adapter's update-AoE steps with Use Terminal view.
 
 import type { Page } from "@playwright/test";
@@ -44,7 +44,7 @@ async function openRefusedSession(page: Page, allow = false) {
     }),
   );
   await openStructuredSession(page, mock);
-  const screen = page.getByTestId("startup-error-screen");
+  const screen = page.getByTestId("acp-viewport").getByTestId("startup-error-screen");
   await expect(screen.getByRole("heading", { name: "Claude needs an update in this sandbox" })).toBeVisible();
   return { screen, settings };
 }
@@ -232,10 +232,16 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
     }),
   );
   await openStructuredSession(page, mock);
-  const screen = page.getByTestId("startup-error-screen");
+  const screen = page.getByTestId("acp-viewport").getByTestId("startup-error-screen");
   await expect(
     screen.getByRole("heading", { name: "Claude's adapter is newer than this version of AoE" }),
   ).toBeVisible();
+  // The transcript and composer stay, with Send blocked by the card's reason.
+  await expect(page.locator("[data-session-composer] textarea")).toBeDisabled();
+  await expect(page.locator("[data-session-composer] textarea")).toHaveAttribute(
+    "placeholder",
+    "Update the adapter to send.",
+  );
   await expect(screen.getByTestId("startup-error-aoe-update-command")).toHaveText("brew upgrade aoe");
   // Check again would restart it against the same AoE.
   await expect(screen.getByRole("button", { name: "Check again" })).toHaveCount(0);

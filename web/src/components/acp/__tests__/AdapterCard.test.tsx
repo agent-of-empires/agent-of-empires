@@ -7,7 +7,7 @@ import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
 import { InstallAgentError } from "../../../lib/api";
 import type { RecreateContainer } from "../../sidebar/sessionActionTargets";
-import { StartupErrorScreen } from "../StartupErrorScreen";
+import { AdapterCard } from "../AdapterCard";
 
 const fetchAgentInstallInfo = vi.fn();
 const installAcpAgent = vi.fn();
@@ -96,7 +96,7 @@ async function renderScreen(
   props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer; onSwitchToTerminal?: () => void } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
-  const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
+  const view = render(<AdapterCard detail={detail} sessionId="s1" {...props} />);
   await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
   if (answer) await waitFor(() => expect(view.getByRole("heading").textContent).toContain(answer.display_name));
   return view;
@@ -135,7 +135,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("StartupErrorScreen", () => {
+describe("AdapterCard", () => {
   it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string, string]>([
     [
       "out of date",
@@ -259,9 +259,7 @@ describe("StartupErrorScreen", () => {
     [true, "The Agent needs an update in this sandbox"],
   ])("names no Agent until install-info answers (sandboxed=%s)", (isSandboxed, headline) => {
     fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
-    const { getByRole } = render(
-      <StartupErrorScreen detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />,
-    );
+    const { getByRole } = render(<AdapterCard detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />);
     expect(getByRole("heading").textContent).toBe(headline);
   });
 
@@ -659,7 +657,7 @@ describe("StartupErrorScreen", () => {
     fireEvent.click(getByTestId("startup-error-start-container"));
     spawnCall();
     // The started container runs the adapter, which fails the version check again.
-    view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
+    view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
     await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
     expect(queryByTestId("startup-error-container-down")).toBeNull();
     expect(queryByTestId("startup-error-fails-again")).toBeNull();
@@ -686,7 +684,7 @@ describe("StartupErrorScreen", () => {
       fireEvent.click(getByTestId("startup-error-start-container"));
       spawnCall();
       fetchAgentInstallInfo.mockResolvedValue(started);
-      view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
+      view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
       await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
       expect(queryByTestId("startup-error-container-down")).toBeNull();
       expect(getByTestId("startup-error-step-1").getAttribute("data-done")).toBe(done);
@@ -818,7 +816,7 @@ describe("StartupErrorScreen", () => {
     fireEvent.click(view.getByTestId("startup-error-update-restart"));
     await waitFor(spawnCall);
     expect(view.queryByTestId("startup-error-fails-again")).toBeNull();
-    view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
+    view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
     expect(view.getByTestId("startup-error-fails-again").textContent).toContain(
       "the install didn't change the version it reports",
     );
@@ -830,7 +828,7 @@ describe("StartupErrorScreen", () => {
     const view = await renderScreen(incompatible(), info({ ...sandbox, ...allowed }));
     fireEvent.click(view.getByTestId("startup-error-update-restart"));
     await waitFor(spawnCall);
-    view.rerender(<StartupErrorScreen detail={ADAPTER_NEWER} sessionId="s1" />);
+    view.rerender(<AdapterCard detail={ADAPTER_NEWER} sessionId="s1" />);
     const banner = view.getByTestId("startup-error-fails-again").textContent;
     expect(banner).toContain("newer than this AoE, so AoE needs updating");
     expect(banner).not.toContain("Check again");
@@ -1030,9 +1028,7 @@ describe("a protocol mismatch's install command", () => {
   ])("says where it runs: %s", async (_label, answer, isSandboxed, where, command) => {
     const loading = async () => {
       fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
-      const rendered = render(
-        <StartupErrorScreen detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />,
-      );
+      const rendered = render(<AdapterCard detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />);
       await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
       return rendered;
     };

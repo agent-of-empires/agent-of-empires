@@ -3719,7 +3719,7 @@
       "risk": "low",
       "specs": [
         "src/components/acp/__tests__/copyActions.test.tsx",
-        "src/components/acp/__tests__/StartupErrorScreen.test.tsx",
+        "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/diff/comments/__tests__/DiffCommentsUserCard.test.tsx",
@@ -3735,7 +3735,7 @@
         "web/src/components/acp/TodoCards.tsx",
         "web/src/components/acp/PlanStrip.tsx",
         "web/src/components/acp/ElicitationAnswerCard.tsx",
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/BackgroundAgentsPanel.tsx",
         "web/src/components/diff/StringDiff.tsx",
         "web/src/components/diff/comments/DiffCommentsUserCard.tsx"
@@ -4226,13 +4226,13 @@
         "src/components/__tests__/SandboxImageBanner.test.tsx",
         "src/components/__tests__/SandboxPullChip.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/acp/__tests__/StartupErrorScreen.test.tsx",
+        "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/lib/api.test.ts"
       ],
       "components": [
         "web/src/components/SandboxImageBanner.tsx",
         "web/src/hooks/useSandboxImageBanner.ts",
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/SandboxPullChip.tsx",
         "web/src/components/SandboxImageProvider.tsx",
         "web/src/components/TopBar.tsx"
@@ -5346,13 +5346,13 @@
       "id": "acp.startup-error-screen",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/StartupErrorScreen.test.tsx", "tests/acp-startup-error-screen.spec.ts"],
+      "specs": ["src/components/acp/__tests__/AdapterCard.test.tsx", "tests/acp-startup-error-screen.spec.ts"],
       "components": [
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/sidebar/RecreateContainerDialog.tsx"
       ],
-      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. No text uses text-text-dim and some uses text-text-secondary, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch says which side is out of date from the Daemon's expected and received versions (its Debug form \"ProtocolVersion(2)\" or a bare 2): a newer adapter gets update-AoE steps with the Daemon's update_command (aoe update without one) and no Check again; an older one gets update-the-adapter steps, the Daemon's install command with where it runs (inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it), and Check again. An adapter AoE can't install says so. Protocol, wrong-package and non-installable cards offer Use Terminal view, which opens the switch-view dialog without switching, never for observers or where the dashboard can't switch."
+      "notes": "Shown as the card at the end of the transcript, with the transcript and composer kept and Send blocked by \"Update the adapter to send.\". Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. No text uses text-text-dim and some uses text-text-secondary, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch says which side is out of date from the Daemon's expected and received versions (its Debug form \"ProtocolVersion(2)\" or a bare 2): a newer adapter gets update-AoE steps with the Daemon's update_command (aoe update without one) and no Check again; an older one gets update-the-adapter steps, the Daemon's install command with where it runs (inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it), and Check again. An adapter AoE can't install says so. Protocol, wrong-package and non-installable cards offer Use Terminal view, which opens the switch-view dialog without switching, never for observers or where the dashboard can't switch."
     },
     {
       "id": "acp.startup-error-banner",
