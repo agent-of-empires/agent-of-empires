@@ -451,7 +451,8 @@ test.describe("Plugin pages (#4460)", () => {
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
     await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
-    await frame.evaluate("call('openSession', { id: 'sess-trashed' })");
+    // Not awaiting the reply: navigating away detaches the frame first.
+    await frame.evaluate("void call('openSession', { id: 'sess-trashed' })");
     await expect(page).toHaveURL("/session/sess-trashed");
     await expect(page.getByTestId("trash-read-failed")).toBeVisible({ timeout: 10_000 });
   });
