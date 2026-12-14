@@ -129,12 +129,25 @@ describe("MCP login in the MCP servers tab", () => {
     const calls = serve([docs]);
     startAnswers(calls, started);
     let finish!: (response: Response) => void;
-    completeAnswers(calls, () => new Promise((resolve) => (finish = resolve)));
+    let handlerReady!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      handlerReady = resolve;
+    });
+    // The handler assigns `finish` only after it reads the body. The busy label is local state.
+    completeAnswers(
+      calls,
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+          handlerReady();
+        }),
+    );
     render(<McpServers />);
     const dialog = await openLogin();
     await within(dialog).findByLabelText("Address the browser ended up on");
     paste(dialog, REDIRECT);
     await within(dialog).findByRole("button", { name: "Completing..." });
+    await handlerEntered;
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByRole("dialog", { name: "Log in to docs" })).toBeTruthy();
 

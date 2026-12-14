@@ -700,12 +700,21 @@ describe("SandboxLoginDialog", () => {
 
   it("ignores Escape while a code is in flight, and closes as soon as the refusal shows", async () => {
     let finish!: (response: Response) => void;
-    mockApi({ code: () => new Promise((resolve) => (finish = resolve)) });
+    const held = gate();
+    // The handler assigns `finish` only after it reads the body. The busy label is local state.
+    mockApi({
+      code: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+          held.open();
+        }),
+    });
     const onClose = vi.fn();
     render(<SandboxLoginDialog onClose={onClose} />);
     await ready();
     submitCode();
     await screen.findByRole("button", { name: /submitting/i });
+    await held.opened;
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
 
