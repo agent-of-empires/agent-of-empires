@@ -303,6 +303,22 @@ impl PendingInitialTurn {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// A queued turn with nothing attached and no error. Tests build the record
+    /// through this, so a new field costs one line here and nothing elsewhere.
+    #[cfg(test)]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            attachments: Vec::new(),
+            synthesized: false,
+            error: None,
+            error_code: None,
+            id: Self::fresh_id(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        }
+    }
+
     /// Stable across reloads: `id`, or for a row written before it existed, a key
     /// built from the turn's content.
     pub fn key(&self) -> String {
@@ -761,6 +777,15 @@ pub struct Instance {
     /// be (`Running`, `Error`, ...); never persisted.
     #[serde(skip)]
     pub(crate) plugin_revival_pending: bool,
+
+    /// When this Session's queued first turn was handed off: its `pending_initial_turn` was
+    /// cleared after a successful delivery, and the agent's own report of that turn has not
+    /// arrived yet, so the row can still read the `Idle` that preceded the handoff. The
+    /// auto-start in-flight slot is held until the row stops saying that, which the release
+    /// rules read off `idle_entered_at`. Never persisted: the disk clear of the turn follows
+    /// this stamp, so a restart in that window still finds the turn queued.
+    #[serde(skip)]
+    pub(crate) first_turn_handoff_at: Option<Timestamp>,
 
     /// A turn persisted with the session and not yet delivered to the agent:
     /// either the initial prompt from session create (#2897), or a

@@ -778,10 +778,14 @@ pub(super) fn merge_runtime_fields(prior: Instance, fresh: &mut Instance) {
     // defaults it; dropping it here would stop counting a plugin revival that is
     // still waking toward its per-plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
+    // And so is `first_turn_handoff_at`: a reload inside that window would
+    // otherwise free the slot a handed-off first turn still holds.
+    let first_turn_handoff_at = prior.first_turn_handoff_at;
     fresh.last_error_check = prior.last_error_check;
     fresh.inherit_runtime(prior, fresh.status == Status::Error);
     handoff.settle(&mut fresh.capture_poller);
     fresh.plugin_revival_pending = plugin_revival_pending;
+    fresh.first_turn_handoff_at = first_turn_handoff_at;
 }
 
 /// Adopt the prior row's launch-owned process state onto a fresh row whose
@@ -796,9 +800,11 @@ fn merge_process_runtime_fields(prior: Instance, fresh: &mut Instance) {
     // `#[serde(skip)]` like the poller, so a fresh disk load defaults it and a
     // revival slower than one tick would stop counting toward its plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
+    let first_turn_handoff_at = prior.first_turn_handoff_at;
     fresh.inherit_process_runtime(prior);
     handoff.settle(&mut fresh.capture_poller);
     fresh.plugin_revival_pending = plugin_revival_pending;
+    fresh.first_turn_handoff_at = first_turn_handoff_at;
 }
 
 /// Observations erased by storage loading and carried into the next sample.
@@ -1557,6 +1563,7 @@ fn merge_supplementary_cache(
         }
         row.acp_load_session_capable = prior.acp_load_session_capable;
         row.plugin_revival_pending = prior.plugin_revival_pending;
+        row.first_turn_handoff_at = prior.first_turn_handoff_at;
         if matches!(status_source, StatusSource::DiskOnly)
             && supplementary_status_can_be_reused(row, prior_status, tracking.lifecycle_generation)
         {
@@ -3578,16 +3585,20 @@ mod tests {
 
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
     /// disk load defaults it to `false`; without carrying it here, a revival slower than one
-    /// tick would silently stop counting toward its plugin's concurrency cap.
+    /// tick would silently stop counting toward its plugin's concurrency cap. The same holds
+    /// for `first_turn_handoff_at`, whose slot a reload in its window would free.
     #[test]
     fn merge_runtime_fields_preserves_plugin_revival_pending() {
+        let handoff = crate::time::Timestamp::now();
         let mut prior = Instance::new("seed", "/tmp/seed");
         prior.plugin_revival_pending = true;
+        prior.first_turn_handoff_at = Some(handoff);
 
         let mut fresh = Instance::new("seed", "/tmp/seed");
         merge_runtime_fields(prior, &mut fresh);
 
         assert!(fresh.plugin_revival_pending);
+        assert_eq!(fresh.first_turn_handoff_at, Some(handoff));
     }
 
     #[tokio::test]

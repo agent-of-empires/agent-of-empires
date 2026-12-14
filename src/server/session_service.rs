@@ -2123,6 +2123,9 @@ impl SessionService {
             let mut instances = self.instances.write().await;
             if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
                 inst.pending_initial_turn = None;
+                // The agent's own report of this turn may not have arrived yet, so
+                // the row can still read the `Idle` that preceded the handoff.
+                inst.first_turn_handoff_at = Some(crate::time::Timestamp::now());
                 self.invalidate_disk_snapshots();
             }
         }
@@ -2242,6 +2245,9 @@ impl SessionService {
             let outcome = self
                 .mutate_instance_persisted_with(id, true, |inst| {
                     inst.pending_initial_turn = None;
+                    // Same window as the structured drain: the pane has the prompt,
+                    // the agent's first status report may not have landed yet.
+                    inst.first_turn_handoff_at = Some(crate::time::Timestamp::now());
                     ((), None)
                 })
                 .await;
@@ -6199,6 +6205,22 @@ mod tests {
         assert_eq!(
             first_origin(&service, id),
             Some(("wake up".to_string(), PromptOrigin::Aoe))
+        );
+        let drained = service
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .expect("the drained Session");
+        assert!(
+            drained.pending_initial_turn.is_none(),
+            "a delivery clears the queued turn"
+        );
+        assert!(
+            drained.first_turn_handoff_at.is_some(),
+            "a delivery stamps the handoff the in-flight slot waits on"
         );
         crate::process::worker_registry::delete(id).ok();
     }
