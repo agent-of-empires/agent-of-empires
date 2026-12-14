@@ -4444,15 +4444,17 @@ mod tests {
             return;
         }
         let found = HashSet::from(["claude".to_owned(), "codex".to_owned()]);
-        let mut global = crate::session::config::SessionConfig::default();
-        global.custom_agents = [
-            ("alpha-global", "alpha-cmd"),
-            ("zeta-global", "zeta-cmd"),
-            ("claude", "claude-wrapper"),
-        ]
-        .into_iter()
-        .map(|(name, command)| (name.to_owned(), command.to_owned()))
-        .collect();
+        let global = crate::session::config::SessionConfig {
+            custom_agents: [
+                ("alpha-global", "alpha-cmd"),
+                ("zeta-global", "zeta-cmd"),
+                ("claude", "claude-wrapper"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            ..Default::default()
+        };
         let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
             .with_tool("plugin-agent");
         assert_eq!(
