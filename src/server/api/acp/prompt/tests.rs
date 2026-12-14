@@ -4256,6 +4256,18 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
             settle_stop_fence(id);
         }
 
+        state.instances.write().await[0].pending_initial_turn =
+            Some(crate::session::PendingInitialTurn {
+                text: "queued before the prompt".to_string(),
+                attachments: Vec::new(),
+                synthesized: true,
+                error: None,
+                error_code: None,
+                id: String::new(),
+                origin: crate::daemon::PromptOrigin::Unknown,
+                origin_session: None,
+            });
+        seed_native_row(&state).await;
         if unreadable {
             state.acp_event_store.test_set_unavailable(true);
         }
@@ -4297,11 +4309,14 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
             .len();
         let launched = launches.load(std::sync::atomic::Ordering::SeqCst);
         let worker = state.acp_supervisor.worker_state(id).await;
-        if (queued, rows_queued, launched, worker)
-            != (true, 1, 0, crate::daemon::AcpWorkerState::Absent)
+        let superseded = state.instances.read().await[0]
+            .pending_initial_turn
+            .is_none();
+        if (queued, rows_queued, launched, worker, superseded)
+            != (true, 1, 0, crate::daemon::AcpWorkerState::Absent, true)
         {
             failures.push(format!(
-                "{name}: (queued, rows in the queue, launches, worker) = ({queued}, {rows_queued}, {launched}, {worker:?}), refused as a revival: {refused}"
+                "{name}: (queued, rows in the queue, launches, worker, pending turn superseded) = ({queued}, {rows_queued}, {launched}, {worker:?}, {superseded}), refused as a revival: {refused}"
             ));
         }
     }

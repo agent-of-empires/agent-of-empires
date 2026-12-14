@@ -4947,6 +4947,7 @@ exit 0
             ControlLossCase::DeadRunner,
             ControlLossCase::Undecodable,
             ControlLossCase::Stopped,
+            ControlLossCase::FailedStartup,
         ] {
             control_channel_loss_case(case).await;
         }
@@ -5451,6 +5452,7 @@ exit 0
         Undecodable,
         Stopped,
         RefusedResume,
+        FailedStartup,
     }
 
     async fn control_channel_loss_case(case: ControlLossCase) {
@@ -5710,7 +5712,13 @@ exit 0
         let first = Arc::clone(&sup.workers.lock().await[id].client);
         // Launches register their client for retirement, as here.
         lease.retirement().record_client(&first, false);
-        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        let (startup_tx, startup_rx) = mpsc::channel::<Event>(1);
+        let (drained, _undrained) = if case == ControlLossCase::FailedStartup {
+            (startup_rx, inbound)
+        } else {
+            (inbound, startup_rx)
+        };
+        let drain = sup.start_drain_task(id.into(), lease, drained, None);
         first.send_prompt("run the tests", &[]).await.unwrap();
         started_rx.await.unwrap();
         match case {
@@ -5723,7 +5731,8 @@ exit 0
             }
             ControlLossCase::LiveRunner
             | ControlLossCase::Undecodable
-            | ControlLossCase::RefusedResume => {}
+            | ControlLossCase::RefusedResume
+            | ControlLossCase::FailedStartup => {}
         }
         sever_tx.send(()).unwrap();
 
@@ -5843,6 +5852,26 @@ exit 0
                 .any(|event| matches!(event, Event::AgentStartupError { .. })));
             assert_eq!(sup.running_identity(id), Some(identity));
             sup.detach_all().await;
+        } else if case == ControlLossCase::FailedStartup {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while first.control_loss().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reader records the loss");
+            startup_tx
+                .send(Event::startup_error("agent transport closed"))
+                .await
+                .unwrap();
+            drop(startup_tx);
+            tokio::time::timeout(Duration::from_secs(15), drain)
+                .await
+                .expect("a failed startup ends the drain")
+                .unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 1, "no reattach");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "no replacement");
+            assert!(sup.take_startup_failures().contains(&id.to_string()));
         } else if case == ControlLossCase::RefusedResume {
             tokio::time::timeout(Duration::from_secs(15), drain)
                 .await
