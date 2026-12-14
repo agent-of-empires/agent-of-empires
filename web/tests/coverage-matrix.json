@@ -5831,8 +5831,18 @@
       "id": "story.sidebar-select-focuses-input",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/navigation.spec.ts"],
-      "components": ["web/src/App.tsx", "web/src/lib/terminalFocus.ts", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "tests/live/acp-stories/navigation.spec.ts",
+        "src/components/__tests__/LiveTerminalView.focus.test.tsx",
+        "src/lib/__tests__/terminalFocus.test.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/lib/terminalFocus.ts",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
+      "notes": "On a fine pointer one click on a sidebar row focuses the selected Session's input: the composer for a structured view, its agent terminal otherwise, with or without kept terminals, and re-selecting the active structured view refocuses its composer. The agent request names the Session, so the terminal being replaced neither takes the focus nor spends the latch (#6978)."
     },
     {
       "id": "story.auth-sign-out",
