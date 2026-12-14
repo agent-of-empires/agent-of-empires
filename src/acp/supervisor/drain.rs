@@ -3521,20 +3521,30 @@ mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let root = tmp.path().display();
-        // `alive` is the container; a slow probe blocks until it is killed.
-        std::fs::write(
-            bin.join("docker"),
-            format!(
-                "#!/bin/sh\ncase \"$1 $2\" in \"container inspect\")\n\
-                 case \"$(cat {root}/mode)\" in\n\
-                 unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;\n\
-                 slow) echo $$ > {root}/slow.pid; while :; do sleep 0.05; done ;;\n\
-                 esac\n\
-                 [ -e {root}/alive ] && exit 0\n\
-                 echo \"Error: No such container: $3\" >&2; exit 1 ;;\nesac\nexit 0\n"
-            ),
-        )
-        .unwrap();
+        // `alive` is the container for the gone/present modes; the others answer from `calls`.
+        let script = r#"#!/bin/sh
+case "$1 $2" in "container inspect")
+mode="$(cat ROOT/mode)"
+case "$mode" in
+unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;
+slow) echo $$ > ROOT/slow.pid; while :; do sleep 0.05; done ;;
+vanishing|removing|dead|running|exited)
+n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
+status=$mode
+[ "$mode" = vanishing ] && { status=running; [ $n -gt 2 ] && status=missing; }
+[ "$mode" = removing ] && { status=running; [ $n -gt 1 ] && status=removing; }
+[ "$status" = missing ] && { echo "Error: No such container: $3" >&2; exit 1; }
+running=false; [ "$status" = running ] && running=true
+printf '[{"State":{"Status":"%s","Running":%s}}]\n' "$status" "$running"
+exit 0 ;;
+esac
+[ -e ROOT/alive ] && exit 0
+echo "Error: No such container: $3" >&2; exit 1 ;;
+esac
+exit 0
+"#
+        .replace("ROOT", &root.to_string());
+        std::fs::write(bin.join("docker"), script).unwrap();
         std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         let _path = crate::session::test_support::path_prepended(&bin);
@@ -3708,6 +3718,45 @@ mod tests {
                 record_deleted: true,
                 ..ROW
             },
+            ContainerGoneRow {
+                name: "vanishing after two running answers",
+                runtime: "vanishing",
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, vanishing after two running answers",
+                runtime: "vanishing",
+                reaper: true,
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "removing for good",
+                runtime: "removing",
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "dead",
+                runtime: "dead",
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "running, record kept",
+                runtime: "running",
+                launches: 1,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "exited, record deleted",
+                runtime: "exited",
+                stopped: Some(&["user_stopped"]),
+                record_deleted: true,
+                ..ROW
+            },
         ];
         let mut problems = Vec::new();
         for (index, row) in rows.iter().enumerate() {
@@ -3742,6 +3791,7 @@ mod tests {
         let id = format!("s-container-{index}");
         std::fs::write(root.join("mode"), row.runtime).unwrap();
         std::fs::write(root.join("alive"), "").unwrap();
+        std::fs::write(root.join("calls"), "0").unwrap();
         let control =
             Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
         control.alive(4242).alive(4343);
