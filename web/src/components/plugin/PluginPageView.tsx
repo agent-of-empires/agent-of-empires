@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
 import {
@@ -29,6 +29,7 @@ import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
+import { setSplitPaneSession } from "../../lib/splitPaneSession";
 import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
 interface Props {
@@ -40,7 +41,7 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
-  /** The split pane's session, kept by the dashboard so its docks follow it. */
+  /** The split pane's pending session, `?session=`; the pane may not show it, such as on a page without split view. */
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
   /** The selected session's title and full view, or null when the dashboard does not know it. */
@@ -69,6 +70,11 @@ const SPLIT_STEP = 0.05;
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
 const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+
+/** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
+function navigateToSession(id: string) {
+  requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
+}
 
 /** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
 function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
@@ -186,10 +192,11 @@ export function PluginPageView({
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
 
-  // Split view: the page's openSession fills a bottom pane instead of leaving the page.
+  // Split view, for a page that declares it: the page's openSession fills a bottom pane instead of leaving the page.
   const wide = useIsWideViewport();
+  const splittable = wide && !!page?.split_view;
   const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, false);
-  const splitOn = wide && splitPref;
+  const splitOn = splittable && splitPref;
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
@@ -200,16 +207,21 @@ export function PluginPageView({
   const [maximizedId, setMaximizedId] = useState<string | null>(null);
   const maximized = shown !== null && maximizedId === shown;
   const shownRef = useRef(shown);
-  const openSessionRef = useRef<(id: string) => void>(requestOpenSession);
+  const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
-    openSessionRef.current = split ? onSelectSession : requestOpenSession;
+    openSessionRef.current = split ? onSelectSession : navigateToSession;
   }, [split, onSelectSession]);
   // Off, whether toggled, on a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
   useEffect(() => {
-    // Narrowing and frame loss have no handler to do this in.
+    // Narrowing and frame loss have no handler to do this in; waiting for the first poll keeps a reload's `?session=`.
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (!split && selectedSessionId) onSelectSession(null);
-  }, [split, selectedSessionId, onSelectSession]);
+    if (!split && selectedSessionId && pages !== null) onSelectSession(null);
+  }, [split, selectedSessionId, onSelectSession, pages]);
+  // Before paint, so the pane never renders without the dashboard's view of its session.
+  useLayoutEffect(() => {
+    setSplitPaneSession(shown);
+    return () => setSplitPaneSession(null);
+  }, [shown]);
   useEffect(() => {
     shownRef.current = shown;
     port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
@@ -397,7 +409,7 @@ export function PluginPageView({
               session={renderSession()}
               maximized={maximized}
               onToggleMaximized={() => setMaximizedId(maximized ? null : shown)}
-              onOpenFull={() => requestOpenSession(shown)}
+              onOpenFull={() => navigateToSession(shown)}
               onClose={() => onSelectSession(null)}
             />
           ) : (
@@ -413,7 +425,7 @@ export function PluginPageView({
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
-        split={wide ? { on: splitOn, toggle: toggleSplit } : null}
+        split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -423,8 +435,8 @@ export function PluginPageView({
 }
 
 /**
- * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title with the
- * split toggle in its middle; a phone gets a round back button beside a large title.
+ * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title, with the
+ * toggle of a page that declares split view in its middle; a phone gets a round back button beside a large title.
  */
 function PageHeader({
   title,

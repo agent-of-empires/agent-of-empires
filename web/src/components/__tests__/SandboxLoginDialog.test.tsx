@@ -698,6 +698,34 @@ describe("SandboxLoginDialog", () => {
     await waitFor(() => expect(calls.cancels).toEqual(["login-1"]));
   });
 
+  it("ignores Escape while a code is in flight, and closes as soon as the refusal shows", async () => {
+    let finish!: (response: Response) => void;
+    const held = gate();
+    // The handler assigns `finish` only after it reads the body. The busy label is local state.
+    mockApi({
+      code: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+          held.open();
+        }),
+    });
+    const onClose = vi.fn();
+    render(<SandboxLoginDialog onClose={onClose} />);
+    await ready();
+    submitCode();
+    await screen.findByRole("button", { name: /submitting/i });
+    await held.opened;
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    finish(err(400, "invalid_code", "The code has a space in it."));
+    await waitFor(() => {
+      screen.getByRole("alert");
+      fireEvent.keyDown(document.body, { key: "Escape" });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores Cancel, the backdrop and Escape while the code is being submitted", async () => {
     const hold = gate();
     const calls = mockApi({

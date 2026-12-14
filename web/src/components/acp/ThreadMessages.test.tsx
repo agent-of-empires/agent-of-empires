@@ -182,6 +182,9 @@ describe("UserMessage plugin origin", () => {
     expect(labels).toHaveLength(2);
     expect(labels[0]!.textContent).toBe("Sent by plugin cron");
     expect(labels[1]!.textContent).toBe("Sent by session 01234567");
+    expect(container.querySelector('[data-testid="user-message-origin-link"]')?.getAttribute("href")).toBe(
+      "/session/0123456789abcdef",
+    );
     expect(container.textContent).toContain("text sent");
     expect(container.textContent).toContain("text typed");
   });

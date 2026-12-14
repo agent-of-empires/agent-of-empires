@@ -31,6 +31,10 @@ Copy relies on the browser Clipboard API, which only works in a secure context: 
 Agent capture, cursor modes, TTY identity and input stay pinned to the agent pane.
 Focusing or zooming a secondary tmux pane does not retarget them.
 
+## Images
+
+Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. In a sandboxed session the path is the one inside its container, which a Host paired shell cannot open. PNG, JPEG, GIF and WebP images up to 5 MiB are accepted, and dropped files that are not images are ignored. An image that is refused or fails to upload is not typed; an error names it and says why. The Daemon deletes the uploaded copy after an hour, unless it stops first.
+
 ## Paired terminal
 
 Each session can open a **paired terminal**: a host shell (or, for a sandboxed session, one inside the container) rooted at the session's working directory. On desktop it opens as a tab in the right dock, stacked below Diff and the other review panes, so hiding the review panel hides it too; drag a tab to the bottom dock to keep it below the agent instead. On a phone, pick **Terminal** from the header's **⋯**. It stays alive in the background when you switch away. Its terminal 1 is the same shell the TUI opens with `T`, in the matching Host or Container mode.
