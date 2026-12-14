@@ -232,8 +232,10 @@ pub async fn reconcile_acp_workers(
 
     // `aoe acp stop|kill|restart` runs out of process; the reaper surfaces it
     // and returns restart ids, which, like respawn requests (#2109), get a clean slate.
+    let mut restart_requested = HashSet::new();
     for id in supervisor.reap_user_stopped().await {
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+        restart_requested.insert(id);
     }
     for id in supervisor.take_respawn_requests() {
         // A teardown in flight settles later; the request waits for it, or the
@@ -246,6 +248,7 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+        restart_requested.insert(id);
     }
     // Pre-session startup failures re-arm under the ordinary budget.
     for id in supervisor.take_startup_failures() {
@@ -352,6 +355,7 @@ pub async fn reconcile_acp_workers(
             }
             if restart_marker {
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+                restart_requested.insert(id.clone());
             }
         }
         match supervisor.worker_state(&id).await {
@@ -399,6 +403,29 @@ pub async fn reconcile_acp_workers(
             }
             attempted.insert(id);
             continue;
+        }
+        // A removed container waits for an explicit start, whatever is queued (#6971).
+        if !restart_requested.contains(&id) {
+            let Some(waiting) = query_flushed(
+                &state.acp_supervisor,
+                &state.acp_event_store,
+                &id,
+                "missing container",
+                |s, id| s.waits_on_missing_container(id),
+            )
+            .await
+            else {
+                continue;
+            };
+            if waiting {
+                tracing::debug!(
+                    target: "acp.supervisor",
+                    session = %id,
+                    "holding respawn: the sandbox container is gone"
+                );
+                attempted.insert(id);
+                continue;
+            }
         }
         // A rate-limit park (#3514) is left to the auto-resume pass; a cap park
         // (#3688) is released by a queued prompt.

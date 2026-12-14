@@ -1350,6 +1350,9 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
+        if needs_resume && self.waits_on_missing_container(id).await {
+            return Err(SendTurnError::RevivalRefused);
+        }
         if needs_resume {
             let origin = match caller {
                 SessionCaller::User | SessionCaller::Session { .. } => {
@@ -3484,6 +3487,19 @@ impl SessionService {
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// The session's container is gone and only an explicit start ends the wait (#6971).
+    async fn waits_on_missing_container(&self, id: &str) -> bool {
+        let supervisor = Arc::clone(&self.acp_supervisor);
+        let store = Arc::clone(&self.acp_event_store);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            supervisor.flush_events();
+            store.waits_on_missing_container(&id)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// See [`crate::acp::dispatch::WorkerLiveness::rate_limit_parked`].

@@ -379,7 +379,9 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
 
-A respawn reuses the stored launch, which can't rebuild a sandbox container. During the respawn backoff the drain asks the runtime whether the container exists; when the runtime says it is gone, the session parks at once with `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. A runtime error, or no answer within the backoff, lets the respawn go ahead.
+A respawn reuses the stored launch, which can't rebuild a sandbox container. When a sandboxed worker's stream closes, the drain asks the runtime once whether the container exists. The reaper asks the same for a worker whose record is gone. The answer counts whether or not the record still exists. When the runtime says the container is gone, the Daemon publishes `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. A runtime error, or no answer within the backoff, lets the respawn go ahead.
+
+The session then waits while that error is its newest startup error and no `AcpSessionAssigned` follows it. The reconciler skips it, so queued messages stay queued and a Daemon restart doesn't start it, and `send_turn` refuses a revival with `RevivalRefused`, which plugin messages hit. An explicit start (`POST start`, Retry, `aoe acp restart`) or Recreate container ends the wait.
 
 ## Restart
 

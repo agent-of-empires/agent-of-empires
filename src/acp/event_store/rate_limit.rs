@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension};
 use tracing::warn;
 
 use super::{decode_logged, logged, EventStore};
-use crate::acp::state::{Event, RateLimitInfo, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
+use crate::acp::state::{Event, RateLimitInfo, StartupCause, RATE_LIMIT_EXHAUSTED_RETRIES_REASON};
 use crate::events;
 
 /// A session parked on a provider rate limit.
@@ -96,9 +96,12 @@ impl EventStore {
         latest_reset_provenance(&self.conn(), session_id)
     }
 
-    /// The newest startup error and its recorded time (epoch ms), unless a session
+    /// The newest startup error, its recorded time (epoch ms) and its cause, unless a session
     /// assignment followed it: an assigned worker got past login.
-    pub fn unassigned_startup_error(&self, session_id: &str) -> Option<(String, i64)> {
+    pub fn unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, i64, Option<StartupCause>)> {
         let (json, created_at, assigned): (String, i64, bool) = self
             .conn()
             .query_row(
@@ -119,9 +122,18 @@ impl EventStore {
             return None;
         }
         match decode_logged(&json, session_id, "unassigned_startup_error")? {
-            Event::AgentStartupError { message, .. } => Some((message, created_at)),
+            Event::AgentStartupError { message, cause } => Some((message, created_at, cause)),
             _ => None,
         }
+    }
+
+    /// The session's container is gone and nothing has started it since: automatic restarts
+    /// wait for an explicit start.
+    pub fn waits_on_missing_container(&self, session_id: &str) -> bool {
+        matches!(
+            self.unassigned_startup_error(session_id),
+            Some((_, _, Some(StartupCause::ContainerMissing)))
+        )
     }
 
     /// The session's current rate-limit park, unless a real continuation
