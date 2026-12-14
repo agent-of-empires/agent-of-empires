@@ -47,8 +47,6 @@ pub struct RestartDialog {
     available_profiles: Vec<String>,
     cached_tools: AvailableTools,
     available_tools: Vec<String>,
-    /// The session's profile, or the first one when it no longer exists.
-    opening_profile_index: usize,
     profile_index: usize,
     tool_index: usize,
     /// 0 = profile, 1 = tool.
@@ -95,7 +93,6 @@ impl RestartDialog {
             available_profiles,
             cached_tools,
             available_tools: Vec::new(),
-            opening_profile_index: profile_index,
             profile_index,
             tool_index: 0,
             focused_field: 0,
@@ -184,13 +181,13 @@ impl RestartDialog {
         let previous = self.selected_tool().map(str::to_string);
         let config = resolve_config_or_warn(&profile);
         let mut tools = self.cached_tools.for_session(&config.session);
-        let on_opening_profile = self.profile_index == self.opening_profile_index;
-        if on_opening_profile {
+        let on_own_profile = profile == self.current_profile;
+        if on_own_profile {
             tools = tools.with_tool(&self.current_tool);
         }
         self.available_tools = tools.into_list();
         let position = |tool: &str| self.available_tools.iter().position(|t| t == tool);
-        self.tool_index = on_opening_profile
+        self.tool_index = on_own_profile
             .then(|| position(&self.current_tool))
             .flatten()
             .or_else(|| config.session.default_tool.as_deref().and_then(position))
@@ -214,11 +211,11 @@ impl RestartDialog {
         };
 
         // Round-trip guard: if the user cycled away and landed back on the
-        // opening profile + session's tool, restore the instance's live
+        // session's original profile + tool, restore the instance's live
         // command/args rather than the profile defaults. Otherwise an A->B->A
         // bounce would silently replace the existing overrides with defaults
         // and submit would treat that as a real edit (see #2041 review).
-        if self.profile_index == self.opening_profile_index && tool == self.current_tool {
+        if profile == self.current_profile && tool == self.current_tool {
             self.extra_args = Input::new(self.current_extra_args.clone());
             self.command_override = Input::new(self.current_command_override.clone());
             return;
@@ -578,9 +575,9 @@ mod tests {
         let d = RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools());
         assert_eq!((d.profile_index, d.tool_index, d.focused_field), (1, 1, 0));
 
+        // A profile that is no longer listed falls back to the first.
         let d = RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools());
-        assert_eq!(d.profile_index, 0);
-        assert_eq!(d.selected_tool(), Some("ghost-tool"));
+        assert_eq!((d.profile_index, d.tool_index), (0, 0));
 
         let d = configured();
         assert_eq!(d.command_override.value(), "claude-wrapper");
@@ -873,17 +870,6 @@ mod tests {
                 session_tool: "removed-agent",
                 profiles: &[ALPHA_AGENT, PLAIN_BETA],
                 steps: &[(Act::Open, ALPHA_AND_REMOVED, "removed-agent")],
-            },
-            Case {
-                name: "the agent stays when the session's profile no longer exists",
-                session_profile: "gone",
-                session_tool: "removed-agent",
-                profiles: &[ALPHA_AGENT, PLAIN_BETA],
-                steps: &[
-                    (Act::Open, ALPHA_AND_REMOVED, "removed-agent"),
-                    (RIGHT, CACHED, "claude"),
-                    (LEFT, ALPHA_AND_REMOVED, "removed-agent"),
-                ],
             },
             Case {
                 name: "a default agent declared in the profile is selected",
