@@ -529,25 +529,35 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
+/** An image the Daemon did not store; `tooLarge` when it refused the size (HTTP 413). */
+export class PasteImageError extends Error {
+  readonly tooLarge: boolean;
+  constructor(tooLarge: boolean) {
+    super(tooLarge ? "image too large" : "image upload failed");
+    this.tooLarge = tooLarge;
+  }
+}
+
 /**
- * Upload a clipboard image pasted into the live terminal. The host writes it
+ * Upload an image pasted or dropped into the live terminal. The host writes it
  * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Returns null on any failure.
- * See #2678.
+ * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
+ * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
+ * when it fails. See #2678.
  */
 export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+  if (!canUpload()) return null;
+  let reply: Reply;
   try {
-    if (!canUpload()) return null;
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    const body = await fetchJson<Payload>(
-      `/api/sessions/${id}/paste-image`,
-      jsonInit("POST", { mime_type: file.type, data }),
-    );
-    return stringField(body, "path") ?? null;
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
   } catch {
-    return null;
+    throw new PasteImageError(false);
   }
+  const path = reply.ok ? stringField(reply.payload, "path") : undefined;
+  if (path === undefined) throw new PasteImageError(reply.status === 413);
+  return path;
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0

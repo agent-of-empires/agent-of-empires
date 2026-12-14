@@ -33,7 +33,7 @@ Focusing or zooming a secondary tmux pane does not retarget them.
 
 ## Images
 
-Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. A sandboxed session gets the path inside its container. PNG, JPEG, GIF and WebP images up to 5 MiB are accepted; other files are ignored.
+Pasting an image, or dropping image files onto the terminal, uploads each one into the session's worktree and types its path at the prompt, as a native terminal types a dropped file's path, so an agent such as Claude Code can read it. A sandboxed session gets the path inside its container. PNG, JPEG, GIF and WebP images up to 5 MiB are accepted, and other dropped files are ignored. An image that is too large or fails to upload is not typed; an error names it instead.
 
 ## Paired terminal
 

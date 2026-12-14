@@ -30,7 +30,8 @@ import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage } from "../lib/api";
+import { ensureSession, ensureTerminal, isStartRefusal, pasteImage, PasteImageError } from "../lib/api";
+import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
 import type { SessionResponse } from "../lib/types";
@@ -428,8 +429,20 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [session.id, surface, terminalIndex]);
 
   const uploadPastedImage = useCallback(
-    (file: File, canWrite: () => boolean) =>
-      canWrite() ? pasteImage(session.id, file, canWrite) : Promise.resolve(null),
+    async (file: File, canWrite: () => boolean) => {
+      if (!canWrite()) return null;
+      try {
+        return await pasteImage(session.id, file, canWrite);
+      } catch (e) {
+        const name = file.name || "Image";
+        reportError(
+          e instanceof PasteImageError && e.tooLarge
+            ? `${name} not attached: images over 5 MiB are refused.`
+            : `${name} not attached: the upload failed.`,
+        );
+        return null;
+      }
+    },
     [session.id],
   );
 
