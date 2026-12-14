@@ -77,3 +77,45 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   rerender(<PluginPageSidebarRows compact rowClass="row" />);
   expect(screen.getByRole("button", { name: "Stats" }).textContent).toBe("");
 });
+
+it("hands focus from a sidebar row to the page's header button only after the navigation happened", () => {
+  h.pages = [page("stats", "Stats", "sidebar")];
+  const header = () =>
+    render(
+      <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
+        <PluginPageButtons sidebarVisible={false} />
+      </MemoryRouter>,
+    );
+  const openFromRow = (navigates: boolean) => {
+    h.navigate.mockImplementationOnce((path: string) => navigates && window.history.pushState({}, "", path));
+    const { unmount } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+    fireEvent.click(screen.getByRole("button", { name: "Stats" }));
+    unmount();
+  };
+
+  // Refused (unsaved edits): a later visit to the page leaves focus alone.
+  window.history.pushState({}, "", "/");
+  openFromRow(false);
+  let view = header();
+  expect(document.activeElement).toBe(document.body);
+  view.unmount();
+
+  // Something the user focused keeps focus.
+  openFromRow(true);
+  const other = document.body.appendChild(document.createElement("input"));
+  other.focus();
+  view = header();
+  expect(document.activeElement).toBe(other);
+  view.unmount();
+  other.remove();
+
+  // Focus lost with the row lands on the header button, once.
+  window.history.pushState({}, "", "/");
+  openFromRow(true);
+  view = header();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stats" }));
+  view.unmount();
+  header();
+  expect(document.activeElement).toBe(document.body);
+  window.history.pushState({}, "", "/");
+});

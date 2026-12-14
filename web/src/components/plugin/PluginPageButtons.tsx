@@ -66,6 +66,9 @@ export function PluginPageSidebarRows({ compact, rowClass }: { compact: boolean;
         onClick={() => {
           focusHandoff = path;
           requestNavigate(path);
+          // The router moves the URL synchronously, so an unchanged one means the navigation was refused (unsaved
+          // edits) or went to a new window; a later visit must not take this handoff.
+          if (window.location.pathname !== path) focusHandoff = null;
         }}
         className={`${rowClass} ${compact ? "justify-center" : ""}`}
         aria-label={compact ? page.title : undefined}
