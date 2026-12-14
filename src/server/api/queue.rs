@@ -423,13 +423,12 @@ pub async fn queue_clear(
 
 fn queue_clear_error(error: QueuePersistFailed) -> axum::response::Response {
     match error {
-        QueuePersistFailed::RolledBack => super::text_error_with_code_header(
-            ApiErrorCode::QueueClearNotSaved,
-            "the queue clear could not be saved; try again",
-        ),
+        QueuePersistFailed::RolledBack => {
+            super::text_error_with_code_header(ApiErrorCode::QueueClearNotSaved, QUEUE_SAVE_FAILED)
+        }
         QueuePersistFailed::Unconfirmed => super::text_error_with_code_header(
             ApiErrorCode::OutcomeUnconfirmed,
-            "the queue clear could not be confirmed; check the queue",
+            "the queue change could not be confirmed; check the queue",
         ),
     }
 }
@@ -567,6 +566,10 @@ mod tests {
         for (prompt, refused) in [("a", bulk), ("b", single)] {
             assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert_eq!(refused.headers().get(code).unwrap(), value);
+            assert_eq!(
+                to_bytes(refused.into_body(), 8192).await.unwrap(),
+                QUEUE_SAVE_FAILED
+            );
             assert!(matches!(
                 state
                     .session_service
