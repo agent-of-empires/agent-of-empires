@@ -868,9 +868,13 @@ pub(crate) fn valid_env_key(key: &str) -> bool {
 pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
     ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
 
+/// The diagnostic names the rejected placeholder as well as the template, both
+/// escaped: the name comes from the manifest unchecked, and this text reaches
+/// install errors and the consent preview, so a control or format character in
+/// it must not be printed raw.
 fn unknown_launch_variable(name: &str, template: &str) -> String {
     format!(
-        "unknown launch template variable {{{name}}} in {template:?}; expected one of {}",
+        "unknown launch template variable {name:?} in {template:?}; expected one of {}",
         LAUNCH_ENV_VARIABLES.join(", ")
     )
 }
@@ -1006,6 +1010,26 @@ mod tests {
             assert!(
                 error.contains("unknown launch template variable")
                     || error.contains("unclosed `{`"),
+                "{template:?}: {error}"
+            );
+        }
+    }
+
+    /// The rejected name reaches install errors and the consent preview, so it
+    /// is escaped like the template rather than printed raw.
+    #[test]
+    fn a_rejected_launch_variable_name_is_escaped_in_the_diagnostic() {
+        for hostile in ["store\u{202e}", "\u{1b}]8;;http://example.invalid\u{7}"] {
+            let template = format!("{{{hostile}}}");
+            let error = validate_launch_template(&template).unwrap_err();
+            assert!(
+                error.contains(&format!("{hostile:?}")),
+                "{template:?}: {error}"
+            );
+            assert!(
+                !error
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
                 "{template:?}: {error}"
             );
         }

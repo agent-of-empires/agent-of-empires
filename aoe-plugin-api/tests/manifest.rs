@@ -352,6 +352,24 @@ fn agent_launch_env_accepts_only_declared_template_variables() {
     }
     // The key is part of schema 40, so a 39 manifest carrying it is rejected.
     assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+
+    // A rejected name comes from the manifest unchecked, and the diagnostic
+    // reaches install errors and the consent preview, so it is escaped rather
+    // than printed raw.
+    for env in [
+        "STORE = \"{store\\u202e}\"\n",
+        "STORE = \"{\\u001b}]8;;http://example.invalid\\u0007}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        let joined = errors.join("\n");
+        assert!(joined.contains("launch.env"), "{env:?}: {joined}");
+        assert!(
+            !joined
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
+            "{env:?}: {joined}"
+        );
+    }
 }
 
 #[test]
