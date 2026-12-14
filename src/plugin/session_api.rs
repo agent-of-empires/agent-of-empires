@@ -4081,7 +4081,7 @@ mod tests {
 id = "cron"
 name = "Cron"
 version = "1.0.0"
-api_version = 41
+api_version = 44
 [[agent_integrations]]
 tool = "pane"
 command = "pane-cli"

@@ -2624,13 +2624,13 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
-        if self.api_version < 41 {
+        if self.api_version < 44 {
             check(
                 !self
                     .capabilities
                     .iter()
                     .any(|c| c.as_str() == "session.transcript.provide"),
-                "the session.transcript.provide capability requires api_version >= 41".into(),
+                "the session.transcript.provide capability requires api_version >= 44".into(),
             );
         }
         if self.api_version < 20 {
