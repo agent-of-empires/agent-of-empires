@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
 import {
   fetchPluginUiState,
   fetchPluginSessions,
@@ -23,7 +24,10 @@ import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { BUTTON_SECONDARY, PHONE_BANNER_CARD } from "../../lib/surfaces";
 
@@ -36,6 +40,11 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
+  /** The split pane's session, kept by the dashboard so its docks follow it. */
+  selectedSessionId: string | null;
+  onSelectSession: (id: string | null) => void;
+  /** The selected session's title and full view, or null when the dashboard does not know it. */
+  renderSession: () => { title: string; view: ReactNode } | null;
   /** The host session menu for `session.contextMenu`. */
   renderSessionMenu: (request: SessionMenuRequest) => ReactNode;
   /** The app's banners on a phone, under the page's header. */
@@ -45,14 +54,26 @@ interface Props {
 type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
 
 interface PageHost {
-  /** `newTab` opens the session page in a new browser tab. */
+  /** `newTab` opens the session page in a new browser tab, split view or not. */
   openSession: (id: string, newTab: boolean) => void;
   /** Resolves with the picked page item's id, or null. */
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
 }
 
+const SPLIT_HEIGHT_KEY = "aoe-plugin-page-split-height";
+const DEFAULT_SPLIT = 0.5;
+const MIN_SPLIT = 0.2;
+const MAX_SPLIT = 0.8;
+const SPLIT_STEP = 0.05;
 // A frame still loading after this is shown as failed rather than left blank.
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
+// Rounded so arrow steps land on whole percents.
+const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+
+/** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
+function navigateToSession(id: string) {
+  requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
+}
 
 /** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
 function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
@@ -140,6 +161,9 @@ export function PluginPageView({
   cityhall,
   theme,
   link: rawLink,
+  selectedSessionId,
+  onSelectSession,
+  renderSession,
   renderSessionMenu,
   banner,
 }: Props) {
@@ -167,8 +191,35 @@ export function PluginPageView({
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
 
+  // Split view, for a page that declares it: the page's openSession fills a bottom pane instead of leaving the page.
+  const wide = useIsWideViewport();
+  const splittable = wide && !!page?.split_view;
+  const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, false);
+  const splitOn = splittable && splitPref;
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
-  const framing = !lost && !stalled && !!ticket?.ok;
+  // The split lives inside the framed page; an error in its place takes the session pane with it.
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
+  const framing = framed && !!ticket?.ok;
+  const split = splitOn && framed;
+  const shown = split ? selectedSessionId : null;
+  // Keyed by session, so a pane closed while maximized opens the next session in the split.
+  const [maximizedId, setMaximizedId] = useState<string | null>(null);
+  const maximized = shown !== null && maximizedId === shown;
+  const shownRef = useRef(shown);
+  const openSessionRef = useRef<(id: string) => void>(navigateToSession);
+  useEffect(() => {
+    openSessionRef.current = split ? onSelectSession : navigateToSession;
+  }, [split, onSelectSession]);
+  // Off, whether toggled, on a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
+  useEffect(() => {
+    // Narrowing and frame loss have no handler to do this in.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (!split && selectedSessionId) onSelectSession(null);
+  }, [split, selectedSessionId, onSelectSession]);
+  useEffect(() => {
+    shownRef.current = shown;
+    port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
+  }, [shown]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
     () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
@@ -185,9 +236,7 @@ export function PluginPageView({
   const menuResolve = useRef<((picked: string | null) => void) | null>(null);
   const menuKey = useRef(0);
   const [host] = useState(() => ({
-    // The route, not just the id: a session the dashboard has not loaded, such as one in Trash, still opens.
-    openSession: (id: string, newTab: boolean) =>
-      newTab ? openSessionTab(id) : requestOpenSession(id, `/session/${encodeURIComponent(id)}`),
+    openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
       const rect = frameRef.current?.getBoundingClientRect();
@@ -275,6 +324,7 @@ export function PluginPageView({
       pushedModes.current = null;
       pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
+      channel.postMessage(bridgePush("selection", { sessionId: shownRef.current }));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -328,25 +378,49 @@ export function PluginPageView({
     );
   } else if (page && ticket?.ok) {
     body = (
-      <iframe
-        key={attempt}
-        ref={attachFrame}
-        title={page.title}
-        src={`${page.url}#${ticket.nonce}`}
-        sandbox="allow-scripts allow-downloads"
-        // The dashboard URL carries `?link=`, which the page must not read from `document.referrer`.
-        referrerPolicy="no-referrer"
-        onLoad={onFrameLoad}
-        // Invisible until loaded: WebKit paints a loading frame white over any background.
-        className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"}`}
-        data-testid="plugin-page-frame"
+      <SplitLayout
+        split={split}
+        maximized={maximized}
+        top={(dragging) => (
+          <iframe
+            key={attempt}
+            ref={attachFrame}
+            title={page.title}
+            src={`${page.url}#${ticket.nonce}`}
+            sandbox="allow-scripts allow-downloads"
+            // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
+            referrerPolicy="no-referrer"
+            onLoad={onFrameLoad}
+            // Invisible until loaded: WebKit paints a loading frame white over any background.
+            // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
+            className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            data-testid="plugin-page-frame"
+          />
+        )}
+        bottom={
+          shown ? (
+            <SessionPane
+              session={renderSession()}
+              maximized={maximized}
+              onToggleMaximized={() => setMaximizedId(maximized ? null : shown)}
+              onOpenFull={() => navigateToSession(shown)}
+              onClose={() => onSelectSession(null)}
+            />
+          ) : (
+            <Empty title="No session selected" detail="Open a session from the page to show it here." />
+          )
+        }
       />
     );
   }
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-surface-900" data-testid="plugin-page-view">
-      <PageHeader title={page?.title ?? pageId} onBack={onBack} />
+      <PageHeader
+        title={page?.title ?? pageId}
+        onBack={onBack}
+        split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
+      />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
@@ -354,10 +428,39 @@ export function PluginPageView({
   );
 }
 
-/** A wide screen has no row of its own, the app header showing Back and the title; a phone gets a round back button beside a large title. */
-function PageHeader({ title, onBack }: { title: string; onBack: () => void }) {
+/**
+ * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title, with the
+ * toggle of a page that declares split view in its middle; a phone gets a round back button beside a large title.
+ */
+function PageHeader({
+  title,
+  onBack,
+  split,
+}: {
+  title: string;
+  onBack: () => void;
+  split: { on: boolean; toggle: () => void } | null;
+}) {
   const slot = useHeaderPageSlot();
-  if (slot) return null;
+  if (slot) {
+    return split
+      ? createPortal(
+          <button
+            type="button"
+            onClick={split.toggle}
+            className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
+              split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
+            }`}
+            aria-label="Split view"
+            aria-pressed={split.on}
+            title="Split view"
+          >
+            <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
+          </button>,
+          slot,
+        )
+      : null;
+  }
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
@@ -373,6 +476,112 @@ function PageHeader({ title, onBack }: { title: string; onBack: () => void }) {
   );
 }
 
+/** The top pane stays at one tree position, so toggling the split never reloads the page frame. */
+function SplitLayout({
+  split,
+  maximized,
+  top,
+  bottom,
+}: {
+  split: boolean;
+  /** The session pane takes the whole height; the page stays mounted, hidden. */
+  maximized: boolean;
+  top: (dragging: boolean) => ReactNode;
+  bottom: ReactNode;
+}) {
+  const [fraction, setFraction] = useState(() => {
+    const saved = parseFloat(safeGetItem(SPLIT_HEIGHT_KEY) ?? "");
+    return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
+  });
+  const [dragging, setDragging] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const latest = useRef(fraction);
+
+  const settle = (next: number) => {
+    latest.current = next;
+    setFraction(next);
+    safeSetItem(SPLIT_HEIGHT_KEY, String(next));
+    // Terminals re-fit on resize.
+    window.dispatchEvent(new Event("resize"));
+  };
+  const percent = Math.round(fraction * 100);
+  const keySteps: Record<string, number> = {
+    ArrowUp: fraction + SPLIT_STEP,
+    ArrowDown: fraction - SPLIT_STEP,
+    Home: MIN_SPLIT,
+    End: MAX_SPLIT,
+  };
+
+  useEffect(() => {
+    if (!dragging) return;
+    const onMove = (e: MouseEvent) => {
+      const rect = ref.current?.getBoundingClientRect();
+      if (!rect?.height) return;
+      latest.current = clampSplit((rect.bottom - e.clientY) / rect.height);
+      setFraction(latest.current);
+    };
+    const onUp = () => {
+      setDragging(false);
+      safeSetItem(SPLIT_HEIGHT_KEY, String(latest.current));
+      window.dispatchEvent(new Event("resize"));
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    return () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [dragging]);
+
+  // Terminals re-fit on resize.
+  useEffect(() => {
+    window.dispatchEvent(new Event("resize"));
+  }, [maximized]);
+
+  return (
+    <div ref={ref} className="flex-1 min-h-0 flex flex-col">
+      <div className={maximized ? "hidden" : "flex-1 min-h-0 flex flex-col"}>{top(dragging)}</div>
+      {split && (
+        <>
+          <div
+            hidden={maximized}
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize split"
+            aria-valuemin={MIN_SPLIT * 100}
+            aria-valuemax={MAX_SPLIT * 100}
+            aria-valuenow={percent}
+            tabIndex={0}
+            data-testid="plugin-page-split-resize"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onKeyDown={(e) => {
+              const next = keySteps[e.key];
+              if (next === undefined) return;
+              e.preventDefault();
+              settle(clampSplit(next));
+            }}
+            className="h-1 shrink-0 cursor-row-resize bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500"
+          />
+          <div
+            className="shrink-0 min-h-0 flex flex-col overflow-hidden"
+            style={{ height: maximized ? "100%" : `${percent}%` }}
+            data-testid="plugin-page-split-session"
+          >
+            {bottom}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function Empty({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) {
   return (
     <div className="px-4 py-10 text-center" data-testid="plugin-page-empty">
@@ -380,5 +589,53 @@ function Empty({ title, detail, children }: { title: string; detail: string; chi
       <p className="mt-1 text-[13px] md:text-body text-text-muted">{detail}</p>
       {children}
     </div>
+  );
+}
+
+const PANE_BUTTON =
+  "w-6 h-6 shrink-0 flex items-center justify-center rounded cursor-pointer text-text-muted hover:text-text-primary hover:bg-surface-700/50";
+
+function SessionPane({
+  session,
+  maximized,
+  onToggleMaximized,
+  onOpenFull,
+  onClose,
+}: {
+  session: { title: string; view: ReactNode } | null;
+  maximized: boolean;
+  onToggleMaximized: () => void;
+  onOpenFull: () => void;
+  onClose: () => void;
+}) {
+  const MaxIcon = maximized ? Minimize2 : Maximize2;
+  const maxLabel = maximized ? "Restore split" : "Maximize session";
+  return (
+    <>
+      <div className="shrink-0 flex items-center gap-1 pl-3 pr-2 h-8 border-b border-surface-700/60 bg-surface-850">
+        <span
+          className="flex-1 min-w-0 truncate text-xs md:text-meta font-mono text-text-bright"
+          data-testid="plugin-page-split-title"
+        >
+          {session?.title}
+        </span>
+        <button
+          onClick={onToggleMaximized}
+          className={PANE_BUTTON}
+          aria-label={maxLabel}
+          aria-pressed={maximized}
+          title={maxLabel}
+        >
+          <MaxIcon size={14} aria-hidden="true" />
+        </button>
+        <button onClick={onOpenFull} className={PANE_BUTTON} aria-label="Open full" title="Open full">
+          <ExternalLink size={14} aria-hidden="true" />
+        </button>
+        <button onClick={onClose} className={PANE_BUTTON} aria-label="Close session" title="Close session">
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+      {session?.view ?? <Empty title="Session not found" detail="It may have been deleted." />}
+    </>
   );
 }

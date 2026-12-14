@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `40`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `44`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,7 +19,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 40
+api_version = 44
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +30,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `40`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `44`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -909,6 +909,7 @@ id = "my_pane"
 | `title` | string | page only | Page name shown in the dashboard. Required on a `page`. |
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
+| `split_view` | bool | no | Page only; requires `api_version >= 44`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session below the page. See [Page bridge](#page-bridge). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
@@ -960,7 +961,7 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `sessions.list` | none | `session.read` | The sessions, in the rows a worker's [`sessions.list`](#session-listing) returns |
 | `plugins.uiState` | none | `session.read` | The `GET /api/plugins/ui-state` body, including other plugins' entries |
 | `action` | `{ "method", "params"?, "sessionId"? }` | not read-only or CityHall | `{ "baselineRevision" }`; the call goes to this plugin's own worker, as a [pane action](#pane-actions) does |
-| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
+| `openSession` | `{ "id", "newTab"? }` | none | `null`; the dashboard navigates to the session, or, on a page that declares `split_view` with the user's Split view toggle on, shows it below the page with its side panels. With `newTab: true` (a boolean; anything else is `invalid_params`) it opens the session's normal page, `/session/<id>`, in a new browser tab instead, split view or not, and leaves the page where it is. The browser may block the new tab unless the call follows a user click in the page, so send it from the click handler; a plugin can't tell if it was blocked. An older host ignores `newTab` |
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
@@ -971,6 +972,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 
 - `context`, after `ready`, and again whenever `readOnly` or `cityhall` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pluginId", "pageId", "bridgeVersion", "link" }`. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
+- `selection`, after `ready` and whenever it changes: `{ "sessionId" }`, the session split view shows below the page, or `null`; always `null` on a page that does not declare `split_view`.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 
 When the frame loads a second document, because the page reloaded or navigated itself, the dashboard removes the frame and offers to reopen it. A minimal client:

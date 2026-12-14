@@ -1336,6 +1336,8 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  split_view?: boolean;
 }
 
 export interface PluginUiState {

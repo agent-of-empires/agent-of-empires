@@ -48,6 +48,8 @@ pub struct PluginPageView {
     pub capabilities: Vec<String>,
     /// The page opted in to receive the `?link=` value of its dashboard URL.
     pub deep_link: bool,
+    /// The page opted in to showing the session it opens in a pane below itself.
+    pub split_view: bool,
 }
 
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
@@ -107,6 +109,7 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
+                split_view: u.split_view,
             })
     }
 }

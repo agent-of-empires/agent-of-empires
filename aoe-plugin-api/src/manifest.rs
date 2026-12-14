@@ -664,6 +664,9 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: the page can show the session it opens in a pane below itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub split_view: bool,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -2607,6 +2610,12 @@ impl PluginManifest {
                 "deep_link requires api_version >= 20".into(),
             );
         }
+        if self.api_version < 44 {
+            check(
+                self.ui.iter().all(|u| !u.split_view),
+                "split_view requires api_version >= 44".into(),
+            );
+        }
         if let Some(suggestions) = &self.suggestions {
             check(
                 self.api_version >= 23,
@@ -2766,9 +2775,13 @@ impl PluginManifest {
             );
             if u.slot != UiSlot::Page {
                 check(
-                    u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
+                    u.title.is_none()
+                        && u.icon.is_none()
+                        && u.entry.is_none()
+                        && !u.deep_link
+                        && !u.split_view,
                     format!(
-                        "ui[{i}]: title, icon, entry and deep_link are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link and split_view are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3445,6 +3458,31 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn page_split_view_is_a_page_only_opt_in_from_api_44() {
+        let page = |api: u32, extra: &str| {
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        for (extra, want) in [("split_view = true\n", true), ("", false)] {
+            let m = PluginManifest::from_toml_str(&page(44, extra)).expect("parses");
+            assert_eq!(m.ui[0].split_view, want, "{extra:?}");
+        }
+        rejects(&[
+            (
+                "split_view before api_version 44",
+                page(43, "split_view = true\n"),
+                "split_view requires api_version >= 44",
+            ),
+            (
+                "split_view on another slot",
+                format!("{HEAD}44\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nsplit_view = true\n"),
+                "only valid on a page slot",
+            ),
+        ]);
     }
 
     #[test]
