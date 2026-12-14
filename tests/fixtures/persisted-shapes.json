@@ -69,6 +69,7 @@
         "node_path": "string",
         "notice_display": "string",
         "notice_timeout_secs": "number",
+        "plugin_session_count": "string",
         "rate_limit_auto_resume": "boolean",
         "rate_limit_failover": "boolean",
         "rate_limit_failover_accounts": [
