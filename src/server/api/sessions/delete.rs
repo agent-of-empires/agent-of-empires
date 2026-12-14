@@ -377,7 +377,7 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             )?;
             store.check_available()?;
             if structured {
-                state.acp_supervisor.forget_session(id)?;
+                forget_structured_topic(&state, id, false)?;
             }
             // A pane Session holds no supervisor state, but a plugin may have recorded its
             // turns, so its rows go too. A failure keeps the journal owner, which retries.
@@ -387,6 +387,23 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
         })
     })
     .await?)
+}
+
+/// Forget a Structured view session's runtime and delete its events, for a permanent purge or a
+/// handoff to Terminal. A failed Retry's rollback that resumes afterwards no longer owns the row,
+/// and anything it already allocated is refused by the writer, so neither can recreate the deleted
+/// topic. `checked` reports a failed delete.
+pub(crate) fn forget_structured_topic(
+    state: &AppState,
+    id: &str,
+    checked: bool,
+) -> anyhow::Result<()> {
+    state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    state.acp_supervisor.purge_session(id, checked)
 }
 
 /// Whether a pane Session's row is gone, which is what makes its provided turns orphaned.
@@ -454,7 +471,7 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
         "session identity was reused before abandoned runtime cleanup"
     );
     if instance.is_structured() {
-        state.acp_supervisor.forget_session(&instance.id)?;
+        forget_structured_topic(&state, &instance.id, false)?;
     }
     let id = instance.id.clone();
     prune_unused_session_locks(&state, &id);
