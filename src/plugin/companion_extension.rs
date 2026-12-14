@@ -333,6 +333,10 @@ pub fn offer(tool: &str, config: &crate::session::Config, profile: &str) -> Opti
 
 /// The extension's recorded answer, or `None` when the user has not answered.
 pub fn decided(extension: &Extension) -> Result<Option<State>> {
+    // The lock install, update and removal hold, so the automatic version
+    // record below cannot recreate ownership after an uninstall or overwrite a
+    // newer installation.
+    let _operation = crate::plugin::install::begin_operation()?;
     let Some(record) = load_record(&extension.plugin_id, &extension.tool)? else {
         return Ok(None);
     };
@@ -727,7 +731,7 @@ mod tests {
                 })
                 .collect::<String>();
             let manifest = format!(
-                "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 41\n\n\
+                "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 44\n\n\
                  [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp\"\n\n\
                  [agent_integrations.extension]\nconfig_dir = \".omp/agent\"\n{files}"
             );
@@ -889,6 +893,37 @@ mod tests {
             decided(&bumped).unwrap(),
             Some(State::Installed),
             "the recorded version moved with the bump"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_version_bump_does_not_touch_the_record_during_a_plugin_operation() {
+        let fixture = fixture();
+        install(&fixture.extension("1.0.0")).unwrap();
+        let bumped = fixture.extension("2.0.0");
+
+        let operation = crate::plugin::install::begin_operation().unwrap();
+        let error = decided(&bumped).unwrap_err().to_string();
+        assert!(error.contains("another plugin operation"), "{error}");
+        assert_eq!(
+            load_record("acme.omp", "omp")
+                .unwrap()
+                .unwrap()
+                .plugin_version,
+            "1.0.0",
+            "the record keeps its version while another operation runs"
+        );
+        drop(operation);
+
+        assert_eq!(decided(&bumped).unwrap(), Some(State::Installed));
+        assert_eq!(
+            load_record("acme.omp", "omp")
+                .unwrap()
+                .unwrap()
+                .plugin_version,
+            "2.0.0",
+            "the bump lands once the lock is free"
         );
     }
 

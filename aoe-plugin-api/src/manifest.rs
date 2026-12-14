@@ -2377,8 +2377,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].detection.pane requires api_version >= 39"),
             );
             check(
-                self.api_version >= 41 || integration.extension.is_none(),
-                format!("agent_integrations[{i}].extension requires api_version >= 41"),
+                self.api_version >= 44 || integration.extension.is_none(),
+                format!("agent_integrations[{i}].extension requires api_version >= 44"),
             );
             if let Some(profile) = &integration.profile {
                 check(
