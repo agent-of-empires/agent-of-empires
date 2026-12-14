@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt as _;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -35,6 +36,8 @@ const RECONCILER_RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 
 /// Parallel resume cap; each claude-agent-acp boot is memory-heavy (#1088).
 const MAX_CONCURRENT_RESUMES: u32 = 4;
+
+const MAX_CONCURRENT_CONTAINER_CHECKS: usize = 8;
 
 /// Records a resume attempt and reports whether the respawn budget is spent.
 /// An over-budget attempt is not recorded, so the history stays pinned at the cap.
@@ -345,30 +348,33 @@ pub async fn reconcile_acp_workers(
     }
 
     // Asked together: each answer can take as long as the runtime is given.
-    let missing_container = futures_util::future::join_all(
+    let mut missing_container: HashMap<String, bool> = HashMap::new();
+    let mut asking = futures_util::stream::iter(
         targets
             .iter()
-            .map(|target| &target.id)
+            .map(|target| target.id.clone())
             .filter(|id| {
-                (!attempted.contains(*id) || queued_not_stopped.contains(*id))
-                    && !restart_requested.contains(*id)
-                    && !parked.contains(*id)
+                (!attempted.contains(id) || queued_not_stopped.contains(id))
+                    && !stop_notified.contains(id)
+                    && !parked.contains(id)
                     && !login.is_held(id)
             })
-            .map(|id| async move {
-                let waits = match supervisor.worker_state(id).await {
-                    AcpWorkerState::Absent => {
-                        state.session_service.waits_on_missing_container(id).await
-                    }
-                    _ => None,
-                };
-                (id.clone(), waits)
-            }),
+            .collect::<Vec<_>>(),
     )
-    .await
-    .into_iter()
-    .collect::<HashMap<_, _>>();
-    let waits_on_container = |id: &str| missing_container.get(id).copied().flatten();
+    .map(|id| async move {
+        let waits = match supervisor.worker_state(&id).await {
+            AcpWorkerState::Absent => state.session_service.waits_on_missing_container(&id).await,
+            _ => None,
+        };
+        (id, waits)
+    })
+    .buffer_unordered(MAX_CONCURRENT_CONTAINER_CHECKS);
+    while let Some((id, waits)) = asking.next().await {
+        if let Some(waits) = waits {
+            missing_container.insert(id, waits);
+        }
+    }
+    drop(asking);
 
     let mut tasks = Vec::new();
     for mut target in targets {
@@ -416,9 +422,13 @@ pub async fn reconcile_acp_workers(
         }
         // A stop fences automatic resumes, but is not a crash-loop park.
         if crate::process::worker_registry::stop_requested(&id) {
-            if with_queued_prompts.contains(&id)
-                && !stop_notified.contains(&id)
-                && waits_on_container(&id) == Some(false)
+            let owes_notice = with_queued_prompts.contains(&id) && !stop_notified.contains(&id);
+            let waiting = missing_container.get(&id).copied();
+            if owes_notice && waiting.is_none() {
+                continue;
+            }
+            if owes_notice
+                && waiting == Some(false)
                 && crate::server::api::publish_startup_error_if_current(
                     state,
                     &id,
@@ -441,7 +451,7 @@ pub async fn reconcile_acp_workers(
         }
         // A removed container waits for an explicit start, whatever is queued (#6971).
         if !restart_requested.contains(&id) {
-            let Some(waiting) = waits_on_container(&id) else {
+            let Some(&waiting) = missing_container.get(&id) else {
                 continue;
             };
             if waiting {
@@ -2769,6 +2779,35 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_stop_notice_waits_for_a_readable_log() {
+        let id = "s-stopped-unreadable";
+        let (home, state, _project) = test_state(id);
+        {
+            let mut instances = state.instances.write().await;
+            instances[0].status = crate::session::Status::Stopped;
+            instances[0]
+                .queued_prompts
+                .push(test_fixtures::queued_prompt());
+        }
+        let _runtime =
+            crate::server::test_support::sandbox_without_its_container(&state, home.path(), id)
+                .await;
+        settle_a_stop(id);
+        test_fixtures::log_events(&state, id, &[test_fixtures::Logged::OtherStartupError]);
+        let mut tick = Tick::default();
+
+        state.acp_event_store.test_set_unavailable(true);
+        tick.run(&state).await;
+        state.acp_event_store.test_set_unavailable(false);
+        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 0);
+        tick.run(&state).await;
+
+        assert_eq!(count_messages(&state, id, STOP_FENCE_MESSAGE), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
     async fn waiting_sessions_are_checked_at_the_same_time() {
         let home = crate::session::test_support::isolate_app_dir();
         let (_runtime, _calls) =
@@ -2795,14 +2834,25 @@ mod tests {
             tick.attempted.insert(id.to_string());
         }
 
-        tick.run(&state).await;
-
-        let met = std::fs::read_dir(home.path())
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("met."))
-            .count();
-        assert_eq!(met, 2, "each check ran while the other did");
+        let files = |prefix: &str| {
+            std::fs::read_dir(home.path())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            tick.run(&state).await;
+            if files("met.").len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "each check ran alone");
+            for file in files("met.").into_iter().chain(files("probe.")) {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
         assert!(tick.respawn_history.is_empty(), "and both still wait");
     }
 
