@@ -132,19 +132,20 @@ describe("SchemaSection", () => {
   });
 
   it.each([
-    ["text", "old", ["first", "second"], ["first", "second"]],
-    ["number", 1, ["2", "3"], [2, 3]],
-  ] as const)("keeps typing in a %s field after Enter, and saves it on the next Enter", (kind, saved, typed, sent) => {
+    ["text", "old", ["first", "second", "third"], ["first", "second", "third"]],
+    ["number", 1, ["2", "3", "4"], [2, 3, 4]],
+  ] as const)("keeps typing in a %s field after Enter, and saves it on the next Enter or on blur", (kind, saved, typed, sent) => {
     const { container, onSaveField } = mount([descriptor({ field: "image", label: "Image", widget: { kind } })], {
       image: saved,
     });
     const input = container.querySelector("input")!;
     fireEvent.focus(input);
-    for (const value of typed) {
+    typed.forEach((value, i) => {
       fireEvent.change(input, { target: { value } });
       expect(input.value).toBe(value);
-      fireEvent.keyDown(input, { key: "Enter" });
-    }
+      if (i < typed.length - 1) fireEvent.keyDown(input, { key: "Enter" });
+      else fireEvent.blur(input);
+    });
     expect(onSaveField.mock.calls).toEqual(sent.map((value) => ["sandbox", "image", value]));
   });
 
