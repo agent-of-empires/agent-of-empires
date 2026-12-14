@@ -60,7 +60,7 @@ describe("agentIntegrationDetails", () => {
       "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
-      "launch environment: ID_FILE={instance_dir}/session_id",
+      'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
       "resume: flags --continue / --new",
       "capture: omp (host pane_scoped, sandbox unsupported)",
@@ -72,6 +72,19 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("keeps one launch environment entry from reading as two", () => {
+    const envLine = (env: Record<string, string>) =>
+      agentIntegrationDetails({ tool: "agent", launch: { env } }).find((line) =>
+        line.startsWith("launch environment:"),
+      );
+    // Unquoted, this value renders exactly as the two-entry declaration below.
+    expect(envLine({ FIRST: "one, SECOND=two" })).toBe('launch environment: FIRST="one, SECOND=two"');
+    expect(envLine({ FIRST: "one", SECOND: "two" })).toBe('launch environment: FIRST="one", SECOND="two"');
+    // A quote or backslash in the value is escaped, or it ends the quoting early.
+    expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
+    expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
   });
 
   it("discloses alternative launch variants", () => {

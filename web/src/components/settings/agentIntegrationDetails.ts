@@ -10,6 +10,20 @@ export function displayAgentText(value: string): string {
   return out;
 }
 
+/**
+ * A declared environment value as the consent prompt shows it: escaped like `displayAgentText`,
+ * then quoted, with the quote and backslash escaped too. Unquoted, one entry whose value holds
+ * `, KEY=` renders exactly as two entries would, and this prompt is the only place the user sees
+ * what they are approving.
+ */
+function displayEnvValue(value: string): string {
+  let out = '"';
+  for (const character of value) {
+    out += character === '"' || character === "\\" ? `\\${character}` : displayAgentText(character);
+  }
+  return `${out}"`;
+}
+
 const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["supports_exit_plan_mode", "exit plan mode"],
   ["supports_wakeup_tools", "wakeup tools"],
@@ -78,7 +92,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (env.length > 0) details.push(`sandbox environment: ${env.map(([key, value]) => `${key}=${value}`).join(", ")}`);
     const launchEnv = Object.entries(launch.env ?? {});
     if (launchEnv.length > 0)
-      details.push(`launch environment: ${launchEnv.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+      details.push(
+        `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
+      );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
     if (launch.resume) {
       const resume =

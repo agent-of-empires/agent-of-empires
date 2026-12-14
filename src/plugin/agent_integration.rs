@@ -726,16 +726,15 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         if !launch.env.is_empty() {
+            // The value is quoted as well as escaped: unquoted, one entry whose
+            // value holds `, KEY=` reads as two, and this prompt is the only
+            // place the user sees what they are approving.
             lines.push(format!(
                 "  launch environment: {}",
                 launch
                     .env
                     .iter()
-                    .map(|(key, value)| format!(
-                        "{}={}",
-                        display_command(key),
-                        display_command(value)
-                    ))
+                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -4012,8 +4011,32 @@ command = "acme-omp-shim"
         let lines = consent_lines("acme.helper", &integration).join("\n");
         assert!(
             lines.contains(
-                "  launch environment: EXAMPLE_ID={instance_id}\\u{1b}, EXAMPLE_STATE={home}/.example"
+                "  launch environment: EXAMPLE_ID=\"{instance_id}\\u{1b}\", EXAMPLE_STATE=\"{home}/.example\""
             ),
+            "{lines}"
+        );
+
+        // Quoting is what keeps the entry boundaries readable: unquoted, this
+        // one entry renders exactly as two would.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "one, SECOND=two".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="one, SECOND=two""#),
+            "{lines}"
+        );
+
+        // A quote or backslash in the value is escaped, or it would end the
+        // quoting early and restore the same ambiguity.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "a\", SECOND=\"b".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="a\", SECOND=\"b""#),
             "{lines}"
         );
     }
