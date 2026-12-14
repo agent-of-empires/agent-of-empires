@@ -1534,6 +1534,7 @@ impl NewSessionDialog {
     fn reload_config_defaults(&mut self) {
         let before = self.field_indices();
         self.error_message = None;
+        self.confirm_create_dir = None;
         let profile = self.selected_profile().to_string();
         self.profile = profile.clone();
         let config = self.resolve_config_for_path(&profile);
@@ -2204,10 +2205,7 @@ impl NewSessionDialog {
             KeyCode::Enter => {
                 self.error_message = None;
                 if self.available_tools.is_empty() {
-                    self.error_message = Some(format!(
-                        "No agent is available in profile \"{}\".",
-                        self.selected_profile()
-                    ));
+                    self.error_message = Some(super::no_agent_error(self.selected_profile()));
                     self.reveal(|fields| fields.profile);
                     return DialogResult::Continue;
                 }

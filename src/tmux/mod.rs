@@ -3693,12 +3693,6 @@ impl AvailableTools {
                 .get(name)
                 .is_some_and(|command| !command.trim().is_empty())
         };
-        let global_custom: Vec<String> = self
-            .global_custom
-            .iter()
-            .filter(|name| has_command(name))
-            .cloned()
-            .collect();
         let mut available: Vec<String> = self
             .available
             .iter()
@@ -3708,7 +3702,7 @@ impl AvailableTools {
         available.extend(unlisted_custom_names(&session.custom_agents, &available));
         Self {
             available,
-            global_custom,
+            global_custom: self.global_custom.clone(),
         }
     }
 

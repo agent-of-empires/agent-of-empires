@@ -47,6 +47,8 @@ pub struct RestartDialog {
     available_profiles: Vec<String>,
     cached_tools: AvailableTools,
     available_tools: Vec<String>,
+    /// The session's profile, or the first one when it no longer exists.
+    opening_profile_index: usize,
     profile_index: usize,
     tool_index: usize,
     /// 0 = profile, 1 = tool.
@@ -83,19 +85,8 @@ impl RestartDialog {
             .iter()
             .position(|p| p == current_profile)
             .unwrap_or(0);
-        let available_tools = match available_profiles.get(profile_index) {
-            Some(profile) => cached_tools.for_profile(profile),
-            None => cached_tools.clone(),
-        }
-        .with_tool(current_tool)
-        .available_list()
-        .to_vec();
-        let tool_index = available_tools
-            .iter()
-            .position(|t| t == current_tool)
-            .unwrap_or(0);
 
-        Self {
+        let mut dialog = Self {
             current_title: current_title.to_string(),
             current_profile: current_profile.to_string(),
             current_tool: current_tool.to_string(),
@@ -103,9 +94,10 @@ impl RestartDialog {
             current_extra_args: current_extra_args.to_string(),
             available_profiles,
             cached_tools,
-            available_tools,
+            available_tools: Vec::new(),
+            opening_profile_index: profile_index,
             profile_index,
-            tool_index,
+            tool_index: 0,
             focused_field: 0,
             command_override: Input::new(current_command_override.to_string()),
             extra_args: Input::new(current_extra_args.to_string()),
@@ -115,7 +107,9 @@ impl RestartDialog {
             profile_selector_area: Rect::default(),
             tool_selector_area: Rect::default(),
             hover: HoverState::default(),
-        }
+        };
+        dialog.reload_tools_for_profile();
+        dialog
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<RestartData>> {
@@ -183,7 +177,7 @@ impl RestartDialog {
     }
 
     /// Relist the agents for the selected profile and pick one: the session's
-    /// agent in its own profile, else the profile's `default_tool`, else the
+    /// agent in the profile the dialog opened on, else the profile's `default_tool`, else the
     /// agent selected before, else the first.
     fn reload_tools_for_profile(&mut self) {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
@@ -192,13 +186,13 @@ impl RestartDialog {
         let previous = self.selected_tool().map(str::to_string);
         let config = resolve_config_or_warn(&profile);
         let mut tools = self.cached_tools.for_session(&config.session);
-        let own_profile = profile == self.current_profile;
-        if own_profile {
+        let on_opening_profile = self.profile_index == self.opening_profile_index;
+        if on_opening_profile {
             tools = tools.with_tool(&self.current_tool);
         }
         self.available_tools = tools.available_list().to_vec();
         let position = |tool: &str| self.available_tools.iter().position(|t| t == tool);
-        self.tool_index = own_profile
+        self.tool_index = on_opening_profile
             .then(|| position(&self.current_tool))
             .flatten()
             .or_else(|| config.session.default_tool.as_deref().and_then(position))
@@ -215,18 +209,18 @@ impl RestartDialog {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
-        let tool = self
-            .selected_tool()
-            .or_else(|| self.available_tools.first().map(String::as_str))
-            .unwrap_or("claude")
-            .to_string();
+        let Some(tool) = self.selected_tool().map(str::to_string) else {
+            self.extra_args = Input::default();
+            self.command_override = Input::default();
+            return;
+        };
 
         // Round-trip guard: if the user cycled away and landed back on the
-        // session's original profile + tool, restore the instance's live
+        // opening profile + session's tool, restore the instance's live
         // command/args rather than the profile defaults. Otherwise an A->B->A
         // bounce would silently replace the existing overrides with defaults
         // and submit would treat that as a real edit (see #2041 review).
-        if profile == self.current_profile && tool == self.current_tool {
+        if self.profile_index == self.opening_profile_index && tool == self.current_tool {
             self.extra_args = Input::new(self.current_extra_args.clone());
             self.command_override = Input::new(self.current_command_override.clone());
             return;
@@ -285,16 +279,15 @@ impl RestartDialog {
                     // whether to keep the dialog open or close it.
                     return DialogResult::Continue;
                 };
-                let new_tool = self.selected_tool().map(str::to_string);
+                let Some(new_tool) = self.selected_tool().map(str::to_string) else {
+                    return DialogResult::Continue;
+                };
                 let profile = if new_profile == self.current_profile {
                     None
                 } else {
                     Some(new_profile)
                 };
-                let tool = match new_tool {
-                    Some(t) if t == self.current_tool => None,
-                    other => other,
-                };
+                let tool = (new_tool != self.current_tool).then_some(new_tool);
                 let extra_args = {
                     let value = self.extra_args.value().trim().to_string();
                     if value == self.current_extra_args.trim() {
@@ -437,6 +430,13 @@ impl RestartDialog {
         self.profile_selector_area = chunks[4];
         self.render_tool_selector(frame, chunks[5], theme);
         self.tool_selector_area = chunks[5];
+        if let (Some(profile), None) = (self.selected_profile(), self.selected_tool()) {
+            let error = Line::styled(
+                super::no_agent_error(profile),
+                Style::default().fg(theme.error),
+            );
+            frame.render_widget(Paragraph::new(error), chunks[6]);
+        }
         self.render_hints(frame, chunks[7], theme);
 
         if let Some(rect) = self

@@ -477,7 +477,7 @@ impl App {
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
-        if !self.home.available_tools.any_in_profiles() && structured_off {
+        if structured_off && !self.home.available_tools.any_in_profiles() {
             self.home.show_no_agents();
             return true;
         }
