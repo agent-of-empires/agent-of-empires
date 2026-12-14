@@ -81,9 +81,11 @@ export function readSkill(entry: SkillEntry): string | null {
   if (content === null) return null;
   const body = splitFrontmatter(content)?.body ?? content;
   if (Buffer.byteLength(body, "utf8") <= MAX_INSTRUCTIONS_BYTES) return body;
-  const kept = Buffer.from(body, "utf8")
-    .subarray(0, MAX_INSTRUCTIONS_BYTES)
-    .toString("utf8");
+  const bytes = Buffer.from(body, "utf8");
+  // Back up over a continuation byte so no character is cut in half.
+  let end = MAX_INSTRUCTIONS_BYTES;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  const kept = bytes.subarray(0, end).toString("utf8");
   return `${kept}\n\n[instructions truncated at ${MAX_INSTRUCTIONS_BYTES} bytes]`;
 }
 
@@ -193,12 +195,14 @@ function unquote(value: string, quote: string): string {
   return value.trimEnd();
 }
 
+/** Decode `\\n`, `\\t`, `\\"` and `\\\\` in one pass, so `\\\\n` stays a
+ * backslash and an `n`. */
 function unescapeDouble(value: string): string {
-  return value
-    .replaceAll("\\n", "\n")
-    .replaceAll("\\t", "\t")
-    .replaceAll('\\"', '"')
-    .replaceAll("\\\\", "\\");
+  return value.replace(/\\([\\"nt])/g, (_match, char: string) => {
+    if (char === "n") return "\n";
+    if (char === "t") return "\t";
+    return char;
+  });
 }
 
 /**
@@ -209,7 +213,8 @@ function unescapeDouble(value: string): string {
 function readCapped(file: string): string | null {
   let fd: number;
   try {
-    fd = fs.openSync(file, "r");
+    // Non-blocking, so opening a FIFO cannot stall discovery.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch {
     return null;
   }
