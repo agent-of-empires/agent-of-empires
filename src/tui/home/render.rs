@@ -678,23 +678,10 @@ fn profile_row_tag(profile: &str, one_letter: bool) -> Option<RowTag> {
     if code.is_empty() {
         return None;
     }
-    Some(match one_cell_initial(&code).filter(|_| one_letter) {
-        Some(initial) => RowTag {
-            content: initial.to_string(),
-            max_width: 1,
-        },
-        None => RowTag {
-            content: code,
-            max_width: 4,
-        },
+    Some(RowTag {
+        content: code,
+        max_width: if one_letter { 1 } else { 4 },
     })
-}
-
-fn one_cell_initial(code: &str) -> Option<&str> {
-    use unicode_segmentation::UnicodeSegmentation;
-    code.graphemes(true)
-        .next()
-        .filter(|initial| rendered_width(initial) == 1)
 }
 
 /// Whether the first letter of each Profile's code is enough to tell them apart.
@@ -704,7 +691,10 @@ pub(crate) fn distinct_profile_initials<'a>(names: impl IntoIterator<Item = &'a 
         .into_iter()
         .map(profile_short_code)
         .filter(|code| !code.is_empty())
-        .all(|code| one_cell_initial(&code).is_some_and(|initial| seen.insert(initial.to_string())))
+        .all(|code| {
+            let initial = prefix_within_width(&code, 1);
+            !initial.is_empty() && seen.insert(initial.to_string())
+        })
 }
 
 /// A single-repo branch tag that only repeats the session title is dropped.
@@ -2306,7 +2296,7 @@ impl HomeView {
             _ => None,
         };
         let leads_title = matches!(self.row_tag_mode, RowTagMode::Auto | RowTagMode::Profile);
-        let tag_span = inst
+        let mut tag_span = inst
             .and_then(|(_, inst)| {
                 compute_row_tag(
                     inst,
@@ -2321,13 +2311,9 @@ impl HomeView {
                 } else {
                     theme.dimmed
                 });
-                let text = if leads_title {
-                    format!("{} ", tag.rendered())
-                } else {
-                    format!("  {}", tag.rendered())
-                };
+                let (before, after) = if leads_title { ("", " ") } else { ("  ", "") };
                 Span::styled(
-                    text,
+                    format!("{before}{}{after}", tag.rendered()),
                     if is_selected {
                         selected_row_style(tag_style, theme)
                     } else {
@@ -2335,12 +2321,9 @@ impl HomeView {
                     },
                 )
             });
-        let tag_span = if leads_title {
-            line_spans.extend(tag_span);
-            None
-        } else {
-            tag_span
-        };
+        if leads_title {
+            line_spans.extend(tag_span.take());
+        }
         let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
         let room = (list_width as usize).saturating_sub(prefix_width);
         let text_width = rendered_width(&text);

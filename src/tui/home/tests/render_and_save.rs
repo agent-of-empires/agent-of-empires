@@ -291,6 +291,13 @@ fn profile_tag_follows_every_profile_in_the_snapshot_not_the_filtered_view() {
     with_authenticated_local_project_registry(&mut view, |_| seed_profile("web", &[]));
     let text = row_text_for_title(&view, "plain", 80);
     assert!(text.contains("[wor ] plain"), "{text:?}");
+
+    with_authenticated_local_project_registry(&mut view, |_| {
+        let profiles_dir = crate::session::get_app_dir().unwrap().join("profiles");
+        std::fs::remove_dir_all(profiles_dir.join("web")).unwrap();
+    });
+    let text = row_text_for_title(&view, "plain", 80);
+    assert!(text.contains("[w] plain"), "{text:?}");
 }
 
 #[test]
@@ -332,6 +339,8 @@ fn profile_tag_stays_while_the_title_is_cut_on_narrow_rows() {
     let text = row_text_for_title(&view, "status-long-title-for-narrow-rows", 33);
     assert!(text.contains("ZQ"), "{text:?}");
 
+    let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 80);
+    assert!(text.contains("5m"), "{text:?}");
     let text = row_text_for_title(&view, "structured-long-title-for-narrow-rows", 33);
     let badge_at = text.find(" [structured]").expect("badge follows the title");
     assert!(text.contains("[w] s"), "{text:?}");
