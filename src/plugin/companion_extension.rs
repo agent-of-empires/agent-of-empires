@@ -179,6 +179,12 @@ struct RecordedFile {
 }
 
 impl Record {
+    /// Whether the record names `target` in this exact directory, so only its
+    /// bytes can tell whether AoE still owns it.
+    fn covers(&self, config_dir: &Path, target: &str) -> bool {
+        self.config_dir == config_dir && self.files.iter().any(|file| file.target == target)
+    }
+
     /// Whether AoE wrote `target` in this exact directory and it still holds
     /// exactly what it wrote.
     fn owns(&self, config_dir: &Path, target: &str, contents: &[u8]) -> bool {
@@ -342,6 +348,9 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
     };
     Ok(Some(match record.choice {
         Choice::Skipped => State::Skipped,
+        // A destination the record does not own holds none of AoE's files, so a
+        // moved config directory is asked about again.
+        Choice::Installed if record.config_dir != extension.config_dir => State::UpdateAvailable,
         Choice::Installed if record.plugin_version == extension.plugin_version => State::Installed,
         Choice::Installed if same_contents(&record, extension) => {
             // A version bump that ships the same bytes needs no new answer.
@@ -380,14 +389,25 @@ pub fn external_files(extension: &Extension) -> Vec<String> {
         .files
         .iter()
         .filter_map(|file| {
-            let owned = match read_target(extension, &file.target) {
-                Target::Present(bytes) => record
-                    .as_ref()
-                    .is_some_and(|record| record.owns(&extension.config_dir, &file.target, &bytes)),
-                Target::Missing => return None,
-                Target::Unverifiable => false,
-            };
-            (!owned).then(|| extension.host_path(&file.target).display().to_string())
+            let path = extension.host_path(&file.target);
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                // An entry AoE cannot inspect is external whether or not it is a
+                // file, so it is never read here.
+                Err(_) => return Some(path.display().to_string()),
+                Ok(_) => {}
+            }
+            // Only a recorded target can be AoE's, and only its bytes prove it
+            // still is. An unrecorded entry is external without a read.
+            let owned = record.as_ref().is_some_and(|record| {
+                record.covers(&extension.config_dir, &file.target)
+                    && matches!(
+                        read_target(extension, &file.target),
+                        Target::Present(bytes)
+                            if record.owns(&extension.config_dir, &file.target, &bytes)
+                    )
+            });
+            (!owned).then(|| path.display().to_string())
         })
         .collect()
 }
@@ -400,7 +420,18 @@ pub fn pending_offer(
     tool: &str,
     config: &crate::session::Config,
     profile: &str,
+    sandboxed: bool,
 ) -> Option<Extension> {
+    // ADR 0008: an Agent whose config directory AoE does not mount stays out of
+    // scope, and a sandbox seeds the directory it mounts, not this one.
+    if sandboxed
+        && !crate::session::config::container_config::sandbox_mounts_agent_config(
+            tool,
+            &config.session,
+        )
+    {
+        return None;
+    }
     let extension = offer(tool, config, profile)?;
     match decided(&extension) {
         Ok(Some(State::Installed)) | Ok(Some(State::Skipped)) => None,
@@ -992,6 +1023,24 @@ mod tests {
         let outcome = uninstall(&moved).unwrap();
         assert_eq!(outcome.removed.len(), 2, "{outcome:?}");
         assert!(!installed.host_path(FIRST).exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_moved_config_directory_is_asked_about_again() {
+        let fixture = fixture();
+        install(&fixture.extension("1.0.0")).unwrap();
+
+        let moved = Extension {
+            config_dir: fixture.temp.path().join(".omp/other"),
+            ..fixture.extension("1.0.0")
+        };
+
+        assert_eq!(
+            decided(&moved).unwrap(),
+            Some(State::UpdateAvailable),
+            "the recorded answer covers the old directory, not this one"
+        );
     }
 
     #[test]
