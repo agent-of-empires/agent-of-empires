@@ -14,7 +14,13 @@ child directories of each root for a `SKILL.md`, reads `name` and
 `description` from the frontmatter, and sends the resulting catalog as the
 system prompt, so the model knows what it can load. The roots are
 `$AOE_AGENT_SKILLS_DIR` split on `:`, or `~/.agents/skills` when it is unset.
-An unknown name returns the available names, so the model can correct itself.
+aoe forwards that variable from its own environment when it starts a session,
+so exporting it in the shell that runs `aoe` is enough. An unknown name returns
+the available names, so the model can correct itself.
+
+`Skill` also returns the skill's directory. `Read` serves a path under a skill
+root itself, because ACP `fs/read_text_file` would refuse it, so a skill that
+points at its own `references/` files works.
 
 ```sh
 cd acp-worker/aoe-agent && npm test

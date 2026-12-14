@@ -26,11 +26,14 @@ export interface RecordedToolResult {
   failed: boolean;
 }
 
-/** One streamed event of a turn, in the order the model produced it. */
+/**
+ * One streamed event of a turn, tagged with the SDK step that produced it.
+ * A step is one model call: its text and the calls that call made.
+ */
 export type TurnEvent =
-  | { kind: "text"; text: string }
-  | { kind: "call"; call: RecordedToolCall }
-  | { kind: "result"; result: RecordedToolResult };
+  | { kind: "text"; step: number; text: string }
+  | { kind: "call"; step: number; call: RecordedToolCall }
+  | { kind: "result"; step: number; result: RecordedToolResult };
 
 export interface AssistantHistoryPart {
   type: "text" | "tool-call";
@@ -46,6 +49,16 @@ export interface ToolHistoryPart {
   toolName: string;
   output: { type: "json" | "error-text"; value: unknown };
 }
+
+/**
+ * A single tool result larger than this is replaced by a preview. Every stored
+ * result is resent on each prompt, so a few large Reads would otherwise carry
+ * the session past the model's context window.
+ */
+export const MAX_TOOL_OUTPUT_CHARS = 4000;
+
+/** How many of the most recent tool steps keep their full output. */
+export const TOOL_STEPS_KEPT = 8;
 
 /**
  * Assistant message carrying the turn's reply text and the calls it made.
@@ -79,49 +92,56 @@ export type HistoryMessage =
  * next prompt keeps the order in which the turn read, ran and concluded.
  *
  * A step is one assistant message (its text and the calls it made) followed
- * by the tool message answering those calls. A call a cut-off turn never
- * answered is dropped: a provider rejects an unanswered tool call.
+ * by the tool message answering those calls. A call that a cut-off turn never
+ * answered, or whose input failed the tool's schema, is dropped along with
+ * its result: a provider rejects an unanswered call, and replaying an
+ * unvalidated input would feed the model a call that never ran.
  */
 export function turnMessages(events: TurnEvent[]): HistoryMessage[] {
-  const messages: HistoryMessage[] = [];
-  let text = "";
-  let calls: RecordedToolCall[] = [];
-  let results: RecordedToolResult[] = [];
+  const steps = new Map<
+    number,
+    {
+      text: string;
+      calls: RecordedToolCall[];
+      results: RecordedToolResult[];
+    }
+  >();
+  for (const event of events) {
+    let step = steps.get(event.step);
+    if (!step) {
+      step = { text: "", calls: [], results: [] };
+      steps.set(event.step, step);
+    }
+    if (event.kind === "text") step.text += event.text;
+    else if (event.kind === "call") step.calls.push(event.call);
+    else step.results.push(event.result);
+  }
 
-  const flushStep = () => {
-    const answered = new Set(results.map((result) => result.toolCallId));
-    const keptCalls = calls.filter((call) => answered.has(call.toolCallId));
-    const asked = new Set(keptCalls.map((call) => call.toolCallId));
-    const assistant = assistantMessage(text, keptCalls);
+  const messages: HistoryMessage[] = [];
+  for (const step of steps.values()) {
+    const answered = new Set(step.results.map((result) => result.toolCallId));
+    const calls = step.calls.filter(
+      (call) => answered.has(call.toolCallId) && isReplayable(call),
+    );
+    const asked = new Set(calls.map((call) => call.toolCallId));
+    const assistant = assistantMessage(step.text, calls);
     if (assistant) messages.push(assistant);
     const tool = toolMessage(
-      results.filter((result) => asked.has(result.toolCallId)),
+      step.results.filter((result) => asked.has(result.toolCallId)),
     );
     if (tool) messages.push(tool);
-    text = "";
-    calls = [];
-    results = [];
-  };
-
-  for (const event of events) {
-    switch (event.kind) {
-      case "text":
-        // Text after a tool result opens the next step.
-        if (results.length) flushStep();
-        text += event.text;
-        break;
-      case "call":
-        if (results.length) flushStep();
-        calls.push(event.call);
-        break;
-      case "result":
-        results.push(event.result);
-        break;
-    }
   }
-  // The last step, which the stream never closes with a following call.
-  flushStep();
   return messages;
+}
+
+/**
+ * A tool call is worth replaying only when its input reached the tool. The
+ * SDK reports a schema failure as a `tool-error` whose input is the raw
+ * argument text; every tool here takes an object.
+ */
+function isReplayable(call: RecordedToolCall): boolean {
+  const input: unknown = call.input;
+  return typeof input === "object" && input !== null && !Array.isArray(input);
 }
 
 /**
@@ -139,8 +159,59 @@ export function toolMessage(
       toolCallId: result.toolCallId,
       toolName: result.toolName,
       output: result.failed
-        ? { type: "error-text", value: String(result.output) }
-        : { type: "json", value: result.output },
+        ? { type: "error-text", value: clip(String(result.output)) }
+        : { type: "json", value: bound(result.output) },
     })),
+  };
+}
+
+/** A stored message, whichever module built it. */
+export interface StoredMessage {
+  role: string;
+  content: unknown;
+}
+
+/**
+ * Replace the output of every tool result older than the last `keepLast`
+ * tool steps with a short note, so a long session keeps a bounded context.
+ * Returns a new array; the caller replaces its own list.
+ */
+export function elideOldToolOutput<T extends StoredMessage>(
+  messages: T[],
+  keepLast = TOOL_STEPS_KEPT,
+): T[] {
+  const toolIndexes: number[] = [];
+  messages.forEach((message, index) => {
+    if (message.role === "tool") toolIndexes.push(index);
+  });
+  const keep = new Set(toolIndexes.slice(-keepLast));
+  return messages.map((message, index) => {
+    if (message.role !== "tool" || keep.has(index)) return message;
+    const parts = (message.content as ToolHistoryPart[]).map((part) => ({
+      ...part,
+      output:
+        part.output.type === "error-text"
+          ? { type: "error-text" as const, value: "[elided]" }
+          : { type: "json" as const, value: { elided: "[elided]" } },
+    }));
+    return { ...message, content: parts };
+  });
+}
+
+/** Keep a string under the cap by cutting it at a character boundary-free end. */
+function clip(text: string): string {
+  return text.length <= MAX_TOOL_OUTPUT_CHARS
+    ? text
+    : `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)} [truncated]`;
+}
+
+/** Replace a large value by a preview, so one result cannot flood the context. */
+function bound(value: unknown): unknown {
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+  if (text.length <= MAX_TOOL_OUTPUT_CHARS) return value;
+  return {
+    elided: "[truncated]",
+    chars: text.length,
+    preview: text.slice(0, 1000),
   };
 }

@@ -585,6 +585,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         if let Some(model) = model.clone() {
             provider_env.push(("AOE_AGENT_MODEL".into(), model));
         }
+        // The bundled adapter reads its skill roots from its own environment,
+        // and a spawn clears the environment, so forward the override here.
+        if let Ok(dir) = std::env::var("AOE_AGENT_SKILLS_DIR") {
+            provider_env.push(("AOE_AGENT_SKILLS_DIR".into(), dir));
+        }
         // Every worker runs through `aoe __acp-runner` so it survives `aoe serve --stop`.
         let socket_path = worker_registry::socket_path_for(&req.session_id).map_err(|e| {
             SupervisorError::Acp(AcpError::Spawn(format!("worker socket path: {e:#}")))

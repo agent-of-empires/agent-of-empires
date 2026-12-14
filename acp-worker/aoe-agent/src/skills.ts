@@ -89,6 +89,20 @@ export function readSkill(entry: SkillEntry): string | null {
   return `${kept}\n\n[instructions truncated at ${MAX_INSTRUCTIONS_BYTES} bytes]`;
 }
 
+/**
+ * Read a file that lives under one of `roots`, or `null` when it is outside
+ * them or unreadable. The ACP `fs/*` requests are scoped to the session
+ * worktree, so a skill's own `references/` files are reachable only this way.
+ */
+export function readUnderRoots(roots: string[], file: string): string | null {
+  const target = path.resolve(file);
+  const inside = roots.some((root) => {
+    const relative = path.relative(path.resolve(root), target);
+    return relative.length > 0 && !relative.startsWith("..") && !path.isAbsolute(relative);
+  });
+  return inside ? readCapped(target) : null;
+}
+
 interface Frontmatter {
   name: string;
   description: string;
@@ -103,7 +117,8 @@ function splitFrontmatter(
   content: string,
 ): { frontmatter: string; body: string } | null {
   const text = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  const lines = text.split("\n");
+  // CRLF files otherwise leave a `\r` on every value.
+  const lines = text.replaceAll("\r\n", "\n").split("\n");
   if (lines.length === 0 || lines[0].trimEnd() !== "---") return null;
   for (let i = 1; i < lines.length; i += 1) {
     if (lines[i].trimEnd() !== "---") continue;
@@ -156,14 +171,28 @@ function parseScalar(raw: string[]): string | null {
     const inner = unquote(joined, quote);
     return quote === '"' ? unescapeDouble(inner) : inner.replaceAll("''", "'");
   }
-  // A block scalar (`>` or `|`, optionally chomped) or a plain value: its first
-  // non-empty line is the value this catalog shows.
-  const block = first.startsWith(">") || first.startsWith("|");
-  const body = block ? raw.slice(1) : raw;
-  for (const line of body) {
+  // A block scalar (`>` folded, `|` literal, optionally chomped) keeps every
+  // line: a description written over several lines is one value.
+  if (first.startsWith(">") || first.startsWith("|")) {
+    const folded = first.startsWith(">");
+    const lines = raw.slice(1).map((line) => line.trim());
+    while (lines.length > 0 && lines[lines.length - 1].length === 0) lines.pop();
+    while (lines.length > 0 && lines[0].length === 0) lines.shift();
+    const text = folded
+      ? lines
+          .reduce<string[]>((kept, line) => {
+            if (line.length > 0) kept.push(line);
+            else if (kept.length > 0) kept[kept.length - 1] += "\n";
+            return kept;
+          }, [])
+          .join(" ")
+      : lines.join("\n");
+    return text.trim().length === 0 ? null : text.trim();
+  }
+  // A plain value is its first non-empty line.
+  for (const line of raw) {
     const text = line.trim();
     if (text.length === 0) continue;
-    if (block) return text;
     const value = stripComment(text);
     return value.length === 0 || value.startsWith("#") ? null : value;
   }

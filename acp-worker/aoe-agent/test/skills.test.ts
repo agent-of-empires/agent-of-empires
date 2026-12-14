@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { discoverSkills, readSkill, skillRoots } from "../src/skills.ts";
+import {
+  discoverSkills,
+  readSkill,
+  readUnderRoots,
+  skillRoots,
+} from "../src/skills.ts";
 
 const roots: string[] = [];
 
@@ -84,7 +89,7 @@ test("parses quoted and folded descriptions without throwing", () => {
   const quoted = found.find((skill) => skill.name === "quoted");
   assert.equal(quoted?.description, 'Has: a colon and "quotes"');
   const folded = found.find((skill) => skill.name === "folded");
-  assert.equal(folded?.description, "First folded line");
+  assert.equal(folded?.description, "First folded line second line");
 });
 
 test("honours AOE_AGENT_SKILLS_DIR with several roots and ignores a missing one", () => {
@@ -137,4 +142,39 @@ test("drops an inline comment from a plain value", () => {
   writeSkill(root, "commented", "name: commented # the name\ndescription: Fine");
   const [entry] = discoverSkills([root]);
   assert.equal(entry?.name, "commented");
+});
+
+test("keeps a multiline description and reads a CRLF file", () => {
+  const root = tempRoot();
+  const dir = path.join(root, "multi");
+  fs.mkdirSync(dir, { recursive: true });
+  const frontmatter = [
+    "name: multi",
+    "description: |",
+    "  First line.",
+    "  Second line.",
+  ].join("\r\n");
+  fs.writeFileSync(
+    path.join(dir, "SKILL.md"),
+    `---\r\n${frontmatter}\r\n---\r\nbody\r\n`,
+  );
+
+  const [entry] = discoverSkills([root]);
+  assert.equal(entry?.name, "multi");
+  assert.equal(entry?.description, "First line.\nSecond line.");
+  // CRLF is normalised, so no `\r` reaches the model.
+  assert.equal(readSkill(entry), "body\n");
+});
+
+test("reads a file only under a skill root", () => {
+  const root = tempRoot();
+  const file = writeSkill(root, "with-refs", "name: with-refs\ndescription: Has refs");
+  const refs = path.join(path.dirname(file), "references", "notes.md");
+  fs.mkdirSync(path.dirname(refs), { recursive: true });
+  fs.writeFileSync(refs, "reference text\n");
+
+  assert.equal(readUnderRoots([root], refs), "reference text\n");
+  // Outside the roots, and a sibling that only shares a name prefix.
+  assert.equal(readUnderRoots([root], path.join(os.tmpdir(), "elsewhere.md")), null);
+  assert.equal(readUnderRoots([root], `${root}-other/x.md`), null);
 });

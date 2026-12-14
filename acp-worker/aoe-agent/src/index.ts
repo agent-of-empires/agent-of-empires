@@ -15,6 +15,7 @@
  */
 
 import * as acp from "@agentclientprotocol/sdk";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
@@ -25,14 +26,20 @@ import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
 import { shellInvocation } from "./shell.ts";
-import { applyEdit, EditError, type EditResult } from "./editTool.ts";
+import { applyEdit, type EditResult } from "./editTool.ts";
 import {
   discoverSkills,
   readSkill,
+  readUnderRoots,
   skillRoots,
   type SkillEntry,
 } from "./skills.ts";
-import { turnMessages, type TurnEvent } from "./history.ts";
+import {
+  elideOldToolOutput,
+  turnMessages,
+  type StoredMessage,
+  type TurnEvent,
+} from "./history.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -43,6 +50,8 @@ interface SessionState {
   skills: Map<string, SkillEntry>;
   /** The skills catalog as a system prompt, or `null` when there are none. */
   instructions: string | null;
+  /** The directories `Skill` searches, so `Read` can reach their files. */
+  skillDirs: string[];
 }
 
 // ponytail: one Node process serves exactly one ACP connection, so a
@@ -50,15 +59,34 @@ interface SessionState {
 // state; no need to thread state through the connect handler.
 const sessions = new Map<string, SessionState>();
 
-/** One in-flight task per file, keyed by path. */
+/** One in-flight task per file, keyed by real path. */
 const fileLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * The file a path names, with symlinks resolved, so two spellings of one file
+ * share a queue entry.
+ */
+function fileKey(file: string): string {
+  const resolved = path.resolve(file);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/** Stop a queued file operation whose turn is already cancelled. */
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw new Error("the turn was cancelled");
+}
 
 /**
  * Run `task` after any earlier task for the same key has settled.
  *
  * Edit reads a whole file and writes it back, so two calls for one file that
  * interleave lose the earlier write. ACP guards each `fs/*` request, not the
- * read-modify-write between them.
+ * read-modify-write between them. `Write` takes the same queue: a full write
+ * landing between an Edit's read and its write would be overwritten.
  */
 async function perFile<T>(key: string, task: () => Promise<T>): Promise<T> {
   const previous = fileLocks.get(key) ?? Promise.resolve();
@@ -91,7 +119,7 @@ async function handlePrompt(
 
   session.messages.push({ role: "user", content: userText });
 
-  const tools = buildTools(params.sessionId, client, session.skills);
+  const tools = buildTools(params.sessionId, client, session, abortSignal);
 
   try {
     const model = pickModel(session.modelId);
@@ -115,9 +143,16 @@ async function handlePrompt(
     let assistantBuffer = "";
     const turnEvents: TurnEvent[] = [];
     const namesById = new Map<string, string>();
+    // The SDK names each model call's boundary, so a step's calls stay with
+    // the step that made them instead of leaking into the next one.
+    let step = 0;
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
       switch (part.type) {
+        case "start-step": {
+          step += 1;
+          break;
+        }
         case "text-delta": {
           const delta =
             (part as { text?: string }).text ??
@@ -125,7 +160,7 @@ async function handlePrompt(
             "";
           if (!delta) break;
           assistantBuffer += delta;
-          turnEvents.push({ kind: "text", text: delta });
+          turnEvents.push({ kind: "text", step, text: delta });
           await update({
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: delta },
@@ -136,6 +171,7 @@ async function handlePrompt(
           const name = part.toolName;
           turnEvents.push({
             kind: "call",
+            step,
             call: {
               toolCallId: part.toolCallId,
               toolName: name,
@@ -159,6 +195,7 @@ async function handlePrompt(
           const failed = part.type === "tool-error";
           turnEvents.push({
             kind: "result",
+            step,
             result: {
               toolCallId: part.toolCallId,
               toolName: namesById.get(part.toolCallId) ?? "",
@@ -185,16 +222,20 @@ async function handlePrompt(
       }
     }
 
-    if (abortSignal.aborted) {
-      return { stopReason: "cancelled" };
-    }
-
     // Keep the turn's tool calls and their results in the history, so a
     // follow-up prompt builds on what this session read, ran and edited
     // instead of re-exploring the repository. One message pair per tool step
-    // keeps the order the turn took them in.
+    // keeps the order the turn took them in. A cancelled turn still keeps the
+    // text the user already saw; its unanswered calls are dropped.
     for (const message of turnMessages(turnEvents)) {
       session.messages.push(message as unknown as ModelMessage);
+    }
+    session.messages = elideOldToolOutput(
+      session.messages as unknown as StoredMessage[],
+    ) as unknown as ModelMessage[];
+
+    if (abortSignal.aborted) {
+      return { stopReason: "cancelled" };
     }
 
     // Persist only completed text exchanges, so the on-disk transcript stays
@@ -245,18 +286,22 @@ async function handlePrompt(
 function buildTools(
   sessionId: string,
   client: acp.AgentContext,
-  skills: Map<string, SkillEntry>,
+  session: SessionState,
+  signal: AbortSignal,
 ) {
+  const skills = session.skills;
   return {
     Read: tool({
       description: "Read a text file from the session's working directory.",
       inputSchema: z.object({
         path: z.string().describe("Absolute path to the file to read."),
       }),
-      execute: async ({ path }) => {
+      execute: async ({ path: target }) => {
+        const local = readUnderRoots(session.skillDirs, target);
+        if (local !== null) return { content: local };
         const result = await client.request("fs/read_text_file", {
           sessionId,
-          path,
+          path: target,
         });
         return { content: result.content };
       },
@@ -268,14 +313,16 @@ function buildTools(
         path: z.string().describe("Absolute path of the file to write."),
         content: z.string().describe("Full text content to write."),
       }),
-      execute: async ({ path, content }) => {
-        await client.request("fs/write_text_file", {
-          sessionId,
-          path,
-          content,
-        });
-        return { ok: true };
-      },
+      execute: ({ path: target, content }) =>
+        perFile(fileKey(target), async () => {
+          throwIfAborted(signal);
+          await client.request("fs/write_text_file", {
+            sessionId,
+            path: target,
+            content,
+          });
+          return { ok: true };
+        }),
     }),
     Edit: tool({
       description:
@@ -291,22 +338,28 @@ function buildTools(
           .optional()
           .describe("Replace every occurrence instead of requiring a unique one."),
       }),
-      execute: ({ path, old_string, new_string, replace_all }) =>
-        perFile(path, async () => {
+      execute: ({ path: target, old_string, new_string, replace_all }) =>
+        perFile(fileKey(target), async () => {
+          // The read may wait behind another Edit, so check again before
+          // touching the disk: a cancelled turn must not change a file.
+          throwIfAborted(signal);
           const file = await client.request("fs/read_text_file", {
             sessionId,
-            path,
+            path: target,
           });
-          let edited: EditResult;
-          try {
-            edited = applyEdit(file.content, old_string, new_string, replace_all);
-          } catch (err) {
-            if (err instanceof EditError) return { error: err.message };
-            throw err;
-          }
+          throwIfAborted(signal);
+          // A refusal is an error, so the card shows the failure instead of a
+          // diff for a file that did not change.
+          const edited: EditResult = applyEdit(
+            file.content,
+            old_string,
+            new_string,
+            replace_all,
+          );
+          throwIfAborted(signal);
           await client.request("fs/write_text_file", {
             sessionId,
-            path,
+            path: target,
             content: edited.content,
           });
           return { ok: true, replacements: edited.replacements };
@@ -390,7 +443,8 @@ function startSession(sessionId: string, messages: ModelMessage[]): void {
   // Discovered once per session: a skill added mid-session is picked up by the
   // next session, not by every prompt. The catalog lives in this one message so
   // the tool descriptions stay free of it.
-  const skills = discoverSkills(skillRoots(process.env));
+  const roots = skillRoots(process.env);
+  const skills = discoverSkills(roots);
   const catalog = new Map<string, SkillEntry>();
   for (const skill of skills) {
     if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
@@ -401,6 +455,7 @@ function startSession(sessionId: string, messages: ModelMessage[]): void {
     messages,
     skills: catalog,
     instructions: catalog.size ? skillPreamble(catalog) : null,
+    skillDirs: roots,
   });
 }
 
