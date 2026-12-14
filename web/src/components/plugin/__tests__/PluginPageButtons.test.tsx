@@ -128,3 +128,32 @@ it("hands focus from a sidebar row to the page's header button only after the na
   expect(document.activeElement).toBe(document.body);
   window.history.pushState({}, "", "/");
 });
+
+it("hands focus back to the sidebar row when the page closes, and drops a handoff no row claims", async () => {
+  h.pages = [page("stats", "Stats", "sidebar")];
+  // The page is open with the sidebar hidden; closing it shows the sidebar in the same commit.
+  const Chrome = ({ open }: { open: boolean }) => (
+    <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
+      <PluginPageButtons sidebarVisible={!open} />
+      {!open && <PluginPageSidebarRows compact={false} rowClass="row" />}
+    </MemoryRouter>
+  );
+  const view = render(<Chrome open />);
+  screen.getByRole("button", { name: "Stats" }).focus();
+  view.rerender(<Chrome open={false} />);
+  // Only the row is left with that name, the header button having gone.
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stats" }));
+  view.unmount();
+
+  // The button goes without a row coming back: a row mounted later leaves focus alone.
+  const alone = render(
+    <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
+      <PluginPageButtons sidebarVisible={false} />
+    </MemoryRouter>,
+  );
+  screen.getByRole("button", { name: "Stats" }).focus();
+  alone.unmount();
+  await Promise.resolve();
+  render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  expect(document.activeElement).toBe(document.body);
+});

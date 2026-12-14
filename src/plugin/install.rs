@@ -4880,7 +4880,7 @@ mod tests {
             icon: None,
             entry: None,
             deep_link: false,
-            placement: Default::default(),
+            placement: None,
             lazy: false,
         }
     }

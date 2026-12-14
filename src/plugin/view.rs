@@ -109,7 +109,7 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
-                placement: u.placement.as_str(),
+                placement: u.placement.unwrap_or_default().as_str(),
             })
     }
 }

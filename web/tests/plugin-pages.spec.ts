@@ -255,8 +255,10 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(headerStats).toHaveAttribute("aria-current", "page");
     await expect(headerStats).toBeFocused();
 
+    // Back brings the row back and removes the focused header button, so focus returns to the row.
     await page.goBack();
     await expect(sidebarRow).toBeVisible();
+    await expect(sidebarRow).toBeFocused();
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(sidebarRow).toBeHidden();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toBeVisible();

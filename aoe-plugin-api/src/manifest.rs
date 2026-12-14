@@ -665,8 +665,8 @@ pub struct UiContribution {
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
     /// `page` only: where the desktop dashboard lists the page.
-    #[serde(default, skip_serializing_if = "PagePlacement::is_header")]
-    pub placement: PagePlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PagePlacement>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -689,10 +689,6 @@ impl PagePlacement {
             PagePlacement::Header => "header",
             PagePlacement::Sidebar => "sidebar",
         }
-    }
-
-    fn is_header(&self) -> bool {
-        *self == PagePlacement::Header
     }
 }
 
@@ -2797,7 +2793,7 @@ impl PluginManifest {
                         && u.icon.is_none()
                         && u.entry.is_none()
                         && !u.deep_link
-                        && u.placement.is_header(),
+                        && u.placement.is_none(),
                     format!(
                         "ui[{i}]: title, icon, entry, deep_link and placement are only valid on a page slot"
                     ),
@@ -2805,7 +2801,7 @@ impl PluginManifest {
                 continue;
             }
             check(
-                self.api_version >= 43 || u.placement.is_header(),
+                self.api_version >= 43 || u.placement != Some(PagePlacement::Sidebar),
                 format!("ui[{i}].placement = \"sidebar\" requires api_version >= 43"),
             );
             // The id is a URL path segment of the page route.
@@ -3483,16 +3479,16 @@ mod tests {
     }
 
     #[test]
-    fn page_placement_defaults_to_header_and_sidebar_needs_api_43() {
+    fn page_placement_is_page_only_and_sidebar_needs_api_43() {
         let page = |api: u32, extra: &str| {
             format!(
                 "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
             )
         };
         for (extra, want) in [
-            ("", PagePlacement::Header),
-            ("placement = \"header\"\n", PagePlacement::Header),
-            ("placement = \"sidebar\"\n", PagePlacement::Sidebar),
+            ("", None),
+            ("placement = \"header\"\n", Some(PagePlacement::Header)),
+            ("placement = \"sidebar\"\n", Some(PagePlacement::Sidebar)),
         ] {
             let m = PluginManifest::from_toml_str(&page(43, extra)).expect("parses");
             assert_eq!(m.ui[0].placement, want, "{extra:?}");
@@ -3507,6 +3503,13 @@ mod tests {
                 "placement on another slot",
                 format!(
                     "{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"sidebar\"\n"
+                ),
+                "only valid on a page slot",
+            ),
+            (
+                "the default placement on another slot",
+                format!(
+                    "{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"header\"\n"
                 ),
                 "only valid on a page slot",
             ),
