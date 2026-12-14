@@ -12,6 +12,7 @@ import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import { type GroupReasoning, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { ElicitationAnswerCard } from "./ElicitationAnswerCard";
+import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
@@ -52,7 +53,7 @@ export function UserMessage() {
       ) : (
         typeof originSession === "string" && (
           <div data-testid="user-message-origin" className="text-meta text-text-secondary">
-            Sent by session {originSession.slice(0, 8)}
+            Sent by session <SessionLink sessionId={originSession} testId="user-message-origin-link" />
           </div>
         )
       )}

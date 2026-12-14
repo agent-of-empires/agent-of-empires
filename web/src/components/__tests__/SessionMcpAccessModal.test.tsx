@@ -107,6 +107,44 @@ describe("SessionMcpAccessModal", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("lists linked sessions and removes one on request", async () => {
+    const onRemoveLink = vi.fn().mockResolvedValue(true);
+    render(
+      <SessionMcpAccessModal
+        sessionTitle="alpha"
+        current="tree"
+        links={["76fe33cbeb82417e"]}
+        onSave={vi.fn().mockResolvedValue(true)}
+        onRemoveLink={onRemoveLink}
+        onClose={vi.fn()}
+      />,
+    );
+    const unlink = screen.getByTestId("session-mcp-access-modal-unlink-76fe33cbeb82417e");
+    unlink.focus();
+    expect(document.activeElement).toBe(unlink);
+    fireEvent.click(unlink);
+    await waitFor(() => expect(onRemoveLink).toHaveBeenCalledWith("76fe33cbeb82417e"));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("session-mcp-access-modal-field")));
+  });
+
+  it("shows an error when a link cannot be removed and offers no list without links", async () => {
+    render(
+      <SessionMcpAccessModal
+        sessionTitle="alpha"
+        current="tree"
+        links={["76fe33cbeb82417e"]}
+        onSave={vi.fn().mockResolvedValue(true)}
+        onRemoveLink={vi.fn().mockResolvedValue(false)}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("session-mcp-access-modal-unlink-76fe33cbeb82417e"));
+    await waitFor(() => expect(screen.getByTestId("session-mcp-access-modal-error")).toBeTruthy());
+    cleanup();
+    setup("tree");
+    expect(screen.queryByTestId("session-mcp-access-modal-links")).toBeNull();
+  });
+
   it("stays open with an error when the save fails", async () => {
     const { field, save, onClose } = setup("inherit", vi.fn().mockResolvedValue(false));
     fireEvent.change(field, { target: { value: "profile" } });
