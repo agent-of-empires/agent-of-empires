@@ -1723,7 +1723,7 @@ pub struct SessionConfig {
     /// (sb on sandboxed rows).
     #[serde(default)]
     #[setting(
-        label = "Label after the title",
+        label = "Label next to the title",
         widget = "select",
         options = "none:None,auto:Auto,profile:Profile,sandbox:Sandbox,branch:Branch",
         summary = "A short tag next to each Session title in the sidebar. Branch shows the worktree's branch; Profile and Sandbox show a short code."
@@ -2263,17 +2263,18 @@ pub enum NarrowLayout {
 /// What to render in the per-row tag slot next to the session title.
 ///
 /// Defaults to `Branch` to preserve worktree branch visibility. Users can pick
-/// `None` to hide the suffix, `Auto` for profile tags in all-profiles view,
+/// `None` to hide the tag, `Auto` for profile tags in all-profiles view,
 /// `Profile`, or `Sandbox`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowTagMode {
-    /// Never render suffix metadata next to the session title.
+    /// Never render a tag next to the session title.
     None,
-    /// Show the profile short code in all-profiles view, nothing in
+    /// Show the profile tag in all-profiles view, nothing in
     /// filtered views.
     Auto,
-    /// Always render the profile short code (`fb` for `forit-backup`).
+    /// Always render the profile tag: one letter when every profile starts with a
+    /// different one, otherwise a short code (`fb` for `forit-backup`).
     Profile,
     /// Render `sb` on sandboxed sessions, nothing on host sessions.
     Sandbox,

@@ -651,33 +651,13 @@ pub(crate) fn compute_row_tag(
     inst: &crate::session::Instance,
     mode: RowTagMode,
     in_all_profiles_view: bool,
+    one_letter_profile_tags: bool,
 ) -> Option<RowTag> {
     match mode {
         RowTagMode::None => None,
-        RowTagMode::Auto => {
-            if !in_all_profiles_view {
-                return None;
-            }
-            let code = profile_short_code(&inst.source_profile);
-            if code.is_empty() {
-                None
-            } else {
-                Some(RowTag {
-                    content: code,
-                    max_width: 4,
-                })
-            }
-        }
-        RowTagMode::Profile => {
-            let code = profile_short_code(&inst.source_profile);
-            if code.is_empty() {
-                None
-            } else {
-                Some(RowTag {
-                    content: code,
-                    max_width: 4,
-                })
-            }
+        RowTagMode::Auto if !in_all_profiles_view => None,
+        RowTagMode::Auto | RowTagMode::Profile => {
+            profile_row_tag(&inst.source_profile, one_letter_profile_tags)
         }
         RowTagMode::Sandbox => {
             if inst.is_sandboxed() {
@@ -691,6 +671,40 @@ pub(crate) fn compute_row_tag(
         }
         RowTagMode::Branch => branch_row_tag(inst),
     }
+}
+
+fn profile_row_tag(profile: &str, one_letter: bool) -> Option<RowTag> {
+    let code = profile_short_code(profile);
+    if code.is_empty() {
+        return None;
+    }
+    Some(match one_cell_initial(&code).filter(|_| one_letter) {
+        Some(initial) => RowTag {
+            content: initial.to_string(),
+            max_width: 1,
+        },
+        None => RowTag {
+            content: code,
+            max_width: 4,
+        },
+    })
+}
+
+fn one_cell_initial(code: &str) -> Option<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    code.graphemes(true)
+        .next()
+        .filter(|initial| rendered_width(initial) == 1)
+}
+
+/// Whether the first letter of each Profile's code is enough to tell them apart.
+pub(crate) fn distinct_profile_initials<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .into_iter()
+        .map(profile_short_code)
+        .filter(|code| !code.is_empty())
+        .all(|code| one_cell_initial(&code).is_some_and(|initial| seen.insert(initial.to_string())))
 }
 
 /// A single-repo branch tag that only repeats the session title is dropped.
@@ -2287,30 +2301,33 @@ impl HomeView {
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
         }
         line_spans.push(Span::styled(format!("{} ", icon), icon_style));
-        let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
-        let room = (list_width as usize).saturating_sub(prefix_width);
-        let text_width = rendered_width(&text);
-
         let inst = match item {
             Item::Session { id, .. } => self.get_instance(id).map(|inst| (id, inst)),
             _ => None,
         };
-        let Some((id, inst)) = inst else {
-            line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
-            return Line::from(line_spans);
-        };
-
-        // Config-driven suffix next to the title; it owns the branch/profile/sandbox
-        // slot, so `None` means no suffix.
-        let tag_span =
-            compute_row_tag(inst, self.row_tag_mode, self.active_profile.is_none()).map(|tag| {
+        let leads_title = matches!(self.row_tag_mode, RowTagMode::Auto | RowTagMode::Profile);
+        let tag_span = inst
+            .and_then(|(_, inst)| {
+                compute_row_tag(
+                    inst,
+                    self.row_tag_mode,
+                    self.active_profile.is_none(),
+                    self.one_letter_profile_tags,
+                )
+            })
+            .map(|tag| {
                 let tag_style = Style::default().fg(if self.row_tag_mode == RowTagMode::Branch {
                     theme.branch
                 } else {
                     theme.dimmed
                 });
+                let text = if leads_title {
+                    format!("{} ", tag.rendered())
+                } else {
+                    format!("  {}", tag.rendered())
+                };
                 Span::styled(
-                    format!("  {}", tag.rendered()),
+                    text,
                     if is_selected {
                         selected_row_style(tag_style, theme)
                     } else {
@@ -2318,6 +2335,20 @@ impl HomeView {
                     },
                 )
             });
+        let tag_span = if leads_title {
+            line_spans.extend(tag_span);
+            None
+        } else {
+            tag_span
+        };
+        let prefix_width: usize = line_spans.iter().map(|s| s.width()).sum();
+        let room = (list_width as usize).saturating_sub(prefix_width);
+        let text_width = rendered_width(&text);
+
+        let Some((id, inst)) = inst else {
+            line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
+            return Line::from(line_spans);
+        };
 
         let show_structured = inst.is_structured() && self.show_structured_badge;
         let badge_text: Option<&'static str> =
