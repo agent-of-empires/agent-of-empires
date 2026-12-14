@@ -30,7 +30,8 @@ import { TerminalConnectionBanners } from "./TerminalConnectionBanners";
 import { SessionErrorPanel } from "./SessionErrorPanel";
 import { Spinner } from "./Dialog";
 import { BUTTON_INLINE } from "../lib/surfaces";
-import { ensureSession, ensureTerminal, isStartRefusal, pasteImage } from "../lib/api";
+import { ensureSession, ensureTerminal, isStartRefusal, pasteImage, PasteImageError } from "../lib/api";
+import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
 import type { SessionResponse } from "../lib/types";
@@ -58,6 +59,12 @@ interface Props {
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
 }
+
+const UPLOAD_REFUSALS: Record<PasteImageError["reason"], string> = {
+  too_large: "images over 5 MiB are refused.",
+  unsupported: "only PNG, JPEG, GIF and WebP images are accepted.",
+  failed: "the upload failed.",
+};
 
 /** How long a blocked key's "Not sent" text holds; each further blocked key restarts it. */
 export const BLOCKED_HOLD_MS = 2000;
@@ -428,8 +435,16 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   }, [session.id, surface, terminalIndex]);
 
   const uploadPastedImage = useCallback(
-    (file: File, canWrite: () => boolean) =>
-      canWrite() ? pasteImage(session.id, file, canWrite) : Promise.resolve(null),
+    async (file: File, canWrite: () => boolean) => {
+      if (!canWrite()) return null;
+      try {
+        return await pasteImage(session.id, file, canWrite);
+      } catch (e) {
+        const reason = e instanceof PasteImageError ? e.reason : "failed";
+        reportError(`${file.name || "Image"} not attached: ${UPLOAD_REFUSALS[reason]}`);
+        return null;
+      }
+    },
     [session.id],
   );
 

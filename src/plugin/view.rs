@@ -50,6 +50,8 @@ pub struct PluginPageView {
     pub deep_link: bool,
     /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
     pub placement: &'static str,
+    /// The page opted in to showing the session it opens in a pane below itself.
+    pub split_view: bool,
 }
 
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
@@ -110,6 +112,7 @@ impl LoadedPlugin {
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
                 placement: u.placement.unwrap_or_default().as_str(),
+                split_view: u.split_view,
             })
     }
 }
