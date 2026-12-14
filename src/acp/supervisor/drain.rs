@@ -1475,19 +1475,33 @@ pub(super) fn container_gone_error() -> Event {
     }
 }
 
+const CONTAINER_REMOVAL_POLL: Duration = Duration::from_millis(50);
+
+/// Asks again while the container exists: `docker rm -f` ends the agent first, and the runtime
+/// still calls the container running for a moment after that.
 pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     let cancel = tokio_util::sync::CancellationToken::new();
     // Also kills the probe when its caller is dropped.
     let _kill = cancel.clone().drop_guard();
-    let probe = tokio::task::spawn_blocking(move || {
-        crate::containers::get_container_runtime()
-            .does_container_exist_until_cancelled(&name, &cancel)
-    });
-    match tokio::time::timeout(RESPAWN_BACKOFF, probe).await {
-        Ok(Ok(Ok(false))) => ContainerState::Gone,
-        Ok(Ok(Ok(true))) => ContainerState::Present,
-        _ => ContainerState::Unknown,
-    }
+    let mut state = ContainerState::Unknown;
+    let probe = async {
+        loop {
+            let (name, cancel) = (name.clone(), cancel.clone());
+            let remains = tokio::task::spawn_blocking(move || {
+                crate::containers::get_container_runtime()
+                    .does_container_remain_until_cancelled(&name, &cancel)
+            });
+            match remains.await {
+                Ok(Ok(false)) => return ContainerState::Gone,
+                Ok(Ok(true)) => state = ContainerState::Present,
+                _ => return ContainerState::Unknown,
+            }
+            tokio::time::sleep(CONTAINER_REMOVAL_POLL).await;
+        }
+    };
+    tokio::time::timeout(RESPAWN_BACKOFF, probe)
+        .await
+        .unwrap_or(state)
 }
 
 async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecision {
