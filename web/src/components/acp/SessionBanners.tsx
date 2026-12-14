@@ -26,7 +26,6 @@ export function SessionBanners({
   dismissError,
   startingAgent,
   canRestart,
-  canSend,
   onRestarted,
   onRestartFailed,
   recreateContainer,
@@ -40,9 +39,6 @@ export function SessionBanners({
   startingAgent: string | null;
   /** False where the server refuses a restart: read-only and CityHall dashboards. */
   canRestart: boolean;
-  /** False where the server refuses prompts: a read-only Daemon. A writable CityHall takes them, and a send wakes a
-   *  stopped Worker there, though its restart is refused. */
-  canSend: boolean;
   onRestarted?: (epoch: number, retriedError?: string) => void;
   onRestartFailed?: (epoch: number, message: string) => void;
   recreateContainer: RecreateContainer;
@@ -100,14 +96,6 @@ export function SessionBanners({
       {variant === "archived" && <ArchivedWorkerStoppedBanner sessionId={sessionId} />}
       {variant === "snoozed" && snoozedUntil && (
         <SnoozedWorkerStoppedBanner sessionId={sessionId} snoozedUntil={snoozedUntil} />
-      )}
-      {variant === "generic" && (
-        <WorkerStoppedBanner
-          sessionId={sessionId}
-          restartFailure={state.restartFailure}
-          canRestart={canRestart}
-          canSend={canSend}
-        />
       )}
       {state.workerRestarting && !state.startupError && !state.workerStopped && (
         <WorkerRestartingBanner agentUnresponsive={state.agentUnresponsive} agentOrphaned={state.agentOrphaned} />
@@ -418,66 +406,6 @@ function StoppedPanel({
       </div>
       {footer}
     </div>
-  );
-}
-
-/** Each way back is offered only where the server allows it: a send where it takes prompts, Reconnect where it
- *  allows a restart. */
-function WorkerStoppedBanner({
-  sessionId,
-  restartFailure,
-  canRestart,
-  canSend,
-}: {
-  sessionId: string;
-  restartFailure: string | null;
-  canRestart: boolean;
-  canSend: boolean;
-}) {
-  const { state: retryState, error: retryError, respawn: handleReconnect } = useRespawnSession(sessionId);
-  return (
-    <StoppedPanel
-      title="Structured view worker stopped"
-      action={
-        canRestart && (
-          <button
-            type="button"
-            onClick={handleReconnect}
-            disabled={retryState === "retrying"}
-            className={WARNING_BUTTON}
-          >
-            {retryState === "retrying" ? "Reconnecting…" : "Reconnect"}
-          </button>
-        )
-      }
-      footer={
-        <>
-          {restartFailure && (
-            <div
-              data-testid="worker-stopped-restart-failure"
-              className="mt-2 text-xs md:text-meta text-status-warning/90"
-            >
-              Restart failed: {restartFailure} Any message you sent was stopped. Send it again once you reconnect.
-            </div>
-          )}
-          {retryState === "ok" && (
-            <div className="mt-2 text-xs md:text-meta text-status-running">
-              Spawn requested. Messages send once the agent is back online.
-            </div>
-          )}
-          {retryState === "failed" && retryError && (
-            <div className="mt-2 text-xs md:text-meta text-status-warning/90">Reconnect failed: {retryError}</div>
-          )}
-        </>
-      }
-    >
-      The agent was terminated via <code className="rounded bg-status-warning/30 px-1">aoe acp stop</code> or an
-      equivalent external teardown.
-      {canSend &&
-        (canRestart
-          ? " Sending a message starts it again, or press Reconnect."
-          : " Sending a message starts it again.")}
-    </StoppedPanel>
   );
 }
 

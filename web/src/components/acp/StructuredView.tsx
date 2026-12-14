@@ -37,7 +37,9 @@ import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, Sessi
 import type { NewSessionLike } from "./ContainerGoneBanner";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
-import { composerReason } from "./composerReason";
+import { sessionState, type SessionState } from "./sessionState";
+import { StoppedCard } from "./StateCard";
+import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
@@ -250,6 +252,36 @@ function AcpChrome({
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
   const serverDown = useServerDown();
+  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
+  const workerDown =
+    (state.workerStopped || acpWorkerState === "absent") &&
+    !state.workerRestarting &&
+    !state.workerIdleStopped &&
+    !state.rateLimitParked;
+  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  const session = sessionState({
+    agent: agentName(state.agent ?? acpAgent),
+    incompatible: !!state.incompatibleAgent,
+    // A send would start the Session, which rebuilds the container without Recreate's warning.
+    containerGone:
+      state.startupError && state.startupCause?.kind === "container_missing"
+        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
+        : null,
+    readOnly: !!view.serverReadOnly,
+    serverDown,
+    waitingFor: startingAgent,
+    workerStarting,
+    workerDown,
+    stopped:
+      pickWorkerStoppedVariant({
+        workerStopped: state.workerStopped,
+        startupError: state.startupError,
+        trashedAt: view.trashedAt,
+        archivedAt: view.archivedAt,
+        snoozedUntil: view.snoozedUntil,
+        workerStopping: acpWorkerState === "stopping",
+      }) === "generic",
+  });
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const {
     viewportRef,
@@ -325,7 +357,6 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
-          canSend={!view.serverReadOnly && !serverDown}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
           recreateContainer={view.recreateContainer}
@@ -434,6 +465,16 @@ function AcpChrome({
                     );
                 }
               })}
+
+              {session.card === "stopped" && (
+                <StoppedCard
+                  sessionId={sessionId}
+                  agent={agentName(state.agent ?? acpAgent)}
+                  restartFailure={state.restartFailure}
+                  canRestart={!!view.canRestartAgent}
+                  canSend={!view.serverReadOnly && !serverDown}
+                />
+              )}
             </div>
           </ThreadPrimitive.Viewport>
           {isCoarse && !atBottom && (
@@ -465,6 +506,9 @@ function AcpChrome({
               onExpand={() => setComposerCollapsed(false)}
               startingAgent={startingAgent}
               agent={agentName(state.agent ?? acpAgent)}
+              session={session}
+              workerDown={workerDown}
+              workerStarting={workerStarting}
             />
           )}
         </div>
@@ -486,6 +530,9 @@ function ComposerDock({
   onExpand,
   startingAgent,
   agent,
+  session,
+  workerDown,
+  workerStarting,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -499,6 +546,9 @@ function ComposerDock({
   startingAgent: string | null;
   /** The Session's Agent by display name. */
   agent: string;
+  session: SessionState;
+  workerDown: boolean;
+  workerStarting: boolean;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -519,27 +569,8 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
-  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
-  const workerDown =
-    (state.workerStopped || acpWorkerState === "absent") &&
-    !state.workerRestarting &&
-    !state.workerIdleStopped &&
-    !state.rateLimitParked;
-  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
   const serverDown = useServerDown();
-  const reason = composerReason({
-    agent,
-    // A send would start the Session, which rebuilds the container without Recreate's warning.
-    blocked:
-      state.startupError && state.startupCause?.kind === "container_missing"
-        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
-        : null,
-    readOnly: !!view.serverReadOnly,
-    serverDown,
-    waitingFor: startingAgent,
-    workerStarting,
-    workerDown,
-  });
+  const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.
