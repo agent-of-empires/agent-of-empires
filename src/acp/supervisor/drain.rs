@@ -1465,7 +1465,7 @@ impl<S: BroadcastSink> Drain<S> {
 pub(super) enum ContainerState {
     Gone,
     Present,
-    /// A runtime error, or a probe slower than the respawn backoff; the slow probe is killed.
+    /// A runtime error, or no answer by `CONTAINER_ANSWER_DEADLINE`; the slow probe is killed.
     Unknown,
 }
 
@@ -1490,6 +1490,7 @@ pub(super) fn container_gone_error() -> Event {
 }
 
 const CONTAINER_REMOVAL_POLL: Duration = Duration::from_millis(50);
+const CONTAINER_ANSWER_DEADLINE: Duration = Duration::from_secs(3);
 
 async fn ask_container_remains(
     name: &str,
@@ -1516,25 +1517,31 @@ pub(crate) async fn container_remains(name: &str) -> Option<bool> {
 }
 
 /// Asks again while the container exists: `docker rm -f` ends the agent first, and the runtime
-/// still calls the container running for a moment after that.
+/// still calls the container running for a moment after that. Docker can also hold its answer
+/// during the removal, so a question already asked may outlast `RESPAWN_BACKOFF`.
 pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     let cancel = tokio_util::sync::CancellationToken::new();
     // Also kills the probe when its caller is dropped.
     let _kill = cancel.clone().drop_guard();
+    let began = tokio::time::Instant::now();
     let mut state = ContainerState::Unknown;
-    let probe = async {
-        loop {
-            match ask_container_remains(&name, &cancel).await {
-                Some(false) => return ContainerState::Gone,
-                Some(true) => state = ContainerState::Present,
-                None => return ContainerState::Unknown,
-            }
-            tokio::time::sleep(CONTAINER_REMOVAL_POLL).await;
+    while let Ok(answer) = tokio::time::timeout_at(
+        began + CONTAINER_ANSWER_DEADLINE,
+        ask_container_remains(&name, &cancel),
+    )
+    .await
+    {
+        match answer {
+            Some(false) => return ContainerState::Gone,
+            Some(true) => state = ContainerState::Present,
+            None => return ContainerState::Unknown,
         }
-    };
-    tokio::time::timeout(RESPAWN_BACKOFF, probe)
-        .await
-        .unwrap_or(state)
+        if began.elapsed() >= RESPAWN_BACKOFF {
+            break;
+        }
+        tokio::time::sleep(CONTAINER_REMOVAL_POLL).await;
+    }
+    state
 }
 
 async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecision {
@@ -3604,6 +3611,7 @@ mode="$(cat ROOT/mode)"
 case "$mode" in
 unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;
 slow) echo $$ > ROOT/slow.pid; while :; do sleep 0.05; done ;;
+late) sleep 1; printf '[{"State":{"Status":"removing","Running":false}}]\n'; exit 0 ;;
 stopping)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
 [ $n -eq 1 ] && cp ROOT/stop-body "$(cat ROOT/stop-path)"
@@ -3674,6 +3682,12 @@ exit 0
                 name: "slow",
                 runtime: "slow",
                 launches: 1,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "removing, answered after a second",
+                runtime: "late",
+                reports_container_missing: true,
                 ..ROW
             },
             ContainerGoneRow {
