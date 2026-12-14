@@ -677,13 +677,13 @@ fn wizard_created_structured_session_opens_structured_view() {
     h.wait_for_runtime_ready();
     h.send_keys("n");
     h.wait_for(" New Session ");
-    // Path has focus; Shift+Tab wraps to the folded More options.
+    // Path has focus; Shift+Tab wraps to the folded More options, then back to Title.
     h.send_keys("C-u");
     h.type_text(project.to_str().unwrap());
     h.send_keys("BTab");
     h.send_keys("Space");
     h.wait_for("▾ More options");
-    h.send_keys("Tab");
+    h.send_keys("BTab");
     h.type_text("wizstruct");
     h.assert_screen_contains("[x] Structured view");
     h.send_keys("Enter");

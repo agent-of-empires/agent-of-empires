@@ -6,6 +6,19 @@ use super::EventStore;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 
+/// The first event after the last gap in this batch, including a gap after the cursor.
+pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+    let mut gap_end = None;
+    for &(seq, _) in rows {
+        if seq > previous.saturating_add(1) {
+            gap_end = Some(seq);
+        }
+        // Transcript pages can start before the control checkpoint.
+        previous = previous.max(seq);
+    }
+    gap_end
+}
+
 /// One page of replayed events plus the cursor metadata for the next page.
 pub struct ReplayPage {
     /// Deserialised events for this page, oldest first.
@@ -18,6 +31,18 @@ pub struct ReplayPage {
     pub highest_seq: u64,
     /// Lowest seq still stored, or `None` when empty.
     pub lowest_seq: Option<u64>,
+}
+
+impl ReplayPage {
+    fn empty() -> Self {
+        Self {
+            events: Vec::new(),
+            last_scanned_seq: None,
+            has_more: false,
+            highest_seq: 0,
+            lowest_seq: None,
+        }
+    }
 }
 
 /// True when the cursor predates the replay floor: events it missed were evicted.
@@ -61,8 +86,7 @@ impl EventStore {
             None,
         );
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         decode_rows(session_id, rows, None).0
     }
 
@@ -107,21 +131,37 @@ impl EventStore {
         #[cfg(test)]
         tests::BOUNDED_ROWS.with(|count| count.set(rows.len()));
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         Ok(decode_rows(session_id, rows, None).0)
     }
 
-    /// All events with `seq > since`, with a failed read as an error.
-    pub(crate) fn try_replay_from(
+    /// The highest seq stored and the agent the last decodable
+    /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    pub(crate) fn try_head_and_last_switch(
         &self,
         session_id: &str,
         since: u64,
-    ) -> rusqlite::Result<ReplayPage> {
-        self.try_page_with(session_id, SeqBound::After(since), Order::Asc, None, |_| {
-            Ok(())
-        })
-        .map(|(page, ())| page)
+    ) -> rusqlite::Result<(u64, Option<String>)> {
+        let conn = self.reader();
+        let _snapshot = conn.unchecked_transaction()?;
+        let head = events::try_highest_seq(&conn, &self.schema, session_id)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT event_json FROM {} WHERE session_id = ?1 AND discriminant = 'AgentSwitched'
+             AND seq > ?2 ORDER BY seq DESC",
+            self.schema.events_table()
+        ))?;
+        let mut rows = statement.query(rusqlite::params![
+            session_id,
+            i64::try_from(since).unwrap_or(i64::MAX)
+        ])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(Event::AgentSwitched { to, .. }) =
+                serde_json::from_str(&row.get::<_, String>(0)?)
+            {
+                return Ok((head, Some(to)));
+            }
+        }
+        Ok((head, None))
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
@@ -170,14 +210,34 @@ impl EventStore {
 
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
-    /// user turn boundary.
+    /// user turn boundary. A failed read is an empty page.
     pub fn replay_page_before(
         &self,
         session_id: &str,
         before: u64,
         limit: Option<usize>,
     ) -> ReplayPage {
-        let mut page = self.page(session_id, SeqBound::Before(before), Order::Desc, limit);
+        self.try_replay_page_before(session_id, before, limit)
+            .unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
+                ReplayPage::empty()
+            })
+    }
+
+    /// Like `replay_page_before`, but a failed read is an error, not an empty page.
+    pub fn try_replay_page_before(
+        &self,
+        session_id: &str,
+        before: u64,
+        limit: Option<usize>,
+    ) -> rusqlite::Result<ReplayPage> {
+        let (mut page, ()) = self.try_page_with(
+            session_id,
+            SeqBound::Before(before),
+            Order::Desc,
+            limit,
+            |_| Ok(()),
+        )?;
         page.events.reverse();
         if page.has_more {
             if let Some(i) = page
@@ -204,7 +264,7 @@ impl EventStore {
             has_more = page.has_more,
             "replayed events before cursor"
         );
-        page
+        Ok(page)
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
@@ -302,13 +362,7 @@ impl EventStore {
             .map(|(page, ())| page)
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "replay page for {session_id}: {e}");
-                ReplayPage {
-                    events: Vec::new(),
-                    last_scanned_seq: None,
-                    has_more: false,
-                    highest_seq: 0,
-                    lowest_seq: None,
-                }
+                ReplayPage::empty()
             })
     }
 
@@ -336,8 +390,7 @@ impl EventStore {
         let extra = extra(&conn)?;
         drop(snapshot);
         #[cfg(test)]
-        self.rows_read
-            .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        self.count_read(rows.len());
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {
             events,

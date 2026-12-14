@@ -172,7 +172,7 @@ jobs:
           echo "make_latest=$make_latest" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3.0.4
+        uses: softprops/action-gh-release@v3.0.5
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: Agent of Empires ${{ steps.version.outputs.version }}

@@ -113,7 +113,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-BzJullRVqn87n4S/vdfl+oCFk1XbjqkIk0xhcYZVZqg=";
+            npmDepsHash = "sha256-SyZEeSIPZDlkb6TZPXh3UOVT6rx+9XkxJEReVw7PzdY=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out

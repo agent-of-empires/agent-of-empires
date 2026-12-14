@@ -2536,6 +2536,7 @@ fn test_o_key_flat_items_follow_sort_order() {
     env.view.handle_key(key(KeyCode::Char('o')), None);
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Enter), None);
     assert_eq!(env.view.sort_order, SortOrder::Name);
     assert_eq!(work_group_titles(&env.view), ["Apple", "Mango", "Zebra"]);

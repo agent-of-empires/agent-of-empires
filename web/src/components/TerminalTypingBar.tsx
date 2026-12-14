@@ -47,6 +47,10 @@ export function TerminalTypingBar({
   bottomEdge,
 }: Props) {
   const label = waiting ? "Reply in terminal" : "Type in terminal";
+  // Below these widths Compose's word leaves "Typing in terminal" too little room, so Compose keeps only its icon.
+  const iconOnly = joystick
+    ? { button: "max-[390px]:w-12 max-[390px]:justify-center max-[390px]:px-0", word: "max-[390px]:sr-only" }
+    : { button: "max-[360px]:w-12 max-[360px]:justify-center max-[360px]:px-0", word: "max-[360px]:sr-only" };
   const name =
     `${label}. Opens the keyboard; keys go straight to ${title}` +
     (waiting ? `. ${title} is waiting for your reply` : "");
@@ -98,13 +102,13 @@ export function TerminalTypingBar({
           aria-label={hasDraft ? "Compose, draft saved. Tap to continue" : undefined}
           onClick={onCompose}
           onMouseDown={keepFocus}
-          className={`${hasDraft ? `${ROW_SHAPE} border-surface-500 bg-surface-700` : ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary`}
+          className={`${hasDraft ? `${ROW_SHAPE} border-surface-500 bg-surface-700` : ROW_BUTTON} gap-[7px] px-3.5 text-sm font-medium text-text-primary ${iconOnly.button}`}
         >
           <StrokeIcon size={18} strokeWidth="1.75" hidden>
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+            <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
           </StrokeIcon>
-          {hasDraft ? "Draft" : "Compose"}
+          <span className={iconOnly.word}>{hasDraft ? "Draft" : "Compose"}</span>
           {hasDraft && <span aria-hidden="true" className="size-[7px] rounded-full bg-status-waiting" />}
         </button>
       )}
