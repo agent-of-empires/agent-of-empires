@@ -36,6 +36,7 @@ import {
   AuthStatusHint,
   UsageHint,
 } from "./ComposerControls";
+import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
 import {
   acceptForCaps,
@@ -94,6 +95,10 @@ interface Props {
   waitingFor?: string | null;
   /** Why nothing may be sent; shown as the placeholder while typing and sending are off. */
   blockedReason?: string | null;
+  /** What Send does instead of sending now, shown under the composer. */
+  sendReason?: string | null;
+  /** The Daemon is unreachable. A send that fails then isn't kept, so Send promises no later delivery. */
+  serverDown?: boolean;
   /** The Worker is running; only the connection is down. */
   connecting?: boolean;
   /** Mid-turn the textarea stays editable and sends go through the queue. */
@@ -145,11 +150,23 @@ export function Composer(props: Props) {
     cancelPendingSend();
     void attachments.addFiles(files);
   };
+  // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
+  const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
   const canSend =
-    !props.blockedReason &&
-    !clearUnconfirmed &&
-    !(clearing && recall.recallInfo) &&
-    (composerText.trim().length > 0 || attachments.supported.length > 0);
+    !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
+  // message needs no line: the strip above the field says Enter saves.
+  // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
+  const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
+  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
+  const line = offForClear || saves ? null : props.sendReason;
+  const reasonId = line ? `composer-reason-${sessionId}` : undefined;
+  // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
+  // holds Send off can keep.
+  const sendTitle =
+    props.blockedReason ??
+    (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
+  const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
 
   const submitComposer = useCallback(() => {
@@ -159,9 +176,8 @@ export function Composer(props: Props) {
       if (clearing) return;
       const prompt = queuedPrompts.find((p) => p.id === cur.id);
       const draft = client.getState().text;
-      const text = draft.trim();
-      if (text && prompt && !prompt.held) {
-        void props.editQueuedPrompt(cur.id, text).then((saved) => {
+      if (savesRecalled(queuedPrompts, cur.id, draft)) {
+        void props.editQueuedPrompt(cur.id, draft.trim()).then((saved) => {
           if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
           recall.applyRecall(null);
           client.setText("");
@@ -338,6 +354,7 @@ export function Composer(props: Props) {
               // Cancel stays behind the Stop button; a stray Escape must not abort a turn.
               cancelOnEscape={false}
               disabled={!!props.blockedReason}
+              aria-describedby={reasonId}
               placeholder={
                 props.blockedReason ??
                 (turnActive
@@ -508,6 +525,8 @@ export function Composer(props: Props) {
                       connecting={props.connecting}
                       steering={!!promptCapabilities?.steering}
                       disabled={!canSend}
+                      title={sendTitle}
+                      label={sendLabel}
                       onSend={submitComposer}
                     />
                   </>
@@ -517,6 +536,8 @@ export function Composer(props: Props) {
                     waitingFor={props.waitingFor}
                     connecting={props.connecting}
                     disabled={!canSend}
+                    title={sendTitle}
+                    label={sendLabel}
                     onSend={submitComposer}
                   />
                 )}
@@ -524,6 +545,18 @@ export function Composer(props: Props) {
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
+        {/* Mounted while empty, so a reason that appears or changes is announced. */}
+        <div role="status" data-testid="composer-reason-status">
+          {line && (
+            <p
+              id={reasonId}
+              data-testid="composer-reason"
+              className="mt-1.5 px-1 text-xs md:text-meta text-text-muted wrap-anywhere"
+            >
+              {line}
+            </p>
+          )}
+        </div>
       </div>
       <SwitchAgentModal
         open={pendingSwitchAgentSessionId === sessionId}

@@ -2,7 +2,7 @@
 // has to explain the refusal rather than listen or send.
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 
 const STARTS = "__voiceRecognitionStarts";
 
@@ -31,7 +31,11 @@ test("a read-only server opens voice mode without listening or sending", async (
 
   const mock = await mockAcpSession(page, { title: "voice-read-only", about: { read_only: true } });
   await openStructuredSession(page, mock);
-  await waitForComposerConnected(page);
+  // #6879 labels a blocked Send with the reason itself, so the "Send message"
+  // label waitForComposerConnected waits for never appears on a read-only server;
+  // the disabled field is this test's precondition (as in acp-composer-reason).
+  const why = "This Daemon is read-only, so messages can't be sent.";
+  await expect(page.getByRole("textbox", { name: why })).toBeDisabled();
 
   await page.getByRole("button", { name: "Voice mode" }).click();
   const panel = page.getByTestId("voice-mode");

@@ -207,7 +207,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -1045,6 +1045,12 @@ export interface PluginAcpDeclaration {
   failure_policy: "neutral_boot" | "refuse";
 }
 
+export interface PluginAgentPaneRule {
+  status: "running" | "waiting" | "idle" | "error";
+  contains?: string;
+  regex?: string;
+}
+
 export interface PluginAgentIntegration {
   tool: string;
   acp?: PluginAcpDeclaration;
@@ -1052,7 +1058,7 @@ export interface PluginAgentIntegration {
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
-  detection?: { mode: "native_only" };
+  detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
