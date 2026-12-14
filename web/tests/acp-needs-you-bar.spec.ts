@@ -205,6 +205,18 @@ test("Escape folds the sheet back to the bar", async ({ page }) => {
   await expect(bar(page).getByRole("button", { name: "Answer" })).toBeFocused();
 });
 
+test("Escape closes Settings opened over a Session whose sheet is folded", async ({ page }) => {
+  await openWith(page, [approval("a1", "Bash", 5)]);
+  // The folded sheet stays mounted under the Session that Settings covers.
+  await expect(page.locator("[data-needs-you-sheet] [role=dialog]")).toHaveCount(1);
+  await expect(sheet(page)).toHaveCount(0);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await page.keyboard.press("s");
+  await expect(page).toHaveURL(/\/settings/);
+  await page.keyboard.press("Escape");
+  await expect(page).not.toHaveURL(/\/settings/);
+});
+
 test("a destructive request in the sheet still needs the hold: a tap sends nothing", async ({ page }) => {
   await page.clock.install();
   const decisions = await openWith(page, [approval("rm", "Bash", 5, true)]);
