@@ -2644,14 +2644,15 @@ oneshot_flag = "-p"
 id = "{plugin_id}"
 name = "Transcript test"
 version = "1.0.0"
-api_version = 41
+api_version = {api}
 capabilities = ["session.integration", "session.transcript.provide"]
 
 [[agent_integrations]]
 tool = "{tool}"
 command = "{tool}"
 provider_versions = ["^18"]
-"#
+"#,
+            api = aoe_plugin_api::API_VERSION,
         );
         install_test_manifest_with(
             plugin_id,
@@ -2719,21 +2720,24 @@ provider_versions = ["^18"]
         let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
         let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("pane-feed-gates");
         install_test_transcript_provider("acme.feed-gates", "feed-bot");
-        let without_grant = r#"
+        let without_grant = format!(
+            r#"
 id = "acme.ungranted-feed"
 name = "Ungranted transcript test"
 version = "1.0.0"
-api_version = 41
+api_version = {}
 capabilities = ["session.integration"]
 
 [[agent_integrations]]
 tool = "ungranted-bot"
 command = "ungranted-bot"
 provider_versions = ["^18"]
-"#;
+"#,
+            aoe_plugin_api::API_VERSION
+        );
         install_test_manifest_with(
             "acme.ungranted-feed",
-            without_grant,
+            &without_grant,
             &["session.integration"],
         );
         super::super::reload_registry();

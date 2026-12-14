@@ -1359,6 +1359,8 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
+  placement?: "header" | "sidebar";
 }
 
 export interface PluginUiState {
