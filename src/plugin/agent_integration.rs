@@ -1241,20 +1241,18 @@ enum CustomOwnership {
 /// Whether this profile's configuration launches its own command under `tool`, so a
 /// plugin's declared pane rules would describe a different program. A configuration
 /// that cannot be read may hide such an entry, so it counts as one.
+///
+/// Only `custom_agents` counts. An `agent_command_override` usually wraps the same
+/// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
+/// that session, so withdrawing the rules for an override would leave a wrapped session
+/// with no report reading `idle` while the agent works.
 pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     config_for_profile(profile).map_or(true, |config| {
-        // Launch resolves an override before a custom agent, so both name a
-        // different program from the declaration.
-        [
-            &config.session.agent_command_override,
-            &config.session.custom_agents,
-        ]
-        .into_iter()
-        .any(|commands| {
-            commands
-                .get(tool)
-                .is_some_and(|command| !command.trim().is_empty())
-        })
+        config
+            .session
+            .custom_agents
+            .get(tool)
+            .is_some_and(|command| !command.trim().is_empty())
     })
 }
 
@@ -2223,7 +2221,7 @@ contains = "working"
         let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
         std::fs::write(
             crate::session::config::config_path().unwrap(),
-            "[session]\nagent_command_override = { helper = \"my-helper\" }\n",
+            "[session]\ncustom_agents = { helper = \"my-helper\" }\n",
         )
         .unwrap();
         let _registry = super::super::install_test_registry(pane_rule_plugins(&[(
@@ -2244,6 +2242,29 @@ contains = "working"
             crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
             crate::session::Status::Idle,
             "a one-shot capture leaves the custom program's screen alone"
+        );
+
+        // An override wraps the declared program rather than replacing it, and
+        // `custom_ownership` still grants the plugin status for the session, so the
+        // declaration keeps reading the pane.
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\nagent_command_override = { helper = \"nono run -- helper\" }\n",
+        )
+        .unwrap();
+        assert!(
+            !super::profile_launches_own_command("pane-rules-test", "helper"),
+            "an override of the declared command is not a different program"
+        );
+        assert!(
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                .is_some(),
+            "a wrapped helper still reads the declaration's rules"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Waiting,
+            "a wrapped helper's pane still reports through the declared rules"
         );
     }
 
