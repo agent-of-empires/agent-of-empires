@@ -110,7 +110,6 @@ beforeEach(() => {
   h.openSession.mockReset();
   h.openTab.mockReset();
   h.renderSessionMenu.mockReset().mockReturnValue(null);
-  localStorage.clear();
   // A wide screen's app header, whose middle the page fills.
   headerSlot = document.createElement("div");
   document.body.appendChild(headerSlot);

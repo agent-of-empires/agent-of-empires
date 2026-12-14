@@ -328,7 +328,9 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/session/sess-a");
   });
 
-  test("openSession with newTab opens the session page in a new tab, leaving the page where it is", async ({ page }) => {
+  test("openSession with newTab opens the session page in a new tab, leaving the page where it is", async ({
+    page,
+  }) => {
     await mockApis(page, [PAGE]);
     await page.route(`**${PAGE.url}`, (r) =>
       r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
