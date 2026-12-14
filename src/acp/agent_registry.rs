@@ -724,7 +724,13 @@ mod tests {
         declared.adapter = None;
         declared.env = Default::default();
         let plain = acp_plugin("acme.plain", "zzplain", "plain", &[], &dir);
-        let registry = registry_of(vec![takeover, plain]);
+        let mut with_args = acp_plugin("acme.args", "zzargs", "args", &[], &dir);
+        with_args.manifest.agent_integrations[0]
+            .acp
+            .as_mut()
+            .unwrap()
+            .adapter_args = vec!["agent".into(), "stdio".into()];
+        let registry = registry_of(vec![takeover, plain, with_args]);
         assert_eq!(
             registry.resolved("claude").unwrap().spec.command,
             "claude-agent-acp"
@@ -737,6 +743,13 @@ mod tests {
         assert!(env.allowlist.iter().any(|key| key == "ANTHROPIC_API_KEY"));
         assert!(env.defaults.contains_key("CLAUDE_CODE_THINKING_DISPLAY"));
         assert_eq!(registry.resolved("plain").unwrap().spec.command, "zzplain");
+        assert!(registry.resolved("plain").unwrap().spec.args.is_empty());
+        // Declared arguments follow the adapter command verbatim.
+        let spec = &registry.resolved("args").unwrap().spec;
+        assert_eq!(
+            (spec.command.as_str(), spec.args.as_slice()),
+            ("zzargs", &["agent".to_string(), "stdio".to_string()][..])
+        );
     }
 
     #[test]

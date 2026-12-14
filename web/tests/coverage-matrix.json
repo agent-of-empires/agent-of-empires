@@ -41,7 +41,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -620,6 +620,22 @@
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
+      "id": "terminal.live-image-drop",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/live-terminal-input.spec.ts",
+        "src/components/__tests__/MobileLiveTerminal.paste.test.tsx",
+        "src/components/__tests__/LiveTerminalView.restart.test.tsx"
+      ],
+      "components": [
+        "web/src/components/LiveTerminalView.tsx",
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/useTerminalInput.ts"
+      ],
+      "notes": "Dropping an image on the desktop terminal uploads it through paste-image, types the returned path into the pane and focuses it (#6979); one the Daemon refuses as too large shows an error toast and types nothing. LiveTerminalView.restart.test.tsx covers the too-large, unsupported-format and failed-upload notices through the real hook and API client. Vitest covers the drop cursor refusing a drag listing no image but taking Safari's empty listing, non-image files skipped, the escaped path, and a read-only drop or non-file drag uploading nothing."
+    },
+    {
       "id": "terminal.live-glyph-cell-width",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -694,7 +710,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text this page read, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text this page read, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key, and since revision 2 it is Esc, Tab and Paste, with Ctrl left in the catalog; a row stored at an earlier revision that equals that revision's default follows the new one, and a changed row keeps its keys, Ctrl included. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -2286,6 +2302,27 @@
       ]
     },
     {
+      "id": "sessions.access-request",
+      "notes": "A Session that asked for a wider aoe tools reach or a link to another Session shows a permission prompt card with the reason: granting sends the asked level or a lower pick, denying sends a refusal, a failed answer shows an error and keeps both buttons, a link names its peer with a link to that Session, and the reach dialog lists linked Sessions with a Remove link action. Granting needs a recent passphrase on the server. Tool calls and \"Sent by session\" lines that name a Session link to it.",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/__tests__/AccessRequestCard.test.tsx",
+        "src/components/acp/__tests__/AoeToolCard.test.tsx",
+        "src/components/__tests__/SessionMcpAccessModal.test.tsx",
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/lib/__tests__/aoeTools.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AccessRequestCard.tsx",
+        "web/src/components/SessionMcpAccessModal.tsx",
+        "web/src/components/SessionLink.tsx",
+        "web/src/lib/aoeTools.ts",
+        "web/src/lib/api.ts"
+      ]
+    },
+    {
       "id": "wizard.project-agent-override",
       "notes": "A Project's default_tool is the agent the wizard starts on: it outranks the Profile's session.default_tool and a remembered last-used tool, a hand-picked or prefilled agent outranks it, a Project that sets none inherits the Profile's, and leaving for scratch drops it.",
       "kind": "vitest",
@@ -3411,11 +3448,16 @@
       "id": "plugins.pages",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/plugin-pages.spec.ts", "src/lib/legacySessionRedirect.test.ts"],
+      "specs": [
+        "tests/plugin-pages.spec.ts",
+        "src/lib/legacySessionRedirect.test.ts",
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx"
+      ],
       "components": [
         "web/src/lib/legacySessionRedirect.ts",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/splitPaneSession.ts",
         "web/src/components/plugin/PluginSessionMenu.tsx",
         "web/src/components/sidebar/SessionActions.tsx",
         "web/src/lib/pluginBridge.ts",
@@ -3423,9 +3465,10 @@
         "web/src/hooks/useSessions.ts",
         "web/src/components/TopBar.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; the route hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; the page draws no row of its own on a wide screen, its split toggle sitting in the header, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is instead a row under Search in a wide screen's sidebar, icon only on the compact rail, and joins the TopBar buttons while the sidebar is hidden or a page is open, opening it from the row with Enter moving focus to its TopBar button and Back returning focus to the row (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; the route hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; the page draws no row of its own on a wide screen, the split toggle of a page that declares `split_view` sitting in the header, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; a page without `split_view` has no toggle and openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; on a page that declares it, with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -5851,8 +5894,18 @@
       "id": "story.sidebar-select-focuses-input",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/navigation.spec.ts"],
-      "components": ["web/src/App.tsx", "web/src/lib/terminalFocus.ts", "web/src/components/acp/Composer.tsx"]
+      "specs": [
+        "tests/live/acp-stories/navigation.spec.ts",
+        "src/components/__tests__/LiveTerminalView.focus.test.tsx",
+        "src/lib/__tests__/terminalFocus.test.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/lib/terminalFocus.ts",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
+      "notes": "On a fine pointer one click on a sidebar row focuses the selected Session's input: the composer for a structured view, its agent terminal otherwise, with or without kept terminals, and re-selecting the active structured view refocuses its composer. The agent request names the Session, so the terminal being replaced neither takes the focus nor spends the latch (#6978)."
     },
     {
       "id": "story.auth-sign-out",
@@ -7228,7 +7281,7 @@
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/settings/FormFields.tsx"
       ],
-      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only, Linux only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
+      "notes": "Each Settings row shows its label, tags (Needs restart, Web dashboard only, Terminal app only, Structured view only), a lock on passphrase rows, the summary as its plain line (none without a summary, plugin rows included), and its section.field key with a copy button. Every control is named by its row label and described by its tags, lock and summary; clicking the label focuses a single control, and a composite (list, object list, the logging, smart-rename-model and ACP defaults widgets) is a group named by the label. #5302, #5838."
     },
     {
       "id": "settings.row-key-reveal",
@@ -7317,6 +7370,14 @@
       ],
       "components": ["web/src/lib/editingFocus.ts", "web/src/lib/staleIosInstall.ts"],
       "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window short of the screen by the status bar, as iOS gives an iPhone app added while the page asked for a translucent bar, keeps the key row inside it, and the app tells the user to re-add it from Safari, since iOS reads the status bar style only when an app is added. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
+    },
+    {
+      "id": "settings.linux-only-pages",
+      "kind": "mocked-playwright",
+      "risk": "low",
+      "specs": ["tests/settings-linux-only.spec.ts"],
+      "components": ["web/src/components/SettingsView.tsx"],
+      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. On any other or unknown platform the page, its search hits and its command palette entries are left out, and its URL opens another page. #6415."
     },
     {
       "id": "settings.search-empty-state",

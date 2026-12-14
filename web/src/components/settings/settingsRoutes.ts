@@ -11,6 +11,8 @@ interface RoutePage {
   replaces?: readonly string[];
   /** No content yet: hidden everywhere until its page issue lands. */
   unavailable?: true;
+  /** Applies only where the Daemon runs on Linux: hidden, with its fields, on any other or unknown platform. */
+  linuxOnly?: true;
 }
 
 /** Every Settings page, grouped and ordered as the sidebar and the phone's section list show them. */
@@ -117,9 +119,10 @@ export const SETTINGS_GROUPS = [
       {
         id: "idle-and-sleep",
         label: "Idle & sleep",
-        blurb: "Keep Sessions running across Daemon restarts on Linux.",
+        blurb: "Keep Sessions running across Daemon restarts.",
         keywords: ["linux", "service", "systemd"],
         replaces: ["systemd"],
+        linuxOnly: true,
       },
       {
         id: "trash",
@@ -188,6 +191,21 @@ export function isTabId(value: unknown): value is TabId {
 
 export function settingsPage(id: TabId): SettingsPage {
   return PAGES.find((p) => p.id === id)!;
+}
+
+/** Whether page `id` applies to a Daemon on `platform` (`ServerAbout.platform`). */
+export function pageShownOn(id: TabId, platform: string | undefined): boolean {
+  const p = settingsPage(id);
+  return !("linuxOnly" in p && p.linuxOnly) || platform === "linux";
+}
+
+/** Whether a field applies to a Daemon on `platform`: a field on a page that doesn't apply is left out with it. */
+export function fieldShownOn(
+  d: Pick<SettingsFieldDescriptor, "section" | "field" | "web_tab">,
+  platform: string | undefined,
+): boolean {
+  const tab = tabOf(d);
+  return tab === undefined || pageShownOn(tab, platform);
 }
 
 /** CityHall client mode's short nav, in order. */

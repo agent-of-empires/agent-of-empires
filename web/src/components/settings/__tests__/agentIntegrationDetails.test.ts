@@ -171,6 +171,7 @@ describe("agentIntegrationDetails", () => {
             package_dir: "adapter",
             binary: { assets: { "aarch64-apple-darwin": "agent-darwin" }, digests: "sha256_asset" },
           },
+          adapter_args: ["agent", "stdio", "a b", "it's", "x\u001by"],
           env: { allowlist: ["KEY", "HOME_DIR"], host_only: ["HOME_DIR"], defaults: { REGION: "eu" } },
           compat: {
             expected_agent_name: "@acme/agent-acp",
@@ -184,6 +185,7 @@ describe("agentIntegrationDetails", () => {
     ).toEqual([
       "native replies: no",
       "Provides ACP agent agent-acp (Agent\\u{202e}) through proxy bin/proxy",
+      "ACP adapter arguments: agent stdio 'a b' 'it'\\''s' 'x\\u{1b}y'",
       "ACP adapter: @acme/agent-acp@2.1.0",
       "ACP adapter directory: adapter",
       "ACP adapter binaries: aarch64-apple-darwin = agent-darwin; digests from sha256 asset",

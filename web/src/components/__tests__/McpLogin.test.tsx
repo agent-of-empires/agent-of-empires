@@ -96,7 +96,7 @@ function startAnswers(calls: Calls, ...answers: (() => Response)[]) {
 const started = () =>
   HttpResponse.json({ attempt_id: "attempt-1", authorization_url: AUTH_URL, redirect_mode: "paste" });
 
-function completeAnswers(calls: Calls, ...answers: (() => Response)[]) {
+function completeAnswers(calls: Calls, ...answers: (() => Response | Promise<Response>)[]) {
   server.use(
     http.post("*/api/mcp/auth/complete", async ({ request }) => {
       calls.completes.push(await request.json());
@@ -125,6 +125,40 @@ function paste(dialog: HTMLElement, value: string) {
 }
 
 describe("MCP login in the MCP servers tab", () => {
+  it("ignores Escape while complete is in flight, and closes as soon as the refusal shows", async () => {
+    const calls = serve([docs]);
+    startAnswers(calls, started);
+    let finish!: (response: Response) => void;
+    let handlerReady!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      handlerReady = resolve;
+    });
+    // The handler assigns `finish` only after it reads the body. The busy label is local state.
+    completeAnswers(
+      calls,
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+          handlerReady();
+        }),
+    );
+    render(<McpServers />);
+    const dialog = await openLogin();
+    await within(dialog).findByLabelText("Address the browser ended up on");
+    paste(dialog, REDIRECT);
+    await within(dialog).findByRole("button", { name: "Completing..." });
+    await handlerEntered;
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "Log in to docs" })).toBeTruthy();
+
+    finish(refusal(400, "mcp_login_invalid")());
+    await waitFor(() => {
+      within(dialog).getByRole("alert");
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(screen.queryByRole("dialog", { name: "Log in to docs" })).toBeNull();
+  });
+
   it("logs in by pasting the redirect address and refreshes the list", async () => {
     let logins: McpLoginSummary[] = [];
     const calls = serve([docs], () => logins);
