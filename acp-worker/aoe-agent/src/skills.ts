@@ -14,6 +14,9 @@ import * as path from "node:path";
 /** Reject a `SKILL.md` larger than this before parsing, as AoE does. */
 export const MAX_SKILL_MD_BYTES = 1024 * 1024;
 
+/** The `Skill` tool returns at most this much of a skill's body. */
+export const MAX_INSTRUCTIONS_BYTES = 64 * 1024;
+
 /** One discoverable skill: its frontmatter identity and its `SKILL.md`. */
 export interface SkillEntry {
   name: string;
@@ -69,12 +72,19 @@ export function discoverSkills(roots: string[]): SkillEntry[] {
 
 /**
  * The skill's instructions: the document body, without the frontmatter block.
- * The raw file is returned when the frontmatter cannot be split.
+ * The raw file is returned when the frontmatter cannot be split, a long body is
+ * cut at `MAX_INSTRUCTIONS_BYTES` with a trailing note, and `null` means the
+ * file could not be read.
  */
-export function readSkill(entry: SkillEntry): string {
+export function readSkill(entry: SkillEntry): string | null {
   const content = readCapped(entry.path);
-  if (content === null) return "";
-  return splitFrontmatter(content)?.body ?? content;
+  if (content === null) return null;
+  const body = splitFrontmatter(content)?.body ?? content;
+  if (Buffer.byteLength(body, "utf8") <= MAX_INSTRUCTIONS_BYTES) return body;
+  const kept = Buffer.from(body, "utf8")
+    .subarray(0, MAX_INSTRUCTIONS_BYTES)
+    .toString("utf8");
+  return `${kept}\n\n[instructions truncated at ${MAX_INSTRUCTIONS_BYTES} bytes]`;
 }
 
 interface Frontmatter {
@@ -146,14 +156,22 @@ function parseScalar(raw: string[]): string | null {
   }
   // A block scalar (`>` or `|`, optionally chomped) or a plain value: its first
   // non-empty line is the value this catalog shows.
-  const body = first.startsWith(">") || first.startsWith("|") ? raw.slice(1) : raw;
+  const block = first.startsWith(">") || first.startsWith("|");
+  const body = block ? raw.slice(1) : raw;
   for (const line of body) {
-    const value = line.trim();
-    if (value.length === 0) continue;
-    if (first.startsWith(">") || first.startsWith("|")) return value;
-    return value.startsWith("#") ? null : value;
+    const text = line.trim();
+    if (text.length === 0) continue;
+    if (block) return text;
+    const value = stripComment(text);
+    return value.length === 0 || value.startsWith("#") ? null : value;
   }
   return null;
+}
+
+/** Drop a trailing ` # comment` from a plain YAML value; a quoted one keeps it. */
+function stripComment(value: string): string {
+  const index = value.search(/[ \t]#/);
+  return index === -1 ? value : value.slice(0, index).trimEnd();
 }
 
 /** The text before the closing quote, honoring backslash escapes when `"`. */
@@ -183,12 +201,33 @@ function unescapeDouble(value: string): string {
     .replaceAll("\\\\", "\\");
 }
 
-/** Read a UTF-8 file, or `null` when it is unreadable or over the byte cap. */
+/**
+ * Read a regular UTF-8 file, or `null` when it is missing, not a plain file
+ * (a symlink to a device or pipe must not be read) or over the byte cap. The
+ * read is bounded, so a file that grows cannot exceed the cap.
+ */
 function readCapped(file: string): string | null {
+  let fd: number;
   try {
-    if (fs.statSync(file).size > MAX_SKILL_MD_BYTES) return null;
-    return fs.readFileSync(file, "utf8");
+    fd = fs.openSync(file, "r");
   } catch {
     return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_SKILL_MD_BYTES) return null;
+    const buffer = Buffer.alloc(MAX_SKILL_MD_BYTES + 1);
+    let read = 0;
+    while (read < buffer.length) {
+      const chunk = fs.readSync(fd, buffer, read, buffer.length - read, null);
+      if (chunk === 0) break;
+      read += chunk;
+    }
+    if (read > MAX_SKILL_MD_BYTES) return null;
+    return buffer.toString("utf8", 0, read);
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
   }
 }

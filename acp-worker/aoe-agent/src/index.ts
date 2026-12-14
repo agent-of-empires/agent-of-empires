@@ -15,6 +15,7 @@
  */
 
 import * as acp from "@agentclientprotocol/sdk";
+import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
 import { z } from "zod";
@@ -358,7 +359,16 @@ function buildTools(
         if (!entry) {
           return { error: "unknown skill", available: [...skills.keys()] };
         }
-        return { content: readSkill(entry) };
+        const content = readSkill(entry);
+        if (content === null) {
+          return { error: "unreadable skill", name: entry.name, path: entry.path };
+        }
+        // The directory lets the model resolve paths the skill refers to.
+        return {
+          name: entry.name,
+          directory: path.dirname(entry.path),
+          content,
+        };
       },
     }),
   };
