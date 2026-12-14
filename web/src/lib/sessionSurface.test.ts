@@ -41,85 +41,60 @@ const worker: SessionSurfaces = {
 describe("resolveSurface", () => {
   it("keeps the dashboard's own rule until the document arrives", () => {
     for (const view of ["terminal", "structured"] as const) {
-      expect(resolveSurface(null, "auto", view)).toEqual({
-        surface: defaultSurface(view),
-        wanted: defaultSurface(view),
-        fallback: null,
-      });
+      expect(resolveSurface(null, "auto", view)).toBe(defaultSurface(view));
     }
   });
 
   it("draws the runtime's own surface while the read is in flight", () => {
     // A preference is not knowledge: until the document answers, a pinned "cards" must not put
     // feed-only cards on a pane that may serve no transcript.
-    expect(resolveSurface(null, "structured", "terminal").surface).toBe("terminal");
-    expect(resolveSurface(null, "terminal", "structured").surface).toBe("structured");
+    expect(resolveSurface(null, "structured", "terminal")).toBe("terminal");
+    expect(resolveSurface(null, "terminal", "structured")).toBe("structured");
   });
 
   it("keeps the surface this device already drew while a re-read is in flight", () => {
     // Re-reading after a plugin change must not swap the panel for a frame.
-    expect(resolveSurface(null, "structured", "terminal", "pending", "structured").surface).toBe("structured");
-    expect(resolveSurface(null, "terminal", "terminal", "pending", "terminal").surface).toBe("terminal");
+    expect(resolveSurface(null, "structured", "terminal", "pending", "structured")).toBe("structured");
+    expect(resolveSurface(null, "terminal", "terminal", "pending", "terminal")).toBe("terminal");
     // A failed read is not a read in flight, so the runtime's rule stands even then.
-    expect(resolveSurface(null, "structured", "terminal", "failed", "structured").surface).toBe("terminal");
+    expect(resolveSurface(null, "structured", "terminal", "failed", "structured")).toBe("terminal");
+  });
+
+  it("keeps the cards of a pane this device drew as cards until the document answers", () => {
+    // The device keeps the ids it drew as cards, so a pending read for one of them is the
+    // cards again, not a terminal that would mount and dial the pane.
+    expect(resolveSurface(null, "structured", "terminal", "pending", "structured")).toBe("structured");
+    expect(resolveSurface(null, "auto", "structured", "pending", "structured")).toBe("structured");
   });
 
   it("draws the surface this device asked for when the runtime serves it", () => {
-    expect(resolveSurface(worker, "structured", "terminal")).toEqual({
-      surface: "structured",
-      wanted: "structured",
-      fallback: null,
-    });
-    expect(resolveSurface(pane("plugin"), "structured", "terminal")).toEqual({
-      surface: "structured",
-      wanted: "structured",
-      fallback: null,
-    });
-    expect(resolveSurface(pane("plugin"), "terminal", "structured")).toEqual({
-      surface: "terminal",
-      wanted: "terminal",
-      fallback: null,
-    });
+    expect(resolveSurface(worker, "structured", "terminal")).toBe("structured");
+    expect(resolveSurface(pane("plugin"), "structured", "terminal")).toBe("structured");
+    expect(resolveSurface(pane("plugin"), "terminal", "structured")).toBe("terminal");
   });
 
   it("falls back to the terminal where nothing feeds a structured surface", () => {
     // A pane whose plugin declares no feed has no cards, so its terminal is what it serves.
-    expect(resolveSurface(pane("none"), "structured", "terminal")).toEqual({
-      surface: "terminal",
-      wanted: "structured",
-      fallback: "no_transcript",
-    });
+    expect(resolveSurface(pane("none"), "structured", "terminal")).toBe("terminal");
   });
 
   it("falls back to cards on a runtime with no terminal", () => {
     // A worker's agent is a piped adapter, so asking for its terminal cannot be honoured.
-    expect(resolveSurface(worker, "terminal", "structured")).toEqual({
-      surface: "structured",
-      wanted: "terminal",
-      fallback: "no_terminal",
-    });
+    expect(resolveSurface(worker, "terminal", "structured")).toBe("structured");
   });
 
   it("lets auto follow the session and an explicit choice override it", () => {
-    expect(resolveSurface(worker, "auto", "structured").surface).toBe("structured");
-    expect(resolveSurface(pane("plugin"), "auto", "terminal").surface).toBe("terminal");
-    expect(resolveSurface(worker, "structured", "structured")).toEqual({
-      surface: "structured",
-      wanted: "structured",
-      fallback: null,
-    });
-    expect(resolveSurface(pane("plugin"), "structured", "terminal").surface).toBe("structured");
+    expect(resolveSurface(worker, "auto", "structured")).toBe("structured");
+    expect(resolveSurface(pane("plugin"), "auto", "terminal")).toBe("terminal");
+    expect(resolveSurface(worker, "structured", "structured")).toBe("structured");
+    expect(resolveSurface(pane("plugin"), "structured", "terminal")).toBe("structured");
   });
 
   it("returns to the runtime's own surface when the read failed", () => {
     // A failed read cannot say the Session has cards, and a terminal exists on every pane, so
     // the panel must not stay on a surface nothing serves.
-    expect(resolveSurface(null, "structured", "terminal", "failed")).toEqual({
-      surface: "terminal",
-      wanted: "terminal",
-      fallback: null,
-    });
-    expect(resolveSurface(null, "terminal", "structured", "failed").surface).toBe("structured");
+    expect(resolveSurface(null, "structured", "terminal", "failed")).toBe("terminal");
+    expect(resolveSurface(null, "terminal", "structured", "failed")).toBe("structured");
   });
 
   it("reads a fed transcript as a structured surface either way", () => {
@@ -210,5 +185,14 @@ describe("cardSessionIds", () => {
 
   it("does not remember cards a pending read only guessed at", () => {
     expect(cardSessionIds(new Set(), paneSession, "structured", false).size).toBe(0);
+  });
+
+  it("drops a pane a ready document resolves back to its terminal", () => {
+    // Deleting the id keeps it out of the stack, the tap prediction and the keyboard decision
+    // once this device defaults to the terminal again.
+    const remembered = cardSessionIds(new Set(), paneSession, "structured", true);
+    expect([...cardSessionIds(remembered, paneSession, "terminal", true)]).toEqual([]);
+    // A pending read cannot take the cards away.
+    expect([...cardSessionIds(remembered, paneSession, "terminal", false)]).toEqual(["p"]);
   });
 });

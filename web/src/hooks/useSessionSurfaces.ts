@@ -5,9 +5,9 @@ import { usePluginUiEntries, usePluginUiGeneration } from "../lib/pluginUiContex
 import {
   cardSessionIds,
   hasStructuredSurface,
+  preferredSurface,
   resolveSurface,
   sessionRuntime,
-  type ResolvedSurface,
   type Surface,
   type SurfacePreference,
   type SurfaceRead,
@@ -121,7 +121,9 @@ export function useSurfacePreference(): [SurfacePreference, (next: SurfacePrefer
   return [preference, update];
 }
 
-export interface DeviceSurface extends ResolvedSurface {
+export interface DeviceSurface {
+  /** The surface this device draws for the Session. */
+  surface: Surface;
   /** This device's default surface, which every Session it draws cards for follows. */
   preference: SurfacePreference;
   /** False where the runtime serves one surface, so the dashboard offers no choice. */
@@ -142,22 +144,29 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   const [drawn, setDrawn] = useState<{ key: string | null; surface: Surface } | null>(null);
   const sessionId = session?.id ?? null;
   const drawnKey = sessionId === null ? null : `${sessionId}\u0000${view}`;
-  const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
-  const resolved = useMemo(
-    () => resolveSurface(document, preference, view, read, lastDrawn),
-    [document, preference, view, read, lastDrawn],
-  );
   // Remembered from what was drawn, so the choice outlives this render's document.
   const [cardSessions, setCardSessions] = useState<ReadonlySet<string>>(() => new Set());
+  // A read in flight keeps the panel this device already shows: what it drew last for this
+  // Session and runtime, else the cards it is already keeping while the preference names them.
+  const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
+  const pendingSurface =
+    lastDrawn ??
+    (sessionId !== null && cardSessions.has(sessionId) && preferredSurface(preference, view) === "structured"
+      ? "structured"
+      : null);
+  const resolved = useMemo(
+    () => resolveSurface(document, preference, view, read, pendingSurface),
+    [document, preference, view, read, pendingSurface],
+  );
   // Adjusting state from a resolved surface, not from an effect: React re-renders at once and
   // the remembered set never lags the panel this device is actually showing.
-  const remembered = cardSessionIds(cardSessions, session, resolved.surface, read === "ready");
+  const remembered = cardSessionIds(cardSessions, session, resolved, read === "ready");
   if (remembered !== cardSessions) setCardSessions(remembered);
-  if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved.surface)) {
-    setDrawn({ key: drawnKey, surface: resolved.surface });
+  if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved)) {
+    setDrawn({ key: drawnKey, surface: resolved });
   }
   // Both surfaces exist only on a pane runtime whose plugin feeds a transcript.
   const canChoose = !!document && document.terminal !== null && hasStructuredSurface(document);
   const choose = useCallback((surface: Surface) => setPreference(preferenceFor(surface, view)), [setPreference, view]);
-  return { ...resolved, preference, canChoose, cardSessions, choose };
+  return { surface: resolved, preference, canChoose, cardSessions, choose };
 }

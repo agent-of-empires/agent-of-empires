@@ -13,19 +13,8 @@ export type Surface = "terminal" | "structured";
 /** A device's default, `auto` keeping the rule the dashboard used before surfaces. */
 export type SurfacePreference = "auto" | Surface;
 
-/** Why the preferred surface was not drawn, for the Client to say instead of failing silently. */
-export type SurfaceFallback = "no_terminal" | "no_transcript";
-
 /** How far the read for one Session has got: pending until it answers or fails. */
 export type SurfaceRead = "pending" | "ready" | "failed";
-
-export interface ResolvedSurface {
-  surface: Surface;
-  /** The surface this device preferred before the runtime had a say. */
-  wanted: Surface;
-  /** Set when `wanted` could not be drawn. */
-  fallback: SurfaceFallback | null;
-}
 
 /**
  * The structured surface is drawable when something feeds its transcript, which is the
@@ -76,33 +65,24 @@ export function selectionRaisesKeyboard(session: { view?: "terminal" | "structur
 
 /**
  * Resolve what to draw. A preference is not knowledge: without a document this device draws
- * the surface it last drew for this Session, and the runtime's own rule for one it has not
- * drawn yet, so a pending or failed read cannot put cards on a pane that serves none.
+ * the surface it already shows for this Session, and the runtime's own rule for one it has not
+ * drawn yet, so a pending or failed read cannot put cards on a pane that serves none, nor take
+ * the cards away from a pane this device is already drawing them for.
  */
 export function resolveSurface(
   surfaces: SessionSurfaces | null,
   preference: SurfacePreference,
   view: "terminal" | "structured",
   read: SurfaceRead = surfaces ? "ready" : "pending",
-  lastDrawn: Surface | null = null,
-): ResolvedSurface {
-  if (!surfaces) {
-    const surface = read === "pending" && lastDrawn ? lastDrawn : defaultSurface(view);
-    return { surface, wanted: surface, fallback: null };
-  }
+  drawn: Surface | null = null,
+): Surface {
+  if (!surfaces) return read === "pending" && drawn ? drawn : defaultSurface(view);
   const wanted = preferredSurface(preference, view);
-  if (wanted === "structured" && !hasStructuredSurface(surfaces)) {
-    // A pane runtime whose plugin feeds no transcript has no cards to draw, and the
-    // terminal is the surface it does serve.
-    return surfaces.terminal
-      ? { surface: "terminal", wanted, fallback: "no_transcript" }
-      : { surface: "structured", wanted, fallback: null };
-  }
-  if (wanted === "terminal" && !surfaces.terminal) {
-    // A worker runtime's agent is a piped adapter, so there is no terminal to draw.
-    return { surface: "structured", wanted, fallback: "no_terminal" };
-  }
-  return { surface: wanted, wanted, fallback: null };
+  // A pane runtime whose plugin feeds no transcript has no cards to draw, and the terminal is
+  // the surface it does serve. A worker's agent is a piped adapter, so it has no terminal.
+  if (wanted === "structured" && !hasStructuredSurface(surfaces)) return surfaces.terminal ? "terminal" : "structured";
+  if (wanted === "terminal" && !surfaces.terminal) return "structured";
+  return wanted;
 }
 
 /**
@@ -121,6 +101,8 @@ export function structuredCandidates(
 /**
  * The same set as ids, for the device state that remembers which panes drew cards. Only a
  * document that answered counts: a preference drawn while the read is in flight is a guess.
+ * A document that resolves the pane back to its terminal drops the id, so the stack, the tap
+ * prediction and the keyboard decision stop treating that pane as cards.
  */
 export function cardSessionIds(
   previous: ReadonlySet<string>,
@@ -128,7 +110,11 @@ export function cardSessionIds(
   surface: Surface,
   ready: boolean,
 ): ReadonlySet<string> {
-  if (!ready || !session || session.view === "structured" || surface !== "structured" || previous.has(session.id))
-    return previous;
-  return new Set(previous).add(session.id);
+  if (!ready || !session || session.view === "structured") return previous;
+  const had = previous.has(session.id);
+  if (surface === "structured") return had ? previous : new Set(previous).add(session.id);
+  if (!had) return previous;
+  const next = new Set(previous);
+  next.delete(session.id);
+  return next;
 }

@@ -98,6 +98,26 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(result.current.surface).toBe("structured"));
   });
 
+  it("drops the cards it drew once this device defaults the pane to its terminal", async () => {
+    // A pane drawn as cards must not stay a card Session after the device picks the terminal,
+    // or the stack keeps a feed that is no longer on screen and a phone tap skips the keyboard.
+    surfaces.mockResolvedValue(paneWithFeed);
+    const { result, rerender } = renderHook(() => useDeviceSurface(pane));
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+
+    act(() => result.current.choose("terminal"));
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([]));
+
+    // A re-read in flight keeps the terminal, not the cards the id used to stand for.
+    surfaces.mockImplementation(() => new Promise(() => {}));
+    entries.current = [{ plugin_id: "acme.feed" }];
+    rerender();
+    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(1));
+    expect(result.current.surface).toBe("terminal");
+  });
+
   it("does not keep a drawn surface across a runtime change", async () => {
     // A Session that becomes a pane has not been drawn in its new runtime, so what it drew as a
     // worker does not stand in for a document that has not answered yet.
