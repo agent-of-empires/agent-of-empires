@@ -1307,6 +1307,10 @@ pub(crate) trait SessionStore: Send + Sync {
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
     }
+    /// Commit fields other than status: the live row keeps the status it shows.
+    fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit(mutation)
+    }
     fn release_lifecycle_reservation(
         &self,
         id: &str,

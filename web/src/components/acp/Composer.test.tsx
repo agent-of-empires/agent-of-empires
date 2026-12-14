@@ -62,7 +62,7 @@ function Harness({
         pendingAttachments={[]}
         setPendingAttachments={() => {}}
         queuedPrompts={[]}
-        editQueuedPrompt={() => {}}
+        editQueuedPrompt={() => Promise.resolve(true)}
         {...overrides}
       />
     </AssistantRuntimeProvider>
@@ -129,14 +129,56 @@ describe("toolbar and send", () => {
     expect(send.disabled).toBe(true);
   });
 
+  it("announces a reason that appears or changes from a status region that stays mounted", () => {
+    const { rerender } = render(<Harness />);
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    rerender(<Harness sendReason="Sends when Claude Code starts." />);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Sends when Claude Code starts.");
+    rerender(<Harness sendReason={null} />);
+    expect([screen.getByRole("status") === status, status.textContent]).toEqual([true, ""]);
+  });
+
   it("sends nothing while blocked, even text a restored draft put there, and says why", () => {
     const enqueuePrompt = vi.fn();
     const { textarea } = mount({ blockedReason: "Recreate the container to send messages.", enqueuePrompt });
     fireEvent.change(textarea(), { target: { value: "restored draft" } });
     expect([textarea().disabled, textarea().placeholder]).toEqual([true, "Recreate the container to send messages."]);
-    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+    const send = screen.getByRole("button", { name: "Recreate the container to send messages." }) as HTMLButtonElement;
+    expect([send.disabled, send.title]).toEqual([true, "Recreate the container to send messages."]);
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a stopped Session", false],
+    ["a running turn", true],
+  ] as const)("promises no later send with the Daemon unreachable, on %s", (_label, isRunning) => {
+    const { textarea } = mount({ isRunning, connected: false, serverDown: true });
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send message" });
+    expect([send.disabled, send.title]).toEqual([false, "Can't reach the Daemon right now."]);
+    expect(screen.queryByTestId("composer-reason")).toBeNull();
+  });
+
+  it("says under the field what Send will do, as Send's name and its tooltip once there is text, and still sends", () => {
+    const enqueuePrompt = vi.fn();
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const { textarea } = mount({ sendReason: reason, enqueuePrompt });
+    const line = screen.getByTestId("composer-reason");
+    const send = screen.getByRole("button", { name: reason }) as HTMLButtonElement;
+    // The name already says it, so Send isn't also described by the line.
+    expect([
+      line.textContent,
+      textarea().getAttribute("aria-describedby"),
+      send.hasAttribute("aria-describedby"),
+    ]).toEqual([reason, line.id, false]);
+    expect(send.title).toBe("Type a message to send");
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect([send.disabled, send.title]).toEqual([false, reason]);
+    fireEvent.click(send);
+    expect(enqueuePrompt).toHaveBeenCalledWith("hello", undefined);
   });
 
   it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
@@ -167,7 +209,7 @@ describe("toolbar and send", () => {
         fireEvent(window, new Event("pagehide"));
       } else {
         rerender(<Harness {...props} queueClearState="unconfirmed" />);
-        expect(screen.getByRole("status").textContent).toMatch(/Clear all is unconfirmed/);
+        expect(screen.getByText(/Clear all is unconfirmed/).closest('[role="status"]')).not.toBeNull();
         fireEvent.submit(textarea().form!);
       }
 
@@ -444,6 +486,8 @@ describe("queue recall", () => {
     });
   });
 
+  const IMAGE: PromptAttachmentInput = { kind: "image", mimeType: "image/png", name: "shot.png", dataB64: "AQID" };
+
   function mountRecall(props: Parameters<typeof Harness>[0] = {}) {
     const utils = mount({ isRunning: true, queuedPrompts: QUEUE, ...props });
     const key = async (key: string, expected: string) => {
@@ -471,14 +515,73 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
-  it("edits a recalled prompt in place on Enter", async () => {
-    const editQueuedPrompt = vi.fn();
+  it("clears a recalled edit on acceptance while preserving newer text", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const rejected = Promise.withResolvers<boolean>();
+    const saved = Promise.withResolvers<boolean>();
+    const editQueuedPrompt = vi
+      .fn<ComposerProps["editQueuedPrompt"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(rejected.promise)
+      .mockReturnValueOnce(saved.promise);
     const { textarea, enter } = mountRecall({ editQueuedPrompt });
     await enter();
     fireEvent.change(textarea(), { target: { value: "second queued edited" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited"));
+    expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued edited");
+    await flush();
+    expect(textarea().value).toBe("second queued edited");
+
+    fireEvent.change(textarea(), { target: { value: "newer edit" } });
+    await act(async () => first.resolve(true));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit");
+    await act(async () => rejected.resolve(false));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await act(async () => saved.resolve(true));
+    await waitFor(() => expect(textarea().value).toBe(""));
   });
+
+  it("skips held rows when recalling a queued prompt", async () => {
+    const { key, banner } = mountRecall({ queuedPrompts: [QUEUE[0]!, { ...QUEUE[1]!, held: true }] });
+    await key("ArrowUp", "first queued");
+    expect(banner()).toContain("1 of 1");
+    await key("ArrowDown", "");
+    expect(banner()).toBeNull();
+  });
+
+  it.each([true, false])(
+    "keeps the replacement when the recalled row becomes held (active turn %s)",
+    async (isRunning) => {
+      const editQueuedPrompt = vi.fn();
+      const enqueuePrompt = vi.fn();
+      const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      await enter();
+      fireEvent.change(textarea(), { target: { value: "replacement draft" } });
+      rerender(
+        <Harness
+          isRunning={isRunning}
+          queuedPrompts={[QUEUE[0]!, { ...QUEUE[1]!, held: true }]}
+          editQueuedPrompt={editQueuedPrompt}
+          enqueuePrompt={enqueuePrompt}
+        />,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Save queued message" }),
+        "Send doesn't offer a save it won't make",
+      ).toBeNull();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await flush();
+      expect(editQueuedPrompt).not.toHaveBeenCalled();
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("replacement draft");
+      expect(banner()).toBeNull();
+    },
+  );
 
   it("sends through enqueue on plain mid-turn Enter", async () => {
     const enqueuePrompt = vi.fn();
@@ -487,6 +590,80 @@ describe("queue recall", () => {
     fireEvent.keyDown(textarea(), { key: "Enter" });
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith("brand new", undefined));
   });
+
+  it("names Send for saving while a queued message is recalled in a stopped Session, with no line, and saves it", async () => {
+    const editQueuedPrompt = vi.fn<ComposerProps["editQueuedPrompt"]>().mockResolvedValue(true);
+    const enqueuePrompt = vi.fn();
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const { enter } = mountRecall({ isRunning: false, sendReason: reason, editQueuedPrompt, enqueuePrompt });
+    expect(screen.getByTestId("composer-reason").textContent).toBe(reason);
+    await enter();
+    const send = screen.getByRole("button", { name: "Save queued message" }) as HTMLButtonElement;
+    expect([send.title, screen.queryByTestId("composer-reason")]).toEqual(["Save queued message", null]);
+    fireEvent.click(send);
+    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledWith("q-b", "second queued"));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(await screen.findByRole("button", { name: reason }), "after the save").toBeTruthy();
+  });
+
+  it.each([
+    ["the recalled message's text is cleared, so Send sends the attachment", "clear", ["", [IMAGE]]],
+    ["the recalled message drains, so Send sends its text as a new message", "drain", ["second queued", [IMAGE]]],
+  ] as const)("names Send by its reason again once %s", async (_case, change, sent) => {
+    const [editQueuedPrompt, enqueuePrompt] = [vi.fn(), vi.fn()];
+    const reason = "Claude Code is stopped: Send starts it, then sends.";
+    const props = {
+      isRunning: false,
+      sendReason: reason,
+      promptCapabilities: { image: true, audio: false, embeddedContext: false },
+      pendingAttachments: [IMAGE],
+      editQueuedPrompt,
+      enqueuePrompt,
+    };
+    const { textarea, enter, rerender } = mountRecall(props);
+    await enter();
+    expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
+    if (change === "clear") fireEvent.change(textarea(), { target: { value: "  " } });
+    else rerender(<Harness {...props} queuedPrompts={[QUEUE[0]!]} />);
+    const send = screen.getByRole("button", { name: reason }) as HTMLButtonElement;
+    expect([send.title, screen.getByTestId("composer-reason").textContent]).toEqual([reason, reason]);
+    fireEvent.click(send);
+    await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith(...sent));
+    expect(editQueuedPrompt).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["settles over a recalled message", true],
+    ["stays unconfirmed", true],
+    ["settles over a recalled message", false],
+    ["stays unconfirmed", false],
+  ] as const)(
+    "drops the reason from Send and the line while a Clear %s, as Send is off (connected: %s)",
+    async (clear, connected) => {
+      const reason = "Claude Code is stopped: Send starts it, then sends.";
+      const { textarea, enter, rerender } = mountRecall({ isRunning: false, sendReason: reason, connected });
+      if (clear === "settles over a recalled message") {
+        await enter();
+        expect(screen.getByRole("button", { name: "Save queued message" })).toBeTruthy();
+      } else {
+        fireEvent.change(textarea(), { target: { value: "a new message" } });
+        expect(screen.getByRole("button", { name: reason })).toBeTruthy();
+      }
+      const state = clear === "stays unconfirmed" ? "unconfirmed" : "pending";
+      rerender(
+        <Harness
+          isRunning={false}
+          connected={connected}
+          queuedPrompts={QUEUE}
+          sendReason={reason}
+          queueClearState={state}
+        />,
+      );
+      // Disconnected, Send's own name would promise a send on resume.
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send message" }).disabled).toBe(true);
+      expect(screen.queryByTestId("composer-reason")).toBeNull();
+    },
+  );
 
   it("exits recall, keeping the text, when the browsed entry drains", async () => {
     const { textarea, enter, banner, rerender } = mountRecall();

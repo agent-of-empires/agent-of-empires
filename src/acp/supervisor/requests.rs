@@ -153,6 +153,9 @@ impl<S: BroadcastSink> Supervisor<S> {
             ResetSessionOutcome::Failed { message } => {
                 return Err(SupervisorError::Acp(AcpError::ResetFailed(message)));
             }
+            ResetSessionOutcome::Unknown { message } => {
+                return Err(SupervisorError::Acp(AcpError::ResetOutcomeUnknown(message)));
+            }
         }
         // An explicit persisted mode wins over the yolo bool, as on spawn.
         let mode_id = match (acp_mode_id, yolo_mode) {
@@ -187,6 +190,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             Err(AcpError::AgentExited) if expect.is_some() => Ok(CancelOutcome::Stale),
             Err(AcpError::AgentExited) => Ok(CancelOutcome::Requested),
             Err(e) => Err(SupervisorError::Acp(e)),
+        }
+    }
+
+    pub(crate) async fn live_turn_identity(&self, session_id: &str) -> Option<TurnIdentity> {
+        let workers = self.workers.lock().await;
+        let worker = workers.get(session_id)?;
+        let identity = worker.client.live_turn_identity()?;
+        (identity.generation == worker.lease.epoch()).then_some(identity)
+    }
+
+    pub(crate) async fn end_tracked_turn(&self, session_id: &str, owner: TurnIdentity) {
+        if let Ok(client) = self.client_for_session(session_id).await {
+            client.turns().end(Some(owner));
         }
     }
 
@@ -637,12 +653,13 @@ mod tests {
             "an explicit persisted mode is re-asserted after the reset"
         );
 
-        let (client, _tx) = AcpClient::fake_for_test_reset_failure(
-            AcpSessionId("s-reset-busy".into()),
-            "a turn is in flight; stop it before clearing the conversation",
-        );
-        sup.test_install_handle("s-reset-busy", client, WorkerKind::Stdio, None)
-            .await;
+        sup.test_insert_worker_reset_error(
+            "s-reset-busy",
+            ResetSessionOutcome::Failed {
+                message: "a turn is in flight; stop it before clearing the conversation".into(),
+            },
+        )
+        .await;
         let error = sup
             .reset_session_context("s-reset-busy", "/new", None, false)
             .await

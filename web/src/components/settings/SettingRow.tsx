@@ -25,12 +25,15 @@ export function SettingRow({
   descriptor: d,
   placement,
   group = false,
+  note,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
+  /** A line under the summary that describes the control too, such as a preview of its value. */
+  note?: ReactNode;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
@@ -38,7 +41,8 @@ export function SettingRow({
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
-  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null]
+  const noteId = `${id}-note`;
+  const describedBy = [tags.length > 0 || locked ? metaId : null, d.summary ? summaryId : null, note ? noteId : null]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {
@@ -74,6 +78,11 @@ export function SettingRow({
         {d.summary && (
           <span id={summaryId} className="mt-0.5 block text-[13px] md:text-body leading-normal text-text-secondary">
             {d.summary}
+          </span>
+        )}
+        {note && (
+          <span id={noteId} className="mt-1 block text-[13px] md:text-body leading-normal text-text-secondary">
+            {note}
           </span>
         )}
       </Text>

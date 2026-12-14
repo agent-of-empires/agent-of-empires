@@ -8990,8 +8990,8 @@ sandbox = "SANDBOX"
         }
     }
 
-    // Regression guard for the trap in #958: a sidecar agent (settl TOML,
-    // hermes YAML, kiro per-agent JSON) that lands without wiring up the
+    // Regression guard for the trap in #958: a sidecar agent (hermes YAML,
+    // kiro per-agent JSON) that lands without wiring up the
     // sandbox install branch silently breaks status detection in containers.
     // Driving every sandboxable sidecar agent through build_container_config
     // and asserting its config lands at `sandbox_config_subpath` (plus a

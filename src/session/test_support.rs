@@ -608,6 +608,26 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
     crate::plugin::reload_registry();
 }
 
+/// Installs the approved plugin `acme.host-only`, declaring tool `hostplug` host-only. Bind an
+/// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_host_only_agent_plugin() {
+    install_agent_plugin(
+        "acme.host-only",
+        r#"id = "acme.host-only"
+name = "Host only"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "hostplug"
+command = "hostplug"
+
+[agent_integrations.launch]
+host_only = true
+"#,
+    );
+}
+
 /// Installs the approved plugin `aoe.zeta`, providing ACP agent `zeta` for tool `zeta`, with
 /// `extra` TOML appended to its manifest. Bind an isolated app directory and
 /// `crate::plugin::ReloadRegistryOnDrop` around the caller.

@@ -1,5 +1,11 @@
 # Adding a New Agent
 
+## Where a new agent goes
+
+Agent support is a plugin ([epic #5289](https://github.com/agent-of-empires/agent-of-empires/issues/5289), [ADR 0008](../adr/0008-agent-integrations-are-plugins.md)): an Agent declaration under `agent_integrations` in the plugin's Manifest, described in [Agent integrations](../plugin-api.md#agent-integrations). Write the plugin in its own repository and pin it in `plugins/featured.toml`. Do not add a row to `AGENTS`.
+
+The checklist below is for a bundled fallback: the `AGENTS` entries and `assets/agents/` files that cover a tool while its plugin is missing or disabled, plus the pane detection that stays in core. It is not the way to add support for a new agent, and a section here that has no plugin equivalent is a contract gap to file against `aoe-plugin-api`, not a step to follow.
+
 ## Files touched
 
 | File | Purpose |
