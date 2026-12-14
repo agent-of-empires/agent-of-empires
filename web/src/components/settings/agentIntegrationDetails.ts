@@ -11,9 +11,8 @@ export function displayAgentText(value: string): string {
 }
 
 /** Single-quotes an argv element unless it is plain ASCII, so `["a b"]` and `["a", "b"]` differ. */
-function displayArg(arg: string): string {
-  return /^[A-Za-z0-9\-_./:=@+,%]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
-}
+const displayArg = (arg: string): string =>
+  /^[A-Za-z0-9\-_./:=@+,%]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
 
 const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["supports_exit_plan_mode", "exit plan mode"],
