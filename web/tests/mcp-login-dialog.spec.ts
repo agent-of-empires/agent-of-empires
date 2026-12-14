@@ -60,7 +60,7 @@ async function openMcpSettings(page: Page, opts: { elevateFirstComplete?: boolea
       return r.fulfill({ json: { id: "a".repeat(64), server: "docs", provenance: "global", verified: true } });
     },
   );
-  await page.goto("/settings/mcp");
+  await page.goto("/settings/mcp-servers");
   await expect(page.getByRole("button", { name: "log in docs" })).toBeVisible();
   return { completes };
 }
@@ -181,7 +181,7 @@ test("Check login probes again and then offers Log in; a server that needs none 
     (url) => url.pathname === "/api/mcp/auth",
     (r) => r.fulfill({ json: { logins: [] } }),
   );
-  await page.goto("/settings/mcp");
+  await page.goto("/settings/mcp-servers");
   await expect(page.getByTestId("mcp-login-unknown")).toHaveText("The server did not answer in time");
   await expect(page.getByRole("button", { name: "log in open" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "log in paused" })).toBeVisible();

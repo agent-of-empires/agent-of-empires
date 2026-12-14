@@ -693,27 +693,34 @@ mod tests {
         }
     }
 
-    /// #5921: a Retry from a Stopped row shows Idle, not Starting, through either handler:
-    /// `resume_structured_stop` resumes it before `RetryStartingGuard::begin`, which admits only
-    /// Error. A Starting glyph here is #5977.
+    /// A Retry from a Stopped row shows `Starting` through either handler, and its failed
+    /// launch lands in the log as the Agent's startup error: the row ends `Error`, boot's fold
+    /// says so, and it notifies once. A dormant `Idle` row's Retry shows no `Starting`.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_retry_from_stopped_shows_idle_through_the_handlers() {
-        use crate::session::Status;
+    async fn a_failed_retry_from_stopped_shows_starting_then_errors_through_the_handlers() {
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let mut got = Vec::new();
-        for endpoint in ["spawn", "restart"] {
-            let id = format!("sess-5921-stopped-{endpoint}");
+        for (endpoint, dormant) in [("spawn", false), ("restart", false), ("spawn", true)] {
+            let id = format!("sess-5977-{endpoint}-{dormant}");
             let state = errored_retry_state(project.path(), &id).await;
             {
                 let mut rows = state.instances.write().await;
-                rows[0].status = Status::Stopped;
+                if dormant {
+                    rows[0].status = Idle;
+                    rows[0].idle_dormant_since = Some(crate::time::Timestamp::now());
+                } else {
+                    rows[0].status = Stopped;
+                }
                 crate::server::test_support::seed_instances_on_disk_for_test(
                     "default",
                     rows.clone(),
                 );
             }
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
             let mut changes = state.status_tx.subscribe();
             let _ = if endpoint == "spawn" {
                 spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
@@ -725,20 +732,525 @@ mod tests {
                     .into_response()
             };
             let mut sent = Vec::new();
-            while let Ok(change) = changes.try_recv() {
-                sent.push((change.old, change.new));
+            if !dormant {
+                loop {
+                    let change =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                            .await
+                            .expect("a status change")
+                            .expect("status channel open");
+                    let error = change.new == Error;
+                    sent.push(change);
+                    if error {
+                        break;
+                    }
+                }
             }
-            got.push((endpoint, sent, state.instances.read().await[0].status));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the rollback finishes");
+            while let Ok(change) = changes.try_recv() {
+                sent.push(change);
+            }
+            listener.abort();
+            let failures: Vec<_> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            got.push((
+                endpoint,
+                dormant,
+                sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
+                state.instances.read().await[0].status,
+                crate::server::acp_events::folded_sidebar_status(&state.session_service, &id).await,
+                failures
+                    .iter()
+                    .map(|m| m.starts_with("Failed to start structured view agent \"codex\""))
+                    .collect::<Vec<_>>(),
+                crate::server::push::pushes_for_test(sent),
+            ));
         }
+        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
         let want = [
-            ("spawn", vec![(Status::Stopped, Status::Idle)], Status::Idle),
             (
-                "restart",
-                vec![(Status::Stopped, Status::Idle)],
-                Status::Idle,
+                "spawn",
+                false,
+                failed.clone(),
+                Error,
+                Some(Error),
+                vec![true],
+                1,
             ),
+            ("restart", false, failed, Error, Some(Error), vec![true], 1),
+            ("spawn", true, vec![], Idle, None, vec![], 0),
         ];
         assert_eq!(got, want);
+    }
+
+    /// A Retry from a Stopped row whose launch is refused for an unknown agent answers 400 and
+    /// rolls back to `Idle`, with no startup error: no Agent was started.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_from_stopped_with_an_unknown_agent_rolls_back_quietly() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let id = "sess-6085-unknown-agent";
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let state = errored_retry_state_with(project.path(), id, launcher, None).await;
+        {
+            let mut rows = state.instances.write().await;
+            rows[0].status = crate::session::Status::Stopped;
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        }
+        let response = spawn_acp(
+            State(state.clone()),
+            Path(id.into()),
+            Ok(Json(worker::SpawnAcpRequest {
+                agent: Some("no-such-agent".into()),
+                model: None,
+                additional_dirs: Vec::new(),
+                provider_env: Vec::new(),
+            })),
+        )
+        .await
+        .into_response();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("the rollback finishes");
+        let errors = state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter(|(_, event)| matches!(event, crate::acp::Event::AgentStartupError { .. }))
+            .count();
+        assert_eq!(
+            (
+                response.status(),
+                state.instances.read().await[0].status,
+                errors,
+                launches.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (StatusCode::BAD_REQUEST, crate::session::Status::Idle, 0, 0)
+        );
+    }
+
+    /// A Retry from a Stopped row shows `Starting` while its sandbox is prepared, not the
+    /// resume's `Idle`. A failed preparation is the Agent's startup error; a cancelled one, a
+    /// refusal the response answers, or a failure after a stop puts the `Idle` back as a
+    /// rollback, which cues nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retry_shows_starting_through_sandbox_preparation() {
+        use crate::server::acp_events::retry_test_gate::{fail_next_preparation, RevertGate};
+        use crate::server::push::StatusChange;
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        async fn recv(
+            changes: &mut tokio::sync::broadcast::Receiver<StatusChange>,
+            case: &str,
+        ) -> StatusChange {
+            tokio::time::timeout(std::time::Duration::from_secs(10), changes.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: a status change"))
+                .expect("status channel open")
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let started = vec![(Stopped, Idle), (Idle, Starting)];
+        let failed = vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)];
+        let rolled_back = vec![(Stopped, Idle), (Idle, Starting), (Starting, Idle)];
+        fn injected() -> anyhow::Error {
+            anyhow::anyhow!("injected preparation failure")
+        }
+        fn superseded() -> anyhow::Error {
+            crate::session::LifecycleReservationError::Superseded.into()
+        }
+        fn store_unavailable() -> anyhow::Error {
+            crate::session::NativeStoreUnavailable.into()
+        }
+        fn login_required() -> anyhow::Error {
+            crate::session::SandboxLoginRequired {
+                tool: "claude".into(),
+                credential: "/tmp/aoe-5977-credential".into(),
+                profile: None,
+                command: None,
+            }
+            .into()
+        }
+        // (case, endpoint, what the preparation does, the row's changes and status, at the gate
+        // for a parked preparation and once settled otherwise, startup errors, pushes, the
+        // response's status where it matters). A refusal the handler answers itself, or a stop
+        // that won during preparation, rolls back quietly.
+        for (
+            case,
+            endpoint,
+            prepare,
+            want_changes,
+            want_status,
+            want_errors,
+            want_pushes,
+            want_code,
+        ) in [
+            (
+                "prepare-delayed",
+                "spawn",
+                "park",
+                &started,
+                Starting,
+                0,
+                0,
+                None,
+            ),
+            (
+                "prepare-delayed-restart",
+                "restart",
+                "park",
+                &started,
+                Starting,
+                0,
+                0,
+                None,
+            ),
+            (
+                "prepare-failed",
+                "spawn",
+                "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-failed-restart",
+                "restart",
+                "fail",
+                &failed,
+                Error,
+                1,
+                1,
+                None,
+            ),
+            (
+                "prepare-cancelled",
+                "spawn",
+                "cancel",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                None,
+            ),
+            (
+                "prepare-superseded",
+                "spawn",
+                "superseded",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-login-required-restart",
+                "restart",
+                "login",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+            (
+                "prepare-store-unavailable",
+                "spawn",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "prepare-store-unavailable-restart",
+                "restart",
+                "store",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+            ),
+            (
+                "prepare-failed-after-stop",
+                "spawn",
+                "stop-then-fail",
+                &rolled_back,
+                Idle,
+                0,
+                0,
+                Some(StatusCode::CONFLICT),
+            ),
+        ] {
+            let id = format!("sess-5977-{case}");
+            let state = errored_retry_state(project.path(), &id).await;
+            {
+                let mut rows = state.instances.write().await;
+                rows[0].status = Stopped;
+                crate::server::test_support::seed_instances_on_disk_for_test(
+                    "default",
+                    rows.clone(),
+                );
+            }
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while state.acp_events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("listener subscribes");
+            let mut changes = state.status_tx.subscribe();
+            let gate = matches!(prepare, "park" | "cancel" | "stop-then-fail")
+                .then(|| RevertGate::arm(&format!("{id}#prepare")));
+            match prepare {
+                "fail" | "stop-then-fail" => fail_next_preparation(&id, injected),
+                "superseded" => fail_next_preparation(&id, superseded),
+                "login" => fail_next_preparation(&id, login_required),
+                "store" => fail_next_preparation(&id, store_unavailable),
+                _ => {}
+            }
+            let (launch_state, launch_id) = (state.clone(), id.clone());
+            let mut launch = Box::pin(async move {
+                if endpoint == "spawn" {
+                    spawn_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(launch_state), Path(launch_id), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            let mut sent = Vec::new();
+            let mut code = None;
+            let status = match gate {
+                Some((gate, parked)) => {
+                    tokio::select! {
+                        response = &mut launch => panic!("{case}: launch ended before its preparation: {}", response.status()),
+                        parked = tokio::time::timeout(std::time::Duration::from_secs(10), parked) => {
+                            parked.expect("the launch reaches its preparation").expect("gate open");
+                        }
+                    }
+                    // The resume and the Retry's Starting are published before the gate.
+                    while let Ok(change) = changes.try_recv() {
+                        sent.push(change);
+                    }
+                    let at_gate = state.instances.read().await[0].status;
+                    match prepare {
+                        "cancel" => {
+                            drop(launch);
+                            drop(gate);
+                            sent.push(recv(&mut changes, case).await);
+                            state.instances.read().await[0].status
+                        }
+                        "stop-then-fail" => {
+                            let stop = state
+                                .acp_supervisor
+                                .begin_stop_request(&id, "user_stopped", None, false)
+                                .await;
+                            drop(gate);
+                            let response =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            code = Some(response.status());
+                            sent.push(recv(&mut changes, case).await);
+                            drop(stop);
+                            state.instances.read().await[0].status
+                        }
+                        _ => {
+                            // What the launch does past its preparation is covered elsewhere.
+                            drop(gate);
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_secs(10), launch)
+                                    .await
+                                    .expect("the launch finishes");
+                            at_gate
+                        }
+                    }
+                }
+                None => {
+                    code = Some(launch.await.status());
+                    while sent.len() < want_changes.len() {
+                        sent.push(recv(&mut changes, case).await);
+                    }
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        state.runtime.work.drain(),
+                    )
+                    .await
+                    .expect("the rollback finishes");
+                    while let Ok(change) = changes.try_recv() {
+                        sent.push(change);
+                    }
+                    state.instances.read().await[0].status
+                }
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state.runtime.work.drain(),
+            )
+            .await
+            .expect("the rollback finishes");
+            listener.abort();
+            let messages: Vec<String> = state
+                .acp_event_store
+                .replay_from(&id, 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            let preparation = |m: &String| m.starts_with("Failed to prepare the sandbox");
+            if prepare == "fail" {
+                assert!(messages.iter().all(preparation), "{case}: {messages:?}");
+            }
+            // A parked launch goes on past its preparation, which other tests cover.
+            let errors = messages
+                .iter()
+                .filter(|m| prepare != "park" || preparation(m))
+                .count();
+            assert_eq!(
+                (
+                    sent.iter().map(|c| (c.old, c.new)).collect::<Vec<_>>(),
+                    status,
+                    errors,
+                    crate::server::push::pushes_for_test(sent),
+                    code.filter(|_| want_code.is_some()),
+                ),
+                (
+                    want_changes.clone(),
+                    want_status,
+                    want_errors,
+                    want_pushes,
+                    want_code
+                ),
+                "{case}"
+            );
+        }
+    }
+
+    /// A sandboxed Retry from a Stopped row keeps `Starting` through the sandbox commit its
+    /// preparation makes, so the launch that fails after it is the Agent's startup error.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
+    async fn a_sandboxed_retry_keeps_starting_through_its_sandbox_commit() {
+        use crate::session::Status::{Error, Idle, Starting, Stopped};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker;
+        })
+        .unwrap();
+        let (runtime, _path) = crate::acp::sandbox::test_support::construction_runtime();
+        let project = runtime.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let id = "sess-6085-sandboxed";
+        let _hooks = crate::acp::sandbox::test_support::ConstructionHookCleanup(id.into());
+        let mut inst = crate::session::Instance::new("acp-6085", project.to_str().unwrap());
+        inst.id = id.into();
+        inst.tool = "bash".into();
+        inst.source_profile = "default".into();
+        inst.view = crate::session::View::Structured;
+        inst.status = Stopped;
+        inst.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "alpine:latest".into(),
+            container_name: crate::containers::DockerContainer::generate_name(id),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+        let state =
+            crate::server::test_support::build_test_app_state_with_launcher(vec![inst], launcher);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.acp_events_tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener subscribes");
+        let mut changes = state.status_tx.subscribe();
+        let response = restart_acp(State(state.clone()), Path(id.into()), retry_request())
+            .await
+            .into_response();
+        assert!(!response.status().is_success(), "{}", response.status());
+        let mut sent = Vec::new();
+        while !matches!(sent.last(), Some(&(Starting, Error | Idle))) {
+            sent.push(next_change(&mut changes).await);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.runtime.work.drain(),
+        )
+        .await
+        .expect("the rollback finishes");
+        listener.abort();
+        let stored = state.instances.read().await[0].sandbox_info.clone();
+        let errors = state
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                crate::acp::Event::AgentStartupError { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (
+                sent,
+                errors.len(),
+                launches.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+            (
+                vec![(Stopped, Idle), (Idle, Starting), (Starting, Error)],
+                1,
+                1
+            )
+        );
+        assert!(
+            errors[0].contains("test launcher"),
+            "the error is the launcher's: {errors:?}"
+        );
+        assert!(
+            stored.and_then(|sandbox| sandbox.container_id).is_some(),
+            "the preparation commits the container it built"
+        );
     }
 
     /// #5921: restart takes its capacity slot before it shows `Starting`. With the only slot held

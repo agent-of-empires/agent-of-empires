@@ -22,6 +22,7 @@ use crate::plugin::install::{
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 /// An open update review popup. Every update shows its changelog; `consent` is
@@ -346,53 +347,9 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         .collect()
 }
 
-/// Rows `line` occupies under `Wrap { trim: true }` at `width` columns. Popup
-/// sizing and scroll bounds use it, so a wrapped line can never push the
-/// decision-key footer off the bottom edge.
-fn wrapped_rows(line: &Line, width: u16) -> u16 {
-    use unicode_width::UnicodeWidthStr;
-    if width == 0 {
-        return 1;
-    }
-    let max = width as usize;
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let trimmed = text.trim_end();
-    if trimmed.trim_start().is_empty() {
-        return 1;
-    }
-    let indent = trimmed.len() - trimmed.trim_start().len();
-    let mut rows: u16 = 1;
-    let mut used = trimmed[..indent].width().min(max);
-    let mut first_in_row = used == 0;
-    for word in trimmed.split_whitespace() {
-        let word_width = word.width().max(1);
-        let sep = if first_in_row { 0 } else { 1 };
-        if used + sep + word_width <= max {
-            used += sep + word_width;
-            first_in_row = false;
-        } else if word_width <= max {
-            rows = rows.saturating_add(1);
-            used = word_width;
-            first_in_row = false;
-        } else {
-            // A word wider than the popup hard-splits across rows.
-            let full = word_width.div_ceil(max);
-            if used > 0 {
-                rows = rows.saturating_add(1);
-            }
-            rows = rows.saturating_add((full - 1) as u16);
-            used = word_width - (full - 1) * max;
-            first_in_row = false;
-        }
-    }
-    rows
-}
-
 fn wrapped_rows_total(lines: &[Line], width: u16) -> u16 {
-    lines
-        .iter()
-        .map(|l| wrapped_rows(l, width))
-        .fold(0u16, u16::saturating_add)
+    let rows: usize = lines.iter().map(|l| wrapped_line_count(l, width)).sum();
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
@@ -2062,13 +2019,7 @@ impl PluginManagerDialog {
             footer_rows.min(inner.height)
         };
         let body_height = inner.height.saturating_sub(footer_rows);
-        // Clamp so the last body row is reachable but not far overscrolled,
-        // with one slack row for wrap-estimation drift.
-        let max_scroll = if body_rows > body_height {
-            (body_rows - body_height).saturating_add(1)
-        } else {
-            0
-        };
+        let max_scroll = body_rows.saturating_sub(body_height);
         // A following popup pins to the newest rows, and writing that back
         // means a later `k` scrolls up from the bottom.
         if follow_tail {
@@ -2325,62 +2276,56 @@ impl PluginManagerDialog {
 }
 
 #[cfg(test)]
-mod wrapped_rows_tests {
-    use super::{wrapped_rows, wrapped_rows_total, PluginManagerDialog, PopupContent};
+mod popup_scroll_tests {
+    use super::{PluginManagerDialog, PopupContent};
     use crate::tui::dialogs::test_render::{draw, find};
+    use ratatui::buffer::Buffer;
     use ratatui::prelude::*;
 
     fn line(s: &str) -> Line<'static> {
         Line::from(s.to_string())
     }
 
-    #[test]
-    fn wrapped_rows_cases() {
-        for (text, width, rows) in [
-            ("", 20, 1),
-            ("hello", 20, 1),
-            ("fits the row width", 18, 1),
-            ("alpha bravo", 7, 2),
-            ("alpha bravo charlie", 7, 3),
-            // Indentation counts toward the first row.
-            ("abcdef", 6, 1),
-            ("  abcdef", 6, 2),
-            // An over-wide word splits; after another word it starts fresh.
-            ("aaaaaaaaaaaaaaaaaaaa", 8, 3),
-            ("hi aaaaaaaaaaaaaaaaaaaa", 8, 4),
-        ] {
-            assert_eq!(wrapped_rows(&line(text), width), rows, "{text:?} @ {width}");
-        }
-        let lines = [line("alpha bravo"), line(""), line("x")];
-        assert_eq!(wrapped_rows_total(&lines, 7), 4);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn popup_shows_last_rows_of_lines_that_only_wrap_inside_the_padding() {
+    fn draw_scrolled_to_end(body: Vec<Line>, footer: Line) -> Buffer {
         let _home = crate::session::test_support::isolate_app_dir();
         let dialog = PluginManagerDialog::new();
         dialog.popup_scroll.set(u16::MAX);
-        let prefix = "abcd ".repeat(13);
-        let sixty_nine_columns = line(&format!("{prefix}abcd"));
-        let mut body = vec![sixty_nine_columns.clone(), sixty_nine_columns];
-        body.extend((0..10).map(|i| line(&format!("row {i}"))));
-        body.push(line("END OF BODY"));
-        let footer = vec![line(&format!("{prefix}TAIL"))];
-        let buffer = draw(72, 10, |f, theme| {
+        draw(72, 10, |f, theme| {
             dialog.draw_popup(
                 f,
                 f.area(),
                 theme,
                 PopupContent {
                     body,
-                    footer,
+                    footer: vec![footer],
                     follow_tail: false,
                     title: "Install",
                 },
             )
-        });
+        })
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn popup_shows_last_rows_of_lines_that_only_wrap_inside_the_padding() {
+        let prefix = "abcd ".repeat(13);
+        let sixty_nine_columns = line(&format!("{prefix}abcd"));
+        let mut body = vec![sixty_nine_columns.clone(), sixty_nine_columns];
+        body.extend((0..10).map(|i| line(&format!("row {i}"))));
+        body.push(line("END OF BODY"));
+        let buffer = draw_scrolled_to_end(body, line(&format!("{prefix}TAIL")));
         find(&buffer, "END OF BODY");
+        find(&buffer, "TAIL");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn popup_scrolled_to_the_end_puts_the_last_row_at_the_bottom_despite_runs_of_spaces() {
+        let spaced = "ab  ".repeat(19);
+        let mut body = vec![line(&format!("{spaced}ab")); 6];
+        body.push(line("END OF BODY"));
+        let buffer = draw_scrolled_to_end(body, line(&format!("FOOT  {spaced}TAIL")));
+        assert_eq!(find(&buffer, "END OF BODY").1 + 1, find(&buffer, "FOOT").1);
         find(&buffer, "TAIL");
     }
 }

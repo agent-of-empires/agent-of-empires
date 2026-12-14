@@ -265,7 +265,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/toolchain-editor"
           "$RUNNER_TEMP/toolchain-editor/bin/python" -m pip install --require-hashes -r .github/scripts/requirements-toolchain.txt
           "$RUNNER_TEMP/toolchain-editor/bin/python" .github/scripts/update-rust-toolchain.py --self-test
-      - uses: EmbarkStudios/cargo-deny-action@v2.1.3
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
 
   docs:
     # Also the skill check: both build xtask.

@@ -50,6 +50,8 @@ pub enum AcpError {
     /// its prior context.
     #[error("conversation reset failed: {0}")]
     ResetFailed(String),
+    #[error("conversation reset outcome is unknown: {0}")]
+    ResetOutcomeUnknown(String),
 }
 
 /// Whether an agent's startup message reports a missing login.
