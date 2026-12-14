@@ -12,8 +12,9 @@ interface Props {
   /** The stored description, or null while it loads. */
   stored: string | null;
   readOnly?: boolean;
-  /** Set to a function that sends any waiting save now; the parent awaits it before renaming, deleting or leaving. */
-  flushRef: RefObject<(() => Promise<void>) | null>;
+  /** Set to a function that sends any unsaved text now, or awaits the save in flight, and resolves to its outcome; the
+   *  parent awaits it before renaming, deleting or leaving. */
+  flushRef: RefObject<(() => Promise<SaveOutcome>) | null>;
 }
 
 /** Keyed by profile, so a switch remounts it and every save names the profile it was typed for. */
@@ -23,27 +24,40 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
   const [edited, setEdited] = useState<string | null>(null);
   const value = edited ?? stored ?? "";
   const [status, setStatus] = useState<Status>({ kind: "idle" });
+  const inputRef = useRef<HTMLInputElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waiting = useRef<string | null>(null);
-  // Only the newest save may set the status.
+  // Text whose newest save didn't commit; the next flush resends it.
+  const unsaved = useRef<string | null>(null);
+  const inFlight = useRef<Promise<SaveOutcome> | null>(null);
+  const latest = useRef<string | null>(null);
   const seq = useRef(0);
   const mounted = useRef(true);
 
-  const save = async (text: string) => {
+  const save = (text: string): Promise<SaveOutcome> => {
     const mine = ++seq.current;
     if (mounted.current) setStatus({ kind: "saving" });
     const trimmed = text.trim();
-    const outcome = await updateProfileSettings(profile, { description: trimmed ? trimmed : null });
-    if (!mounted.current || mine !== seq.current) return;
-    setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });
+    const request = updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
+      if (mine !== seq.current) return outcome;
+      unsaved.current = outcome === "committed" ? null : text;
+      // A save shows its outcome only while the field still holds the text it sent.
+      if (mounted.current && latest.current === text) {
+        setStatus(outcome === "committed" ? { kind: "saved" } : { kind: "error", outcome });
+      }
+      return outcome;
+    });
+    inFlight.current = request;
+    return request;
   };
 
-  const flush = async () => {
+  const flush = async (): Promise<SaveOutcome> => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-    const text = waiting.current;
+    const text = waiting.current ?? unsaved.current;
     waiting.current = null;
-    if (text !== null) await save(text);
+    if (text !== null) return save(text);
+    return inFlight.current ?? "committed";
   };
 
   useEffect(() => {
@@ -65,6 +79,8 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
 
   const onChange = (text: string) => {
     setEdited(text);
+    setStatus({ kind: "idle" });
+    latest.current = text;
     waiting.current = text;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), DESCRIPTION_SAVE_DELAY_MS);
@@ -91,7 +107,11 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
               {status.outcome === "uncertain" ? "Couldn't confirm it saved" : "Couldn't save"}
               <button
                 type="button"
-                onClick={() => void save(value)}
+                onClick={() => {
+                  // The button unmounts while saving, so keep the keyboard in the field it saves.
+                  inputRef.current?.focus();
+                  void save(value);
+                }}
                 className="underline underline-offset-2 cursor-pointer hover:text-text-primary"
               >
                 Try again
@@ -102,6 +122,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, flushRef }:
       </div>
       <p className={`${FIELD_HINT} mb-2`}>So you can tell your Profiles apart.</p>
       <input
+        ref={inputRef}
         id={id}
         type="text"
         value={value}

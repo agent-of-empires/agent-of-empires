@@ -10,6 +10,7 @@ import {
   getProfileSettings,
   renameProfile,
   setDefaultProfile,
+  type SaveOutcome,
 } from "../../lib/api";
 import type { HooksOverride, ProfileInfo, ProfileSettingsResponse } from "../../lib/types";
 import { buildEffectiveHooks } from "../../lib/profileHooks";
@@ -69,7 +70,9 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState<NameInput | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const flushDescription = useRef<(() => Promise<void>) | null>(null);
+  const flushDescription = useRef<(() => Promise<SaveOutcome>) | null>(null);
+  // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
+  const [refocusDelete, setRefocusDelete] = useState(false);
   // Drops a slow load for a previously selected profile.
   const loadSeq = useRef(0);
 
@@ -77,6 +80,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     void flushDescription.current?.();
     setSelected(name);
     setConfirmingDelete(false);
+    setRefocusDelete(false);
     setProfileSettings(null);
     setGlobalHooks(undefined);
     const seq = ++loadSeq.current;
@@ -94,13 +98,29 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   const reload = async () => setProfiles(await fetchProfiles());
 
+  // Try again after a failed first load selects as the first load does: the Profile a reload reopens, else the default.
+  const showLoaded = (list: ProfileInfo[]) => {
+    setProfiles(list);
+    const want = reopenDetail.current;
+    const reopened = want !== null && list.some((p) => p.name === want) ? want : null;
+    selectProfile(reopened ?? list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
+  };
+
   const openDetail = (name: string, replace = false) => {
-    if (wide) return;
+    if (wide) {
+      // A Profile page opened on a phone keeps naming the selection, so narrowing again shows the Profile its controls edit.
+      const opened = settingsSubPageOf(location.state)?.profile;
+      if (opened !== undefined && opened !== name) openDetailEntry(name, true);
+      return;
+    }
+    openDetailEntry(name, replace);
+  };
+
+  const openDetailEntry = (name: string, replace: boolean) =>
     navigate(
       { pathname: location.pathname, search: location.search },
       { replace, state: { settingsSubPage: { label: name, back: "Profiles", profile: name } } },
     );
-  };
 
   // Entering the detail focuses the header's title (the Profile's name); leaving it returns focus to the row it was
   // opened from.
@@ -148,7 +168,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     if (mode === "rename" && trimmed === selected) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    if (mode === "rename") await flushDescription.current?.();
+    // A rename replaces the description field, so it waits for the description to save and stops if it didn't.
+    if (mode === "rename" && ((await flushDescription.current?.()) ?? "committed") !== "committed") {
+      return setError(`The description didn't save, so ${selected} wasn't renamed.`);
+    }
     const ok = mode === "create" ? await createProfile(trimmed) : await renameProfile(selected, trimmed);
     if (!ok) return setError(mode === "create" ? `Couldn't create ${trimmed}.` : `Couldn't rename ${selected}.`);
     if (mode === "rename") await onRenamed();
@@ -162,6 +185,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const handleDelete = async (name: string) => {
     await flushDescription.current?.();
     if (!(await deleteProfile(name))) {
+      setRefocusDelete(true);
       setConfirmingDelete(false);
       return setError(`Couldn't delete ${name}.`);
     }
@@ -237,7 +261,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       <div className="space-y-4" data-testid="profiles-section">
         {explainer}
         <p className="text-[15px] md:text-body text-status-error">Couldn't load your Profiles.</p>
-        <button type="button" onClick={() => void reload()} className={BUTTON_SECONDARY_SM}>
+        <button type="button" onClick={() => void fetchProfiles().then(showLoaded)} className={BUTTON_SECONDARY_SM}>
           Try again
         </button>
       </div>
@@ -355,8 +379,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                           </button>
                           <button
                             type="button"
+                            autoFocus={refocusDelete}
                             onClick={() => {
                               setError(null);
+                              setRefocusDelete(false);
                               setConfirmingDelete(true);
                             }}
                             className={BUTTON_DANGER_GHOST_SM}
@@ -387,7 +413,15 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                     >
                       Delete {selectedInfo.name}
                     </button>
-                    <button type="button" autoFocus onClick={() => setConfirmingDelete(false)} className={BUTTON_GHOST}>
+                    <button
+                      type="button"
+                      autoFocus
+                      onClick={() => {
+                        setRefocusDelete(true);
+                        setConfirmingDelete(false);
+                      }}
+                      className={BUTTON_GHOST}
+                    >
                       Cancel
                     </button>
                   </div>
