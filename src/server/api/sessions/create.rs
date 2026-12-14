@@ -1266,8 +1266,11 @@ pub(super) async fn claim_suggestion_link(
         // Liveness is read under the instances lock the claim holds, so a Session
         // a concurrent start just recorded cannot be judged gone.
         let rows = instances.blocking_read();
-        let claim = host.with_suggestions_db(|conn, _| {
-            crate::plugin::suggestions::claim_link(
+        // Read on the claim's own connection and profile; a failed lookup leaves
+        // the source unset.
+        let mut source_url = None;
+        let claim = host.with_suggestions_db(|conn, _current| {
+            let claim = crate::plugin::suggestions::claim_link(
                 conn,
                 &profile,
                 &item.provider_id,
@@ -1278,7 +1281,26 @@ pub(super) async fn claim_suggestion_link(
                     auto_start: auto_start.as_ref(),
                 },
                 &|id| rows.iter().any(|i| i.id == id && !i.is_trashed()),
-            )
+            )?;
+            if matches!(claim, Claim::Won) {
+                if let Some(provider) = crate::plugin::suggestions::providers()
+                    .into_iter()
+                    .find(|p| p.id == item.provider_id)
+                {
+                    let source = crate::plugin::suggestions::item_source(
+                        conn, &profile, &provider, &item.id,
+                    );
+                    match source {
+                        Ok(url) => source_url = url,
+                        Err(error) => tracing::warn!(
+                            target: "plugin.suggestions",
+                            %error,
+                            "could not read the claimed item's source"
+                        ),
+                    }
+                }
+            }
+            Ok::<_, rusqlite::Error>(claim)
         })?;
         // The holder's id is named only to a caller that can see that Session, by
         // the rule the Suggestions feed and the session list use. One still being
@@ -1290,7 +1312,7 @@ pub(super) async fn claim_suggestion_link(
                 .iter()
                 .any(|i| i.id == *id && (!cityhall || i.is_structured())),
         };
-        Ok::<_, rusqlite::Error>((claim, visible))
+        Ok::<_, rusqlite::Error>((claim, visible, source_url))
     })
     .await;
     let conflict = |message: &str, holder: String, visible: bool| {
@@ -1301,13 +1323,20 @@ pub(super) async fn claim_suggestion_link(
         (StatusCode::CONFLICT, Json(body)).into_response()
     };
     match claimed {
-        Ok(Ok((Claim::Won, _))) => Ok(Some((origin.clone(), session_id.to_owned(), starting))),
-        Ok(Ok((Claim::Session(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Won, _, source_url))) => Ok(Some((
+            crate::session::SuggestionOrigin {
+                source_url,
+                ..origin.clone()
+            },
+            session_id.to_owned(),
+            starting,
+        ))),
+        Ok(Ok((Claim::Session(holder), visible, _))) => Err(conflict(
             "This suggestion already has a Session",
             holder,
             visible,
         )),
-        Ok(Ok((Claim::Starting(holder), visible))) => Err(conflict(
+        Ok(Ok((Claim::Starting(holder), visible, _))) => Err(conflict(
             "This suggestion is already starting",
             holder,
             visible,
@@ -2314,6 +2343,11 @@ pub(crate) async fn create_session_with(
         Ok(link) => link,
         Err(response) => return response,
     };
+    // The Session stores the origin the host resolved, so its source is the item's,
+    // not whatever a client put in the request.
+    if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
+        origin.source_url = claimed.source_url.clone();
+    }
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard
