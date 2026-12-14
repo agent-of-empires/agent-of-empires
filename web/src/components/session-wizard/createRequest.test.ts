@@ -45,7 +45,9 @@ describe("buildCreateRequest issue_text", () => {
       [true, undefined, undefined],
     ];
     for (const [on, text, want] of cases) {
-      const body = buildCreateRequest({ ...initialData, includeIssueText: on }, false, { issueText: text });
+      const body = buildCreateRequest({ ...initialData, includeIssueText: on }, false, {
+        issueText: text,
+      });
       expect(body.issue_text, JSON.stringify({ on, text })).toBe(want);
     }
   });

@@ -67,11 +67,22 @@ type Workers = Arc<Mutex<HashMap<String, WorkerHandle>>>;
 type SeqMap = std::sync::Mutex<HashMap<String, Arc<SeqCounter>>>;
 
 /// A session's seq counter. Allocation and publication are serialised by `next`, held through
-/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O.
-#[derive(Default, Debug)]
+/// store I/O; `last` mirrors the last allocated seq so a reader never waits on that I/O. `life`
+/// is unique per counter, so a purge can retire the life it removed without refusing a later
+/// row that reuses the id.
+#[derive(Debug)]
 struct SeqCounter {
     next: std::sync::Mutex<u64>,
     last: std::sync::atomic::AtomicU64,
+    life: u64,
+}
+
+static NEXT_SEQ_LIFE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Default for SeqCounter {
+    fn default() -> Self {
+        Self::starting_at(0)
+    }
 }
 
 impl SeqCounter {
@@ -79,6 +90,7 @@ impl SeqCounter {
         Self {
             next: std::sync::Mutex::new(seq),
             last: std::sync::atomic::AtomicU64::new(seq),
+            life: NEXT_SEQ_LIFE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -580,11 +592,7 @@ pub struct SpawnRequest {
 impl SpawnRequest {
     /// `Spawn` resumes a stored conversation; `SpawnFirst` starts one.
     pub(crate) fn resume_kind(&self) -> ResumeKind {
-        if self.stored_acp_session_id.is_some() {
-            ResumeKind::Spawn
-        } else {
-            ResumeKind::SpawnFirst
-        }
+        ResumeKind::spawn(self.stored_acp_session_id.is_some())
     }
 }
 
@@ -764,6 +772,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
+    /// Forget a session whose Structured history is going away and delete its events behind every
+    /// queued write. The writer then refuses any publication still carrying the removed counter's
+    /// life. `checked` reports a failed delete.
+    pub(crate) fn purge_session(&self, session_id: &str, checked: bool) -> anyhow::Result<()> {
+        let life = lock_recover(&self.next_seqs)
+            .get(session_id)
+            .map(|counter| counter.life);
+        self.forget_session(session_id)?;
+        self.sink.delete_session_events(session_id, life, checked)
+    }
+
     /// Seed seq counters from the event store's stored maxima.
     pub fn hydrate_seqs(&self, pairs: impl IntoIterator<Item = (String, u64)>) {
         if let Ok(mut guard) = self.next_seqs.lock() {
@@ -779,6 +798,15 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// progress, so it is safe under other locks.
     pub(crate) fn latest_seq(&self, session_id: &str) -> u64 {
         latest_seq_in(&self.next_seqs, session_id)
+    }
+
+    /// Whether a publish holds the session's seq counter.
+    #[cfg(test)]
+    pub(crate) fn test_seq_counter_held(&self, session_id: &str) -> bool {
+        matches!(
+            session_seq(&self.next_seqs, session_id).next.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     /// The `(epoch, seq)` the session's last install published through for the worker it

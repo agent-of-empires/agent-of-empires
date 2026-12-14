@@ -10,6 +10,13 @@ import { TopBar } from "../TopBar";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 import type { SessionResponse, Workspace } from "../../lib/types";
+import type { PluginPage } from "../../lib/api";
+
+const plugin = vi.hoisted(() => ({ pages: null as PluginPage[] | null }));
+vi.mock("../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../lib/pluginUiContext")>()),
+  usePluginPages: () => plugin.pages,
+}));
 
 afterEach(() => {
   cleanup();
@@ -26,6 +33,7 @@ type TopBarOverrides = {
   onToggleSidebar?: () => void;
   needsYouCount?: number;
   sidebarColumnVisible?: boolean;
+  phoneFloating?: boolean;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
@@ -44,6 +52,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
     onGoDashboard: vi.fn(),
     sidebarColumnVisible: overrides.sidebarColumnVisible ?? false,
     rightColumnVisible: false,
+    phoneFloating: overrides.phoneFloating,
   };
 }
 
@@ -52,6 +61,21 @@ function renderTopBar(overrides: TopBarOverrides = {}) {
 }
 
 describe("TopBar", () => {
+  it("shows plugin page buttons unless a phone's session drawer lists them", () => {
+    plugin.pages = [
+      { plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] },
+    ];
+    try {
+      for (const phoneFloating of [false, true]) {
+        const view = renderTopBar({ phoneFloating });
+        expect(view.queryAllByRole("button", { name: "Board" })).toHaveLength(phoneFloating ? 0 : 1);
+        view.unmount();
+      }
+    } finally {
+      plugin.pages = null;
+    }
+  });
+
   it("renders the DEV badge only on a debug build", () => {
     const off = renderTopBar({ isDevBuild: false });
     expect(off.queryByLabelText("Debug build")).toBeNull();

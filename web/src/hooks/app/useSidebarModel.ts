@@ -22,7 +22,9 @@ import {
   type GroupOrder,
 } from "../../lib/groupOrder";
 import { buildSortValueMap, pluginSortSpecs } from "../../lib/pluginUi";
-import { usePluginUiEntries } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
+import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
+import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
 import { keepUnshown, moveId, orderStartingWith } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
@@ -44,8 +46,8 @@ import { useSessionGroups } from "../useSessionGroups";
 
 export type PluginSortRef = { pluginId: string; entryId: string };
 
-// The plugin sort marker this tab last set on the Daemon, so a reload that lost the pick can clear it. Per tab, as
-// the pick is; another browser that set the same label is indistinguishable and is cleared too.
+// The plugin sort marker this tab last set on the Daemon, so the next load can clear it if the unload clear was lost.
+// Per tab; another browser that set the same label is indistinguishable and is cleared too.
 const MARKER_KEY = "aoe-web-plugin-sort-marker";
 function rememberMarker(label: string | null) {
   try {
@@ -58,6 +60,19 @@ function rememberMarker(label: string | null) {
 function rememberedMarker(): string | null {
   try {
     return sessionStorage.getItem(MARKER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+// The picked plugin sort is per browser, as it only reorders this browser's list.
+const PICK_KEY = "aoe-web-plugin-sort";
+function storedPluginSort(): PluginSortRef | null {
+  const raw = safeGetItem(PICK_KEY);
+  if (!raw) return null;
+  try {
+    const { pluginId, entryId } = (JSON.parse(raw) ?? {}) as Partial<PluginSortRef>;
+    return typeof pluginId === "string" && typeof entryId === "string" ? { pluginId, entryId } : null;
   } catch {
     return null;
   }
@@ -191,9 +206,12 @@ export function useSidebarModel({
   refresh,
 }: Options) {
   const pluginUiEntries = usePluginUiEntries();
-  // Plugin entries die with the Daemon, so the pick is not persisted. A ref whose entry is gone is inert and the
-  // shared sort applies; if the entry reappears the pick resumes.
-  const [pluginSortRef, setPluginSortRef] = useState<PluginSortRef | null>(null);
+  const pluginPages = usePluginPages();
+  // Plugin entries die with the Daemon, so a restored ref may have no entry: it is inert and the shared sort
+  // applies until the entry appears. A focus window shows no list, so it restores nothing.
+  const [pluginSortRef, setPluginSortRef] = useState<PluginSortRef | null>(() =>
+    loadedFocusSessionId() === null ? storedPluginSort() : null,
+  );
   const activePluginSort = useMemo(
     () =>
       (pluginSortRef &&
@@ -228,10 +246,15 @@ export function useSidebarModel({
     pluginSort,
     drawsRepoHeaders: groupBy === "project",
   });
-  // Under Custom, Group headers follow the Daemon's Group order, under Newest first their newest session, and under
+  // Under Custom, Group headers follow the Daemon's Group order, under Newest first or Last activity their newest or latest-used session, and under
   // Name they stay A to Z.
   const comparePaths = useMemo<PathOrder | undefined>(
-    () => (sort === "custom" ? groupPathComparator(mergeGroupOrder(groupOrder)) : sort === "newest" ? sort : undefined),
+    () =>
+      sort === "custom"
+        ? groupPathComparator(mergeGroupOrder(groupOrder))
+        : sort === "newest" || sort === "last_activity"
+          ? sort
+          : undefined,
     [sort, groupOrder],
   );
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
@@ -376,10 +399,23 @@ export function useSidebarModel({
     },
     [viewWritable, changeSidebarView],
   );
+  // None before the first read: a view write holds off reads older than it, so a restored pick's marker would hide the
+  // Daemon's grouping and sort until the next poll.
+  const viewRead = polledView !== null;
   const wantedMarker = useMemo(() => {
-    const label = pluginSortRef ? activePluginSort?.label : undefined;
+    const label = viewRead && pluginSortRef ? activePluginSort?.label : undefined;
     return label?.trim() ? [...label].slice(0, 64).join("") : null;
-  }, [pluginSortRef, activePluginSort]);
+  }, [viewRead, pluginSortRef, activePluginSort]);
+  const shownMarker = view.web_plugin_sort;
+  // Another page cleared the marker while this one still applies its plugin sort. Declared before the effect that
+  // first sends it, so a new pick is not sent twice.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (shownMarker === undefined && markerSent.current === wantedMarker) {
+      markerSent.current = null;
+      sendMarker(wantedMarker);
+    }
+  }, [shownMarker, wantedMarker, sendMarker]);
   useEffect(() => {
     wantedRef.current = wantedMarker;
     sendMarker(wantedMarker);
@@ -398,7 +434,8 @@ export function useSidebarModel({
     window.addEventListener("pagehide", onHide);
     return () => window.removeEventListener("pagehide", onHide);
   }, []);
-  // A reload starts with no plugin sort, so a marker this tab set before it, and that the Daemon still shows, is stale.
+  // A marker this tab set before a reload, and that the Daemon still shows, is stale unless the restored pick applies,
+  // which is known once the first plugin fetch lands.
   const staleChecked = useRef(false);
   const clearStaleMarker = useCallback(
     (loaded: boolean, daemonMarker: string | undefined) => {
@@ -416,7 +453,7 @@ export function useSidebarModel({
     },
     [viewWritable, sendMarker],
   );
-  const loaded = polledView !== null;
+  const loaded = viewRead && (pluginSortRef === null || pluginPages !== null);
   const daemonMarker = polledView?.web_plugin_sort;
   useEffect(() => clearStaleMarker(loaded, daemonMarker), [loaded, daemonMarker, clearStaleMarker]);
 
@@ -427,6 +464,7 @@ export function useSidebarModel({
       if (next !== sort && refuseWhileSaving()) return;
       reportFeatureUse(SORT_FEATURE[next]);
       setPluginSortRef(null);
+      safeRemoveItem(PICK_KEY);
       if (next === sort) {
         sendMarker(null);
         return;
@@ -448,9 +486,10 @@ export function useSidebarModel({
   const selectPluginSort = useCallback((ref: PluginSortRef) => {
     reportFeatureUse("sort_plugin");
     setPluginSortRef(ref);
+    safeSetItem(PICK_KEY, JSON.stringify(ref));
   }, []);
 
-  // Under Name or Newest first a drag switches to Custom starting from the order on screen, so nothing else moves.
+  // Under any sort but Custom a drag switches to Custom starting from the order on screen, so nothing else moves.
   const frozen = sort !== "custom" && !pluginSort;
   const onScreenOrder = useCallback(
     (): ShownOrder => ({
@@ -503,7 +542,7 @@ export function useSidebarModel({
     },
     [dropUndo, changeOrdering],
   );
-  /** Under Name or Newest first, commits `patch` with the Group order on screen and the switch to Custom, with
+  /** Under any sort but Custom, commits `patch` with the Group order on screen and the switch to Custom, with
    *  `header`, a Group header drag, on top of them. */
   const switchToCustom = useCallback(
     (patch: ShownOrder, header?: { profile: string; path: string; over: string; after: boolean }) => {

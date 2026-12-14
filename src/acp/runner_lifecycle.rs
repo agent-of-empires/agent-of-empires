@@ -113,6 +113,17 @@ pub enum ResumeKind {
     SpawnFirst,
 }
 
+impl ResumeKind {
+    /// The spawn kind for a session: a first start until it has a stored ACP session id.
+    pub fn spawn(has_stored_acp_session_id: bool) -> Self {
+        if has_stored_acp_session_id {
+            Self::Spawn
+        } else {
+            Self::SpawnFirst
+        }
+    }
+}
+
 /// When the current start was admitted, and whether it is a session's first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerStart {

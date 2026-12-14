@@ -52,7 +52,7 @@ export function TerminalConnectionBanners({
   if (paneDead) {
     return (
       <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
-        <span className="text-xs text-status-error">Agent exited</span>
+        <span className="text-xs md:text-meta text-status-error">Agent exited</span>
         {onRestart && (
           <button
             type="button"
@@ -73,14 +73,14 @@ export function TerminalConnectionBanners({
     if (!slow || daemon === "down") return null;
     return (
       <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
-        <span className="text-xs text-status-waiting">Reconnecting…</span>
+        <span className="text-xs md:text-meta text-status-waiting">Reconnecting…</span>
       </div>
     );
   }
   if (retryCount >= maxRetries) {
     return (
       <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
-        <span className="text-xs text-status-error">Connection lost</span>
+        <span className="text-xs md:text-meta text-status-error">Connection lost</span>
         <button type="button" onClick={onRetry} className={BUTTON_INLINE}>
           Retry
         </button>

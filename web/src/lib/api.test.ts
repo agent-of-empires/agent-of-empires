@@ -225,7 +225,6 @@ const requestCases: RequestCase[] = [
     () => api.dismissUpdate("1.2.3"),
     { body: { version: "1.2.3" }, result: true },
   ],
-  ["POST /api/app-state/web-tour-seen", () => api.markWebTourSeen(), { result: true }],
   ["GET /api/git/branches?path=%2Frepo", () => api.fetchBranches("/repo")],
   ["GET /api/git/branches?path=%2Frepo&include_remote=true", () => api.fetchBranches("/repo", true)],
   ["GET /api/git/worktrees?path=%2Frepo", () => api.fetchWorktrees("/repo")],
@@ -233,16 +232,6 @@ const requestCases: RequestCase[] = [
     "GET /api/git/is-repo?path=%2Fr",
     () => api.fetchIsGitRepo("/r"),
     { respond: json({ is_git_repo: false }), result: false },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u"),
-    { body: { url: "u" }, respond: json({ path: "/c" }), result: { ok: true, path: "/c" } },
-  ],
-  [
-    "POST /api/git/clone",
-    () => api.cloneRepo("u", { destination: "/d", shallow: true, bare: true }),
-    { body: { url: "u", destination: "/d", shallow: true, bare: true } },
   ],
   ["GET /api/sessions/weird%2Fid/acp/context-primer?before_seq=42", () => api.fetchContextPrimer("weird/id", 42)],
   [
@@ -315,10 +304,14 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: true },
+    { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  ["DELETE /api/sessions/s1/queue", () => api.clearServerQueue("s1"), { result: true }],
+  [
+    "DELETE /api/sessions/s1/queue",
+    () => api.clearServerQueue("s1"),
+    { respond: new Response(null, { status: 204 }), result: "cleared" },
+  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1435,6 +1428,40 @@ describe("installAcpAgent", () => {
   });
 });
 
+describe("installAgentAdapter", () => {
+  it.each([
+    ["success", json({ agent: "claude", adapter: "claude-agent-acp" }), null],
+    [
+      "passphrase",
+      json({ error: "elevation_required" }, 403),
+      { message: "Confirm your passphrase, then install again.", retry: true },
+    ],
+    ["refusal", json({ error: "not_installable", message: "Can't." }, 400), { message: "Can't.", retry: false }],
+    ["silent refusal", new Response("", { status: 500 }), { message: "Server returned 500", retry: false }],
+    [
+      "failed npm run",
+      json({ error: "install_failed", message: "npm ci failed." }, 500),
+      { message: "npm ci failed.", retry: true },
+    ],
+    ["proxy timeout", new Response("", { status: 524 }), { message: "Server returned 524", retry: true }],
+    // The code decides, so the form offers the command to run by hand.
+    [
+      "failed Node download",
+      json({ error: "node_download_failed", message: "Couldn't download Node: fetch." }, 502),
+      { message: "Couldn't download Node: fetch.", retry: false },
+    ],
+    [
+      "stalled download or npm run",
+      json({ error: "install_timeout", message: "`npm ci` did not finish within 180s." }, 504),
+      { message: "`npm ci` did not finish within 180s.", retry: true },
+    ],
+  ])("maps %s", async (_name, response, expected) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.installAgentAdapter("my agent")).toEqual(expected);
+    expect(lastCall()).toMatchObject({ url: "/api/acp/agents/my%20agent/install", init: { method: "POST" } });
+  });
+});
+
 describe("project mutations", () => {
   const calls: [string, () => Promise<{ ok: boolean; error?: string }>][] = [
     ["createProject", () => api.createProject({ path: "/p", scope: "global", profile: "default" })],
@@ -1650,6 +1677,24 @@ describe("createSession errors", () => {
     expect(init?.body).toBeUndefined();
   });
 
+  it("sends both auto start limits on the switch", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.putSuggestionAutoStart("acme.sugg", "assigned", true, 5, 2)).toEqual({
+      ok: true,
+      data: undefined,
+    });
+    const [url, init] = fetchSpy.mock.calls.at(-1)!;
+    expect(url).toBe("/api/suggestions/auto-start");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(init?.body as string)).toEqual({
+      provider_id: "acme.sugg",
+      criterion: "assigned",
+      enabled: true,
+      cap: 5,
+      in_flight: 2,
+    });
+  });
+
   describe("startSuggestions", () => {
     const items = [
       { provider_id: "acme.sugg", id: "i1" },
@@ -1763,16 +1808,24 @@ describe("createSession errors", () => {
     expect(lastCall().url).toBe("/api/sessions/create-progress/k%2F1");
     fetchSpy.mockResolvedValueOnce(empty(404));
     expect(await api.fetchCreateProgress("k")).toBeNull();
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreateProgress("k")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    fetchSpy.mockResolvedValueOnce(json(progress));
+    await api.fetchCreateProgress("k", true);
+    expect(lastCall().url).toBe("/api/sessions/create-progress/k?wait=session_id");
   });
-});
 
-it("cloneRepo maps server and network errors", async () => {
-  fetchSpy.mockResolvedValueOnce(json({ message: "no repo" }, 404));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "no repo" });
-  fetchSpy.mockResolvedValueOnce(empty(500));
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Clone failed (500)" });
-  offline();
-  expect(await api.cloneRepo("u")).toEqual({ ok: false, error: "Network error: offline" });
+  it("fetchCreationOutcome names only an orphaned create", async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response("{}", { status: 409, headers: { "aoe-error-code": "create_outcome_unknown" } }),
+    );
+    expect(await api.fetchCreationOutcome("s/1")).toBe(api.CREATE_OUTCOME_UNKNOWN);
+    expect(lastCall().url).toBe("/api/sessions/s%2F1/creation");
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.fetchCreationOutcome("s1")).toBeNull();
+  });
 });
 
 describe("passkey ceremonies", () => {

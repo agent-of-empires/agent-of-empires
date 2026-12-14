@@ -12,8 +12,16 @@ it.each([
   [`${ESC}[2K${ESC}[1Aredraw`, true, "redraw"],
   ["plain text", false, "plain text"],
   [`docs say: prefix is "${ESC}[" then params`, false, undefined],
-  [link("https://x.com", "click"), true, undefined],
-  [`${ESC}]0;title${ESC}\\`, true, undefined],
+  [link("https://x.com", "click"), true, "click"],
+  [` ❯ 3. ${link("https://x.com", "Type something.", "\x07")}`, true, " ❯ 3. Type something."],
+  [`${ESC}]0;title${ESC}\\`, true, ""],
+  // An OSC cut off by the row's end matches nothing, and its payload stops at the next ESC, so it keeps the text after it.
+  [`1. Postgres ${ESC}]8;;https://x.com`, false, `1. Postgres ${ESC}]8;;https://x.com`],
+  [
+    `${ESC}]8;;https://x.com Type something.${ESC}]8;;${ESC}\\ more`,
+    true,
+    `${ESC}]8;;https://x.com Type something. more`,
+  ],
 ])("hasAnsi/stripAnsi(%j)", (text, has, stripped) => {
   expect(hasAnsi(text)).toBe(has);
   if (stripped !== undefined) expect(stripAnsi(text)).toBe(stripped);

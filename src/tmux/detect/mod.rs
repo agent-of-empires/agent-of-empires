@@ -3,10 +3,13 @@
 //! a matcher; the highest matching priority wins. The hook file is a rule too.
 
 mod adapter;
+mod declared;
 mod input_line;
 mod manifest;
 mod omp;
 mod region;
+
+pub use declared::DeclaredRule;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -114,11 +117,16 @@ impl<'a> Observation<'a> {
     }
 }
 
-/// Adapter-defined semantic identity of non-screen evidence.
+/// The detector and adapter-defined identity of non-screen evidence, which a cached
+/// verdict is only reusable under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservationKey {
     detector: &'static str,
-    token: u64,
+    /// The compiled detector itself, so replacing a plugin's declared rules invalidates a
+    /// cached verdict even though the agent name and evidence are unchanged.
+    identity: usize,
+    /// The adapter's semantic identity of the non-screen evidence, when it has one.
+    token: Option<u64>,
 }
 
 pub(super) struct Detector {
@@ -139,14 +147,12 @@ impl Detector {
         self.manifest.hook_age_bounds()
     }
 
-    pub(super) fn observation_key(
-        &'static self,
-        observation: &Observation<'_>,
-    ) -> Option<ObservationKey> {
-        (self.adapter.observation_token)(observation).map(|token| ObservationKey {
+    pub(super) fn observation_key(&'static self, observation: &Observation<'_>) -> ObservationKey {
+        ObservationKey {
             detector: &self.manifest.id,
-            token,
-        })
+            identity: std::ptr::from_ref(self) as usize,
+            token: (self.adapter.observation_token)(observation),
+        }
     }
 
     pub(super) fn mode_label<'a>(&self, screen: &'a str) -> Option<&'a str> {
@@ -196,15 +202,37 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
     map
 });
 
+/// A built-in manifest outranks a plugin's declared rules, so a fallback the
+/// host still ships keeps reading as it always did.
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
-    MANIFESTS.get(agent)
+    MANIFESTS.get(agent).or_else(|| declared::detector(agent))
+}
+
+/// Replaces the pane rules plugins declared for their agents. An agent left out
+/// stops being read from its pane.
+pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)>) {
+    declared::install(declarations);
+}
+
+/// Detection from an agent's declared pane rules alone, `None` when it declares
+/// none, so a caller can keep its own detector for every other agent.
+pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
+    let detector = declared::detector(agent)?;
+    Some(detector.detect(screen, &Observation::new("", None, true)))
 }
 
 pub(super) fn plain_capture_policy() -> CapturePolicy {
     adapter::PLAIN.capture
 }
 
+/// Whether the host compiles a manifest for `agent`, which is what a prompt
+/// reading surface needs; [`has_detector`] also covers a plugin's declared rules.
 pub fn has_manifest(agent: &str) -> bool {
+    MANIFESTS.contains_key(agent)
+}
+
+/// Whether any pane detector reads `agent`, built-in or declared.
+pub fn has_detector(agent: &str) -> bool {
     detector(agent).is_some()
 }
 

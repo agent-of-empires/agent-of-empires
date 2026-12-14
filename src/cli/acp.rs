@@ -567,7 +567,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
         }
         Err(node::NodeError::NoNode(_)) | Err(node::NodeError::TooOld { .. }) => {
             println!("Downloading Node {} runtime...", node::PINNED_NODE_VERSION);
-            match node::download(app_dir).await {
+            match node::download(app_dir, None).await {
                 Ok(node) => {
                     println!("Installed Node {} at {}", node.version, node.path.display());
                     Some(node)
@@ -589,7 +589,7 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
     let mut all_installed = true;
     for binary in wanted {
         println!("Installing bundled ACP adapter {binary}...");
-        match crate::acp::adapters::install(app_dir, &node, binary) {
+        match crate::acp::adapters::install(app_dir, &node, binary, None) {
             Ok(()) => println!("{binary} ready."),
             Err(e) => {
                 println!("{binary} install failed: {e}");
@@ -1217,7 +1217,13 @@ async fn prompt(session: &str, text: &str) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint)?;
     client
-        .prompt(session, &body, false, crate::daemon::PromptOrigin::Cli)
+        .prompt(
+            session,
+            &body,
+            None,
+            false,
+            crate::daemon::PromptOrigin::Cli,
+        )
         .await
         .map_err(map_http)?;
     println!("prompt accepted ({} bytes)", body.len());
@@ -1349,7 +1355,7 @@ async fn tail(session: &str, since: u64) -> Result<()> {
             Ok(WsMessage::CursorOutsideRetainedHistory) => {
                 eprintln!("warning: cursor outside retained history; some events lost.");
             }
-            Ok(WsMessage::TranscriptSnapshot(_))
+            Ok(WsMessage::TranscriptSnapshot { .. })
             | Ok(WsMessage::TranscriptDelta { .. })
             | Ok(WsMessage::ReducedState { .. }) => {}
             Err(e) => {

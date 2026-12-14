@@ -1,5 +1,5 @@
 {
-  "current_version": 75,
+  "current_version": 80,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -12,7 +12,6 @@
       "has_responded_to_telemetry": "boolean",
       "has_seen_custom_instruction_warning": "boolean",
       "has_seen_non_git_project_warning": "boolean",
-      "has_seen_web_tour": "boolean",
       "has_seen_welcome": "boolean",
       "home_list_height": "number",
       "home_list_width": "number",
@@ -20,10 +19,14 @@
       "home_split_terminal": "boolean",
       "last_browse_dir": "string",
       "last_seen_version": "string",
+      "new_session_last_path": "string",
+      "new_session_last_tool": "string",
+      "new_session_more_options": "boolean",
       "new_session_with_selection_count": "number",
       "project_group_collapsed": [
         "string"
       ],
+      "projects_more_options": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
       "setup_deferred": "boolean",
@@ -239,7 +242,7 @@
         "agent_extra_args": {
           "claude": "string"
         },
-        "agent_status_hooks": "boolean",
+        "agent_hooks": "boolean",
         "auto_resume_on_restart": "boolean",
         "auto_stop_idle_secs": "number",
         "click_action": "string",
@@ -508,6 +511,7 @@
       "import_pending": "boolean",
       "last_accessed_at": "string",
       "last_auto_title": "string",
+      "last_idle_at": "string",
       "launch_executable": "string",
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
@@ -537,6 +541,7 @@
         "error_code": "string",
         "id": "string",
         "origin": "string",
+        "origin_session": "string",
         "synthesized": "boolean",
         "text": "string"
       },
@@ -581,6 +586,9 @@
         }
       },
       "project_path": "string",
+      "prompt_receipts": {
+        "prompt-id": "string"
+      },
       "queued_prompt_next_seq": "number",
       "queued_prompts": [
         {
@@ -781,7 +789,8 @@
       "suggestion": {
         "id": "string",
         "profile": "string",
-        "provider_id": "string"
+        "provider_id": "string",
+        "source_url": "string"
       },
       "terminal_handoff": {
         "context": {

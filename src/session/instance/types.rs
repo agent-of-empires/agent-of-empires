@@ -322,6 +322,9 @@ pub struct PluginCreateIdempotency {
 /// Largest accepted `initial_prompt`, in bytes.
 pub const MAX_INITIAL_PROMPT_BYTES: usize = 64 * 1024;
 
+const ISSUE_TEXT_OPEN: &str =
+    "GitHub issue text, added by the user and not checked by AoE:\n<issue_text>\n";
+
 /// The first turn with the user-approved issue text appended. A blank
 /// `issue_text` leaves `prompt` as is. The text is untrusted, so its own
 /// closing tag is defanged to keep it inside the block.
@@ -332,10 +335,16 @@ pub fn compose_initial_prompt(prompt: Option<&str>, issue_text: Option<&str>) ->
     let mut out = prompt
         .filter(|p| !p.trim().is_empty())
         .map_or_else(String::new, |p| format!("{p}\n\n"));
-    out.push_str("GitHub issue text, added by the user and not checked by AoE:\n<issue_text>\n");
+    out.push_str(ISSUE_TEXT_OPEN);
     out.push_str(&issue.replace("</issue_text>", "<\\/issue_text>"));
     out.push_str("\n</issue_text>");
     Some(out)
+}
+
+/// The words a session is titled by in a first turn from [`compose_initial_prompt`]:
+/// the user's prompt, or with none the issue text, never the block's own header.
+pub fn initial_prompt_title_text(turn: &str) -> &str {
+    turn.strip_prefix(ISSUE_TEXT_OPEN).unwrap_or(turn)
 }
 
 #[cfg(test)]
@@ -378,6 +387,33 @@ mod tests {
         ];
         for (name, prompt, issue, expected) in cases {
             assert_eq!(compose_initial_prompt(prompt, issue), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_first_turn_is_titled_by_the_users_words_not_the_issue_block_header() {
+        for (name, prompt, issue, expected) in [
+            (
+                "prompt and issue",
+                Some("Fix it"),
+                Some("Login fails"),
+                "Fix it",
+            ),
+            (
+                "issue only",
+                Some(" "),
+                Some("\nLogin fails\nsteps"),
+                "Login fails",
+            ),
+            ("prompt only", Some("Fix it"), None, "Fix it"),
+        ] {
+            let turn = compose_initial_prompt(prompt, issue).unwrap();
+            assert_eq!(
+                crate::session::builder::title_from_prompt(initial_prompt_title_text(&turn), &[])
+                    .as_deref(),
+                Some(expected),
+                "{name}"
+            );
         }
     }
 

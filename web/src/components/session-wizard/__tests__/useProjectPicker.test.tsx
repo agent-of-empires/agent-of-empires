@@ -14,7 +14,12 @@ vi.mock("../../../lib/api", () => ({
   fetchProjects: (...args: unknown[]) => fetchProjects(...args),
 }));
 
-const project = (name: string): ProjectInfo => ({ name, path: `/repo/${name}`, scope: "global", pinned: false });
+const project = (name: string): ProjectInfo => ({
+  name,
+  path: `/repo/${name}`,
+  scope: "global",
+  pinned: false,
+});
 
 describe("useProjectPicker profile", () => {
   beforeEach(() => {

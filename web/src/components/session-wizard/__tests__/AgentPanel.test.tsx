@@ -12,7 +12,11 @@ import { agent } from "./fixtures";
 afterEach(cleanup);
 
 const claude = agent("claude");
-const custom = agent("remote-helper", { kind: "custom", acp_capable: false, install_hint: "Configured custom agent" });
+const custom = agent("remote-helper", {
+  kind: "custom",
+  acp_capable: false,
+  install_hint: "Configured custom agent",
+});
 const acpCustom = agent("oc-superpowers", { kind: "custom" });
 const aider = agent("aider", { acp_capable: false });
 
@@ -32,7 +36,10 @@ describe("AgentPickerEssentials", () => {
   };
 
   it("lists installed built-ins, configured custom agents, and plugin-provided agents", () => {
-    const plugin = agent("plugin-agent", { kind: "plugin", install_hint: "Provided by AoE plugin" });
+    const plugin = agent("plugin-agent", {
+      kind: "plugin",
+      install_hint: "Provided by AoE plugin",
+    });
     const { onChange } = renderPicker("claude", [claude, custom, plugin, agent("uninstalled", { installed: false })]);
     expect(screen.queryByRole("button", { name: "uninstalled", exact: true })).toBeNull();
     expect(screen.getAllByText("Custom").length).toBeGreaterThan(0);
@@ -75,7 +82,12 @@ describe("AgentPickerEssentials", () => {
   it("badges an agent by the server lifecycle alone", () => {
     renderPicker("self-hosted", [
       agent("self-hosted", {
-        lifecycle: { state: "deprecated", since: "2026-01-01", note: "upstream shut down", replacement: null },
+        lifecycle: {
+          state: "deprecated",
+          since: "2026-01-01",
+          note: "upstream shut down",
+          replacement: null,
+        },
       }),
     ]);
     expect(screen.getByTestId("wizard-agent-deprecated-badge-self-hosted")).toBeTruthy();
@@ -98,7 +110,9 @@ describe("AgentPanel launch fields", () => {
 
   it("edits the instructions, args and override", () => {
     const { onChange } = renderPanel();
-    fireEvent.change(screen.getByLabelText("Agent instructions"), { target: { value: "be terse" } });
+    fireEvent.change(screen.getByLabelText("Agent instructions"), {
+      target: { value: "be terse" },
+    });
     // Found by their visible labels, which proves the label is tied to the input.
     fireEvent.change(screen.getByLabelText("Additional arguments"), { target: { value: "--x" } });
     fireEvent.change(screen.getByLabelText("Command override"), { target: { value: "cc" } });

@@ -63,7 +63,7 @@ pub use info::InfoDialog;
 pub(crate) use mcp_login::{McpLoginDialog, McpLoginRequest};
 pub use new_group::{NewGroupData, NewGroupDialog};
 pub(crate) use new_session::project_picker_label;
-pub use new_session::{NewSessionData, NewSessionDialog, PromptOrigin};
+pub use new_session::{remember_launch, NewSessionData, NewSessionDialog, PromptOrigin};
 pub use no_agents::{NoAgentsAction, NoAgentsDialog};
 pub use option_picker::{GroupPickerDialog, Pick, SortPickerDialog};
 pub use permission_response::{PermissionResponseChoice, PermissionResponseDialog};

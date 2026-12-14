@@ -97,7 +97,7 @@ test.describe("Session trash flow", () => {
       await page.goto("/");
       await expect(trashToggle(page)).toHaveAccessibleName("Trash, 1 session");
       await dragSidebarHandle(page, 100);
-      const panel = page.locator('[data-tour="sidebar"]');
+      const panel = page.getByRole("navigation", { name: "Sessions sidebar" });
       await expect(panel).toHaveAttribute("data-compact", "true");
 
       const panelBox = (await panel.boundingBox())!;

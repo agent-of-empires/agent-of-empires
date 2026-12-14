@@ -15,21 +15,18 @@ import { UsageCountsBanner } from "./UsageCountsBanner";
 /**
  * The connection and update banners, one at a time, most urgent first: Disconnected, server settings
  * unavailable, Dashboard updated, the Reconnected flash, Update available, then the sandbox image. The push
- * banner may sit below that one, then the phone install banner, both except while Disconnected; the install
- * banner also waits out the tour, whose last step says the same. The usage-counts question comes last, only where
- * `askUsageCounts` says the viewer may answer it, and also waits out the tour. `onRetryServerSettings` is set while
- * /api/about has no answer. `onRetryConnection` is the Disconnected banner's Try again. The sandbox banner
+ * banner may sit below that one, then the phone install banner, both except while Disconnected. The usage-counts
+ * question comes last, only where `askUsageCounts` says the viewer may answer it. `onRetryServerSettings` is set
+ * while /api/about has no answer. `onRetryConnection` is the Disconnected banner's Try again. The sandbox banner
  * comes from `SandboxImageProvider`, which also learns whether a higher banner is covering it.
  */
 export function BannerStack({
   onRetryConnection,
   onRetryServerSettings,
-  tourActive = false,
   askUsageCounts = false,
 }: {
   onRetryConnection: () => void;
   onRetryServerSettings?: () => void;
-  tourActive?: boolean;
   askUsageCounts?: boolean;
 }) {
   const connection = useConnectionBanner();
@@ -57,8 +54,8 @@ export function BannerStack({
     <>
       {top}
       <PushHealthBanner hidden={connection === "down"} />
-      <InstallBanner hidden={connection === "down" || tourActive} />
-      {askUsageCounts && <UsageCountsBanner hidden={connection === "down" || tourActive} />}
+      <InstallBanner hidden={connection === "down"} />
+      {askUsageCounts && <UsageCountsBanner hidden={connection === "down"} />}
     </>
   );
 }

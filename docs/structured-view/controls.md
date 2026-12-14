@@ -34,6 +34,8 @@ destructive_require_double_confirm = true
 
 The card clears as soon as your decision is accepted, and resolving one that already settled (a concurrent decision, or the watchdog) clears it quietly instead of erroring. An expired approval sends the agent a structured cancellation, so it usually asks again.
 
+On a phone, a pending approval, plan or question also shows in a bar just above the composer, which stays while the composer is folded away. A new request never opens anything by itself. **Answer** opens a sheet on the oldest request, with the same buttons as its card (a destructive one keeps its hold), and its arrows step through the rest. **Show in chat**, Escape or a swipe down folds the sheet back to the bar and keeps what you had typed; Show in chat also scrolls to the request's card. On a plan, **Keep planning** declines it and puts the cursor in the composer for your reply.
+
 Some agents put a **question** in the permission options rather than an allow/deny vocabulary (pi's `ask_user_question` sends one `allow_once` option per answer). The daemon spots that (every option carries the same kind, so there is no allow/deny meaning to read) and renders the labels as one button each. **Dismiss** cancels the request rather than answering it, so the agent is never handed an answer you did not pick, and a destructive tool keeps its hold-to-confirm on every answer that would run it. Lists mixing kinds stay on the Allow / Always / Deny buttons.
 
 ### Approving from the TUI home list

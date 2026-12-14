@@ -1,17 +1,17 @@
 //! Consumes `_meta.aoe` on inbound `session/update` frames, in arrival order,
 //! before anything maps them to events.
 
+use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope};
 use crate::acp::state::{Event, IntegrationLostReason};
-use agent_client_protocol::v1::schema::SessionNotification;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
 struct Frame {
-    notification: SessionNotification,
+    admitted: Admitted,
     local_prompt_signals: bool,
     /// Whether its lease may be taken: live, not replayed history. Decided on
     /// arrival, as a held frame is released after the load ends.
@@ -29,7 +29,7 @@ pub(super) struct Lifecycle {
 }
 
 pub(super) struct Delivered {
-    pub(super) notification: SessionNotification,
+    pub(super) admitted: Admitted,
     pub(super) local_prompt_signals: bool,
     pub(super) epoch: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
@@ -102,12 +102,12 @@ impl AoeIngress {
 
     pub(super) fn ingest(
         &self,
-        notification: SessionNotification,
+        admitted: Admitted,
         local_prompt_signals: bool,
         epoch: u64,
         now_ms: i64,
     ) -> Ingested {
-        let update = serde_json::to_value(&notification.update);
+        let update = serde_json::to_value(&admitted.notification.update);
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
         let is_adapter_frame = !update.as_ref().is_ok_and(aoe_meta::is_anchored);
@@ -135,7 +135,7 @@ impl AoeIngress {
             // Invalid but anchored: a tailer frame, takes no number.
             Err(_) if !is_adapter_frame => {
                 return Ingested::Deliver(vec![Delivered {
-                    notification,
+                    admitted,
                     local_prompt_signals,
                     epoch,
                     lifecycle: None,
@@ -148,7 +148,7 @@ impl AoeIngress {
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
         };
         let frame = Frame {
-            notification,
+            admitted,
             local_prompt_signals,
             admit_leases: local_prompt_signals && !self.loading_history.load(Ordering::Relaxed),
             epoch,
@@ -160,7 +160,7 @@ impl AoeIngress {
         if arrival.after_adapter_sequence.is_some() && order.held_full() && !proxied {
             drop(order);
             return Ingested::Deliver(vec![Delivered {
-                notification: frame.notification,
+                admitted: frame.admitted,
                 local_prompt_signals,
                 epoch,
                 lifecycle: None,
@@ -204,7 +204,7 @@ impl AoeIngress {
                 continue;
             }
             deliver.push(Delivered {
-                notification: frame.notification,
+                admitted: frame.admitted,
                 local_prompt_signals: frame.local_prompt_signals,
                 epoch: frame.epoch,
                 lifecycle,
@@ -293,15 +293,20 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 mod tests {
     use super::*;
     use crate::acp::acp_client::update_events::lifecycle_events;
-    use agent_client_protocol::v1::schema::{SessionUpdate, ToolCall};
+    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, ToolCall};
     use serde_json::json;
 
-    fn frame(id: &str, aoe: serde_json::Value) -> SessionNotification {
+    fn frame(id: &str, aoe: serde_json::Value) -> Admitted {
         let mut tc = ToolCall::new(id.to_string(), "T");
         if !aoe.is_null() {
             tc.meta = json!({ "aoe": aoe }).as_object().cloned();
         }
-        SessionNotification::new("s", SessionUpdate::ToolCall(tc))
+        Admitted {
+            notification: SessionNotification::new("s", SessionUpdate::ToolCall(tc)),
+            from_child: false,
+            announced: false,
+            delegation: None,
+        }
     }
 
     fn ids(ingested: Ingested) -> Vec<String> {
@@ -310,7 +315,7 @@ mod tests {
         };
         frames
             .into_iter()
-            .map(|d| match d.notification.update {
+            .map(|d| match d.admitted.notification.update {
                 SessionUpdate::ToolCall(tc) => tc.tool_call_id.0.to_string(),
                 _ => unreachable!(),
             })
@@ -673,7 +678,7 @@ mod tests {
         };
         let delivered: Vec<_> = frames
             .iter()
-            .map(|d| match &d.notification.update {
+            .map(|d| match &d.admitted.notification.update {
                 SessionUpdate::ToolCall(tc) => tc.tool_call_id.0.to_string(),
                 _ => unreachable!(),
             })

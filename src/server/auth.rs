@@ -300,6 +300,15 @@ fn requires_elevation(method: &axum::http::Method, path: &str) -> bool {
         return true;
     }
 
+    // Installs an Agent's ACP adapter, running npm on the host.
+    if method == Method::POST
+        && path
+            .strip_prefix("/api/acp/agents/")
+            .is_some_and(|rest| rest.ends_with("/install"))
+    {
+        return true;
+    }
+
     // Adding or removing a passkey changes who can sign in.
     if method == Method::POST
         && (path == "/api/passkeys/register/start" || path == "/api/passkeys/register/finish")
@@ -1690,6 +1699,7 @@ mod tests {
                 "/api/profiles/work/acp-defaults/claude/model",
             ),
             (Method::PATCH, "/api/sessions/abc123/mcp-access"),
+            (Method::POST, "/api/acp/agents/claude/install"),
             (Method::POST, "/api/login/logout-all"),
             (Method::DELETE, "/api/login/sessions/abc123"),
             (Method::POST, "/api/passkeys/register/start"),
@@ -1720,7 +1730,6 @@ mod tests {
             (Method::POST, "/api/sessions/abc/ensure"),
             (Method::PATCH, "/api/sessions/abc/notifications"),
             (Method::DELETE, "/api/workspaces"),
-            (Method::POST, "/api/git/clone"),
             (Method::POST, "/api/projects"),
             (Method::DELETE, "/api/projects/myproj"),
             (Method::PATCH, "/api/projects/myproj"),
@@ -1728,7 +1737,6 @@ mod tests {
             (Method::POST, "/api/push/unsubscribe"),
             // Cosmetic UI state and the update banner grant no capability; the
             // handlers still enforce read_only.
-            (Method::POST, "/api/app-state/web-tour-seen"),
             (Method::PATCH, "/api/setup"),
             (Method::POST, "/api/app-state/dismiss-update"),
             (Method::PATCH, "/api/app-state/web-ui-state"),

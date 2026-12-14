@@ -167,6 +167,8 @@ pub(crate) struct ProjectRead {
     pub scope: ProjectScope,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub default_base_branch: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub default_tool: Option<String>,
     /// Registry membership is required; synthesized rows need a scoped session reference.
     pub registered: bool,
 }
@@ -1261,6 +1263,7 @@ mod tests {
             merge_key: "/repo".into(),
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
         let base = SessionRead {
@@ -1342,6 +1345,7 @@ mod tests {
             merge_key: "/repo".into(),
             scope: ProjectScope::Profile,
             default_base_branch: None,
+            default_tool: None,
             registered: true,
         }];
         let base = SessionRead {
@@ -1567,6 +1571,7 @@ mod tests {
             "merge_key": "/srv/alpha",
             "scope": {"kind": "profile"},
             "default_base_branch": null,
+            "default_tool": null,
             "registered": true,
         });
         let mut absent = named.clone();

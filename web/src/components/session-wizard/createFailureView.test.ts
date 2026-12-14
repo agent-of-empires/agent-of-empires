@@ -32,13 +32,23 @@ describe("failureView", () => {
       "unapproved hooks",
       failure("agent_hooks_not_approved", "starting"),
       {},
-      { title: "Allow agent hooks to launch", primary: "allow_hooks", secondary: null, detail: null },
+      {
+        title: "Allow agent hooks to launch",
+        primary: "allow_hooks",
+        secondary: null,
+        detail: null,
+      },
     ],
     [
       "image pull",
       failure("sandbox_image_pull_failed", "starting_container"),
       {},
-      { primary: "change_image", secondary: "launch_without_sandbox", row: "sandbox", cue: "image pull failed" },
+      {
+        primary: "change_image",
+        secondary: "launch_without_sandbox",
+        row: "sandbox",
+        cue: "image pull failed",
+      },
     ],
     [
       "latest image pull",
@@ -128,7 +138,12 @@ describe("failureView", () => {
       "missing ACP adapter",
       failure("acp_adapter_missing", null, "Install the adapter."),
       {},
-      { title: "The Session couldn't be created", step: null, detail: "Install the adapter.", secondary: null },
+      {
+        title: "The Session couldn't be created",
+        step: null,
+        detail: "Install the adapter.",
+        secondary: null,
+      },
     ],
     [
       "validation",

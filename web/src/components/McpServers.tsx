@@ -66,10 +66,10 @@ function ServerRow({
   children?: React.ReactNode;
 }) {
   return (
-    <div data-testid="mcp-server-row" data-mcp-key={s.name} className="py-3">
+    <div data-testid="mcp-server-row" data-mcp-key={toggle && onToggle ? toggle.key : undefined} className="py-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[15px] md:text-sm font-medium text-text-primary">{s.name}</span>
-        <span className="font-mono text-[11px] text-text-muted">({s.transport})</span>
+        <span className="font-mono text-[11px] md:text-meta text-text-muted">({s.transport})</span>
         <ProvenanceBadge label={s.provenance} />
         {off && <ProvenanceBadge label="Off" tone="primary" />}
         {((toggle && onToggle) || (onEdit && onDelete)) && (
@@ -102,9 +102,9 @@ function ServerRow({
           </span>
         )}
       </div>
-      <p className="mt-0.5 break-all font-mono text-[12px] text-text-secondary">{detail(s)}</p>
+      <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
       {s.shadowed && s.shadowed.length > 0 && (
-        <p className="mt-0.5 text-[12px] text-text-dim">shadows: {s.shadowed.join(", ")}</p>
+        <p className="mt-0.5 text-meta text-text-secondary">shadows: {s.shadowed.join(", ")}</p>
       )}
       {toggle && (
         <div className="mt-0.5">
@@ -138,18 +138,18 @@ function ConflictModal({
         <h3 className="text-[15px] font-semibold text-text-primary mb-2">
           Conflict: <span className="font-mono">{conflict.name}</span>
         </h3>
-        <p className="text-[13px] leading-normal text-text-secondary mb-3">
+        <p className="text-[13px] md:text-body leading-normal text-text-secondary mb-3">
           This server's definition in the agent's native config changed since AoE last saw it. Pick which side wins. AoE
           never writes back to the native config; keeping AoE's version stores it in the global mcp.json.
         </p>
         <div className="space-y-2 mb-4">
           <div>
-            <span className="text-[12px] text-text-dim">AoE (last seen):</span>
-            <p className="break-all font-mono text-[12px] text-text-primary">{conflict.previous}</p>
+            <span className="text-meta text-text-secondary">AoE (last seen):</span>
+            <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.previous}</p>
           </div>
           <div>
-            <span className="text-[12px] text-text-dim">native (now):</span>
-            <p className="break-all font-mono text-[12px] text-text-primary">{conflict.current}</p>
+            <span className="text-meta text-text-secondary">native (now):</span>
+            <p className="break-all font-mono text-[12px] md:text-meta text-text-primary">{conflict.current}</p>
           </div>
         </div>
         <div className="flex justify-end gap-2">
@@ -185,8 +185,14 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const own = useMcpToggles(GLOBAL_SCOPE, GLOBAL_SCOPE, !data?.profile);
   const ownList = data?.profile ? own.list : toggles.list;
+  const ownListRef = useRef<McpToggleList | null>(ownList);
   const globalLocked = !!data?.profile && own.list === null;
-  const refocus = useRef<string | null>(null);
+  const refocus = useRef<{
+    key: string;
+    waitingForServers: boolean;
+    prevOwnList: McpToggleList | null;
+  } | null>(null);
+  const [refocusReady, setRefocusReady] = useState<object | null>(null);
 
   const { reload: reloadToggles } = toggles;
   const { reload: reloadOwn } = own;
@@ -198,11 +204,14 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     });
     const result = await fetchMcpServers(undefined, refresh);
     if (request === latestLoad.current) {
+      const pending = refocus.current;
       if (result === null) {
         setError(true);
+        if (pending?.waitingForServers) refocus.current = null;
       } else {
         setError(false);
         setData(result);
+        if (pending?.waitingForServers) setRefocusReady(pending);
       }
     }
     await loginsDone;
@@ -237,30 +246,46 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
 
   const agent = data?.agent ?? "";
 
+  useEffect(() => {
+    ownListRef.current = ownList;
+  }, [ownList]);
+
   const onToggle = async (key: string, enabled: boolean | null) => {
-    refocus.current = key;
+    const pending = { key, waitingForServers: false, prevOwnList: ownListRef.current };
+    refocus.current = pending;
     await toggles.pick(key, enabled);
+    if (refocus.current === pending) {
+      pending.prevOwnList = ownListRef.current;
+      pending.waitingForServers = true;
+    }
     reloadOwn();
     await loadServers();
   };
 
   useEffect(() => {
-    const key = refocus.current;
-    if (key === null || toggles.busy) return;
+    const cancel = (event: FocusEvent) => {
+      if (refocus.current === null) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target !== document.body) {
+        refocus.current = null;
+      }
+    };
+    document.addEventListener("focusin", cancel);
+    return () => document.removeEventListener("focusin", cancel);
+  }, []);
+
+  useEffect(() => {
+    const pending = refocus.current;
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (pending === null || toggles.busy || refocusReady !== pending || ownList === pending.prevOwnList) return;
+    refocus.current = null;
     const active = document.activeElement;
-    if (active && active !== document.body) {
-      refocus.current = null;
-      return;
-    }
+    if (active && active !== document.body) return;
     const row = Array.from(document.querySelectorAll<HTMLElement>("[data-mcp-key]")).find(
-      (el) => el.dataset.mcpKey === key,
+      (el) => el.dataset.mcpKey === pending.key,
     );
-    const target = row?.querySelector<HTMLElement>("[aria-pressed=true]");
-    if (target) {
-      target.focus();
-      refocus.current = null;
-    }
-  }, [data, toggles.list, toggles.busy]);
+    row?.querySelector<HTMLElement>("[aria-pressed=true]")?.focus();
+  }, [ownList, toggles.busy, refocusReady]);
 
   const rowFor = (list: McpToggleList | null, s: McpServerView) =>
     ownsToggle(s.provenance)
@@ -366,7 +391,6 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
     toggle: rowFor(toggles.list, entry.s),
     ownToggle: rowFor(ownList, entry.s),
   }));
-  const repeated = new Set(servers.map(({ s }) => s.name)).size !== servers.length;
 
   return (
     <div data-testid="mcp-panel" className="space-y-6">
@@ -439,7 +463,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
               const owned = !readOnly && s.provenance === "global";
               return (
                 <ServerRow
-                  key={repeated ? `${off ? "off" : "on"}:${s.name}` : s.name}
+                  key={`${s.provenance}\0${s.name}`}
                   s={s}
                   off={off}
                   busy={busy || toggles.busy}
@@ -504,7 +528,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
               <div key={s.name} className="flex items-center justify-between gap-3 py-3">
                 <div className="min-w-0">
                   <span className="text-[15px] md:text-sm text-text-primary">{s.name}</span>
-                  <p className="mt-0.5 break-all font-mono text-[12px] text-text-secondary">{detail(s)}</p>
+                  <p className="mt-0.5 break-all font-mono text-[12px] md:text-meta text-text-secondary">{detail(s)}</p>
                 </div>
                 {!readOnly && (
                   <div className="flex shrink-0 gap-1">
