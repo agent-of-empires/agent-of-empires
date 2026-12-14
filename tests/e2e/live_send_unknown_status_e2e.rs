@@ -311,7 +311,7 @@ agent_detect_as = { offline-probe = "omp" }"#,
     );
 
     tmux_ok(&["swap-window", "-d", "-s", agent, "-t", other]);
-    tmux_ok(&["select-window", "-t", &unrelated]);
+    tmux_ok(&["select-window", "-t", agent]);
     wait_for_persisted_status(&h, TITLE, "error");
     h.wait_for_timeout(&format!("✕ {TITLE}"), Duration::from_secs(10));
     manual_size(agent);

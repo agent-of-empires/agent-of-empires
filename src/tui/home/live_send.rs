@@ -706,7 +706,13 @@ impl LiveSendWorker {
                 }
             }
             if let Some(sizing) = pinned_sizing {
-                session.release_size_owner_for_windows(&owner_id, &sizing.resized_windows);
+                if thread_lock_lost.load(Ordering::Relaxed) {
+                    // The successor owns its own window, but a moved pinned
+                    // window would stay manual otherwise.
+                    session.restore_automatic_size_except(&sizing.resized_windows);
+                } else {
+                    session.release_size_owner_for_windows(&owner_id, &sizing.resized_windows);
+                }
             } else {
                 session.release_size_owner(&owner_id);
             }

@@ -3612,12 +3612,6 @@ impl App {
         if instance.is_structured() {
             return Ok(());
         }
-        if instance.status == crate::session::Status::Error
-            && instance.agent_pane.state == crate::session::PanePresence::Alive
-        {
-            self.prepare_native_attachment(session_id, crate::tui::home::panes::NativePane::Agent);
-            return Ok(());
-        }
 
         let tmux_session = instance.tmux_session()?;
 
@@ -3718,8 +3712,12 @@ impl App {
             None => return Ok(()),
         };
         // Undo manual preview sizing so the attaching client gets the full
-        // terminal, and re-assert preview geometry afterwards.
+        // terminal, and re-assert preview geometry afterwards. A pinned Live
+        // Send window carries its own manual option, so reset that one too.
         tmux_session.reset_size_to_latest_client();
+        if let Some(pane) = crate::tmux::utils::first_pane_id(&tmux_session.name()) {
+            tmux_session.reset_pane_window_size_to_latest(&pane);
+        }
         self.home.clear_preview_pane_sync(session_id);
         let attach_result = self.with_raw_mode_disabled(terminal, || tmux_session.attach())?;
 
