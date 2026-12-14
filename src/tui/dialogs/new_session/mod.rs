@@ -2202,7 +2202,9 @@ impl NewSessionDialog {
                 self.error_message = None;
                 if self.available_tools.is_empty() {
                     self.error_message = Some(super::no_agent_error(self.selected_profile()));
-                    self.reveal(|fields| fields.profile);
+                    if fields.profile != FieldIndices::ABSENT {
+                        self.focused_field = fields.profile;
+                    }
                     return DialogResult::Continue;
                 }
                 if self.focused_field == self.path_field() {

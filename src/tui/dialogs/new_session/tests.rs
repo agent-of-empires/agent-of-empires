@@ -1407,6 +1407,7 @@ fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
             Some("No agent is available in profile \"bare\".")
         );
         assert_eq!(focused_row(&dialog), "profile");
+        assert!(!dialog.more_options);
 
         dialog.handle_key(key(KeyCode::Left));
         assert_eq!(dialog.selected_tool(), "staffed-agent");

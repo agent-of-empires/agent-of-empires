@@ -627,7 +627,9 @@ fn test_uppercase_p_picker_switch_profile() {
 fn new_session_agents(view: &mut HomeView) -> Vec<String> {
     view.open_new_session_dialog();
     let dialog = view.new_dialog.as_mut().expect("new session dialog opens");
-    dialog.handle_key(key(KeyCode::Tab));
+    for _ in 0..2 {
+        dialog.handle_key(key(KeyCode::Tab));
+    }
     let first = dialog.selected_tool().to_string();
     let mut agents = vec![first.clone()];
     for _ in 0..8 {

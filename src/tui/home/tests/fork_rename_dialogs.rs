@@ -229,10 +229,10 @@ fn fork_from_selection_preselects_parent_tool() {
 #[serial]
 fn fork_from_selection_preselects_a_parent_agent_declared_only_in_its_profile() {
     let mut env = create_test_env_empty();
-    crate::session::test_support::declare_profile_agents("other", &["acct-fork"], None);
+    crate::session::test_support::declare_profile_agents("work", &["acct-fork"], None);
     let mut inst = observed_fork_parent("claude");
     inst.tool = "acct-fork".into();
-    inst.source_profile = "other".into();
+    inst.source_profile = "work".into();
     let id = inst.id.clone();
     env.view.active_profile = None;
     env.view.add_instance(inst);
