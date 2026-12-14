@@ -1156,7 +1156,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+pub(super) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
     sandbox
         .filter(|sandbox| sandbox.enabled)
         .map(|sandbox| sandbox.container_name.clone())

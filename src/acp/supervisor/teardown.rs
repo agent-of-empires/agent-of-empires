@@ -1319,51 +1319,62 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
-        let mut candidates = self.disowned_candidates().await;
-        let probed = futures_util::future::join_all(candidates.iter().map(|candidate| async {
-            match &candidate.container {
-                Some(name) => Some(probe_sandbox_container(name.clone()).await),
-                None => None,
-            }
-        }))
-        .await;
-        for (candidate, state) in candidates.iter_mut().zip(probed) {
-            candidate.container_state = state;
-        }
+        let candidates = self.disowned_candidates().await;
+        let probed =
+            futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
+                match container {
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                    None => None,
+                }
+            }))
+            .await;
         candidates
+            .into_iter()
+            .zip(probed)
+            .map(|((candidate, _), container_state)| ReapCandidate {
+                container_state,
+                ..candidate
+            })
+            .collect()
     }
 
-    async fn disowned_candidates(&self) -> Vec<ReapCandidate> {
+    /// Each candidate with the container worth probing: none when a stop or a restart of its
+    /// runner was asked for, since the answer would be ignored.
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
             .filter_map(|(id, handle)| {
-                table.running(id).map(|(lease, identity)| ReapCandidate {
-                    id: id.clone(),
-                    lease,
-                    identity,
-                    container: handle
-                        .container
-                        .clone()
-                        .filter(|_| !worker_registry::stop_requested(id)),
-                    container_state: None,
+                table.running(id).map(|(lease, identity)| {
+                    let generation = identity.map_or(0, |identity| identity.generation);
+                    let container = handle.container.clone().filter(|_| {
+                        !worker_registry::stop_requested(id)
+                            && worker_registry::peek_restart_marker(id) != Some(generation)
+                    });
+                    (
+                        ReapCandidate {
+                            id: id.clone(),
+                            lease,
+                            identity,
+                            container_state: None,
+                        },
+                        container,
+                    )
                 })
             })
-            .filter(|c| registry_disowns(&c.id, c.identity))
+            .filter(|(c, _)| registry_disowns(&c.id, c.identity))
             .collect()
     }
 
     /// Tear down one candidate; `None` when a newer epoch replaced it since the snapshot.
-    /// The probe of its container is ignored when a restart was asked for.
     async fn reap_candidate(&self, candidate: ReapCandidate) -> Option<bool> {
         let ReapCandidate {
             id,
             lease,
             identity,
             container_state,
-            ..
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1398,7 +1409,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
-        if !is_restart && container_state == Some(ContainerState::Gone) {
+        if !is_restart
+            && container_state == Some(ContainerState::Gone)
+            && !worker_registry::stop_requested(&id)
+        {
             super::publish_next_persisted(
                 &*self.sink,
                 &self.next_seqs,
@@ -1435,7 +1449,6 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
-    container: Option<String>,
     container_state: Option<ContainerState>,
 }
 

@@ -102,38 +102,47 @@ impl EventStore {
         &self,
         session_id: &str,
     ) -> Option<(String, i64, Option<StartupCause>)> {
-        let (json, created_at, assigned): (String, i64, bool) = self
-            .conn()
-            .query_row(
-                "SELECT event_json, created_at, EXISTS(
-                     SELECT 1 FROM acp_events a
-                     WHERE a.session_id = ?1 AND a.seq > e.seq
-                       AND a.discriminant = 'AcpSessionAssigned')
-                 FROM acp_events e
-                 WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
-                 ORDER BY e.seq DESC LIMIT 1",
-                params![session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        if assigned {
-            return None;
-        }
-        match decode_logged(&json, session_id, "unassigned_startup_error")? {
-            Event::AgentStartupError { message, cause } => Some((message, created_at, cause)),
-            _ => None,
-        }
+        self.read_unassigned_startup_error(session_id).flatten()
     }
 
     /// The session's container is gone and nothing has started it since: automatic restarts
-    /// wait for an explicit start.
-    pub fn waits_on_missing_container(&self, session_id: &str) -> bool {
-        matches!(
-            self.unassigned_startup_error(session_id),
+    /// wait for an explicit start. `None` when the log can't be read.
+    pub fn waits_on_missing_container(&self, session_id: &str) -> Option<bool> {
+        Some(matches!(
+            self.read_unassigned_startup_error(session_id)?,
             Some((_, _, Some(StartupCause::ContainerMissing)))
-        )
+        ))
+    }
+
+    /// `None` when the read fails; `Some(None)` when there is no unassigned startup error.
+    fn read_unassigned_startup_error(
+        &self,
+        session_id: &str,
+    ) -> Option<Option<(String, i64, Option<StartupCause>)>> {
+        let row: Option<(String, i64, bool)> = logged(
+            self.conn()
+                .query_row(
+                    "SELECT event_json, created_at, EXISTS(
+                         SELECT 1 FROM acp_events a
+                         WHERE a.session_id = ?1 AND a.seq > e.seq
+                           AND a.discriminant = 'AcpSessionAssigned')
+                     FROM acp_events e
+                     WHERE e.session_id = ?1 AND e.discriminant = 'AgentStartupError'
+                     ORDER BY e.seq DESC LIMIT 1",
+                    params![session_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional(),
+            "unassigned_startup_error",
+            session_id,
+        )?;
+        let Some((json, created_at, false)) = row else {
+            return Some(None);
+        };
+        match decode_logged(&json, session_id, "unassigned_startup_error")? {
+            Event::AgentStartupError { message, cause } => Some(Some((message, created_at, cause))),
+            _ => None,
+        }
     }
 
     /// The session's current rate-limit park, unless a real continuation

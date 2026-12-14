@@ -1350,7 +1350,7 @@ impl SessionService {
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
         }
-        if needs_resume && self.waits_on_missing_container(id).await {
+        if needs_resume && self.waits_on_missing_container(id).await != Some(false) {
             return Err(SendTurnError::RevivalRefused);
         }
         if needs_resume {
@@ -3489,17 +3489,34 @@ impl SessionService {
         Some(agent.classify(&source_profile, &project_path).await)
     }
 
-    /// The session's container is gone and only an explicit start ends the wait (#6971).
-    async fn waits_on_missing_container(&self, id: &str) -> bool {
+    /// The session's container is gone, so it waits for an explicit start or for the container
+    /// to exist again (#6971). `None` when the log can't be read.
+    pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
         let supervisor = Arc::clone(&self.acp_supervisor);
         let store = Arc::clone(&self.acp_event_store);
-        let id = id.to_string();
-        tokio::task::spawn_blocking(move || {
+        let owned = id.to_string();
+        let logged = tokio::task::spawn_blocking(move || {
             supervisor.flush_events();
-            store.waits_on_missing_container(&id)
+            store.waits_on_missing_container(&owned)
         })
         .await
-        .unwrap_or(false)
+        .ok()??;
+        if !logged {
+            return Some(false);
+        }
+        let container = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.sandbox_info.as_ref())
+            .filter(|sandbox| sandbox.enabled)
+            .map(|sandbox| sandbox.container_name.clone());
+        let Some(container) = container else {
+            return Some(true);
+        };
+        Some(crate::acp::supervisor::container_remains(&container).await != Some(true))
     }
 
     /// See [`crate::acp::dispatch::WorkerLiveness::rate_limit_parked`].

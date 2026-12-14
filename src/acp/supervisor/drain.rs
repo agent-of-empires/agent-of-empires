@@ -202,8 +202,19 @@ impl<S: BroadcastSink> Drain<S> {
                 self.rate_limit_wake.notify_one();
                 return;
             }
-            let container = self.probe_container(&lease).await;
-            if container == Some(ContainerState::Gone) {
+            let startup_unrecovered = end.startup_failed && self.recovery.is_none();
+            let mut owed_loss = None;
+            if !end.agent_unresponsive && !startup_unrecovered {
+                match self.recover_control_loss(&lease, &end).await {
+                    Ok(next_inbound) => {
+                        inbound = next_inbound;
+                        continue;
+                    }
+                    Err(loss) => owed_loss = loss,
+                }
+            }
+            let probe = self.probe_container(&lease).await;
+            if matches!(probe, Some((ContainerState::Gone, _))) {
                 warn!(
                     target: "acp.supervisor",
                     session = %self.session_id,
@@ -216,7 +227,7 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 return;
             }
-            if end.startup_failed && self.recovery.is_none() {
+            if startup_unrecovered {
                 info!(
                     target: "acp.supervisor",
                     session = %self.session_id,
@@ -226,11 +237,8 @@ impl<S: BroadcastSink> Drain<S> {
                 self.drop_handle(&lease, None, None).await;
                 return;
             }
-            if !end.agent_unresponsive {
-                if let Some(next_inbound) = self.recover_control_loss(&lease, &end).await {
-                    inbound = next_inbound;
-                    continue;
-                }
+            if let Some((client, loss)) = owed_loss {
+                self.report_control_loss(&lease, &client, loss);
             }
             // Recovery belongs to this connection and cannot carry into a new lease.
             self.recovery = None;
@@ -242,11 +250,7 @@ impl<S: BroadcastSink> Drain<S> {
                 }
                 return;
             };
-            let respawned = match container {
-                Some(container) => self.respawn_probed(&lease, config, container).await,
-                None => self.respawn(&lease, config).await,
-            };
-            match respawned {
+            match self.respawn(&lease, config, probe).await {
                 Some((next_lease, next_inbound)) => {
                     lease = next_lease;
                     inbound = next_inbound;
@@ -275,7 +279,8 @@ impl<S: BroadcastSink> Drain<S> {
         while let Some(event) = inbound.recv().await {
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
-            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended() {
+            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(generation)
+            {
                 continue;
             }
             match &event {
@@ -431,16 +436,21 @@ impl<S: BroadcastSink> Drain<S> {
         (end, rate_limit_write)
     }
 
-    /// Whether a restart is pending for the runner on record. A marker naming another
-    /// generation belongs to a different runner, so a replacement's genuine error passes.
-    fn restart_intended(&self) -> bool {
+    /// Whether a restart is pending for the runner on record, or for that of the lease at `epoch`
+    /// once the runner has deleted its record. A marker naming another generation belongs to a
+    /// different runner, so a replacement's genuine error passes.
+    fn restart_intended(&self, epoch: u64) -> bool {
         let Some(marker) = worker_registry::peek_restart_marker(&self.session_id) else {
             return false;
         };
-        let generation = worker_registry::load(&self.session_id)
-            .ok()
-            .flatten()
-            .map_or(0, |record| record.generation);
+        let generation = match worker_registry::load(&self.session_id).ok().flatten() {
+            Some(record) => record.generation,
+            None => lock_recover(&self.lifecycle)
+                .running(&self.session_id)
+                .filter(|(lease, _)| lease.epoch() == epoch)
+                .and_then(|(_, identity)| identity)
+                .map_or(0, |identity| identity.generation),
+        };
         marker == generation
     }
 
@@ -496,9 +506,10 @@ impl<S: BroadcastSink> Drain<S> {
         .await;
     }
 
-    /// `None` when the worker has no container, or a stop or restart was asked for. A missing
-    /// worker record says neither: the runner deletes its own when the agent exits.
-    async fn probe_container(&self, lease: &Lease) -> Option<ContainerState> {
+    /// The answer and when the probe began; `None` when the worker has no container, or a stop or
+    /// restart was asked for. A missing worker record says neither: the runner deletes its own
+    /// when the agent exits. A stop or restart asked for during the probe voids a `Gone` answer.
+    async fn probe_container(&self, lease: &Lease) -> Option<(ContainerState, Instant)> {
         let name = self
             .workers
             .lock()
@@ -506,10 +517,19 @@ impl<S: BroadcastSink> Drain<S> {
             .get(&self.session_id)
             .filter(|handle| handle.lease == *lease)
             .and_then(|handle| handle.container.clone())?;
-        if worker_registry::stop_requested(&self.session_id) || self.restart_intended() {
+        let asked = || {
+            worker_registry::stop_requested(&self.session_id)
+                || self.restart_intended(lease.epoch())
+        };
+        if asked() {
             return None;
         }
-        Some(probe_sandbox_container(name).await)
+        let began = Instant::now();
+        let state = match probe_sandbox_container(name).await {
+            ContainerState::Gone if asked() => ContainerState::Present,
+            state => state,
+        };
+        Some((state, began))
     }
 
     /// Keep ownership until a native, requested, or unprovable teardown settles.
@@ -600,22 +620,25 @@ impl<S: BroadcastSink> Drain<S> {
 
     /// A runner that closed only its control channel still owns its agent and
     /// turn, so dial it again under the same lease rather than replace it.
-    /// Reports the loss when the worker cannot be recovered that way.
+    /// When the worker cannot be recovered that way, returns the loss still to be reported.
     async fn recover_control_loss(
         &mut self,
         lease: &Lease,
         end: &StreamEnd,
-    ) -> Option<mpsc::Receiver<Event>> {
+    ) -> Result<mpsc::Receiver<Event>, Option<(Arc<AcpClient>, ControlLoss)>> {
         // Take before fallible lookups so early exits cannot retain recovery state.
         let recovery = self.recovery.take().filter(|_| !end.established);
         let (client, observed) = {
             let workers = self.workers.lock().await;
-            let handle = workers
+            let Some(handle) = workers
                 .get(&self.session_id)
-                .filter(|handle| handle.lease == *lease)?;
+                .filter(|handle| handle.lease == *lease)
+            else {
+                return Err(None);
+            };
             if matches!(&handle.kind, WorkerKind::Runner { spawn_config } if spawn_config.uses_native_prime())
             {
-                return None;
+                return Err(None);
             }
             (Arc::clone(&handle.client), handle.client.control_loss())
         };
@@ -624,11 +647,11 @@ impl<S: BroadcastSink> Drain<S> {
             Some(recovery) if end.startup_failed || observed.is_some() => {
                 (recovery.loss, recovery.attempts)
             }
-            Some(recovery) => {
-                self.report_control_loss(lease, &client, recovery.loss);
-                return None;
-            }
-            None => (observed?, 0),
+            Some(recovery) => return Err(Some((client, recovery.loss))),
+            None => match observed {
+                Some(loss) => (loss, 0),
+                None => return Err(None),
+            },
         };
         let reattached = self
             .reattach_same_runner(lease, &client, loss, attempts)
@@ -636,12 +659,9 @@ impl<S: BroadcastSink> Drain<S> {
         match reattached {
             Some((inbound, recovery)) => {
                 self.recovery = Some(recovery);
-                Some(inbound)
+                Ok(inbound)
             }
-            None => {
-                self.report_control_loss(lease, &client, loss);
-                None
-            }
+            None => Err(Some((client, loss))),
         }
     }
 
@@ -677,7 +697,7 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         // Nothing continues unproxied: the next respawn relaunches the proxy.
-        if loss.proxied && !self.restart_intended() {
+        if loss.proxied && !self.restart_intended(lease.epoch()) {
             self.publish(Event::IntegrationLost {
                 reason: IntegrationLostReason::ProxyExited,
             });
@@ -907,25 +927,17 @@ impl<S: BroadcastSink> Drain<S> {
         None
     }
 
-    /// Relaunch a worker nobody probed the container of, so it counts as present.
+    /// Relaunch the worker under a fresh respawn epoch; returns the new lease
+    /// and event stream once it is installed. A container nobody probed counts as present,
+    /// and the time a probe took counts toward the backoff.
     async fn respawn(
         &self,
         lease: &Lease,
-        config: SpawnConfig,
-    ) -> Option<(Lease, mpsc::Receiver<Event>)> {
-        self.respawn_probed(lease, config, ContainerState::Present)
-            .await
-    }
-
-    /// Relaunch the worker under a fresh respawn epoch; returns the new lease
-    /// and event stream once it is installed.
-    async fn respawn_probed(
-        &self,
-        lease: &Lease,
         mut config: SpawnConfig,
-        container: ContainerState,
+        probe: Option<(ContainerState, Instant)>,
     ) -> Option<(Lease, mpsc::Receiver<Event>)> {
         let session_id = &self.session_id;
+        let container = probe.map_or(ContainerState::Present, |(state, _)| state);
         let original_prime = lease.prime();
         // Retag the existing handle while both admission gates are held.
         // This is still the same drain/client; launch_epoch remains unchanged.
@@ -996,7 +1008,9 @@ impl<S: BroadcastSink> Drain<S> {
 
         tokio::select! {
             biased;
-            () = tokio::time::sleep(RESPAWN_BACKOFF) => {}
+            () = tokio::time::sleep(
+                probe.map_or(RESPAWN_BACKOFF, |(_, began)| RESPAWN_BACKOFF.saturating_sub(began.elapsed()))
+            ) => {}
             _ = reservation.cancellation().cancelled() => {
                 if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
                     self.finish_cancelled(&respawn_lease, previous).await;
@@ -1477,6 +1491,30 @@ pub(super) fn container_gone_error() -> Event {
 
 const CONTAINER_REMOVAL_POLL: Duration = Duration::from_millis(50);
 
+async fn ask_container_remains(
+    name: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<bool> {
+    let (name, cancel) = (name.to_string(), cancel.clone());
+    tokio::task::spawn_blocking(move || {
+        crate::containers::get_container_runtime()
+            .does_container_remain_until_cancelled(&name, &cancel)
+    })
+    .await
+    .ok()?
+    .ok()
+}
+
+/// Asks once whether the container exists and is not being removed, for up to `RESPAWN_BACKOFF`.
+/// `None` when the runtime fails or does not answer; the probe is killed at the deadline.
+pub(crate) async fn container_remains(name: &str) -> Option<bool> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _kill = cancel.clone().drop_guard();
+    tokio::time::timeout(RESPAWN_BACKOFF, ask_container_remains(name, &cancel))
+        .await
+        .ok()?
+}
+
 /// Asks again while the container exists: `docker rm -f` ends the agent first, and the runtime
 /// still calls the container running for a moment after that.
 pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
@@ -1486,15 +1524,10 @@ pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     let mut state = ContainerState::Unknown;
     let probe = async {
         loop {
-            let (name, cancel) = (name.clone(), cancel.clone());
-            let remains = tokio::task::spawn_blocking(move || {
-                crate::containers::get_container_runtime()
-                    .does_container_remain_until_cancelled(&name, &cancel)
-            });
-            match remains.await {
-                Ok(Ok(false)) => return ContainerState::Gone,
-                Ok(Ok(true)) => state = ContainerState::Present,
-                _ => return ContainerState::Unknown,
+            match ask_container_remains(&name, &cancel).await {
+                Some(false) => return ContainerState::Gone,
+                Some(true) => state = ContainerState::Present,
+                None => return ContainerState::Unknown,
             }
             tokio::time::sleep(CONTAINER_REMOVAL_POLL).await;
         }
@@ -2283,7 +2316,7 @@ mod tests {
         );
         // The write fails again: the respawn is deferred and the entry stays owed.
         *sink.hook.lock().unwrap() = Some(Box::new(|| {}));
-        assert!(driver.respawn(&lease, config.clone()).await.is_none());
+        assert!(driver.respawn(&lease, config.clone(), None).await.is_none());
         assert!(sup.take_startup_failures().contains(&id.to_string()));
         assert_eq!(
             lock_recover(&sup.orphan_stops).get(id),
@@ -2292,7 +2325,9 @@ mod tests {
         assert_eq!(stopped_count(&store, id), 0);
         // After recovery the respawn goes ahead.
         let lease = install_respawn_lease(&sup, &config, id).await;
-        let replacement = recovery_test_drain(&sup, id).respawn(&lease, config).await;
+        let replacement = recovery_test_drain(&sup, id)
+            .respawn(&lease, config, None)
+            .await;
         assert!(replacement.is_some());
         sup.publish_next(id, &crate::acp::state::test_support::prompt("first turn"));
         sup.retry_pending_teardowns().await;
@@ -2326,7 +2361,7 @@ mod tests {
         let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
         lease.set_carried_prompts(carried.clone());
         let (replacement, _inbound) = recovery_test_drain(&sup, id)
-            .respawn(&lease, config)
+            .respawn(&lease, config, None)
             .await
             .expect("respawn installs a replacement");
         let moved = replacement.carried_prompts().expect("carrier moved");
@@ -2367,7 +2402,7 @@ mod tests {
                 let lease = lease.clone();
                 tokio::spawn(async move {
                     recovery_test_drain(&sup, id)
-                        .respawn(&lease, config)
+                        .respawn(&lease, config, None)
                         .await
                         .is_none()
                 })
@@ -2433,7 +2468,7 @@ mod tests {
                 let lease = lease.clone();
                 tokio::spawn(async move {
                     recovery_test_drain(&sup, id)
-                        .respawn(&lease, config)
+                        .respawn(&lease, config, None)
                         .await
                         .is_none()
                 })
@@ -2512,7 +2547,7 @@ mod tests {
             let lease = lease.clone();
             tokio::spawn(async move {
                 recovery_test_drain(&sup, id)
-                    .respawn(&lease, config)
+                    .respawn(&lease, config, None)
                     .await
                     .is_none()
             })
@@ -2569,7 +2604,7 @@ mod tests {
             tokio::spawn(async move {
                 let mut drain = recovery_test_drain(&sup, id);
                 drain.respawn_published_gate = Some(gate);
-                drain.respawn(&lease, config).await.is_none()
+                drain.respawn(&lease, config, None).await.is_none()
             })
         };
         // The new lease is published and the gate is free again.
@@ -2620,7 +2655,7 @@ mod tests {
                 *seen.lock().unwrap() = Some(carrier);
             })
         });
-        assert!(drain.respawn(&lease, config).await.is_none());
+        assert!(drain.respawn(&lease, config, None).await.is_none());
         let seen = seen.lock().unwrap().take().expect("hook ran");
         assert_ne!(
             seen,
@@ -2661,7 +2696,7 @@ mod tests {
             let sup = Arc::clone(&sup);
             tokio::spawn(async move {
                 recovery_test_drain(&sup, id)
-                    .respawn(&lease, config)
+                    .respawn(&lease, config, None)
                     .await
                     .is_some()
             })
@@ -5945,7 +5980,7 @@ exit 0
             .test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
             .await;
         let driver = recovery_test_drain(&sup, id);
-        let replacement = driver.respawn(&lease, config).await.is_some();
+        let replacement = driver.respawn(&lease, config, None).await.is_some();
         let stored = match sup.workers.lock().await.get(id).map(|handle| &handle.kind) {
             Some(WorkerKind::Runner { spawn_config }) => Some((**spawn_config).clone()),
             _ => None,

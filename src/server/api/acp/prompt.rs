@@ -456,6 +456,17 @@ async fn submit_prompt_locked(
     } else {
         dispatch
     };
+    // Sending would start a worker, and with it a new container the user has not accepted.
+    let dispatch = if matches!(dispatch, PromptDispatch::Sent)
+        && !state.acp_supervisor.is_running(id).await
+        && state.session_service.waits_on_missing_container(id).await != Some(false)
+    {
+        PromptDispatch::Queued {
+            reason: QueueReason::WorkerDown,
+        }
+    } else {
+        dispatch
+    };
     // Refused before touching the pending-turn/queue state below, so a
     // rejected prompt leaves both untouched (#4081 review).
     if req.no_revive

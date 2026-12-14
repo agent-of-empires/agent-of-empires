@@ -362,6 +362,7 @@ pub async fn reconcile_acp_workers(
             AcpWorkerState::Running | AcpWorkerState::Resuming => {
                 // Already owned; a live worker is also the user's retry, so un-park.
                 forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
+                supervisor.take_explicit_retry(&id);
                 attempted.insert(id);
                 continue;
             }
@@ -405,16 +406,11 @@ pub async fn reconcile_acp_workers(
             continue;
         }
         // A removed container waits for an explicit start, whatever is queued (#6971).
+        if supervisor.take_explicit_retry(&id) {
+            restart_requested.insert(id.clone());
+        }
         if !restart_requested.contains(&id) {
-            let Some(waiting) = query_flushed(
-                &state.acp_supervisor,
-                &state.acp_event_store,
-                &id,
-                "missing container",
-                |s, id| s.waits_on_missing_container(id),
-            )
-            .await
-            else {
+            let Some(waiting) = state.session_service.waits_on_missing_container(&id).await else {
                 continue;
             };
             if waiting {
@@ -527,11 +523,17 @@ pub async fn reconcile_acp_workers(
             Ok((id, ResumeOutcome::Retry)) => {
                 if !parked.contains(&id) {
                     attempted.remove(&id);
+                    if restart_requested.contains(&id) {
+                        supervisor.note_explicit_retry(&id);
+                    }
                 }
             }
             Ok((id, ResumeOutcome::AdmissionDeferred)) => {
                 refund_respawn_attempt(respawn_history, &id);
                 attempted.remove(&id);
+                if restart_requested.contains(&id) {
+                    supervisor.note_explicit_retry(&id);
+                }
             }
             Ok((
                 id,
@@ -2629,12 +2631,15 @@ mod tests {
         state.acp_supervisor.request_respawn(id);
 
         let mut tick = Tick::default();
-        tick.run(&state).await;
-        assert!(
-            !tick.attempted.contains(id),
-            "the race ends the attempt in Retry"
-        );
-        assert_eq!(startup_errors(&state, id), before);
+        for attempt in 1..=2 {
+            tick.run(&state).await;
+            assert!(
+                !tick.attempted.contains(id),
+                "the race ends attempt {attempt} in Retry"
+            );
+            assert_eq!(startup_errors(&state, id), before);
+            assert_eq!(tick.respawn_history.get(id).map_or(0, Vec::len), attempt);
+        }
 
         state.instances.write().await[0].title = title;
         tick.run(&state).await;

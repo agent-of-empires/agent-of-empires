@@ -358,11 +358,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         identity: Option<RunnerIdentity>,
     ) -> Lease {
         let container = match &kind {
-            WorkerKind::Runner { spawn_config } => spawn_config
-                .sandbox_info
-                .as_ref()
-                .filter(|sandbox| sandbox.enabled)
-                .map(|sandbox| sandbox.container_name.clone()),
+            WorkerKind::Runner { spawn_config } => {
+                super::launch::enabled_container(spawn_config.sandbox_info.as_ref())
+            }
             _ => None,
         };
         self.install_test_handle(session_id, client, kind, identity, container)
