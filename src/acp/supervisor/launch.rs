@@ -437,6 +437,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         info!(target: "acp.supervisor", session = %session_id, "structured view worker spawned");
         lock_recover(&self.incompatible_binaries).remove(session_id);
 
+        let container = enabled_container(config.sandbox_info.as_ref());
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
         };
@@ -446,7 +447,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset),
+                (identity, context_reset, container),
                 kind,
             )
             .await?;
@@ -730,10 +731,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         reservation: ResumeReservation,
         client: Arc<AcpClient>,
         inbound: mpsc::Receiver<Event>,
-        installation: (Option<RunnerIdentity>, Option<PendingContextReset>),
+        installation: (
+            Option<RunnerIdentity>,
+            Option<PendingContextReset>,
+            Option<String>,
+        ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset) = installation;
+        let (identity, context_reset, container) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -812,6 +817,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease,
+                container,
             },
         );
         drop(workers);
@@ -1126,12 +1132,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
+        let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
         self.install_worker(
             &session_id,
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset),
+            (Some(identity), context_reset, container),
             WorkerKind::Attached,
         )
         .await?;
@@ -1147,6 +1154,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         Ok(())
     }
+}
+
+pub(crate) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+    sandbox
+        .filter(|sandbox| sandbox.enabled)
+        .map(|sandbox| sandbox.container_name.clone())
 }
 
 /// Whether a launch failure comes from a proxy that never produced a valid hello. A launch
@@ -3182,6 +3195,86 @@ time.sleep(60)
             !explicit,
             "a resolved default effort must not read as a session pin"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_handle_names_the_container_of_an_enabled_sandbox() {
+        let _home = isolate_home();
+        let disabled = SandboxInfo {
+            enabled: false,
+            ..sandbox_info()
+        };
+        let cases = [
+            ("enabled", Some(sandbox_info()), Some("aoe-test-sandbox")),
+            ("disabled", Some(disabled), None),
+            ("no sandbox", None, None),
+        ];
+        for (name, sandbox, want) in cases {
+            let spawned_id = format!("s-spawn-container-{}", name.replace(' ', "-"));
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4343);
+            let gate = Gate::default();
+            let sup = Arc::new(
+                Supervisor::new(VecSink::new())
+                    .with_process_control(control)
+                    .with_launcher(gated_launcher(&gate, 4343)),
+            );
+            let mut req = spawn_request(&spawned_id);
+            req.sandbox_info = sandbox.clone();
+            if let Some(info) = sandbox.as_ref().filter(|info| info.enabled) {
+                seed_sandboxed_row(&spawned_id, info);
+            }
+            let mut spawner = tokio::spawn({
+                let sup = Arc::clone(&sup);
+                async move {
+                    sup.spawn(
+                        req,
+                        crate::process::worker_registry::ResumeAuthority::Explicit,
+                    )
+                    .await
+                }
+            });
+            tokio::select! {
+                _ = gate.entered.notified() => gate.open.notify_one(),
+                ended = &mut spawner => panic!("spawned, {name}: ended before the launch: {ended:?}"),
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), spawner)
+                .await
+                .expect("the spawn finishes")
+                .unwrap()
+                .expect("spawn");
+            let spawned = sup
+                .workers
+                .lock()
+                .await
+                .get(&spawned_id)
+                .map(|handle| handle.container.clone())
+                .expect("worker installed");
+            assert_eq!(spawned.as_deref(), want, "spawned, {name}");
+
+            let attached_id = format!("s-attach-container-{}", name.replace(' ', "-"));
+            let fixture = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                attach_with_orphaned_background_agent_in(
+                    &attached_id,
+                    "",
+                    None,
+                    sandbox.map(|info| (info, std::env::temp_dir())),
+                ),
+            )
+            .await
+            .expect("the attach finishes");
+            let attached = fixture
+                .supervisor
+                .workers
+                .lock()
+                .await
+                .get(&attached_id)
+                .map(|handle| handle.container.clone())
+                .expect("worker installed");
+            assert_eq!(attached.as_deref(), want, "attached, {name}");
+        }
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its
@@ -6133,6 +6226,32 @@ time.sleep(60)
         output_file: &str,
         open_task: Option<&str>,
     ) -> AttachBackgroundAgentFixture {
+        attach_with_orphaned_background_agent_in(session_id, output_file, open_task, None).await
+    }
+
+    /// Stores a sandboxed session whose native content is ready to launch.
+    fn seed_sandboxed_row(session_id: &str, sandbox: &SandboxInfo) {
+        let mut row = crate::session::Instance::new(session_id, "/tmp");
+        row.id = session_id.into();
+        row.tool = "claude-code".into();
+        row.sandbox_info = Some(sandbox.clone());
+        drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(&row).unwrap());
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// As [`attach_with_orphaned_background_agent`], for a session with this sandbox.
+    async fn attach_with_orphaned_background_agent_in(
+        session_id: &str,
+        output_file: &str,
+        open_task: Option<&str>,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
+    ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;
         use std::os::unix::process::CommandExt as _;
@@ -6281,6 +6400,9 @@ time.sleep(60)
         }
         worker_registry::save(&record).unwrap();
 
+        if let Some((info, _)) = sandbox.as_ref().filter(|(info, _)| info.enabled) {
+            seed_sandboxed_row(session_id, info);
+        }
         let sup = Supervisor::new(sink);
         sup.hydrate_seqs(store.all_session_seqs());
         let fixture = AttachBackgroundAgentFixture {
@@ -6300,7 +6422,7 @@ time.sleep(60)
                 fixture._tmp.path().to_path_buf(),
                 vec![],
                 false,
-                None,
+                sandbox,
             ),
         )
         .await
