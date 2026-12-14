@@ -3140,6 +3140,7 @@ id = "voice"
                 "capabilities": [],
                 "deep_link": false,
                 "placement": "header",
+                "split_view": false,
             }])
         );
     }

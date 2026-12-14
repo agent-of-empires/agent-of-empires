@@ -4882,6 +4882,7 @@ mod tests {
             entry: None,
             deep_link: false,
             placement: None,
+            split_view: false,
             lazy: false,
         }
     }
