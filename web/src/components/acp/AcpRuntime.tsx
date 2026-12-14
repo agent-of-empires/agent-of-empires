@@ -9,7 +9,7 @@ import {
 } from "@assistant-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 
-import { useAcpSession } from "../../hooks/useAcpSession";
+import { useAcpSession, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
@@ -63,8 +63,8 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  /** Resolves with the id the prompt was submitted under, or null when nothing was submitted. */
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<string | null>;
+  /** Reports the id the prompt was submitted under, or that nothing was submitted. */
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
   queueClearState: Session["queueClearState"];
   resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;

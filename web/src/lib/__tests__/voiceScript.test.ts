@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ActivityRow } from "../../lib/acpTypes";
-import { latestAgentReply, sentPromptIndex, speakableText, spokenReply, splitForSpeech } from "../voiceScript";
+import { promptTurn, speakableText, spokenReply, splitForSpeech } from "../voiceScript";
 
 const at = "2026-12-11T10:00:00Z";
 
@@ -59,7 +59,18 @@ describe("speakableText", () => {
       "Counts:\nName | Count\n--- | ---\nWidgets | 12\nDone.",
       "Counts: Table omitted. Done.",
     ],
+    ["a one-column table", "Counts:\n| Name |\n| --- |\n| Ada |\nDone.", "Counts: Table omitted. Done."],
+    [
+      "a delimiter row wider than its header",
+      "A | B\n--- | --- | ---\nStill prose.",
+      "A | B --- | --- | --- Still prose.",
+    ],
+    ["prose after a table without a blank line", "| a | b |\n|---|---|\n| 1 | 2 |\nDone.", "Table omitted. Done."],
     ["prose with a pipe", "Use a | b syntax.", "Use a | b syntax."],
+    ["prose after an unclosed fence in a list item", "- ```sh\n  cargo build\nAfter.", "Code omitted. After."],
+    ["an indented closer inside a blockquote", "> ```sh\n>   cargo build\n>   ```\n> After.", "Code omitted. After."],
+    ["a comment marker inside a fence", "```html\n<!-- sample\n```\nThen read it.", "Code omitted. Then read it."],
+    ["an html comment", "Before <!-- hidden --> after.", "Before after."],
   ])("%s", (_label, input, expected) => {
     expect(speakableText(input)).toBe(expected);
   });
@@ -99,8 +110,8 @@ describe("spokenReply", () => {
   });
 });
 
-describe("latestAgentReply", () => {
-  it("takes only the messages after the last user prompt", () => {
+describe("promptTurn", () => {
+  it("reads the messages of its own turn", () => {
     const activity = [
       row("u1", "user_prompt", "older"),
       row("a1", "message", "Older answer."),
@@ -108,7 +119,7 @@ describe("latestAgentReply", () => {
       row("a2", "message", "New ", { messageStart: true }),
       row("a3", "message", "answer."),
     ];
-    expect(latestAgentReply(activity, 0)).toBe("New answer.");
+    expect(promptTurn(activity, "u2")).toEqual({ index: 2, end: 5, reply: "New answer." });
   });
 
   it("starts a paragraph at a message start", () => {
@@ -117,7 +128,7 @@ describe("latestAgentReply", () => {
       row("a1", "message", "First."),
       row("a2", "message", "Second.", { messageStart: true }),
     ];
-    expect(latestAgentReply(activity, 0)).toBe("First.\n\nSecond.");
+    expect(promptTurn(activity, "u1")?.reply).toBe("First.\n\nSecond.");
   });
 
   it("ignores tool and thinking rows", () => {
@@ -127,17 +138,15 @@ describe("latestAgentReply", () => {
       row("c1", "tool_start", ""),
       row("a1", "message", "Done."),
     ];
-    expect(latestAgentReply(activity, 0)).toBe("Done.");
+    expect(promptTurn(activity, "u1")?.reply).toBe("Done.");
   });
 
-  it("returns null when the window holds only the prompt", () => {
-    const activity = [row("u1", "user_prompt", "go")];
-    expect(latestAgentReply(activity, 0)).toBeNull();
+  it("returns null before the command lands", () => {
+    expect(promptTurn([row("a1", "message", "Something else.")], "u1")).toBeNull();
   });
 
-  it("ignores rows before the window", () => {
-    const activity = [row("a1", "message", "Old."), row("u2", "user_prompt", "go"), row("a2", "message", "New.")];
-    expect(latestAgentReply(activity, 1)).toBe("New.");
+  it("reports no reply when the turn said nothing", () => {
+    expect(promptTurn([row("u1", "user_prompt", "go")], "u1")).toEqual({ index: 0, end: 1, reply: null });
   });
 
   it("keeps the boundary of an empty message opener", () => {
@@ -147,35 +156,37 @@ describe("latestAgentReply", () => {
       row("a2", "message", "", { messageStart: true }),
       row("a3", "message", "Second."),
     ];
-    expect(latestAgentReply(activity, 0)).toBe("First.\n\nSecond.");
-  });
-});
-
-describe("sentPromptIndex", () => {
-  it("finds the command once it lands in the transcript", () => {
-    const activity = [row("u1", "user_prompt", "run the tests")];
-    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
+    expect(promptTurn(activity, "u1")?.reply).toBe("First.\n\nSecond.");
   });
 
-  it("finds a queued command whose text was edited before it ran", () => {
-    // The daemon keeps the id when an edit rewrites a queued row, so the words no
-    // longer say what was sent while the row is still this command's.
-    const activity = [row("u1", "user_prompt", "run the tests and report the count")];
-    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
+  it("stops at a later prompt that starts another turn", () => {
+    const activity = [
+      row("u1", "user_prompt", "mine"),
+      row("a1", "message", "Mine."),
+      row("u2", "user_prompt", "another client's"),
+      row("a2", "message", "Theirs."),
+    ];
+    expect(promptTurn(activity, "u1")).toEqual({ index: 0, end: 2, reply: "Mine." });
   });
 
-  it("ignores another client's prompt carrying the same words", () => {
-    const activity = [row("u2", "user_prompt", "run the tests")];
-    expect(sentPromptIndex(activity, 0, "u1")).toBeNull();
-  });
-
-  it("ignores an identical prompt from an earlier turn", () => {
-    const activity = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "Old.")];
-    expect(sentPromptIndex(activity, 2, "u1")).toBeNull();
+  it("keeps a prompt that steered the same turn", () => {
+    const activity = [
+      row("u1", "user_prompt", "mine"),
+      row("u2", "user_prompt", "steered"),
+      row("a2", "message", "Both done."),
+    ];
+    expect(promptTurn(activity, "u1", new Set(["u2"]))?.reply).toBe("Both done.");
   });
 
   it("matches a command drained into a combined prompt", () => {
     const activity = [row("q1", "user_prompt", "first ask\n\nrun the tests", { mergedPromptIds: ["q2", "u1"] })];
-    expect(sentPromptIndex(activity, 0, "u1")).toBe(0);
+    expect(promptTurn(activity, "u1")?.index).toBe(0);
+  });
+
+  it("resolves by id after a replay renumbers the transcript", () => {
+    const before = [row("u0", "user_prompt", "old"), row("a0", "message", "Old."), row("u1", "user_prompt", "go")];
+    const after = [row("u1", "user_prompt", "go"), row("a1", "message", "Fresh.")];
+    expect(promptTurn(before, "u1")?.index).toBe(2);
+    expect(promptTurn(after, "u1")?.reply).toBe("Fresh.");
   });
 });

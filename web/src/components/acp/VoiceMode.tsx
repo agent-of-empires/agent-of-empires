@@ -5,11 +5,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Mic, Volume2, X } from "lucide-react";
 
+import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
 import type { ActivityRow } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
 import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
-import { latestAgentReply, sentPromptIndex } from "../../lib/voiceScript";
+import { promptTurn } from "../../lib/voiceScript";
 import { usePersistedFlag } from "../usePersistedFlag";
 
 const AUTO_SEND_FLAG = "aoe:voice-auto-send:v1";
@@ -36,7 +37,19 @@ function speechLanguage(): string {
   return navigator.language || document.documentElement.lang || "en-US";
 }
 
+/** Joins the pieces of a heard phrase, so no double space shows where one ended. */
+function joinWords(...parts: string[]): string {
+  return parts
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
+const SEND_FAILED = "Could not send the command. Check the session and try again.";
+const COMMAND_REMOVED = "The queued command was removed, so voice mode stopped.";
+
 interface Props {
+  sessionId: string;
   /** The transcript as it stands; the reply is read from it after the turn. */
   activity: ActivityRow[];
   turnActive: boolean;
@@ -44,12 +57,12 @@ interface Props {
   disabledReason?: string | null;
   /** False while this session's view is covered or retained but not shown. */
   active?: boolean;
-  /** The session's last action error; a refused send never rejects `onSend`. The caller
-   *  clears the banner before the send, so any error while waiting belongs to this one. */
+  /** The session's last action error. Only one that appears after this command's row lands
+   *  belongs to its turn; an earlier turn's failure is already on the banner. */
   sessionError?: string | null;
-  /** Sends the confirmed command through the same path as the composer, resolving with
-   *  the id the prompt was submitted under, or null when nothing was submitted. */
-  onSend: (text: string) => void | Promise<string | null>;
+  /** Sends the confirmed command through the same path as the composer, resolving with the
+   *  id it was submitted under, or with the reason nothing was submitted. */
+  onSend: (text: string) => PromptSendOutcome | Promise<PromptSendOutcome>;
   onClose: () => void;
 }
 
@@ -61,7 +74,14 @@ const PHASE_COPY = {
   speaking: "Reading the answer.",
 } as const;
 
+/** What a settled send left to follow: the row it lands under, and whether it waits for a turn. */
+interface SentCommand {
+  promptId: string;
+  queued: boolean;
+}
+
 export function VoiceMode({
+  sessionId,
   activity,
   turnActive,
   disabledReason,
@@ -71,7 +91,7 @@ export function VoiceMode({
   onClose,
 }: Props) {
   const [state, setState] = useState(initialVoiceState);
-  const [sentId, setSentId] = useState<string | null>(null);
+  const [sent, setSent] = useState<SentCommand | null>(null);
   const [autoSend, toggleAutoSend] = usePersistedFlag(AUTO_SEND_FLAG, true);
   const autoSendRef = useRef(autoSend);
   const activeRef = useRef(active);
@@ -80,15 +100,15 @@ export function VoiceMode({
   const wantListeningRef = useRef(false);
   const speakingRef = useRef(false);
   const quietTimerRef = useRef<number | null>(null);
-  const sentIndexRef = useRef(0);
-  const promptIndexRef = useRef<number | null>(null);
   const sawTurnRef = useRef(false);
+  const landedRef = useRef(false);
+  const errorAtLandingRef = useRef<string | null>(null);
+  const sameTurnIdsRef = useRef<Set<string>>(new Set());
   const settledTextRef = useRef("");
   const sessionTextRef = useRef("");
   const chunksRef = useRef<string[]>([]);
   const chunkIndexRef = useRef(0);
   const deferredSpeechRef = useRef<string[] | null>(null);
-  const activityRef = useRef(activity);
   const applyRef = useRef<(event: VoiceEvent) => void>(() => {});
   const runActionRef = useRef<(action: VoiceAction) => void>(() => {});
   const suspendRef = useRef<() => void>(() => {});
@@ -201,15 +221,18 @@ export function VoiceMode({
           else provisionalText += result[0].transcript;
         }
         sessionTextRef.current = settledText;
-        const command = `${settledTextRef.current} ${settledText}`.trim();
-        const shown = `${command} ${provisionalText}`.trim();
+        const command = joinWords(settledTextRef.current, settledText);
+        const shown = joinWords(command, provisionalText);
         if (!shown) return;
-        // Only words the engine finalized may become the command; the rest is a
-        // hypothesis the next event is free to rewrite.
+        // Only words the engine finalized may become the command, and only when the shown
+        // phrase has no provisional suffix left: sending the finalized prefix would run what
+        // the user cannot see the end of.
+        const pendingSuffix = provisionalText.trim().length > 0;
         const result = event.results[event.results.length - 1];
-        const settled = Boolean(result?.isFinal) && command.length > 0;
+        const settled = !pendingSuffix && Boolean(result?.isFinal) && command.length > 0;
         applyRef.current({ kind: "heard", text: settled ? command : shown, final: settled });
-        armQuietTimer();
+        if (settled) armQuietTimer();
+        else disarmQuietTimer();
       };
       recognition.onerror = (event) => {
         // Silence and a deliberate stop are not failures.
@@ -223,6 +246,14 @@ export function VoiceMode({
         if (sessionTextRef.current && stateRef.current.phase === "listening") {
           settledTextRef.current = `${settledTextRef.current} ${sessionTextRef.current}`.trim();
           sessionTextRef.current = "";
+        }
+        // The session can end before the engine finalizes its last words. Take what is on
+        // screen as the phrase instead of keeping a candidate that is only its prefix.
+        const pending = stateRef.current.heard;
+        if (pending && stateRef.current.phase === "listening" && pending !== stateRef.current.candidate) {
+          applyRef.current({ kind: "heard", text: pending, final: true });
+          armQuietTimer();
+          return;
         }
         if (wantListeningRef.current && stateRef.current.phase === "listening") {
           try {
@@ -251,22 +282,26 @@ export function VoiceMode({
         recognitionRef.current?.stop();
         return;
       case "send":
-        sentIndexRef.current = activityRef.current.length;
-        setSentId(null);
-        promptIndexRef.current = null;
+        setSent(null);
         sawTurnRef.current = false;
+        landedRef.current = false;
+        errorAtLandingRef.current = null;
+        sameTurnIdsRef.current.clear();
         settledTextRef.current = "";
         sessionTextRef.current = "";
         // The id is the only way to tell this command's row from another client's, so the
-        // loop waits for it rather than for the words it heard.
-        void Promise.resolve(onSend(action.text))
-          .then((promptId) => setSentId(promptId ?? null))
-          .catch(() =>
-            applyRef.current({
-              kind: "error",
-              message: "Could not send the command. Check the session and try again.",
-            }),
-          );
+        // loop waits for it rather than for the words it heard. A refusal settles here, not
+        // later on the session banner, which can carry another turn's failure.
+        void Promise.resolve(onSend(action.text)).then(
+          (outcome) => {
+            if (outcome.status === "refused") {
+              applyRef.current({ kind: "error", message: outcome.message ?? SEND_FAILED });
+              return;
+            }
+            setSent({ promptId: outcome.promptId, queued: outcome.queued });
+          },
+          () => applyRef.current({ kind: "error", message: SEND_FAILED }),
+        );
         return;
       case "speak":
         speak(action.chunks);
@@ -320,10 +355,6 @@ export function VoiceMode({
     activeRef.current = active;
   });
 
-  useEffect(() => {
-    activityRef.current = activity;
-  }, [activity]);
-
   // A call keeps the screen on; the browser still drops the lock when the page
   // hides, so this is an unlock prompt, not a guarantee.
   const holdLock = active && state.phase !== "ended";
@@ -371,40 +402,58 @@ export function VoiceMode({
     applyRef.current({ kind: "settle" });
   }, [autoSend]);
 
-  // The turn is over once a reply exists and the agent is idle again. The
-  // transcript is a store owned by the daemon, not a local prop event, so the
-  // only place it can be observed is an effect.
-  /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- turn completion arrives from the daemon's transcript */
+  // The turn is over once its rows are in and the agent is idle again. The transcript is a
+  // store owned by the daemon, not a local prop event, so an effect is where it is observed.
+  /* eslint-disable react-you-might-not-need-an-effect/no-event-handler, react-you-might-not-need-an-effect/no-pass-data-to-parent -- the turn's rows arrive from the daemon's transcript, and the loop owns the send it follows */
   useEffect(() => {
-    if (state.phase !== "waiting") return;
-    let promptIndex = promptIndexRef.current;
-    if (promptIndex === null) {
-      const landed = sentId ? sentPromptIndex(activity, sentIndexRef.current, sentId) : null;
-      // A command queued behind a running turn has not started yet, so that
-      // turn ending is not this loop's turn to read.
-      if (landed === null) {
-        // A refused send resolves normally and reports on the banner instead.
-        if (sessionError) applyRef.current({ kind: "error", message: sessionError });
-        return;
-      }
-      promptIndexRef.current = landed;
-      promptIndex = landed;
+    if (state.phase !== "waiting" || !sent) return;
+    // A dispatched command starts its own turn, so seeing the session busy after the receipt
+    // is this turn. A queued one waits behind another turn, whose end is not ours to read.
+    if (turnActive && !sent.queued) sawTurnRef.current = true;
+    // Resolved by id on every pass: replay can renumber the transcript, so a saved index can
+    // bound another turn's rows.
+    const turn = promptTurn(activity, sent.promptId, sameTurnIdsRef.current);
+    if (!turn) {
+      landedRef.current = false;
+      return;
+    }
+    if (!landedRef.current) {
+      landedRef.current = true;
+      // An error already on the banner is an earlier turn's; only a later one is this turn's.
+      errorAtLandingRef.current = sessionError;
     }
     if (turnActive) {
       sawTurnRef.current = true;
+      // A prompt that arrived during this turn steered it, so its words are this turn's too.
+      for (const row of activity.slice(turn.index + 1)) {
+        if (row.kind === "user_prompt") sameTurnIdsRef.current.add(row.id);
+      }
       return;
     }
-    // A turn that failed after its prompt landed has no reply to read; listening
-    // again as if it succeeded would hide the failure from a hands-free user.
-    if (sessionError) {
+    // A turn that failed after its prompt landed has no reply to read; listening again as if
+    // it succeeded would hide the failure from a hands-free user.
+    if (sessionError !== null && sessionError !== errorAtLandingRef.current) {
       applyRef.current({ kind: "error", message: sessionError });
       return;
     }
-    const reply = latestAgentReply(activity, promptIndex + 1);
-    if (!sawTurnRef.current && reply === null) return;
-    applyRef.current({ kind: "turn-ended", reply });
-  }, [state.phase, sentId, turnActive, activity, sessionError]);
+    // Queued and not started yet: the turn on screen is the one ahead of this command. A row
+    // after the prompt, or prose in it, means this command's turn already ran.
+    const turnSeen = sawTurnRef.current || turn.end < activity.length || turn.reply !== null;
+    if (!turnSeen) return;
+    applyRef.current({ kind: "turn-ended", reply: turn.reply });
+  }, [state.phase, sent, turnActive, activity, sessionError]);
   /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
+
+  // The user can remove a confirmed command, or clear the queue, before it drains. Only a
+  // confirmed removal is reported: a drain also takes the row away, and its echo follows.
+  useEffect(() => {
+    if (state.phase !== "waiting" || !sent) return;
+    return subscribeQueueDrops(sessionId, (droppedId) => {
+      if (droppedId !== null && droppedId !== sent.promptId) return;
+      if (landedRef.current) return;
+      applyRef.current({ kind: "error", message: COMMAND_REMOVED });
+    });
+  }, [state.phase, sent, sessionId]);
 
   const end = () => {
     disarmQuietTimer();

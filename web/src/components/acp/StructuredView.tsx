@@ -613,6 +613,7 @@ function ComposerDock({
 
       {voiceOpen && (
         <VoiceMode
+          sessionId={sessionId}
           activity={state.activity}
           turnActive={state.turnActive}
           active={view.active !== false}

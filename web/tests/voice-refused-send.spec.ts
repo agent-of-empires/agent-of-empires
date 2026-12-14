@@ -1,6 +1,7 @@
-// A refused voice command reports its own failure (#6874). The banner an earlier refusal
-// left carries the same words, so a loop that compared against it would sit in "Waiting
-// for the agent to finish the turn." with nothing said.
+// A refused voice command reports its own failure (#6874). An earlier refusal left a banner
+// on screen, so a loop that read that banner instead of its own send would sit in "Waiting
+// for the agent to finish the turn." with nothing said. The two refusals say different
+// things, so reporting the old one is visible here.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
@@ -29,7 +30,13 @@ test("a refused voice command reports the failure instead of waiting on the bann
     globals.SpeechRecognition = FakeRecognition;
   });
 
-  const mock = await mockAcpSession(page, { title: "voice-refused", refusePrompt: { status: 500, body: "boom" } });
+  const mock = await mockAcpSession(page, {
+    title: "voice-refused",
+    refusePrompt: [
+      { status: 500, body: "the earlier refusal" },
+      { status: 500, body: "boom" },
+    ],
+  });
   await openStructuredSession(page, mock);
   await waitForComposerConnected(page);
 
@@ -50,8 +57,10 @@ test("a refused voice command reports the failure instead of waiting on the bann
 
   await panel.getByRole("button", { name: "Send", exact: true }).click();
 
-  // It has to report this send's failure, not wait for a turn that never started.
+  // It has to report this send's failure, not wait for a turn that never started, and not
+  // report the banner the earlier refusal left behind.
   await expect(panel).toContainText("Could not send prompt (500). boom");
+  await expect(panel).not.toContainText("the earlier refusal");
   await expect(panel).not.toContainText("Waiting for the agent to finish the turn.");
   expect(mock.promptBodies.map((b) => b.text)).toEqual(["first try", "run the tests"]);
 });

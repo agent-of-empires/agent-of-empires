@@ -26,6 +26,20 @@ type FakeRecognition = {
 let recognition: FakeRecognition | null = null;
 const spoken: Array<{ text: string; onend?: () => void }> = [];
 
+/** Queue removals this panel subscribed to, so a test can report the user's remove. */
+const drops = new Map<string, (promptId: string | null) => void>();
+
+vi.mock("../../../hooks/useAcpSession", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../hooks/useAcpSession")>();
+  return {
+    ...actual,
+    subscribeQueueDrops: (sessionId: string, listener: (promptId: string | null) => void) => {
+      drops.set(sessionId, listener);
+      return () => drops.delete(sessionId);
+    },
+  };
+});
+
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
   act(() => {
@@ -33,11 +47,16 @@ function setVisibility(state: "visible" | "hidden") {
   });
 }
 
+/** Reports the whole utterance, as the engine does when nothing is still provisional. */
 function speakResult(text: string, final: boolean) {
+  speakParts([{ text, final }]);
+}
+
+function speakParts(parts: Array<{ text: string; final: boolean }>) {
   act(() => {
     recognition?.onresult?.({
       resultIndex: 0,
-      results: [{ isFinal: final, 0: { transcript: text } }],
+      results: parts.map((part) => ({ isFinal: part.final, 0: { transcript: part.text } })),
     });
   });
 }
@@ -45,7 +64,12 @@ function speakResult(text: string, final: boolean) {
 const AUTO_SEND_KEY = "aoe:voice-auto-send:v1";
 
 /** A stand-in send path reporting the id the command's row will land under. */
-const sendsAs = (id: string) => vi.fn(() => id);
+const acceptsAs = (promptId: string, queued = false) =>
+  vi.fn(() => ({ status: "accepted" as const, promptId, queued }));
+
+function props(overrides: Partial<Parameters<typeof VoiceMode>[0]> = {}) {
+  return { sessionId: "s1", activity: [] as ActivityRow[], turnActive: false, onClose: () => {}, ...overrides };
+}
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -53,6 +77,7 @@ beforeEach(() => {
   window.localStorage.setItem(AUTO_SEND_KEY, "false");
   recognition = null;
   spoken.length = 0;
+  drops.clear();
   // `new` on a function that returns an object yields that object.
   (window as unknown as { SpeechRecognition?: unknown }).SpeechRecognition = function () {
     const instance: FakeRecognition = {
@@ -99,9 +124,9 @@ afterEach(() => {
 describe("VoiceMode", () => {
   it("sends on its own once the speaker pauses", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
-    const onSend = vi.fn();
+    const onSend = acceptsAs("u1");
     vi.useFakeTimers();
-    render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    render(<VoiceMode {...props({ onSend })} />);
 
     expect(screen.getByText("Listening. Speak, and it sends when you pause.")).toBeTruthy();
     speakResult("run the tests", true);
@@ -116,8 +141,8 @@ describe("VoiceMode", () => {
   });
 
   it("waits for a tap when auto-send is off", () => {
-    const onSend = vi.fn();
-    render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    const onSend = acceptsAs("u1");
+    render(<VoiceMode {...props({ onSend })} />);
 
     expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
     expect(recognition?.start).toHaveBeenCalled();
@@ -133,8 +158,48 @@ describe("VoiceMode", () => {
     expect(recognition?.stop).toHaveBeenCalled();
   });
 
+  it("does not send a finalized prefix while an interim suffix is pending", () => {
+    window.localStorage.setItem(AUTO_SEND_KEY, "true");
+    const onSend = acceptsAs("u1");
+    vi.useFakeTimers();
+    render(<VoiceMode {...props({ onSend })} />);
+
+    // The engine finalized the first half and is still revising the rest.
+    speakParts([
+      { text: "restart the worker", final: true },
+      { text: " after the backup", final: false },
+    ]);
+    expect(screen.getByTestId("voice-heard").textContent).toBe("restart the worker after the backup");
+    act(() => {
+      vi.advanceTimersByTime(4000);
+    });
+    // The wait is suspended, so the shown phrase is not sent as its prefix.
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Once the whole phrase is final it sends what the user saw.
+    speakParts([{ text: "restart the worker after the backup", final: true }]);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onSend).toHaveBeenCalledWith("restart the worker after the backup");
+  });
+
+  it("offers the whole shown phrase when recognition ends before finalizing it", () => {
+    const onSend = acceptsAs("u1");
+    render(<VoiceMode {...props({ onSend })} />);
+
+    speakParts([
+      { text: "restart the worker", final: true },
+      { text: " after the backup", final: false },
+    ]);
+    act(() => recognition?.onend?.());
+
+    expect(screen.getByTestId("voice-candidate").textContent).toBe("restart the worker after the backup");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("forgets a declined command instead of prefixing it to the next one", () => {
-    render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    render(<VoiceMode {...props({ onSend: vi.fn() })} />);
 
     speakResult("run the tests", true);
     // The engine ends the session as the command stops the microphone, after the
@@ -148,19 +213,19 @@ describe("VoiceMode", () => {
 
   it("settles a phrase heard before the panel was covered", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
-    const onSend = vi.fn();
+    const onSend = acceptsAs("u1");
     vi.useFakeTimers();
-    const props = { activity: [] as ActivityRow[], turnActive: false, onSend, onClose: () => {} };
-    const { rerender } = render(<VoiceMode {...props} active={true} />);
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active={true} />);
 
     speakResult("run the tests", true);
-    rerender(<VoiceMode {...props} active={false} />);
+    rerender(<VoiceMode {...base} active={false} />);
     act(() => {
       vi.advanceTimersByTime(4000);
     });
     expect(onSend).not.toHaveBeenCalled();
 
-    rerender(<VoiceMode {...props} active={true} />);
+    rerender(<VoiceMode {...base} active={true} />);
     act(() => {
       vi.advanceTimersByTime(2000);
     });
@@ -168,8 +233,8 @@ describe("VoiceMode", () => {
   });
 
   it("ignores a result that lands after the command was sent", async () => {
-    const onSend = sendsAs("u1");
-    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    const onSend = acceptsAs("u1");
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
     speakResult("open the file", true);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -181,39 +246,46 @@ describe("VoiceMode", () => {
     act(() => recognition?.onend?.());
 
     const after: ActivityRow[] = [row("u1", "user_prompt", "open the file"), row("a1", "message", "Opened.")];
-    rerender(<VoiceMode activity={after} turnActive={false} onSend={onSend} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: after, onSend })} />);
     act(() => spoken[0]?.onend?.());
 
     speakResult("close it", true);
     expect(screen.getByTestId("voice-candidate").textContent).toBe("close it");
   });
 
-  it("ends the loop on a turn that failed after its prompt landed", () => {
-    const props = { activity: [] as ActivityRow[], turnActive: false, onSend: sendsAs("u1"), onClose: () => {} };
-    const { rerender } = render(<VoiceMode {...props} />);
+  it("ends the loop on a turn that failed after its prompt landed", async () => {
+    const onSend = acceptsAs("u1");
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
     speakResult("run the tests", true);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    // Awaiting the click commits the send id before the turn state changes.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
 
     const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
-    rerender(<VoiceMode {...props} activity={landing} turnActive />);
-    rerender(<VoiceMode {...props} activity={landing} sessionError="The agent stopped with an error." />);
+    rerender(<VoiceMode {...props({ activity: landing, turnActive: true, onSend })} />);
+    rerender(<VoiceMode {...props({ activity: landing, sessionError: "The agent stopped.", onSend })} />);
 
-    expect(screen.getByText("The agent stopped with an error.")).toBeTruthy();
+    expect(screen.getByText("The agent stopped.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
-  it("ends the loop on a failure that repeats the banner the send cleared", () => {
-    const props = { activity: [] as ActivityRow[], turnActive: false, onSend: sendsAs("u1"), onClose: () => {} };
+  it("ends the loop on a failure that appears after the cleared banner", async () => {
+    const onSend = acceptsAs("u1");
     // The banner still shows the previous turn's error when the panel opens.
-    const { rerender } = render(<VoiceMode {...props} sessionError="Rate limited." />);
+    const { rerender } = render(<VoiceMode {...props({ onSend, sessionError: "Rate limited." })} />);
     speakResult("run the tests", true);
-    // The caller clears that banner on send, so the same words coming back are new.
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    rerender(<VoiceMode {...props} sessionError={null} />);
+    // The caller clears that banner as part of the send, so the panel lands on a clear one.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      rerender(<VoiceMode {...props({ onSend })} />);
+    });
 
     const landing: ActivityRow[] = [row("u1", "user_prompt", "run the tests")];
-    rerender(<VoiceMode {...props} activity={landing} turnActive sessionError={null} />);
-    rerender(<VoiceMode {...props} activity={landing} sessionError="Rate limited." />);
+    rerender(<VoiceMode {...props({ activity: landing, turnActive: true, onSend })} />);
+    expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
+
+    rerender(<VoiceMode {...props({ activity: landing, sessionError: "Rate limited.", onSend })} />);
 
     expect(screen.getByText("Rate limited.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
@@ -222,13 +294,13 @@ describe("VoiceMode", () => {
 
   it("does not settle a covering session's phrase on a hidden then shown page", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
-    const onSend = vi.fn();
+    const onSend = acceptsAs("u1");
     vi.useFakeTimers();
-    const props = { activity: [] as ActivityRow[], turnActive: false, onSend, onClose: () => {} };
-    const { rerender } = render(<VoiceMode {...props} active={true} />);
+    const base = props({ onSend });
+    const { rerender } = render(<VoiceMode {...base} active={true} />);
 
     speakResult("deploy", true);
-    rerender(<VoiceMode {...props} active={false} />);
+    rerender(<VoiceMode {...base} active={false} />);
     setVisibility("hidden");
     setVisibility("visible");
     act(() => {
@@ -236,7 +308,7 @@ describe("VoiceMode", () => {
     });
     expect(onSend).not.toHaveBeenCalled();
 
-    rerender(<VoiceMode {...props} active={true} />);
+    rerender(<VoiceMode {...base} active={true} />);
     act(() => {
       vi.advanceTimersByTime(2000);
     });
@@ -248,7 +320,7 @@ describe("VoiceMode", () => {
     const request = vi.fn(() => Promise.resolve({ released: false, release, addEventListener: () => {} }));
     Object.defineProperty(navigator, "wakeLock", { configurable: true, value: { request } });
 
-    render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    render(<VoiceMode {...props({ onSend: vi.fn() })} />);
     await act(async () => {});
     expect(request).toHaveBeenCalledTimes(1);
 
@@ -260,7 +332,7 @@ describe("VoiceMode", () => {
   });
 
   it("speaks only the filtered prose of the finished turn", async () => {
-    const send = sendsAs("u1");
+    const onSend = acceptsAs("u1");
     const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
     const after: ActivityRow[] = [
       ...before,
@@ -268,17 +340,17 @@ describe("VoiceMode", () => {
       row("a1", "message", "```\ncargo test\n```\nAll tests pass."),
     ];
     const starts = () => recognition?.start.mock.calls.length ?? 0;
-    const { rerender } = render(<VoiceMode activity={before} turnActive={false} onSend={send} onClose={() => {}} />);
+    const { rerender } = render(<VoiceMode {...props({ activity: before, onSend })} />);
     speakResult("run the tests", true);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
     });
     const startsAtSend = starts();
 
-    rerender(<VoiceMode activity={after} turnActive onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: after, turnActive: true, onSend })} />);
     expect(spoken).toEqual([]);
 
-    rerender(<VoiceMode activity={after} turnActive={false} onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: after, onSend })} />);
     expect(spoken.map((s) => s.text)).toEqual(["Code omitted. All tests pass."]);
     expect(screen.getByText("Reading the answer.")).toBeTruthy();
 
@@ -289,92 +361,132 @@ describe("VoiceMode", () => {
   });
 
   it("stays silent while the page is hidden and speaks when it returns", async () => {
-    const before: ActivityRow[] = [];
-    const send = sendsAs("u1");
+    const onSend = acceptsAs("u1");
     const after: ActivityRow[] = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "All tests pass.")];
-    const { rerender } = render(<VoiceMode activity={before} turnActive={false} onSend={send} onClose={() => {}} />);
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
     speakResult("run the tests", true);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
     });
 
     setVisibility("hidden");
-    rerender(<VoiceMode activity={after} turnActive={false} onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: after, onSend })} />);
     expect(spoken).toEqual([]);
 
     setVisibility("visible");
     expect(spoken.map((s) => s.text)).toEqual(["All tests pass."]);
   });
 
-  it("goes quiet when its session view is covered", () => {
-    const send = sendsAs("u1");
+  it("goes quiet when its session view is covered", async () => {
+    const onSend = acceptsAs("u1");
     const after: ActivityRow[] = [row("u1", "user_prompt", "run the tests"), row("a1", "message", "All tests pass.")];
-    const { rerender } = render(<VoiceMode activity={[]} turnActive={false} onSend={send} onClose={() => {}} />);
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
     speakResult("run the tests", true);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
 
-    rerender(<VoiceMode activity={after} turnActive={false} active={false} onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: after, active: false, onSend })} />);
     expect(spoken).toEqual([]);
     expect(recognition?.abort).toHaveBeenCalled();
+
+    // The held reply is read once the panel is in front again.
+    rerender(<VoiceMode {...props({ activity: after, active: true, onSend })} />);
+    expect(spoken.map((s) => s.text)).toEqual(["All tests pass."]);
   });
 
   it("waits through an earlier turn when the command is queued", async () => {
-    const send = sendsAs("u1");
+    const onSend = acceptsAs("u1", true);
     const before: ActivityRow[] = [row("u0", "user_prompt", "older turn"), row("a0", "message", "Older answer.")];
-    const { rerender } = render(<VoiceMode activity={before} turnActive onSend={send} onClose={() => {}} />);
+    const { rerender } = render(<VoiceMode {...props({ activity: before, turnActive: true, onSend })} />);
     speakResult("new task", true);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
     });
 
     // The earlier turn ends, but the queued command has not started.
-    rerender(<VoiceMode activity={before} turnActive={false} onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: before, onSend })} />);
     expect(spoken).toEqual([]);
     expect(screen.getByText("Waiting for the agent to finish the turn.")).toBeTruthy();
 
     // The queue drains: our prompt lands, runs, and its answer is read.
     const queued: ActivityRow[] = [...before, row("u1", "user_prompt", "new task"), row("a1", "message", "Started.")];
-    rerender(<VoiceMode activity={queued} turnActive onSend={send} onClose={() => {}} />);
-    rerender(<VoiceMode activity={queued} turnActive={false} onSend={send} onClose={() => {}} />);
+    rerender(<VoiceMode {...props({ activity: queued, turnActive: true, onSend })} />);
+    rerender(<VoiceMode {...props({ activity: queued, onSend })} />);
     expect(spoken.map((s) => s.text)).toEqual(["Started."]);
   });
 
+  it("reads the matched prompt's turn, not a later one that lands first", async () => {
+    const onSend = acceptsAs("u1", true);
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("my task", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    // Another client's prompt and its reply arrive before this command's row does.
+    const crowded: ActivityRow[] = [
+      row("u1", "user_prompt", "my task"),
+      row("a1", "message", "Mine."),
+      row("u2", "user_prompt", "someone else"),
+      row("a2", "message", "Theirs."),
+    ];
+    rerender(<VoiceMode {...props({ activity: crowded, onSend })} />);
+
+    expect(spoken.map((s) => s.text)).toEqual(["Mine."]);
+  });
+
+  it("stops waiting when the user removes the queued command", async () => {
+    const onSend = acceptsAs("u1", true);
+    const { rerender } = render(<VoiceMode {...props({ onSend })} />);
+    speakResult("new task", true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    rerender(<VoiceMode {...props({ onSend })} />);
+
+    act(() => drops.get("s1")?.("u1"));
+
+    expect(screen.getByText("The queued command was removed, so voice mode stopped.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
   it("stops listening and explains a blocked microphone", () => {
-    render(<VoiceMode activity={[]} turnActive={false} onSend={vi.fn()} onClose={() => {}} />);
+    render(<VoiceMode {...props({ onSend: vi.fn() })} />);
     act(() => recognition?.onerror?.({ error: "not-allowed" }));
     expect(screen.getByText(/Microphone access is blocked/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
-  it("reports a refused send instead of waiting forever", () => {
-    // A refusal submits nothing, so the send reports no id and the banner carries the reason.
-    const { rerender } = render(
-      <VoiceMode activity={[]} turnActive={false} onSend={vi.fn(() => null)} onClose={() => {}} />,
-    );
+  it("reports a refused send instead of waiting forever", async () => {
+    // A refusal submits nothing, so the outcome carries the sender's reason.
+    const onSend = vi.fn(() => ({ status: "refused" as const, message: "Could not send prompt (500)." }));
+    render(<VoiceMode {...props({ onSend })} />);
     speakResult("run the tests", true);
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
-    rerender(
-      <VoiceMode
-        activity={[]}
-        turnActive={false}
-        sessionError="Could not send prompt (500)."
-        onSend={vi.fn()}
-        onClose={() => {}}
-      />,
-    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
     expect(screen.getByText("Could not send prompt (500).")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
+  it("reports a send that resolves with no reason", async () => {
+    render(<VoiceMode {...props({ onSend: () => ({ status: "refused" as const, message: null }) })} />);
+    speakResult("run the tests", true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+
+    expect(screen.getByText("Could not send the command. Check the session and try again.")).toBeTruthy();
   });
 
   it("reports a disabled session instead of listening", () => {
     render(
       <VoiceMode
-        activity={[]}
-        turnActive={false}
-        disabledReason="This session is offline. Reconnect before using voice."
-        onSend={vi.fn()}
-        onClose={() => {}}
+        {...props({ onSend: vi.fn(), disabledReason: "This session is offline. Reconnect before using voice." })}
       />,
     );
     expect(screen.getByText("This session is offline. Reconnect before using voice.")).toBeTruthy();

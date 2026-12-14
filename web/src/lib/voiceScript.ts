@@ -21,20 +21,6 @@ function speakableInlineCode(code: string): string {
   return trimmed;
 }
 
-/** Drops a blockquote marker or a list bullet, so a fence inside one is still a fence. */
-function stripContainer(line: string): string {
-  return line.replace(/^[ \t]*(?:>[ \t]?)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?/, "");
-}
-
-/** A fence's content inside a blockquote carries one `>` per level. */
-function stripQuote(line: string): string {
-  return line.replace(/^[ \t]*(?:>[ \t]?)+/, "");
-}
-
-function quoteDepth(line: string): number {
-  return (line.match(/^[ \t]*(?:>[ \t]?)*/)?.[0].match(/>/g) ?? []).length;
-}
-
 /** Drops up to `limit` leading spaces or tabs. */
 function stripIndent(line: string, limit: number): string {
   let i = 0;
@@ -49,71 +35,134 @@ function lineIndent(line: string): number {
   return i;
 }
 
-/** The columns a container puts before a fence: a list marker's content column, or the
- *  indentation an enclosing item adds past the three spaces a fence may carry itself. */
-function containerIndent(line: string): number {
-  const marker = /^([ \t]*)(?:[-*+]|\d+[.)])([ \t]+)/.exec(stripQuote(line));
-  return Math.max(marker ? marker[0].length : 0, Math.max(0, lineIndent(line) - 3));
+interface LineBlock {
+  /** Blockquote depth the line sits in. */
+  quote: number;
+  /** The line after its blockquote markers. */
+  rest: string;
+  /** Columns the line's container puts before its content: a list marker's content
+   *  column, or the indentation an enclosing item adds past the three spaces a fence
+   *  may carry on its own. */
+  container: number;
+  /** The line's content, after its blockquote markers and any list marker. */
+  content: string;
 }
 
-/** Fenced code becomes one cue, whether it is at the top level or inside a container. */
+function lineBlock(line: string): LineBlock {
+  const quote = (line.match(/^[ \t]*(?:>[ \t]?)*/)?.[0].match(/>/g) ?? []).length;
+  const rest = line.replace(/^[ \t]*(?:>[ \t]?)+/, "");
+  const marker = /^([ \t]*)(?:[-*+]|\d+[.)])([ \t]+)/.exec(rest);
+  if (marker) return { quote, rest, container: marker[0].length, content: rest.slice(marker[0].length) };
+  const indent = lineIndent(rest);
+  // The three spaces a fence may carry are its own, not its container's.
+  return { quote, rest, container: indent > 3 ? indent : 0, content: stripIndent(rest, indent) };
+}
+
+/** Drops HTML comments, keeping a marker inside a fence literal: `<!--` in code must not
+ *  swallow the closing fence and the prose after it. */
+function stripComments(line: string, inComment: { value: boolean }): string {
+  let rest = line;
+  for (;;) {
+    if (inComment.value) {
+      const end = rest.indexOf("-->");
+      if (end < 0) return "";
+      rest = rest.slice(end + 3);
+      inComment.value = false;
+      continue;
+    }
+    const start = rest.indexOf("<!--");
+    if (start < 0) return rest;
+    const end = rest.indexOf("-->", start + 4);
+    if (end < 0) {
+      inComment.value = true;
+      return rest.slice(0, start);
+    }
+    rest = `${rest.slice(0, start)} ${rest.slice(end + 3)}`;
+  }
+}
+
+/** Fenced code becomes one cue, whether it is at the top level or inside a blockquote or a
+ *  list, and wherever that container ends the fence ends with it. */
 function omitFences(text: string): string {
+  const lines = text.split("\n");
   const kept: string[] = [];
-  // `quote` is how deep the opener sat, so the fence ends with its blockquote.
-  // `container` is the indentation a container puts before the fence, which its closer
-  // shares; the three spaces a fence may carry on its own are not part of it, so a line
-  // indented past them stays code instead of closing the fence.
+  const inComment = { value: false };
+  // `quote` is how deep the opener sat, so the fence ends with its blockquote. `container`
+  // is the indentation its container puts before it, which a closer shares; the three
+  // spaces a fence may carry on its own are not part of it.
   let open: { char: string; length: number; quote: number; container: number } | null = null;
-  for (const line of text.split("\n")) {
-    // Prose outside the blockquote that opened the fence is not code.
-    if (open && quoteDepth(line) < open.quote && line.trim()) open = null;
-    let body: string;
-    if (!open) body = stripContainer(line);
-    else if (open.quote > 0) body = stripQuote(line);
-    // A top-level fence keeps a `>` marker: `> ``` ` is content, not a closer. Its
-    // closer sits at the opener's container indentation, plus up to three spaces.
-    else body = stripIndent(line, open.container + 3);
-    body = body.trimEnd();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    const block = lineBlock(line);
+    if (!open) {
+      const plain = stripComments(line, inComment);
+      const body = lineBlock(plain);
+      const run = /^(`{3,}|~{3,})/.exec(body.content.trimEnd())?.[1];
+      if (run) {
+        open = { char: run[0] ?? "`", length: run.length, quote: body.quote, container: body.container };
+        kept.push(CODE_CUE);
+        continue;
+      }
+      kept.push(plain);
+      continue;
+    }
+    if (line.trim() && block.quote < open.quote) {
+      // Prose outside the blockquote that opened the fence is not code.
+      open = null;
+      i -= 1;
+      continue;
+    }
+    if (block.quote > open.quote) continue;
+    const indent = lineIndent(block.rest);
+    const body = stripIndent(block.rest, open.container + 3).trimEnd();
     const run = /^(`{3,}|~{3,})/.exec(body)?.[1];
-    if (open) {
-      // A closing fence is the same character, at least as long as its opener.
-      if (run && run[0] === open.char && run.length >= open.length && body === run) open = null;
+    // A closing fence is the same character, at least as long as its opener, and sits
+    // within three spaces of the container the opener named.
+    if (run && run[0] === open.char && run.length >= open.length && body === run) {
+      open = null;
       continue;
     }
-    if (run) {
-      open = {
-        char: run[0] ?? "`",
-        length: run.length,
-        quote: quoteDepth(line),
-        container: containerIndent(line),
-      };
-      kept.push(CODE_CUE);
-      continue;
+    if (line.trim() && indent < open.container) {
+      // A line that left the list item is prose, not code.
+      open = null;
+      i -= 1;
     }
-    kept.push(line);
   }
   return kept.join("\n");
 }
 
-/** Cells of a table delimiter row such as `--- | :---:` or with outer pipes. */
-function isTableDelimiter(line: string): boolean {
-  const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
-  return cells.length > 1 && cells.every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell));
+/** Cells of a table row, outer pipes optional. */
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
 }
 
-/** A header row plus a delimiter row is a table, pipes on the outside or not. */
+/** The table's column count at `headerAt`, or null when the lines are not a table. */
+function tableWidth(lines: string[], headerAt: number): number | null {
+  const header = lines[headerAt] ?? "";
+  const delimiter = lines[headerAt + 1] ?? "";
+  if (!header.includes("|") || !delimiter.includes("|")) return null;
+  const cells = tableCells(delimiter);
+  if (!cells.every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell))) return null;
+  // The rendered table has one column per header cell, so the delimiter must match it.
+  return cells.length === tableCells(header).length ? cells.length : null;
+}
+
+/** A header row plus a delimiter row of the same width is a table, pipes on the outside or not. */
 function omitTables(text: string): string {
   const lines = text.split("\n");
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i += 1) {
     const header = lines[i] ?? "";
-    if (!header.includes("|") || !isTableDelimiter(lines[i + 1] ?? "")) {
+    if (tableWidth(lines, i) === null) {
       kept.push(header);
       continue;
     }
     kept.push(TABLE_CUE);
     i += 1;
-    while (i + 1 < lines.length && (lines[i + 1] ?? "").includes("|")) i += 1;
+    // Rows run until a blank line or a line with no cell; neither belongs to the table.
+    while (i + 1 < lines.length && (lines[i + 1] ?? "").includes("|") && (lines[i + 1] ?? "").trim()) {
+      i += 1;
+    }
   }
   return kept.join("\n");
 }
@@ -121,7 +170,6 @@ function omitTables(text: string): string {
 export function speakableText(markdown: string): string {
   let text = markdown.replace(/\r\n?/g, "\n");
 
-  text = text.replace(/<!--[\s\S]*?-->/g, " ");
   text = omitFences(text);
   text = omitTables(text);
   // Inline code is set aside first: `Vec<String>` must not read as an HTML tag.
@@ -195,19 +243,11 @@ export function splitForSpeech(text: string, maxChars = 280): string[] {
   return chunks;
 }
 
-/** The text an agent wrote in the turn that starts at `sinceIndex`. */
-export function latestAgentReply(activity: ActivityRow[], sinceIndex = 0): string | null {
-  const tail = activity.slice(Math.max(0, sinceIndex));
-  let start = 0;
-  for (let i = tail.length - 1; i >= 0; i -= 1) {
-    if (tail[i]?.kind === "user_prompt") {
-      start = i + 1;
-      break;
-    }
-  }
+/** Agent prose from `rows`, with an empty message opener still separating paragraphs. */
+function proseFrom(rows: ActivityRow[]): string | null {
   let reply = "";
   let pendingBreak = false;
-  for (const row of tail.slice(start)) {
+  for (const row of rows) {
     if (row.kind !== "message") continue;
     // An opener with no text still separates the chunk that follows it.
     if (row.messageStart) pendingBreak = true;
@@ -219,17 +259,39 @@ export function latestAgentReply(activity: ActivityRow[], sinceIndex = 0): strin
   return reply.trim() ? reply : null;
 }
 
-/** Index of the user prompt carrying `promptId` at or after `fromIndex`, once it lands. */
-export function sentPromptIndex(activity: ActivityRow[], fromIndex: number, promptId: string): number | null {
+export interface PromptTurn {
+  /** Index of the prompt row the Daemon filed this command under. */
+  index: number;
+  /** Index of the first row of a later turn, or the row count when none is on screen. */
+  end: number;
+  /** What the agent said in this turn, or null when it said nothing. */
+  reply: string | null;
+}
+
+/** The turn a prompt starts, read from the rows as they stand now. Resolved by id on every
+ *  call: replay can renumber the transcript, so a saved index would read another turn. */
+export function promptTurn(
+  activity: ActivityRow[],
+  promptId: string,
+  /** Prompts that steered this turn instead of starting another. */
+  sameTurnIds: ReadonlySet<string> = new Set(),
+): PromptTurn | null {
   const id = promptId.trim();
   if (!id) return null;
-  for (let i = Math.max(0, fromIndex); i < activity.length; i += 1) {
+  const index = activity.findIndex(
+    (row) => row.kind === "user_prompt" && (row.id === id || (row.mergedPromptIds ?? []).includes(id)),
+  );
+  if (index < 0) return null;
+  let end = activity.length;
+  for (let i = index + 1; i < activity.length; i += 1) {
     const row = activity[i];
     if (row?.kind !== "user_prompt") continue;
-    // A drain folds queued rows into one prompt, which carries their ids here.
-    if (row.id === id || (row.mergedPromptIds ?? []).includes(id)) return i;
+    const ids = [row.id, ...(row.mergedPromptIds ?? [])];
+    if (ids.some((other) => other === id || sameTurnIds.has(other))) continue;
+    end = i;
+    break;
   }
-  return null;
+  return { index, end, reply: proseFrom(activity.slice(index + 1, end)) };
 }
 
 /** The reply as utterances, or an empty list when nothing is left to say. */
