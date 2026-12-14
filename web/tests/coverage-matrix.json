@@ -101,7 +101,7 @@
       "id": "settings.dialog-escape",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/settings-dialog-escape.spec.ts", "tests/acp-needs-you-bar.spec.ts"],
+      "specs": ["tests/settings-dialog-escape.spec.ts"],
       "components": [
         "web/src/App.tsx",
         "web/src/components/settings/PluginsSettings.tsx",
@@ -110,7 +110,7 @@
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/components/settings/PluginJobProgressModal.tsx"
       ],
-      "notes": "Real Escape keys dismiss uninstall, plugin details and its nested lightbox, and Web dashboard disable confirmation without leaving Settings or issuing a mutation; Escape in the command palette preserves the underlying uninstall confirmation; Escape without a dialog still closes Settings, also on a phone over a Session whose Needs-you sheet is folded. Running plugin jobs retain their dialog; successful, failed and missing jobs dismiss through the existing close callback and reload plugins without leaving Settings. The command palette retains Escape priority over a completed job. About opened over an uninstall confirmation wraps Tab and Shift+Tab inside itself, so the first Escape closes only About."
+      "notes": "Real Escape keys dismiss uninstall, plugin details and its nested lightbox, and Web dashboard disable confirmation without leaving Settings or issuing a mutation; Escape in the command palette preserves the underlying uninstall confirmation; Escape without a dialog still closes Settings. Running plugin jobs retain their dialog; successful, failed and missing jobs dismiss through the existing close callback and reload plugins without leaving Settings. The command palette retains Escape priority over a completed job. About opened over an uninstall confirmation wraps Tab and Shift+Tab inside itself, so the first Escape closes only About."
     },
     {
       "id": "terminal.paired-shell",
@@ -2221,7 +2221,7 @@
     },
     {
       "id": "sessions.mcp-access",
-      "notes": "A Session's own aoe tools reach (inherit, own tree, whole profile, everything): the sidebar menu opens a dialog that patches it and keeps the dialog open with an error on failure, closes on Escape with focus on the page when it is the only modal shown (a folded Needs-you sheet does not count), the create wizard sends a level only when one is picked, and any change needs a recent passphrase on the server.",
+      "notes": "A Session's own aoe tools reach (inherit, own tree, whole profile, everything): the sidebar menu opens a dialog that patches it and keeps the dialog open with an error on failure, closes on Escape with focus on the page when it is the only modal shown (a folded Needs-you sheet or the closed More picker does not count), at a phone width too, the create wizard sends a level only when one is picked, and any change needs a recent passphrase on the server.",
       "kind": "vitest",
       "risk": "high",
       "specs": [
@@ -2229,7 +2229,8 @@
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
         "src/components/session-wizard/createRequest.test.ts",
         "src/lib/api.test.ts",
-        "src/components/acp/NeedsYouBar.test.tsx"
+        "src/components/acp/NeedsYouBar.test.tsx",
+        "tests/acp-needs-you-bar.spec.ts"
       ],
       "components": [
         "web/src/components/SessionMcpAccessModal.tsx",
@@ -4899,7 +4900,7 @@
         "web/src/components/acp/NeedsYouSheet.tsx",
         "web/src/components/acp/needsYou.ts"
       ],
-      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet, or pressed, clicked or typed in it, before the reply, however the queue moved on by itself (a press counts from its start, so holding the next request's Allow keeps the sheet open); like the card's buttons it is disabled while the Daemon is disconnected. The folded sheet stays mounted, hidden and inert, and is not aria-modal while folded (a plan viewer left open in it still is); every open-modal check counts only shown modals, so another modal's focus trap passes over it, a dialog over it takes Escape with focus on the page, and Escape still closes Settings opened over the Session. The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only."
+      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet, or pressed, clicked or typed in it, before the reply, however the queue moved on by itself (a press counts from its start, so holding the next request's Allow keeps the sheet open); like the card's buttons it is disabled while the Daemon is disconnected. The folded sheet stays mounted, hidden and inert, and is not aria-modal while folded (a plan viewer left open in it still is); every open-modal check counts only shown modals, so another modal's focus trap passes over it, and the aoe tools dialog opened over it from the sidebar takes Tab and Escape with focus on the page (the closed More picker is not aria-modal either). The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only."
     },
     {
       "id": "acp.plan-modal",
