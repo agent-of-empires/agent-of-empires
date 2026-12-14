@@ -58,8 +58,8 @@ pub enum PluginCommands {
         yes: bool,
         /// Install a local directory as a dev plugin: it may claim a reserved
         /// `aoe.*` / `agent-of-empires.*` id, is never featured, keeps
-        /// `aoe serve --remote` from starting, and stays inactive on a Daemon
-        /// already running it
+        /// `aoe serve --remote` from starting while enabled, and stays inactive
+        /// on a Daemon already running it
         #[arg(long)]
         dev: bool,
     },

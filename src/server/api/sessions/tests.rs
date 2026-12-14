@@ -12914,6 +12914,12 @@ async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
         "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
          api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok-cli\"\ncommand = \"zzgrok\"\n",
     );
+    // A second held agent whose command is the first one's tool name.
+    crate::session::test_support::install_agent_plugin(
+        "agent-of-empires.zzother",
+        "id = \"agent-of-empires.zzother\"\nname = \"O\"\nversion = \"0.1.0\"\n\
+         api_version = 19\n[[agent_integrations]]\ntool = \"zzother\"\ncommand = \"zzgrok-cli\"\n",
+    );
     let state = crate::server::test_support::build_test_app_state_impl(
         Vec::new(),
         Vec::new(),

@@ -2383,7 +2383,7 @@
       "risk": "medium",
       "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
       "components": ["web/src/components/session-wizard/SessionWizard.tsx"],
-      "notes": "A /api/agents row with held_by_remote, a dev plugin's agent that aoe serve --remote keeps inactive, is never offered: a profile or project default naming it falls back to an offered agent, and Launch sends that agent."
+      "notes": "A /api/agents row with held_by_remote, a dev plugin's agent that aoe serve --remote keeps inactive, is never offered: a profile or project default or the remembered last tool naming it falls back to an offered agent, and Launch sends that agent."
     },
     {
       "id": "wizard.agent-allowlist",

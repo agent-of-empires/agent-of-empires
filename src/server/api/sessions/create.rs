@@ -1904,13 +1904,15 @@ pub(crate) async fn create_session_with(
         std::path::Path::new(&body.path),
     ) else {
         // A configured custom agent of that name would have resolved above.
-        let message = crate::plugin::agent_integration::resolve_remote_held_tool(
-            &crate::plugin::registry(),
-            &body.tool,
+        let registry = crate::plugin::registry();
+        // Create takes only a tool name, so match a held agent by tool alone.
+        let message = crate::plugin::agent_integration::remote_held_catalog(
+            &registry,
+            crate::agents::builtin_tool_names(),
             std::iter::empty(),
         )
-        // Create takes only a tool name, so a held agent matched by command is not the one named.
-        .filter(|agent| agent.tool == body.tool)
+        .into_iter()
+        .find(|agent| agent.tool == body.tool)
         .map_or_else(
             || format!("Unknown agent '{}'", body.tool),
             |agent| crate::plugin::agent_integration::remote_held_reason(&agent),

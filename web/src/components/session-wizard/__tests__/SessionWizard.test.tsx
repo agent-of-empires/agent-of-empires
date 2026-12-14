@@ -343,8 +343,15 @@ describe("SessionWizard structured view payload", () => {
 });
 
 describe("SessionWizard last tool memory", () => {
-  it("falls back to claude when the stored tool is not an available agent", async () => {
-    localStorage.setItem("aoe-acp-last-tool", "ghost");
+  it.each([
+    ["is not listed", "ghost"],
+    ["is held inactive by the remote Daemon", "grok"],
+  ])("falls back to claude when the stored tool %s", async (_case, stored) => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("grok", { kind: "plugin", installed: false, held_by_remote: true }),
+      agent("claude"),
+    ]);
+    localStorage.setItem("aoe-acp-last-tool", stored);
     renderWizard({ path: "/tmp/proj" });
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
