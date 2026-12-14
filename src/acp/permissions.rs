@@ -108,13 +108,19 @@ mod tests {
             ("Write run.sh", "edit", r##"{"file_path":"/home/me/run.sh","content":"#!/usr/bin/env bash"}"##, false),
             ("Write /usr/bin/tool", "edit", r#"{"file_path":"/usr/bin/tool","content":"x"}"#, true),
             ("Write /System/hosts", "edit", r#"{"file_path":"/System/hosts","content":"x"}"#, true),
-            ("Write $HOME/.ssh/config", "edit", r#"{"file_path":"$HOME/.ssh/config","content":"x"}"#, true),
+            ("Write /private/etc/hosts", "edit", r#"{"file_path":"/private/etc/hosts","content":"x"}"#, true),
+            ("Write /home/me/../../etc/hosts", "edit", r#"{"file_path":"/home/me/../../etc/hosts","content":"x"}"#, true),
+            ("Write /home/me/.ssh/authorized_keys", "edit", r#"{"file_path":"/home/me/.ssh/authorized_keys","content":"x"}"#, true),
+            ("Write src/system/mod.rs", "edit", r#"{"file_path":"/home/me/app/src/system/mod.rs","content":"x"}"#, false),
+            ("Edit etc/nginx.conf", "edit", r#"{"file_path":"/home/me/infra/etc/nginx.conf","old_string":"a","new_string":"b"}"#, false),
+            ("Write usr/bin/tool", "edit", r#"{"file_path":"/home/me/pkg/usr/bin/tool","content":"x"}"#, false),
             // Codex
             ("rm -rf ~/work", "execute", r#"{"command":"rm -rf ~/work","cwd":"/home/me"}"#, true),
             ("Edit files", "edit", "", false),
             // Gemini sends no arguments
             ("rm -rf ~/work", "execute", "", true),
             ("Writing to /etc/hosts", "edit", "", true),
+            ("Writing to ~/.ssh/config", "edit", "", true),
             // tool name alone
             ("Bash", "other", r#"{"command":"rm -rf ~/work"}"#, true),
             ("Terminal", "other", r#"{"command":"rm -rf ~/work"}"#, true),

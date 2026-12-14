@@ -1,5 +1,8 @@
 //! Server-side approval nonces.
 
+use std::path::Path;
+
+use crate::git::template::lexical_normalize;
 use crate::time::Timestamp;
 use rand::TryRng;
 use serde::{Deserialize, Serialize};
@@ -111,6 +114,8 @@ pub struct ResolvedApproval {
     pub resolved_at: Timestamp,
 }
 
+const SYSTEM_DIRS: [&str; 4] = ["/etc/", "/private/etc/", "/usr/", "/system/"];
+
 /// Heuristic for "this tool call is destructive enough that mobile UI
 /// should require long-press confirmation."
 pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
@@ -133,15 +138,13 @@ pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
     // The arguments also hold the file's text, where `#!/usr/bin/env`
     // would match, so they only count when no path can be read.
     let path = summarize_target("edit", args_preview).to_lowercase();
-    let target = if path.is_empty() {
-        title_and_args
-    } else {
-        path
-    };
-    target.contains("/etc/")
-        || target.contains("/usr/")
-        || target.contains("/system/")
-        || target.contains("$home/.ssh")
+    if path.is_empty() {
+        return title_and_args.contains("/.ssh/")
+            || SYSTEM_DIRS.iter().any(|dir| title_and_args.contains(dir));
+    }
+    let path = lexical_normalize(Path::new(&path));
+    path.components().any(|part| part.as_os_str() == ".ssh")
+        || SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
 pub(crate) const PATH_KEYS: &[&str] = &["path", "file_path", "filePath", "filename"];
