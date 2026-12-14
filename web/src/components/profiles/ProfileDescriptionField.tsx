@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
 import { updateProfileSettings, type SaveOutcome } from "../../lib/api";
 import { FIELD_HINT, INPUT } from "../../lib/surfaces";
-import { refusedDraft, setRefusedDraft } from "./refusedDrafts";
+import { refusedDraft, setRefusedDraft, wasDeleted, watchRefusedDraft } from "./refusedDrafts";
 
 /** How long typing must pause before the description saves. */
 export const DESCRIPTION_SAVE_DELAY_MS = 600;
@@ -79,11 +79,26 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
     };
   });
 
+  // A save the page sent before this field mounted (leaving Settings and coming back before it answered) can be
+  // refused after it: show that here as if seeded, unless the user has typed since.
+  useEffect(
+    () =>
+      watchRefusedDraft(profile, (draft) => {
+        if (latest.current !== null) return;
+        latest.current = draft.text;
+        unsaved.current = draft.text;
+        setEdited(draft.text);
+        setStatus({ kind: "error", outcome: draft.outcome });
+      }),
+    [profile],
+  );
+
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      void flush();
+      // A deleted Profile's text has nowhere to go, and a resend could land on a new Profile of the same name.
+      if (!wasDeleted(profile)) void flush();
     };
     // flush reads refs only, so the unmount copy sends the latest waiting text.
     // eslint-disable-next-line react-hooks/exhaustive-deps

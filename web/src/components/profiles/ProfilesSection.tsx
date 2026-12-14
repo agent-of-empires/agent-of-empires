@@ -88,21 +88,29 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   if (nameInput?.mode === "rename" && nameInput.profile !== selected) setNameInput(null);
   // Profiles whose description holds text not yet saved. Their fields stay mounted, hidden, while another Profile is
   // shown, so the text and its save outlive a Back, Forward or resize that no gate can hold.
-  const [drafts, setDrafts] = useState<Record<string, Exclude<DraftState, "committed">>>({});
+  const [drafts, setDrafts] = useState<ReadonlySet<string>>(new Set());
   // Refused descriptions outlive the page, so one refused on the way out of Settings is reported when it comes back.
   const refused = useRefusedDrafts();
   const noteDraft = (name: string, state: DraftState) =>
     setDrafts((all) => {
-      if (state !== "committed") return all[name] === state ? all : { ...all, [name]: state };
-      if (!(name in all)) return all;
-      const { [name]: _, ...rest } = all;
-      return rest;
+      if ((state === "typed") === all.has(name)) return all;
+      const next = new Set(all);
+      if (state === "typed") next.add(name);
+      else next.delete(name);
+      return next;
     });
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // The Profile a delete confirmation is open for; it closes once another is shown, as the rename form does.
+  const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
+  if (confirmingDelete !== null && confirmingDelete !== selected) setConfirmingDelete(null);
   // How many ways off the Profile shown are waiting; edits stay locked until all have finished, so none escapes a check.
   const [leaving, setLeaving] = useState(0);
   // Each mounted description field's flush, by Profile: the shown one and any kept hidden.
   const flushers = useRef(new Map<string, () => Promise<SaveOutcome>>());
+  // The history entry shown now, for actions that finish later.
+  const entryKey = useRef(location.key);
+  useEffect(() => {
+    entryKey.current = location.key;
+  });
   // Set when the delete confirm closes without deleting, so focus returns to Delete rather than the page.
   const [refocusDelete, setRefocusDelete] = useState(false);
   useEffect(() => {
@@ -122,15 +130,17 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   const selectProfile = (name: string) => {
     setPicked(name);
-    setConfirmingDelete(false);
+    setConfirmingDelete(null);
     setRefocusDelete(false);
   };
 
   // Every way off the Profile shown waits for its description to save, and runs `go` only if it committed; otherwise
   // it shows `refusal` and the Profile stays open with its text and Try again. A null `refusal` goes on regardless.
   // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
-  // didn't save; the banner names each.
-  const leave = async (refusal: string | null, go: () => unknown, everyKept = false) => {
+  // didn't save; the banner names each. `go` navigates only while `here()`: a Back or Forward meanwhile wins.
+  const leave = async (refusal: string | null, go: (here: () => boolean) => unknown, everyKept = false) => {
+    const startedOn = location.key;
+    const here = () => entryKey.current === startedOn;
     setLeaving((n) => n + 1);
     try {
       const kept = [...flushers.current].filter(([name]) => everyKept && name !== selected);
@@ -140,17 +150,20 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       ]);
       if (shown !== "committed" && refusal !== null) return setError(refusal);
       if (others.some((outcome) => outcome !== "committed")) return;
-      await go();
+      await go(here);
     } finally {
       setLeaving((n) => n - 1);
     }
   };
 
-  const stillOpen = () => `The description didn't save, so ${selected} is still open.`;
+  // What a refused description says when it stops an action; its Profile's next commit clears it.
+  const refusedSave = (name: string) => `The description didn't save, so ${name} `;
+  const stillOpen = () => `${refusedSave(selected)}is still open.`;
 
   const pickProfile = (name: string) => {
     if (name === selected) return openDetail(name);
-    void leave(stillOpen(), () => {
+    void leave(stillOpen(), (here) => {
+      if (!here()) return;
       setError(null);
       selectProfile(name);
       openDetail(name);
@@ -215,7 +228,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   const openInput = (input: NameInput) => {
     setNameInput(input);
-    setConfirmingDelete(false);
+    setConfirmingDelete(null);
     setError(null);
   };
 
@@ -231,7 +244,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await leave(from !== null ? `The description didn't save, so ${from} wasn't renamed.` : stillOpen(), async () => {
+    await leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
       if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
         return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
       }
@@ -240,6 +253,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       closeInput();
       await reload();
       selectProfile(trimmed);
+      if (!here()) return;
       if (from === null) openDetail(trimmed);
       else if (named) openDetail(trimmed, true);
     });
@@ -247,10 +261,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
   const handleDelete = (name: string) =>
-    leave(null, async () => {
+    leave(null, async (here) => {
       if (!(await deleteProfile(name))) {
         setRefocusDelete(true);
-        setConfirmingDelete(false);
+        setConfirmingDelete(null);
         return setError(`Couldn't delete ${name}.`);
       }
       setError(null);
@@ -259,7 +273,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
       setProfiles(list);
       selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
       // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
-      if (named) navigate(-1);
+      if (named && here()) navigate(-1);
     });
 
   const handleSetDefault = async (name: string) => {
@@ -268,7 +282,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
     else setError(`Couldn't make ${name} the default.`);
   };
 
-  const refusedElsewhere = (profiles ?? []).filter((p) => p.name !== selected && refused[p.name]);
+  const refusedElsewhere = (profiles ?? []).filter((p) => p.name !== selected && refused.has(p.name));
   const errorBanner = (error || refusedElsewhere.length > 0) && (
     <div role="alert" className="px-3 py-2 bg-status-error/10 border border-status-error/30 rounded-lg">
       {error && <p className="text-[15px] md:text-body text-status-error">{error}</p>}
@@ -350,7 +364,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   const isDefault = selectedInfo?.is_default ?? false;
   // Description fields sit at one place in the tree in every layout, so no layout change remounts one holding text
   // not yet saved. With one Profile, only a field holding such text shows, for its Try again.
-  const fields = profiles.filter((p) => drafts[p.name] || refused[p.name] || (!single && p.name === selected));
+  const fields = profiles.filter((p) => drafts.has(p.name) || refused.has(p.name) || (!single && p.name === selected));
 
   const renameButton = selectedInfo && !readOnly && (
     <button
@@ -442,10 +456,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                   {isDefault && <span className={DEFAULT_TAG}>Opens by default</span>}
                   <span className="flex-1" />
                   {/* A phone keeps Rename with the Profile's other actions, since the header holds its name. */}
-                  {!readOnly && (phoneDetail || (!isDefault && !confirmingDelete)) && (
+                  {!readOnly && (phoneDetail || (!isDefault && confirmingDelete === null)) && (
                     <div role="group" aria-label="Profile actions" className="flex items-center gap-2">
                       {phoneDetail && renameButton}
-                      {!isDefault && !confirmingDelete && (
+                      {!isDefault && confirmingDelete === null && (
                         <>
                           <button
                             type="button"
@@ -460,7 +474,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                             onClick={() => {
                               setError(null);
                               setRefocusDelete(false);
-                              setConfirmingDelete(true);
+                              setConfirmingDelete(selectedInfo.name);
                             }}
                             className={BUTTON_DANGER_GHOST_SM}
                           >
@@ -473,7 +487,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                 </div>
               ))}
 
-            {selectedInfo && confirmingDelete && !isDefault && (
+            {selectedInfo && confirmingDelete !== null && !isDefault && (
               <div
                 role="group"
                 aria-label={`Delete ${selectedInfo.name}`}
@@ -491,7 +505,7 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                     autoFocus
                     onClick={() => {
                       setRefocusDelete(true);
-                      setConfirmingDelete(false);
+                      setConfirmingDelete(null);
                     }}
                     className={BUTTON_GHOST}
                   >
@@ -507,7 +521,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                   profile={p.name}
                   stored={p.name === selected && profileSettings ? (profileSettings.description ?? "") : null}
                   readOnly={readOnly || leaving > 0}
-                  onDraft={(state) => noteDraft(p.name, state)}
+                  onDraft={(state) => {
+                    noteDraft(p.name, state);
+                    if (state === "committed") setError((e) => (e?.startsWith(refusedSave(p.name)) ? null : e));
+                  }}
                   flushers={flushers}
                 />
               </div>
@@ -524,7 +541,8 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
                       onClick={() =>
                         void leave(
                           stillOpen(),
-                          () => navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
+                          (here) =>
+                            here() && navigate(`/settings/${tab}?profile=${encodeURIComponent(selectedInfo.name)}`),
                           true,
                         )
                       }

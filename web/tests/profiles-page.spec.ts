@@ -26,6 +26,8 @@ interface ProfilesPageMockHandle {
   readOnly: boolean;
   /** Refuse every description save with a 400. */
   refuseDescriptions: boolean;
+  /** While set, description saves wait for it before they answer. */
+  holdDescriptions: Promise<void> | null;
 }
 
 const nameOf = (url: string) => decodeURIComponent(new URL(url).pathname.split("/")[3] ?? "");
@@ -44,6 +46,7 @@ async function installProfilesPageMocks(
     descriptionPatches: [],
     readOnly: !!opts.readOnly,
     refuseDescriptions: false,
+    holdDescriptions: null,
   };
 
   await mockSettingsApis(page, { about: () => ({ read_only: handle.readOnly }) });
@@ -74,12 +77,13 @@ async function installProfilesPageMocks(
   );
   await page.route(
     (url) => /^\/api\/profiles\/[^/]+\/settings$/.test(url.pathname),
-    (route) => {
+    async (route) => {
       const name = nameOf(route.request().url());
       const profile = handle.profiles.find((p) => p.name === name);
       if (route.request().method() === "PATCH") {
         const body = route.request().postDataJSON() as { description?: string | null };
         handle.descriptionPatches.push({ profile: name, ...body });
+        await handle.holdDescriptions;
         if (handle.refuseDescriptions) return route.fulfill({ status: 400, json: { error: "invalid" } });
         if (profile) profile.description = body.description ?? "";
         return route.fulfill({ json: { ok: true } });
@@ -181,14 +185,20 @@ test("a description refused as Settings moves to another page comes back on retu
 }) => {
   const mocks = await installProfilesPageMocks(page, { profiles: ["main", "work"] });
   mocks.refuseDescriptions = true;
+  let release: () => void = () => {};
+  mocks.holdDescriptions = new Promise((resolve) => (release = resolve));
   await openProfiles(page);
   await list(page).getByRole("button", { name: "work", exact: true }).click();
   await expect(section(page).getByRole("button", { name: "Rename work" })).toBeVisible();
-  // Leaving before the save delay, so the page's unmount sends the text and the refusal lands with no page to show it.
+  // The refusal is held until the page has gone, so it lands with no page to show it. Sent by the save delay or by
+  // the unmount, the save goes once: an unmount awaits a save already out rather than sending it again.
   await section(page).getByRole("textbox", { name: "Description" }).fill("client repos");
   await page.locator("nav").getByRole("button", { name: "Theme", exact: true }).click();
   await expect(page).toHaveURL(/\/settings\/theme$/);
+  await expect(section(page)).toHaveCount(0);
   await expect.poll(() => mocks.descriptionPatches).toEqual([{ profile: "work", description: "client repos" }]);
+  release();
+  mocks.holdDescriptions = null;
 
   await page.goBack();
   await expect(section(page).getByRole("alert")).toHaveText(

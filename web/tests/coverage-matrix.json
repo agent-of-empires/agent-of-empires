@@ -1992,8 +1992,10 @@
       "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
-        "web/src/components/profiles/ProfileDescriptionField.tsx"
-      ]
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/profiles/refusedDrafts.ts"
+      ],
+      "notes": "Saves and Profile actions that finish late: a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry meanwhile, though its change still lands; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",

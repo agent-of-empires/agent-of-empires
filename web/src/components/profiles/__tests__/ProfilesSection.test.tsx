@@ -561,6 +561,7 @@ describe("ProfilesSection", () => {
     fireEvent.click(api.getByRole("button", { name: "Delete" }));
     fireEvent.click(api.getByRole("button", { name: "Delete work" }));
     await waitFor(() => expect(description(api).disabled, "locked while the save waits").toBe(true));
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
     expect(calls("/api/profiles/work", "DELETE")).toEqual([]);
     refuse();
     await expectBody("/api/profiles/work", "DELETE");
@@ -804,8 +805,8 @@ describe("ProfilesSection", () => {
     fireEvent.click(api.getByRole("button", { name: "Delete" }));
     fireEvent.click(api.getByRole("button", { name: "Delete work" }));
     await waitFor(() => api.getByText(/You have one Profile/));
-    // The field's unmount resends the refused text to the deleted Profile, and that is refused too.
-    await waitFor(() => expect(sentDescriptions()).toHaveLength(3));
+    // The save, and the delete's wait on it, both refused; the field sends nothing as it goes.
+    await waitFor(() => expect(sentDescriptions()).toHaveLength(2));
     profileList = TWO_PROFILES;
     fireEvent.click(api.getByRole("button", { name: "New Profile" }));
     const input = api.getByLabelText("New Profile name");
@@ -882,6 +883,115 @@ describe("ProfilesSection", () => {
     fireEvent.click(api.getByRole("button", { name: "Rename main" }));
     expect((api.getByLabelText("Profile name") as HTMLInputElement).value).toBe("main");
     expect(fetchSpy.mock.calls.filter(([u]) => String(u).endsWith("/rename"))).toEqual([]);
+  });
+
+  it("closes a delete confirmation once another Profile is shown, and opens none for that Profile", async () => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false }];
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    expect(api.getByRole("group", { name: "Delete work" })).toBeTruthy();
+    act(() => void navigateTo("/settings/profiles", profileEntry("qa")));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    expect(api.queryByRole("group", { name: "Delete qa" })).toBeNull();
+    expect(api.getByRole("button", { name: "Delete" })).toBeTruthy();
+  });
+
+  it("clears the banner a refused description raised once Try again saves it", async () => {
+    let refuse = true;
+    patchWith(() => Promise.resolve(refuse ? jsonResponse({ error: "invalid" }, 400) : jsonResponse({ ok: true })));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    fireEvent.click(within(api.getByRole("group", { name: "Profiles" })).getByRole("button", { name: /^main/ }));
+    await waitFor(() => api.getByText("The description didn't save, so work is still open."));
+    refuse = false;
+    fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    await waitFor(() => api.getByText("Saved"));
+    expect(api.queryByText("The description didn't save, so work is still open.")).toBeNull();
+  });
+
+  it("shows a refusal that lands after the page came back on the Profile it opens with, with Try again", async () => {
+    profileList = [
+      { name: "main", is_default: false },
+      { name: "work", is_default: true, description: "" },
+    ];
+    let refuse: () => void = () => {};
+    patchWith(
+      () =>
+        new Promise((resolve) => {
+          refuse = () => resolve(jsonResponse({ error: "invalid" }, 400));
+        }),
+    );
+    const first = mount();
+    await waitFor(() => first.getByRole("button", { name: "Rename work" }));
+    fireEvent.change(description(first), { target: { value: "client repos" } });
+    first.unmount();
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
+    const api = mount();
+    await waitFor(() => api.getByRole("button", { name: "Rename work" }));
+    refuse();
+    await waitFor(() => api.getByText("Couldn't save"));
+    expect(description(api).value).toBe("client repos");
+    patchWith(() => Promise.resolve(jsonResponse({ ok: true })));
+    fireEvent.click(api.getByRole("button", { name: "Try again" }));
+    await waitFor(() => api.getByText("Saved"));
+    expect(sentDescriptions(), "the remounted field's Try again resends the refused text").toEqual([
+      "client repos",
+      "client repos",
+    ]);
+  });
+
+  it("sends a deleted Profile's refused description no more once its field is gone", async () => {
+    patchWith(() => Promise.resolve(jsonResponse({ error: "invalid" }, 400)));
+    const api = await mountAndSelectWork();
+    fireEvent.change(description(api), { target: { value: "client repos" } });
+    await waitFor(() => api.getByText("Couldn't save"), { timeout: 3000 });
+    profileList = [TWO_PROFILES[0]];
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    await waitFor(() => api.getByText(/You have one Profile/));
+    expect(api.queryAllByRole("textbox", { name: "Description", hidden: true })).toEqual([]);
+    // The save, then the delete's wait on it; the field's unmount sends nothing.
+    expect(sentDescriptions()).toEqual(["client repos", "client repos"]);
+  });
+
+  it("leaves history alone when a delete finishes after Back moved off its Profile", async () => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false }];
+    let finish: () => void = () => {};
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) => {
+      if (String(input) === "/api/profiles/work" && init?.method === "DELETE") {
+        return new Promise((resolve) => {
+          finish = () => resolve(jsonResponse({ ok: true }));
+        });
+      }
+      return others(input, init);
+    });
+    const api = mount();
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    act(() => void navigateTo("/settings/theme"));
+    act(() => void navigateTo("/settings/profiles", profileEntry("work")));
+    await waitFor(() => api.getByRole("button", { name: "Rename work" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    act(() => void navigateTo(-1));
+    await waitFor(() => expect(api.getByTestId("loc").textContent).toBe("/settings/theme"));
+    profileList = [TWO_PROFILES[0], { name: "qa", is_default: false }];
+    finish();
+    await waitFor(() =>
+      expect(within(api.getByRole("group", { name: "Profiles" })).queryByRole("button", { name: /^work/ })).toBeNull(),
+    );
+    expect(api.getByTestId("loc").textContent, "the delete didn't step back a second entry").toBe("/settings/theme");
+  });
+
+  it("treats a Profile named constructor like any other", async () => {
+    profileList = [TWO_PROFILES[0], { name: "constructor", is_default: false, description: "" }];
+    const api = mount();
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    expect(api.queryByRole("alert")).toBeNull();
+    expect(api.queryAllByRole("textbox", { name: "Description", hidden: true })).toHaveLength(1);
   });
 
   it("keeps a description typed while the Profile still loads", async () => {
