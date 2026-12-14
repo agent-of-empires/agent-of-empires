@@ -72,6 +72,28 @@ describe("agentIntegrationDetails", () => {
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
   });
 
+  it("discloses declared pane rules", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        detection: {
+          mode: "native_or_pane",
+          pane: [
+            { status: "running", contains: "Working" },
+            { status: "waiting", regex: "^proceed\\?" },
+            { status: "running", regex: "a\u202eb" },
+          ],
+        },
+      }),
+    ).toEqual([
+      "detection: native_or_pane",
+      'pane rule: running when it matches contains "Working"',
+      "pane rule: waiting when it matches regex ^proceed\\?",
+      "pane rule: running when it matches regex a\\u{202e}b",
+      "native replies: no",
+    ]);
+  });
+
   it("discloses alternative launch variants", () => {
     expect(
       agentIntegrationDetails(

@@ -442,7 +442,8 @@ fn resolve_host_creation(
         }
     }
     body.yolo_mode |= config.session.yolo_mode_default;
-    body.sandbox |= config.sandbox.enabled_by_default
+    body.sandbox |= !options.no_sandbox
+        && config.sandbox.enabled_by_default
         && crate::containers::get_container_runtime().is_available();
     if body.sandbox {
         body.sandbox_image = Some(

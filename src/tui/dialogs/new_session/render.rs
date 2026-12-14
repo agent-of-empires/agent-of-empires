@@ -208,12 +208,15 @@ impl NewSessionDialog {
             // From and attribution lines, then the Prompt row.
             constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
-        // Path, Agent and Title; the Agent row shows even when there is nothing to pick.
-        constraints.extend([Constraint::Length(1); 3]);
+        // Path, Profile, then Agent and Title; the Agent row shows even when there is nothing to pick.
+        constraints.push(Constraint::Length(1));
+        if fields.profile != super::FieldIndices::ABSENT {
+            constraints.push(Constraint::Length(profile_field_height));
+        }
+        constraints.extend([Constraint::Length(1); 2]);
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
-            (fields.profile, profile_field_height),
             (fields.structured, 1),
             (fields.yolo, 1),
             (fields.mcp_access, 1),
@@ -320,6 +323,13 @@ impl NewSessionDialog {
         self.focusable_rects.push((fields.path, area));
         ci += 1;
 
+        if fields.profile != super::FieldIndices::ABSENT {
+            let area = chunks[ci];
+            self.render_profile_field(frame, area, fields.profile, theme);
+            self.focusable_rects.push((fields.profile, area));
+            ci += 1;
+        }
+
         // Cycler and suffix ordering are shared with the Restart dialog.
         let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
         let selected_tool = self.available_tools[self.tool_index].as_str();
@@ -390,13 +400,6 @@ impl NewSessionDialog {
 
         let line = self.more_options_line(self.focused_field == fields.more, theme);
         ci = self.push_row(frame, &chunks, ci, fields.more, line);
-
-        if fields.profile != super::FieldIndices::ABSENT {
-            let area = chunks[ci];
-            self.render_profile_field(frame, area, fields.profile, theme);
-            self.focusable_rects.push((fields.profile, area));
-            ci += 1;
-        }
 
         if fields.structured != super::FieldIndices::ABSENT {
             let mut line = checkbox_line(

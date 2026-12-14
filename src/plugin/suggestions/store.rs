@@ -982,6 +982,7 @@ mod tests {
             provider_id: "acme.github".into(),
             id: id.into(),
             profile: None,
+            source_url: None,
         };
         let providers = [provider()];
         let published = |id: &str| is_published(&conn, "p", &providers, &origin(id)).unwrap();

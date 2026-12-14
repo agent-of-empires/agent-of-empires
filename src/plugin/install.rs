@@ -5355,6 +5355,7 @@ mod tests {
         let mut changed = base.clone();
         changed.detection = Some(AgentDetectionDeclaration {
             mode: AgentDetectionMode::NativeOnly,
+            pane: None,
         });
         assert!(agent_integrations_changed(Some(previous), &[changed]));
         let mut changed = base.clone();
