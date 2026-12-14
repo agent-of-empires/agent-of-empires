@@ -294,10 +294,19 @@ pub fn remote_held_catalog<'a, 'b, 'c>(
 
 /// Why `agent` cannot run here, for a create that names it and for the agent list.
 pub fn remote_held_reason(agent: &PluginAgent<'_>) -> String {
+    // Only a featured-verified release may claim a reserved id, so `--dev` is its only install.
+    let reserved =
+        aoe_plugin_api::PluginId::new(agent.plugin).is_ok_and(|id| id.is_reserved_namespace());
     format!(
         "{} comes from dev plugin {}, which stays inactive while this Daemon is exposed with \
-         `aoe serve --remote`. Restart the Daemon without --remote, or install the plugin without --dev.",
-        agent.tool, agent.plugin
+         `aoe serve --remote`. Restart the Daemon without --remote{}.",
+        agent.tool,
+        agent.plugin,
+        if reserved {
+            ""
+        } else {
+            ", or install the plugin without --dev"
+        }
     )
 }
 
@@ -2022,6 +2031,22 @@ pub fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reserved id installs only as a dev plugin, so its hold suggests no other install.
+    #[test]
+    fn remote_held_reason_offers_a_non_dev_install_only_outside_reserved_namespaces() {
+        for (plugin, offered) in [("agent-of-empires.grok", false), ("acme.grok", true)] {
+            let reason = remote_held_reason(&PluginAgent {
+                plugin,
+                tool: "grok",
+                command: "grok",
+                display_name: "Grok",
+                icon: None,
+            });
+            assert!(reason.starts_with(&format!("grok comes from dev plugin {plugin}")));
+            assert_eq!(reason.contains("without --dev"), offered, "{reason}");
+        }
+    }
     use std::time::SystemTime;
 
     fn declared_extension_sidecar(host: &str, sandbox: &str) -> super::DeclaredAgent {

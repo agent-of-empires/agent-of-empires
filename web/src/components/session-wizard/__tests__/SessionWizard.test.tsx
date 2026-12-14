@@ -306,6 +306,19 @@ describe("SessionWizard structured view payload", () => {
     });
   });
 
+  it("falls back from a default agent the remote Daemon holds inactive", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "grok" }, sandbox: {} } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValue([
+      agent("grok", { kind: "plugin", installed: false, held_by_remote: true }),
+      agent("claude"),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload().tool).toBe("claude");
+  });
+
   it("drops the previous agent's model and effort after switching agent", async () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { default_tool: "opencode" },

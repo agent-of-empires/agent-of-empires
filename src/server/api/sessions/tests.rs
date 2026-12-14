@@ -12903,6 +12903,45 @@ async fn create_rejects_hook_env_without_sandbox() {
     assert!(state.instances.read().await.is_empty());
 }
 
+/// A dev plugin's agent that remote exposure holds is refused with that cause, not as unknown.
+#[tokio::test]
+#[serial_test::serial]
+async fn create_names_the_remote_hold_on_a_dev_plugin_agent() {
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::test_support::install_agent_plugin(
+        "agent-of-empires.zzgrok",
+        "id = \"agent-of-empires.zzgrok\"\nname = \"Z\"\nversion = \"0.1.0\"\n\
+         api_version = 19\n[[agent_integrations]]\ntool = \"zzgrok\"\ncommand = \"zzgrok\"\n",
+    );
+    let state = crate::server::test_support::build_test_app_state_impl(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        |_| {},
+        |supervisor| supervisor,
+    );
+    let _remote = crate::plugin::RemoteExposureGuard::new();
+    let (status, body) = post_create(
+        &state,
+        serde_json::json!({
+            "title": "held", "path": "", "tool": "zzgrok", "scratch": true, "view": "terminal",
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("zzgrok comes from dev plugin agent-of-empires.zzgrok"),
+        "{body}"
+    );
+    assert!(state.instances.read().await.is_empty());
+}
+
 #[tokio::test]
 async fn create_rejects_blank_or_oversized_initial_prompt() {
     let _home = crate::session::test_support::isolate_app_dir();

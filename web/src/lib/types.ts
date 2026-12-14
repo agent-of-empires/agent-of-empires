@@ -349,6 +349,8 @@ export interface AgentInfo {
   acp_always_yolo?: boolean;
   installed: boolean;
   install_hint: string;
+  /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
+  held_by_remote?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;

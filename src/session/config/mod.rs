@@ -211,7 +211,7 @@ pub struct PluginConfig {
     pub dismissed_update: Option<String>,
 
     /// Installed with `--dev` from a local directory: may claim a reserved
-    /// namespace, is never featured, and is refused under remote exposure.
+    /// namespace, is never featured, and stays inactive under remote exposure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev: bool,
 }

@@ -671,15 +671,17 @@ export function SessionWizard({
           // The app-wide names describe the served profile; the project doesn't change them.
           if (agentsProfile === servedProfile) setAgentNames(list);
           setAgentsStale(false);
+          // A held agent cannot run, so a default naming it falls back as if it were not listed.
+          const agents = list.filter((a) => !a.held_by_remote);
           const stored = storedToolRef.current;
           storedToolRef.current = null;
           const resetTool =
-            stored && dataRef.current.tool === stored && !list.some((a) => a.name === stored)
-              ? (list[0]?.name ?? "claude")
+            stored && dataRef.current.tool === stored && !agents.some((a) => a.name === stored)
+              ? (agents[0]?.name ?? "claude")
               : undefined;
           return dispatch({
             type: "SET_AGENTS",
-            agents: list,
+            agents,
             agentsFor: agentsKey,
             agentsProject: fetchProjectKey,
             resetTool,

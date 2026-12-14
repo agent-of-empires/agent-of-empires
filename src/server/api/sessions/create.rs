@@ -1903,11 +1903,17 @@ pub(crate) async fn create_session_with(
         validation_profile,
         std::path::Path::new(&body.path),
     ) else {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "validation_failed",
-            format!("Unknown agent '{}'", body.tool),
+        // A configured custom agent of that name would have resolved above.
+        let message = crate::plugin::agent_integration::resolve_remote_held_tool(
+            &crate::plugin::registry(),
+            &body.tool,
+            std::iter::empty(),
+        )
+        .map_or_else(
+            || format!("Unknown agent '{}'", body.tool),
+            |agent| crate::plugin::agent_integration::remote_held_reason(&agent),
         );
+        return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     };
     // A create that names no view opens in the Agent's configured default view, read
     // from the config the Daemon serves so every client resolves it the same way, while a
