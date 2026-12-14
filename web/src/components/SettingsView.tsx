@@ -58,6 +58,7 @@ import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
 import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
   SETTINGS_GROUPS,
@@ -119,6 +120,7 @@ const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
 // The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
 // below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
+const WORKTREE_NOTES = { path_template: (typed: string) => <WorktreePathPreview template={typed} /> };
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
 // the curated sidebar, and within those only the fields the curated tabs
@@ -598,7 +600,7 @@ export function SettingsView({
                   focusRequest={focusRequest}
                   values={session}
                   onSaveField={sendSave}
-                  hideFields={TRASH_FIELDS}
+                  onlyFields={fieldsOnTab(schema, "session", "defaults")}
                   advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
                 />
                 <div className="space-y-4">
@@ -659,17 +661,40 @@ export function SettingsView({
           </>
         );
 
-      case "worktrees":
+      case "worktrees": {
+        // Everyday worktree rows, then the two `session` rows the page shows, then the worktree Advanced fold.
+        const worktreeFields = schema.filter((d) => d.section === "worktree");
         return (
-          <SchemaSection
-            section="worktree"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={worktree}
-            onSaveField={sendSave}
-            advancedSubtitle="Bare-repo and workspace path templates, branch cleanup, and submodules."
-          />
+          <div className="space-y-4">
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => !d.advanced).map((d) => d.field)}
+              notes={WORKTREE_NOTES}
+            />
+            <SchemaSection
+              section="session"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={session}
+              onSaveField={sendSave}
+              onlyFields={fieldsOnTab(schema, "session", "worktrees")}
+            />
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => d.advanced).map((d) => d.field)}
+              advancedSubtitle="Bare repositories, workspaces, submodules"
+            />
+          </div>
         );
+      }
 
       case "theme":
         return (

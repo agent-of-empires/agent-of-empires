@@ -168,6 +168,7 @@ test("reload restores the editable draft and requires a new Send", async ({ page
 test("an older admission cannot expose queue editors or recall while Clear waits for a second admission", async ({
   page,
 }) => {
+  await page.clock.install();
   const { composer, started, release } = await openQueue(page);
   const old = ["first in flight", "second in flight"].map((text) => ({
     text,
@@ -188,6 +189,10 @@ test("an older admission cannot expose queue editors or recall while Clear waits
     for (const admission of old) {
       await composer.fill(admission.text);
       await composer.press("Enter");
+      if (admission === old[1]) {
+        await expect(strip.getByRole("button", { name: "Show 1 more" })).toBeVisible();
+        await page.clock.fastForward(15_000);
+      }
       await admission.posted.promise;
     }
     await expect(firstBubble).toBeVisible();

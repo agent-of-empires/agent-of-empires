@@ -397,6 +397,21 @@ describe("SessionWizard last-project memory", () => {
       await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
     });
 
+    it("a picked Profile comes back after the form is closed", async () => {
+      fetchProfiles.mockResolvedValue([
+        { name: "default", is_default: true },
+        { name: "work", is_default: false },
+      ]);
+      renderWizard();
+      fireEvent.click(await screen.findByRole("button", { name: "Profile: Server default (default)" }));
+      fireEvent.click(screen.getByRole("radio", { name: /work/ }));
+      await screen.findByRole("button", { name: "Profile: work" });
+      cleanup();
+
+      renderWizard();
+      await screen.findByRole("button", { name: "Profile: work" });
+    });
+
     it("a restored draft closed untouched leaves a newer draft saved by another tab", async () => {
       localStorage.setItem(DRAFT_KEY, JSON.stringify([["initialPrompt", "older"]]));
       const first = renderWizard();

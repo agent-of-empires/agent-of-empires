@@ -962,6 +962,8 @@ export interface QueuedPrompt {
   clearPending?: boolean;
   /** An explicit edit to a pending row whose PATCH has not been confirmed. */
   pendingEdit?: true;
+  /** Display only: this browser sends the row after an earlier message is answered. Never stored. */
+  waiting?: boolean;
 }
 
 export interface ActivityRow {

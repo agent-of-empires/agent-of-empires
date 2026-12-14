@@ -977,7 +977,7 @@ fn apply_tick_status_decision(
     {
         inst.status = Status::Error;
         inst.last_error.set("Container is not running");
-        inst.idle_entered_at = None;
+        inst.set_idle_entry(None);
         inst.pane_dead_observed = false;
         inst.live_status_baseline = Some(Status::Error);
         inst.settle_mode(None, crate::session::ModeEvidence::Unread);
@@ -1695,6 +1695,10 @@ pub(super) fn merge_loaded_rows(
 /// event handlers are responsible for any post-restart re-emission that
 /// updates these fields for structured sessions; the passive-status
 /// writer at `status_poll_loop` deliberately does not.
+///
+/// `last_idle_at` is the exception: the ACP event listener writes it to disk
+/// on each idle entry (`persist_last_idle_at`), so it survives a restart. The
+/// overlay keeps the larger value until that write lands.
 pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [Instance]) {
     for inst in merged.iter_mut() {
         if !inst.is_structured() || inst.status == crate::session::Status::Creating {
@@ -1706,6 +1710,7 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
         inst.status = prior.status;
         inst.last_accessed_at = prior.last_accessed_at;
         inst.idle_entered_at = prior.idle_entered_at;
+        inst.last_idle_at = inst.last_idle_at.max(prior.last_idle_at);
     }
 }
 

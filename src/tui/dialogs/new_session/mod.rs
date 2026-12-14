@@ -53,12 +53,12 @@ pub(super) const FIELD_HELP: &[FieldHelp] = &[
         description: "Ctrl+T from any field: run in a fresh scratch dir (no project path needed)",
     },
     FieldHelp {
-        name: "Profile",
-        description: "Settings profile for session defaults (Left/Right to cycle)",
-    },
-    FieldHelp {
         name: "Path",
         description: "Working directory for the session",
+    },
+    FieldHelp {
+        name: "Profile",
+        description: "Settings profile for session defaults (Left/Right to cycle)",
     },
     FieldHelp {
         name: "Agent",
@@ -1415,11 +1415,11 @@ impl NewSessionDialog {
         FieldIndices {
             prompt: take(self.has_prompt()),
             path: take(true),
+            profile: take(self.has_profile_selection()),
             tool: take(self.available_tools.len() > 1),
             title: take(true),
             issue_text: take(self.has_issue_text()),
             more: take(true),
-            profile: take(open && self.has_profile_selection()),
             structured: take(open && self.structured_capable),
             yolo: take(open && !self.selected_tool_always_yolo()),
             mcp_access: take(open),
@@ -1461,8 +1461,6 @@ impl NewSessionDialog {
             });
         let host_only = self.selected_tool_host_only();
         [
-            self.has_profile_selection()
-                .then(|| format!("profile {}", self.selected_profile())),
             view.map(str::to_string),
             self.effective_yolo().then(|| "yolo on".to_string()),
             (self.worktree_enabled && !self.scratch && !host_only)

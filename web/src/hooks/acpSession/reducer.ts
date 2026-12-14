@@ -54,6 +54,8 @@ export type Action =
       text: string;
       attachments?: AcpAttachment[];
       id?: string;
+      /** Sent after an earlier prompt was answered, so an error on screen may be that prompt's. */
+      keepErrors?: boolean;
     }
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
@@ -343,12 +345,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ...state,
         optimisticRows: state.optimisticRows.concat(row),
         promptRecoveries: { ...state.promptRecoveries, [id]: state.startupRecoveries },
-        startupError: null,
-        startupCause: null,
-        // A Retry still running keeps its line.
-        retriedError: state.restartInFlight ? state.retriedError : null,
-        lastError: null,
-        restartFailure: null,
+        ...(!action.keepErrors && {
+          startupError: null,
+          startupCause: null,
+          // A Retry still running keeps its line.
+          retriedError: state.restartInFlight ? state.retriedError : null,
+          lastError: null,
+          restartFailure: null,
+        }),
         inflightPromptIds: state.inflightPromptIds.includes(id)
           ? state.inflightPromptIds
           : state.inflightPromptIds.concat(id),

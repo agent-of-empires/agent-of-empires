@@ -563,12 +563,56 @@ pub struct AgentCaptureDeclaration {
 #[serde(deny_unknown_fields)]
 pub struct AgentDetectionDeclaration {
     pub mode: AgentDetectionMode,
+    /// Pane rules the host applies when no report describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<Vec<AgentPaneRuleDeclaration>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDetectionMode {
+    /// The integration owns status: no report means `Unknown`.
     NativeOnly,
+    /// A report decides status when it describes the session, otherwise the
+    /// declared pane rules do.
+    NativeOrPane,
+}
+
+impl AgentDetectionMode {
+    pub fn reads_pane(self) -> bool {
+        matches!(self, Self::NativeOrPane)
+    }
+}
+
+/// One declared pane rule, matched against the whole ANSI-stripped capture in
+/// declaration order. The first match wins; no match reads `idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPaneRuleDeclaration {
+    pub status: AgentIntegrationStatus,
+    /// Case-insensitive substring of the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// Rust regex syntax, matched against the pane as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+}
+
+impl AgentPaneRuleDeclaration {
+    /// The one matcher a rule carries, or a reason it carries none.
+    pub fn matcher(&self) -> Result<PaneRuleMatcher<'_>, &'static str> {
+        match (&self.contains, &self.regex) {
+            (Some(contains), None) => Ok(PaneRuleMatcher::Contains(contains)),
+            (None, Some(regex)) => Ok(PaneRuleMatcher::Regex(regex)),
+            (Some(_), Some(_)) => Err("must set exactly one of contains or regex"),
+            (None, None) => Err("must set contains or regex"),
+        }
+    }
+}
+
+pub enum PaneRuleMatcher<'a> {
+    Contains(&'a str),
+    Regex(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

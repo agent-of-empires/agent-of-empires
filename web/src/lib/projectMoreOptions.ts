@@ -8,6 +8,8 @@ export interface MoreOptionsValues {
   worktree: OverrideChoice;
   container: OverrideChoice;
   rename: OverrideChoice;
+  /** The default agent's name, "" for the profile's. */
+  agent: string;
   mcpAccess: McpAccessChoice;
 }
 
@@ -35,6 +37,7 @@ export function moreOptionsSummary(v: MoreOptionsValues): string {
     if (choice === "inherit") inherited.push(name);
     else parts.push(`${name} ${choice}`);
   }
+  if (v.agent) parts.push(`agent ${v.agent}`);
   if (v.mcpAccess !== "inherit") parts.push(MCP_ACCESS_WORDS[v.mcpAccess]);
   if (inherited.length) parts.push(`${listed(inherited)}: global`);
   return parts.join(" · ");
