@@ -1,12 +1,14 @@
 import { Plus, Search } from "lucide-react";
 
 import { OFFLINE_TITLE } from "../../lib/connectionState";
+import { PluginPageSidebarRows } from "../plugin/PluginPageButtons";
 import { formatShortcut, IS_MAC, SHORTCUTS_BY_ID } from "../../lib/shortcuts";
 
 const row =
   "w-full flex items-center gap-2.5 h-8 px-2 rounded-md text-[13px] md:text-body text-text-secondary cursor-pointer transition-colors duration-75 hover:bg-surface-800 hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent";
 
-/** The sidebar's top actions, as Claude Code desktop and Conductor list them: a new session, then search. */
+/** The sidebar's top actions, as Claude Code desktop and Conductor list them: a new session, search, then the plugin
+ *  pages placed in the sidebar. */
 export function SidebarNav({
   compact,
   offline,
@@ -55,6 +57,7 @@ export function SidebarNav({
           )}
         </button>
       )}
+      <PluginPageSidebarRows compact={compact} rowClass={row} />
     </nav>
   );
 }
