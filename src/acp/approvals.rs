@@ -139,10 +139,14 @@ pub fn is_destructive(tool_name: &str, kind: &str, args_preview: &str) -> bool {
     // would match, so they only count when no path can be read.
     let path = summarize_target("edit", args_preview).to_lowercase();
     if path.is_empty() {
-        return title_and_args.contains("/.ssh/")
+        return title_and_args.contains(".ssh/")
             || SYSTEM_DIRS.iter().any(|dir| title_and_args.contains(dir));
     }
-    let path = lexical_normalize(Path::new(&path));
+    let mut path = lexical_normalize(Path::new(&path));
+    if path.starts_with("..") {
+        // The project folder isn't known here, so assume the path climbs to the root.
+        path = lexical_normalize(&Path::new("/").join(path));
+    }
     path.components().any(|part| part.as_os_str() == ".ssh")
         || SYSTEM_DIRS.iter().any(|dir| path.starts_with(dir))
 }

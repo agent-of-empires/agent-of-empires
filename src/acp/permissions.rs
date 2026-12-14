@@ -110,6 +110,8 @@ mod tests {
             ("Write /System/hosts", "edit", r#"{"file_path":"/System/hosts","content":"x"}"#, true),
             ("Write /private/etc/hosts", "edit", r#"{"file_path":"/private/etc/hosts","content":"x"}"#, true),
             ("Write /home/me/../../etc/hosts", "edit", r#"{"file_path":"/home/me/../../etc/hosts","content":"x"}"#, true),
+            ("Write /etc/../home/me/notes", "edit", r#"{"file_path":"/etc/../home/me/notes","content":"x"}"#, false),
+            ("Write /home/me/.sshkeys/list", "edit", r#"{"file_path":"/home/me/.sshkeys/list","content":"x"}"#, false),
             ("Write /home/me/.ssh/authorized_keys", "edit", r#"{"file_path":"/home/me/.ssh/authorized_keys","content":"x"}"#, true),
             ("Write src/system/mod.rs", "edit", r#"{"file_path":"/home/me/app/src/system/mod.rs","content":"x"}"#, false),
             ("Edit etc/nginx.conf", "edit", r#"{"file_path":"/home/me/infra/etc/nginx.conf","old_string":"a","new_string":"b"}"#, false),
@@ -117,10 +119,15 @@ mod tests {
             // Codex
             ("rm -rf ~/work", "execute", r#"{"command":"rm -rf ~/work","cwd":"/home/me"}"#, true),
             ("Edit files", "edit", "", false),
+            // opencode can send a path relative to the project
+            ("write", "edit", r#"{"path":"../../../etc/hosts","content":"x"}"#, true),
+            ("write", "edit", r#"{"path":"~/../../etc/hosts","content":"x"}"#, true),
+            ("write", "edit", r#"{"path":"etc/nginx.conf","content":"x"}"#, false),
             // Gemini sends no arguments
             ("rm -rf ~/work", "execute", "", true),
             ("Writing to /etc/hosts", "edit", "", true),
             ("Writing to ~/.ssh/config", "edit", "", true),
+            ("Writing to .ssh/config", "edit", "", true),
             // tool name alone
             ("Bash", "other", r#"{"command":"rm -rf ~/work"}"#, true),
             ("Terminal", "other", r#"{"command":"rm -rf ~/work"}"#, true),
