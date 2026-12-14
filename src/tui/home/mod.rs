@@ -62,6 +62,7 @@ use super::dialogs::{
 };
 use super::diff::DiffView;
 use super::settings::SettingsView;
+use super::structured_view::PromptDraft;
 
 use self::icons::{
     ICON_ARCHIVED_SECTION, ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED,
@@ -245,46 +246,69 @@ pub(super) struct PassiveSynced {
 /// last one.
 #[derive(Default)]
 pub(super) struct PendingStructuredInput {
-    completed: Vec<String>,
-    draft: String,
+    completed: Vec<PromptDraft>,
+    draft: PromptDraft,
 }
 
 impl PendingStructuredInput {
+    pub(super) fn push_draft(&mut self, draft: PromptDraft) {
+        self.draft.append(draft, "");
+    }
+
     pub(super) fn push_str(&mut self, text: &str) {
-        self.draft.push_str(text);
+        if !text.is_empty() {
+            self.draft.text.push_str(text);
+            self.draft.id = None;
+        }
     }
 
     pub(super) fn backspace(&mut self) {
-        self.draft.pop();
+        if self.draft.text.pop().is_some() {
+            self.draft.id = None;
+        }
     }
 
     /// An empty Enter submits nothing, matching the composer it replays into,
     /// which trims the text before it decides.
     pub(super) fn submit(&mut self) {
-        if !self.draft.trim().is_empty() {
+        if !self.draft.text.trim().is_empty() {
             self.completed.push(std::mem::take(&mut self.draft));
         }
     }
 
-    pub(super) fn into_parts(self) -> (Vec<String>, String) {
+    pub(super) fn into_parts(self) -> (Vec<PromptDraft>, PromptDraft) {
         (self.completed, self.draft)
     }
 
     #[cfg(test)]
     pub(super) fn from_parts(completed: Vec<String>, draft: String) -> Self {
-        Self { completed, draft }
+        Self {
+            completed: completed
+                .into_iter()
+                .map(|text| PromptDraft { text, id: None })
+                .collect(),
+            draft: PromptDraft {
+                text: draft,
+                id: None,
+            },
+        }
     }
 
     /// Every buffered prompt, one per line, the way the replay types them into
     /// the composer.
     #[cfg(test)]
     pub(super) fn text(&self) -> String {
-        let mut text = self.completed.join("\n");
-        if !self.draft.is_empty() {
+        let mut text = self
+            .completed
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !self.draft.text.is_empty() {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&self.draft);
+            text.push_str(&self.draft.text);
         }
         text
     }
@@ -498,6 +522,8 @@ pub struct HomeView {
     pub(super) pending_stop_auxiliary: Option<(String, crate::daemon::StopAuxiliaryBody)>,
     pending_legacy_tool_preparation: Option<panes::PendingLegacyToolPreparation>,
     pub(super) pending_image_pull: Option<String>,
+    /// A running sandbox image pull whose line Ctrl+X hid; the key line keeps its progress.
+    pub(crate) hidden_pull: Option<crate::containers::pull_progress::ProgressSnapshot>,
     /// Checkbox keys the last submitted confirm dialog had checked.
     pub(super) confirm_checked: Vec<&'static str>,
     pub(super) pending_switch_view_session: Option<String>,
@@ -607,6 +633,8 @@ pub struct HomeView {
 
     pub(super) terminal_modes: HashMap<String, TerminalMode>,
     pub(super) default_terminal_mode: TerminalMode,
+    /// `sandbox.enabled_by_default`: with it on, new sessions use a sandbox.
+    pub(in crate::tui) sandbox_by_default: bool,
 
     pub(super) idle_decay_window: std::time::Duration,
 

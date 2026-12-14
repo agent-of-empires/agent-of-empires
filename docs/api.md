@@ -633,8 +633,11 @@ receives it as `sidebar_view` in the runtime snapshot and shows it. Refused unde
   it, and so does a patch with `"client": "web"` that sets `sort` without
   `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
   keeps it in memory only, so a restart clears it; the browser that set it
-  clears it when its page unloads, or on its next load if that clear was lost.
-  With several browsers the marker is the last one set, and any of them can clear it.
+  clears it when its page unloads, or on its next load if that clear was lost
+  and no remembered plugin sort applies.
+  With several browsers the marker is the last one set, and any of them can clear it;
+  a dashboard still applying its plugin sort sets it again on the next read that
+  shows none.
 
 The value as published:
 
@@ -854,7 +857,7 @@ Repository hook and MCP approvals are persisted against the source repository
 before provisioning begins. Failure to persist approval aborts creation.
 
 The optional `cli` object carries CLI selection intent: `parent`, `projects`,
-`command`, `fork_source`, `generated_name`, `no_submodules`, and `worktree_path_id`.
+`command`, `fork_source`, `generated_name`, `no_submodules`, `workspace`, `no_sandbox`, and `worktree_path_id`.
 Selectors, project registries, configuration and paths are resolved on the Daemon host.
 A `cli.parent` follows `parent_session_id`'s rules and codes: a missing or trashed parent is
 `400 parent_not_found`. The parent is checked
@@ -868,6 +871,7 @@ launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
 `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
+`cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
 Interrupting the CLI while launch is pending leaves the created session intact;
 inspect Daemon state before retrying launch.
@@ -1115,11 +1119,13 @@ When `profile` is omitted, creation uses the server's selected profile or the co
 
 ## Sandbox image
 
-These endpoints back the dashboard's sandbox image banner (see
-[Available images](guides/sandbox.md#available-images)). They act only on a
-configured image: the global or a profile's `sandbox.default_image`. Any other
-image is refused with `400 unknown_image`, and an omitted one means the global
-`sandbox.default_image`. Images are checked and pulled with the configured
+These endpoints back the dashboard's sandbox image banner and the TUI's pull
+line (see [Available images](guides/sandbox.md#available-images)). They act only
+on a configured image: the global or a profile's `sandbox.default_image`. Any
+other image is refused with `400 unknown_image`, and an omitted one means the
+global `sandbox.default_image`. `unknown_image`, `pull_replaced` and the pull
+gate's three refusals set `AoE-Error-Code` to their code, so a client tells them
+apart without reading the body. Images are checked and pulled with the configured
 `container_runtime`. When the configuration can't be read, every endpoint except
 `image-dismiss` answers `500 config_unreadable` rather than fall back to defaults.
 
@@ -1131,8 +1137,9 @@ body. `POST /api/sessions` applies the same gate to
 [`pull_latest_image`](#post-apisessions).
 
 Both take an optional body: none for the global default image, or JSON
-`{"image": "<configured image>"}` sent as `application/json`. Any other body,
-including `{}`, gets `400 invalid_body`. A JSON body naming an image that isn't
+`{"image": "<configured image>"}` sent as `application/json`. A cancel may also
+send `flight`, with or without `image`. Any other body, including `{}`, gets
+`400 invalid_body`. A JSON body naming an image that isn't
 configured gets `400 unknown_image`.
 
 ### GET /api/sandbox/image-status
@@ -1154,6 +1161,7 @@ expires.
   "checks_enabled": true,
   "sandbox_in_use": true,
   "pull": { "state": "running", "phase": "downloading", "layers_done": 2, "layers_known": 5 },
+  "flight": 1764006000000000,
   "pull_blocked": null,
   "pull_command": "docker pull ghcr.io/acme/sandbox:latest",
   "runtime": "Docker"
@@ -1168,6 +1176,8 @@ expires.
 | `checks_enabled` | `false` when `[updates] update_check_mode` is `off`. `state` is then `unknown` with `checks_off`, and no registry is asked |
 | `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
+| `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
+| `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
 | `pull_blocked` | `read_only`, `cityhall` or `disabled` when the pull gate refuses, otherwise `null` |
 | `pull_command` | Always present: the runtime's pull command for the image, to run on the host when `pull_blocked` is set |
 | `runtime` | `Docker`, `Podman` or `Apple Container` |
@@ -1180,7 +1190,9 @@ expires.
   (`downloading`, then `unpacking`), `layers_done` and `layers_known`. Only
   Docker reports them; Podman and Apple Container report a bare
   `{"state": "running"}`.
-- `done`.
+- `done`, with `digest` when the runtime reports one: the image's repo digest
+  after the pull, comparable with `remote_digest`, so a client can tell which
+  update it installed. Apple Container reports none.
 - `cancelled`: ended by `image-pull/cancel`.
 - `failed`, with `reason` (`timeout`, `network`, `disk_space`, `auth` or
   `other`), `message` (the wording both clients show) and `error` (the
@@ -1198,8 +1210,10 @@ pull runs per image. It answers `202` straight away, and progress is read from
 `image-status`:
 
 ```json
-{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "running" } }
+{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "running" }, "flight": 1764006000000000 }
 ```
+
+`flight` is the id of the pull it started or joined, as in `image-status`.
 
 A pull started here keeps running when the page closes or a create waiting on it
 leaves. It ends when it finishes, is cancelled, or reaches the runtime's
@@ -1211,13 +1225,20 @@ Same body and gate as `image-pull`. Cancels the image's running pull for every
 waiter, waits up to 5 s for it to end, then answers `200`:
 
 ```json
-{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" } }
+{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" }, "outcome_flight": 1764006000000000 }
 ```
 
 `pull` is normally `cancelled`; it is `done` or `failed`
 if the pull ended another way first, and `running` if it hasn't ended within
 5 s. With no pull running it answers the current state, so a repeat is
-harmless.
+harmless. The pull it answers for is named as in `image-status`: `flight`
+while `pull` is `running`, `outcome_flight` once it ended, and neither for
+`idle`.
+
+With `"flight": <id>` from `image-status` or `image-pull`, only that pull is
+cancelled. If another pull of the image is running instead, nothing is
+cancelled and the answer is `409 pull_replaced`. Without `flight`, whatever pull
+is running is cancelled.
 
 A create waiting on the cancelled pull fails with `400`:
 `sandbox_image_update_failed` for a `pull_latest_image` pull, or
@@ -1666,6 +1687,50 @@ A successful HTTP response reports `status` (`deleted`, `kept` or `partial`), `d
 
 Only IDs explicitly reported in `deleted` authorize removing local drafts, cached settings, selection or navigation state. Preserve `kept`, failed and omitted IDs. A 2xx response alone does not confirm the entire selection; a missing `deleted` array or transport failure requires reconciliation, not a replay of the old confirmation.
 
+
+## Retrying a Structured view prompt
+
+Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
+Keep that ID when retrying a lost reply, including when falling back to
+`POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
+1 to 256 bytes. The Daemon remembers
+accepted IDs for the life of their Session, including after restart or transcript
+pruning. A request refused before admission can retry with the same ID.
+Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
+the upgrade onward.
+
+Once the worker accepts the prompt, the Daemon returns `202` even if saving
+the receipt fails. It retries the write in the background. A retry with the
+same ID can still report `delivered` while the write is pending. If the Daemon
+restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+If a handoff write returns `500`, retry with the same ID.
+
+An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
+
+- `queued` includes `queued_id`. Read the current queue for the row.
+- `delivered` means the Daemon submitted the prompt to its worker command queue,
+  or confirmed a driven session reset. The worker may still be processing the command.
+- `cleared` means the row was removed without delivery.
+- `delivery_unknown` means the Daemon could not confirm a worker handoff.
+  The Daemon keeps the ID reserved. If the prompt came from the queue, its row
+  holds the queue until the row is removed.
+
+`GET /api/sessions/{id}/queue` omits rows while the Daemon hands them to
+the worker. If delivery remains unconfirmed after the handoff ends, the
+row reappears with `"held": true`.
+Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
+following prompts drain. An ID whose delivery is still unconfirmed replays
+as `delivery_unknown` after removal.
+
+A queue replay returns `200` with the current row or with its ID and one of
+`delivered: true`, `cleared: true`, or `delivery_unknown: true`.
+`PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.
+An edit to a row with unconfirmed delivery returns `409`. Remove the row and
+submit the edit under a fresh ID.
+To send a queued row now, pass its ID as `queued_prompt_id` and its current text as
+`text` on the ACP prompt endpoint. Use the row ID as `prompt_id` for retry.
+Promoting another row returns `409` while a row with unconfirmed delivery holds the queue.
+Refetch the row on `409 queued_prompt_changed`.
 
 ## Driving a session as a subagent
 

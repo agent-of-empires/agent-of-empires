@@ -6149,6 +6149,57 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        fn workspace_with_worktrees(
+            root: &Path,
+            names: &[&str],
+        ) -> (std::path::PathBuf, Vec<crate::session::WorkspaceRepo>) {
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let repos = names
+                .iter()
+                .map(|name| {
+                    let main = root.join(format!("main-{name}"));
+                    let worktree = workspace.join(name);
+                    init_repo(&main);
+                    git_in(
+                        &main,
+                        &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
+                    );
+                    crate::session::WorkspaceRepo {
+                        name: (*name).into(),
+                        source_path: main.to_string_lossy().into_owned(),
+                        branch: "work".into(),
+                        worktree_path: worktree.to_string_lossy().into_owned(),
+                        main_repo_path: main.to_string_lossy().into_owned(),
+                        managed_by_aoe: true,
+                        branch_preexisting: false,
+                        base_branch: None,
+                        base_branch_override: None,
+                        diff_base_generation: 0,
+                    }
+                })
+                .collect();
+            (workspace, repos)
+        }
+
+        fn purge_session(profile: &str, instance: Instance) -> DeletionResult {
+            let request = DeletionRequest {
+                session_id: instance.id.clone(),
+                instance,
+                delete_worktree: true,
+                delete_branch: true,
+                delete_sandbox: false,
+                force_delete: false,
+                detach_hooks: true,
+                keep_scratch: false,
+            };
+            let source = Storage::new_unwatched(profile).unwrap();
+            match PurgeTransaction::reserve(source, request, None).unwrap() {
+                Ok(transaction) => transaction.complete(),
+                Err(_) => panic!("purge rejected"),
+            }
+        }
+
         #[test]
         #[serial_test::serial]
         fn purge_preserves_workspace_repos_referenced_by_surviving_sessions() {
@@ -6159,30 +6210,8 @@ mod tests {
                 .unwrap();
             for reference in ["checkout", "branch", "workspace root"] {
                 let tmp = tempfile::TempDir::new().unwrap();
-                let workspace = tmp.path().join("workspace");
-                std::fs::create_dir(&workspace).unwrap();
-                let mut repos = Vec::new();
-                for name in ["shared", "independent"] {
-                    let main = tmp.path().join(format!("main-{name}"));
-                    let worktree = workspace.join(name);
-                    init_repo(&main);
-                    git_in(
-                        &main,
-                        &["worktree", "add", "-b", "work", worktree.to_str().unwrap()],
-                    );
-                    repos.push(crate::session::WorkspaceRepo {
-                        name: name.into(),
-                        source_path: main.to_string_lossy().into_owned(),
-                        branch: "work".into(),
-                        worktree_path: worktree.to_string_lossy().into_owned(),
-                        main_repo_path: main.to_string_lossy().into_owned(),
-                        managed_by_aoe: true,
-                        branch_preexisting: false,
-                        base_branch: None,
-                        base_branch_override: None,
-                        diff_base_generation: 0,
-                    });
-                }
+                let (workspace, repos) =
+                    workspace_with_worktrees(tmp.path(), &["shared", "independent"]);
                 let mut owner = Instance::new("owner", workspace.to_str().unwrap());
                 owner.source_profile = "cleanup-owner".into();
                 owner.workspace_info = Some(crate::session::WorkspaceInfo {
@@ -6235,21 +6264,7 @@ mod tests {
                         Ok(())
                     })
                     .unwrap();
-                let request = DeletionRequest {
-                    session_id: owner.id.clone(),
-                    instance: owner,
-                    delete_worktree: true,
-                    delete_branch: true,
-                    delete_sandbox: false,
-                    force_delete: false,
-                    detach_hooks: true,
-                    keep_scratch: false,
-                };
-                let transaction = match PurgeTransaction::reserve(source, request, None).unwrap() {
-                    Ok(transaction) => transaction,
-                    Err(_) => panic!("initial purge rejected"),
-                };
-                let result = transaction.complete();
+                let result = purge_session("cleanup-owner", owner);
                 assert_eq!(
                     result.disposition,
                     DeletionDisposition::Removed,
@@ -6290,6 +6305,85 @@ mod tests {
                     .load()
                     .unwrap()
                     .is_empty());
+            }
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn two_sessions_sharing_a_workspace_clean_it_up_only_when_the_last_is_deleted() {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for parent_first in [true, false] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["api", "web"]);
+                let row = |title: &str, profile: &str| {
+                    let mut row = Instance::new(title, workspace.to_str().unwrap());
+                    row.source_profile = profile.into();
+                    row.workspace_info = Some(crate::session::WorkspaceInfo {
+                        branch: "work".into(),
+                        workspace_dir: workspace.to_string_lossy().into_owned(),
+                        repos: repos.clone(),
+                        created_at: Timestamp::now(),
+                        cleanup_on_delete: true,
+                    });
+                    Storage::new_unwatched(profile)
+                        .unwrap()
+                        .update(|rows, _| {
+                            rows.clear();
+                            rows.push(row.clone());
+                            Ok(())
+                        })
+                        .unwrap();
+                    row
+                };
+                let parent = ("workspace-parent", row("parent", "workspace-parent"));
+                let fork = ("workspace-fork", row("fork", "workspace-fork"));
+                let (first, second) = if parent_first {
+                    (parent, fork)
+                } else {
+                    (fork, parent)
+                };
+                let all_present = |expected: bool, phase: &str| {
+                    for repo in &repos {
+                        let branch = git2::Repository::open(&repo.main_repo_path)
+                            .unwrap()
+                            .find_branch("work", git2::BranchType::Local)
+                            .is_ok();
+                        assert_eq!(
+                            Path::new(&repo.worktree_path).exists(),
+                            expected,
+                            "parent_first={parent_first} {phase}: {} worktree",
+                            repo.name
+                        );
+                        assert_eq!(
+                            branch, expected,
+                            "parent_first={parent_first} {phase}: {} branch",
+                            repo.name
+                        );
+                    }
+                    assert_eq!(
+                        workspace.exists(),
+                        expected,
+                        "parent_first={parent_first} {phase}: folder"
+                    );
+                };
+
+                for (phase, expected, (profile, instance)) in [
+                    ("first delete", true, first),
+                    ("last delete", false, second),
+                ] {
+                    let result = purge_session(profile, instance);
+                    assert_eq!(
+                        result.disposition,
+                        DeletionDisposition::Removed,
+                        "parent_first={parent_first} {phase}: {:?}",
+                        result.errors
+                    );
+                    all_present(expected, phase);
+                }
             }
         }
 

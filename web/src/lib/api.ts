@@ -2254,6 +2254,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2271,10 +2272,7 @@ export interface QueueAttachmentUpload {
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2283,8 +2281,8 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
+): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
+  return fetchJson(
     queuePath(sessionId),
     jsonInit(
       "POST",
@@ -2312,8 +2310,19 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */

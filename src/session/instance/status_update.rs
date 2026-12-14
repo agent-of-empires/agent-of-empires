@@ -133,7 +133,7 @@ fn hook_reusable(
         })
 }
 
-/// Whether this poll can reuse the last verdict instead of capturing the pane.
+/// Whether the screen and detector evidence allow reusing the last verdict.
 fn skip_capture(
     activity: Option<i64>,
     last_activity: Option<i64>,
@@ -1125,9 +1125,7 @@ impl Instance {
             ),
         );
 
-        if screen_unchanged {
-            // Nothing to re-decide, and nothing to re-derive from: the checks
-            // below read the capture we deliberately did not take.
+        if screen_unchanged && self.detection.pane_dead == is_dead {
             self.detection.rule = Some("screen_unchanged");
             let pane = self.mode_pane(has_mode, metadata, session, is_dead, ownership);
             return ModeEvidence::Kept { pane: Some(pane) };
@@ -1155,7 +1153,7 @@ impl Instance {
         let Some(candidate) = detection.status else {
             // The screen is an agent-owned viewer; the last known status
             // stands rather than being overwritten by what a pager shows.
-            self.stamp_capture(capture_ok, activity, captured_at);
+            self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
             if capture_ok {
@@ -1206,7 +1204,7 @@ impl Instance {
                 self.last_error.clear();
             }
         }
-        self.stamp_capture(capture_ok, activity, captured_at);
+        self.stamp_capture(capture_ok, activity, captured_at, is_dead);
         self.detection.rule = Some(detection.rule);
         self.detection.observation_key = observation_key;
         if capture_ok {
@@ -1220,9 +1218,16 @@ impl Instance {
     }
 
     /// A failed capture read nothing, so it leaves no stamp a later poll could skip on.
-    fn stamp_capture(&mut self, capture_ok: bool, activity: Option<i64>, captured_at: i64) {
+    fn stamp_capture(
+        &mut self,
+        capture_ok: bool,
+        activity: Option<i64>,
+        captured_at: i64,
+        pane_dead: bool,
+    ) {
         self.detection.activity = activity.filter(|_| capture_ok);
         self.detection.captured_at = capture_ok.then_some(captured_at);
+        self.detection.pane_dead = pane_dead;
     }
 
     /// What a poll saw of the pane a mode came from. Ownership is looked up only when there is a
@@ -1791,18 +1796,14 @@ provider_versions = ["^18"]
             "reachable again: the mode is still there"
         );
 
-        // A pane that dies draws nothing new, so the poll skips the capture; the mode still goes.
+        // A quiet exit clears the mode even when the screen is unchanged.
         settle(&mut inst);
         let dead_unchanged = tmux::PaneMetadata {
             pane_dead: true,
             ..claude.clone()
         };
         poll(&mut inst, &dead_unchanged);
-        assert_eq!(
-            (inst.detection.rule, inst.agent_mode.as_deref()),
-            (Some("screen_unchanged"), None),
-            "dead without new output"
-        );
+        assert_eq!(inst.agent_mode, None, "dead without new output");
 
         // A skip judges the pane as a read does: a shell left behind holds no mode.
         settle(&mut inst);
@@ -1940,6 +1941,41 @@ provider_versions = ["^18"]
             let mut inst = fresh(Some(PROFILE));
             poll(&mut inst, &metadata);
             assert_eq!(inst.agent_mode.as_deref(), mode, "{case}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pane_liveness_changes_invalidate_an_unchanged_capture() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::test_helpers::require_tmux!();
+        let mut inst = Instance::new("aoe_test_pane_liveness", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Idle;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = spawn_pane(&name, crate::tmux::test_helpers::INPUT_BOX_SCRIPT);
+        assert!(wait_for_pane(&name, "for shortcuts"));
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[&name]);
+        let mut metadata = live_pane_metadata(&name, "claude", Some(100));
+
+        // Keep the same screen and activity while changing the poller's liveness input.
+        for (dead, status, skipped) in [
+            (false, Status::Idle, false),
+            (false, Status::Idle, true),
+            (true, Status::Error, false),
+            (true, Status::Error, true),
+            (false, Status::Idle, false),
+        ] {
+            metadata.pane_dead = dead;
+            inst.update_status_with_metadata(Some(&metadata), Some(&name));
+            assert_eq!(
+                (inst.status, inst.detection.rule == Some("screen_unchanged")),
+                (status, skipped),
+                "pane_dead={dead}, rule={:?}",
+                inst.detection.rule
+            );
         }
     }
 
@@ -2942,7 +2978,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         const PROFILE: &str = "legacy-hook-rules-precedence-test";
         let _registry = install_status_rules(
             PROFILE,
-            "settl",
+            "kiro",
             vec![crate::session::config::StatusRule {
                 status: crate::agents::HookStatus::Waiting,
                 contains: Some("approve this?".to_string()),
@@ -2952,11 +2988,11 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         let mut inst = Instance::new("legacy-rules", "/tmp/legacy-rules");
         inst.source_profile = PROFILE.to_string();
-        inst.tool = "settl".to_string();
+        inst.tool = "kiro".to_string();
         inst.status = Status::Idle;
         assert!(
             !tmux::detect::has_manifest(&inst.tool),
-            "fixture invariant: settl must still be on the legacy hook path"
+            "fixture invariant: kiro must still be on the legacy hook path"
         );
         write_hook_status(&inst.id, "running");
 
@@ -2964,7 +3000,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let guard = crate::tmux::SessionCacheGuard::capture();
         guard.force_present(&[name.as_str()]);
 
-        let metadata = agent_pane_metadata("settl", None);
+        let metadata = agent_pane_metadata("kiro", None);
         inst.update_status_with_metadata_inner(Some(&metadata), None);
         crate::hooks::cleanup_hook_status_dir(&inst.id);
 
@@ -2982,13 +3018,13 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
     #[serial_test::serial]
     fn legacy_error_hook_keeps_an_explanation() {
         const PROFILE: &str = "legacy-hook-error-explanation-test";
-        // An empty config under a profile of its own: no rules for settl, so
+        // An empty config under a profile of its own: no rules for kiro, so
         // this exercises the hook short-circuit rather than the rules path.
-        let _registry = install_status_rules(PROFILE, "settl", Vec::new());
+        let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
 
         let mut inst = Instance::new("legacy-error", "/tmp/legacy-error");
         inst.source_profile = PROFILE.to_string();
-        inst.tool = "settl".to_string();
+        inst.tool = "kiro".to_string();
         inst.status = Status::Running;
         inst.last_error.clear();
         write_hook_status(&inst.id, "error");
@@ -2996,7 +3032,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let guard = crate::tmux::SessionCacheGuard::capture();
         guard.force_present(&[name.as_str()]);
-        let metadata = agent_pane_metadata("settl", None);
+        let metadata = agent_pane_metadata("kiro", None);
 
         inst.update_status_with_metadata_inner(Some(&metadata), None);
         assert_eq!(inst.status, Status::Error);
@@ -3219,23 +3255,17 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // Every case runs before the assertion, so each one shows on its own.
         {
             const PROFILE: &str = "pane-back-hook-test";
-            let _registry = install_status_rules(PROFILE, "settl", Vec::new());
-            let settl = || {
+            let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
+            let kiro = || {
                 let mut inst = Instance::new("pane-back", "/tmp/pane-back");
                 inst.source_profile = PROFILE.to_string();
-                inst.tool = "settl".into();
+                inst.tool = "kiro".into();
                 inst.status = Status::Running;
                 inst
             };
             let mut mismatches = Vec::new();
             for (label, mut inst, agent, hook, dead) in [
-                (
-                    "an Error the pane reports",
-                    settl(),
-                    "settl",
-                    "error",
-                    false,
-                ),
+                ("an Error the pane reports", kiro(), "kiro", "error", false),
                 (
                     "a refused row whose pane ended",
                     conflicting(),
@@ -3283,14 +3313,14 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         }
 
         // A live pane's Error hook keeps the pane's own explanation. A `detect_as` alias whose
-        // target has no manifest (settl) takes such a row down the hook path.
+        // target has no manifest (kiro) takes such a row down the hook path.
         {
             const PROFILE: &str = "selector-alias-hook-test";
-            let _registry = install_status_rules(PROFILE, "settl", Vec::new());
+            let _registry = install_status_rules(PROFILE, "kiro", Vec::new());
             let mut inst = conflicting();
             inst.source_profile = PROFILE.to_string();
-            inst.detect_as = "settl".to_string();
-            assert!(!crate::tmux::detect::has_manifest("settl"));
+            inst.detect_as = "kiro".to_string();
+            assert!(!crate::tmux::detect::has_manifest("kiro"));
             assert!(inst.command_selector_refuses_launch());
             write_hook_status(&inst.id, "error");
             let name = tmux::Session::generate_name(&inst.id, &inst.title);
@@ -3746,7 +3776,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         const PROFILE: &str = "selector-dead-pane-test";
         let _registry = install_status_rules(
             PROFILE,
-            "settl",
+            "kiro",
             vec![crate::session::config::StatusRule {
                 status: crate::agents::HookStatus::Idle,
                 contains: Some("turn over".to_string()),
@@ -3756,11 +3786,11 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         let printed = home.path().join("printed.txt");
         std::fs::write(&printed, "API Error: 401\nturn over\n").expect("write printed");
         let mut mismatches = Vec::new();
-        for (label, hooked) in [("hooked", true), ("detect_as settl, hookless", false)] {
+        for (label, hooked) in [("hooked", true), ("detect_as kiro, hookless", false)] {
             let mut inst = conflicting();
             if !hooked {
                 inst.source_profile = PROFILE.to_string();
-                inst.detect_as = "settl".to_string();
+                inst.detect_as = "kiro".to_string();
             }
             let name = tmux::Session::generate_name(&inst.id, &inst.title);
             let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&printed)));
