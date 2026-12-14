@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assistantMessage, completedToolRound, toolMessage } from "../src/history.ts";
+import { assistantMessage, toolMessage, turnMessages } from "../src/history.ts";
 
 test("keeps the reply text and the tool calls it made", () => {
   const message = assistantMessage("Looking now.", [
@@ -35,25 +35,49 @@ test("has no tool message when nothing ran", () => {
   assert.equal(toolMessage([]), null);
 });
 
-test("drops a call that a cut-off turn never answered", () => {
-  const round = completedToolRound(
+test("keeps one message pair per tool step, in stream order", () => {
+  const messages = turnMessages([
+    { kind: "text", text: "Reading." },
+    { kind: "call", call: { toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } } },
+    { kind: "result", result: { toolCallId: "c1", toolName: "Read", output: { content: "x" }, failed: false } },
+    { kind: "call", call: { toolCallId: "c2", toolName: "Edit", input: { path: "a.ts" } } },
+    { kind: "result", result: { toolCallId: "c2", toolName: "Edit", output: { ok: true }, failed: false } },
+    { kind: "text", text: "Done." },
+  ]);
+  assert.deepEqual(
+    messages.map((message) => [message.role, message.content.map((part) => part.type)]),
     [
-      { toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } },
-      { toolCallId: "c2", toolName: "Bash", input: { command: "ls" } },
+      ["assistant", ["text", "tool-call"]],
+      ["tool", ["tool-result"]],
+      ["assistant", ["tool-call"]],
+      ["tool", ["tool-result"]],
+      ["assistant", ["text"]],
     ],
-    [{ toolCallId: "c1", toolName: "Read", output: { content: "x" }, failed: false }],
   );
-  assert.deepEqual(round.calls.map((call) => call.toolCallId), ["c1"]);
-  assert.deepEqual(round.results.map((result) => result.toolCallId), ["c1"]);
+  const last = messages.at(-1);
+  assert.ok(last && last.role === "assistant");
+  assert.deepEqual(last.content, [{ type: "text", text: "Done." }]);
+});
+
+test("drops a call that a cut-off turn never answered", () => {
+  const messages = turnMessages([
+    { kind: "call", call: { toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } } },
+    { kind: "call", call: { toolCallId: "c2", toolName: "Bash", input: { command: "ls" } } },
+    { kind: "result", result: { toolCallId: "c1", toolName: "Read", output: { content: "x" }, failed: false } },
+  ]);
+  assert.deepEqual(messages.map((message) => message.role), ["assistant", "tool"]);
+  assert.deepEqual(messages[0].content, [
+    { type: "tool-call", toolCallId: "c1", toolName: "Read", input: { path: "a.ts" } },
+  ]);
+  assert.deepEqual(messages[1].content.map((part) => part.toolCallId), ["c1"]);
 });
 
 test("a cancelled turn with no results keeps only the reply text", () => {
-  const round = completedToolRound(
-    [{ toolCallId: "c1", toolName: "Read", input: {} }],
-    [],
-  );
-  const message = assistantMessage("partial", round.calls);
-  assert.ok(message);
-  assert.deepEqual(message.content, [{ type: "text", text: "partial" }]);
-  assert.equal(toolMessage(round.results), null);
+  const messages = turnMessages([
+    { kind: "text", text: "partial" },
+    { kind: "call", call: { toolCallId: "c1", toolName: "Read", input: {} } },
+  ]);
+  assert.deepEqual(messages, [
+    { role: "assistant", content: [{ type: "text", text: "partial" }] },
+  ]);
 });

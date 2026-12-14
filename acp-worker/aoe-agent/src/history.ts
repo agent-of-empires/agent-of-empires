@@ -18,28 +18,6 @@ export interface RecordedToolCall {
   input: unknown;
 }
 
-/**
- * The call/result pairs that actually completed. An aborted turn or a
- * budget-stopped step can stream a call whose result never arrives, and a
- * provider rejects the next prompt over an unanswered tool call.
- */
-export interface CompletedToolRound {
-  calls: RecordedToolCall[];
-  results: RecordedToolResult[];
-}
-
-export function completedToolRound(
-  calls: RecordedToolCall[],
-  results: RecordedToolResult[],
-): CompletedToolRound {
-  const answered = new Set(results.map((result) => result.toolCallId));
-  const asked = new Set(calls.map((call) => call.toolCallId));
-  return {
-    calls: calls.filter((call) => answered.has(call.toolCallId)),
-    results: results.filter((result) => asked.has(result.toolCallId)),
-  };
-}
-
 /** One tool result, paired with the call it answers. */
 export interface RecordedToolResult {
   toolCallId: string;
@@ -47,6 +25,12 @@ export interface RecordedToolResult {
   output: unknown;
   failed: boolean;
 }
+
+/** One streamed event of a turn, in the order the model produced it. */
+export type TurnEvent =
+  | { kind: "text"; text: string }
+  | { kind: "call"; call: RecordedToolCall }
+  | { kind: "result"; result: RecordedToolResult };
 
 export interface AssistantHistoryPart {
   type: "text" | "tool-call";
@@ -83,6 +67,61 @@ export function assistantMessage(
     });
   }
   return content.length ? { role: "assistant", content } : null;
+}
+
+/** A message this module adds to the conversation. */
+export type HistoryMessage =
+  | { role: "assistant"; content: AssistantHistoryPart[] }
+  | { role: "tool"; content: ToolHistoryPart[] };
+
+/**
+ * Assistant and tool messages for one turn, one pair per tool step, so the
+ * next prompt keeps the order in which the turn read, ran and concluded.
+ *
+ * A step is one assistant message (its text and the calls it made) followed
+ * by the tool message answering those calls. A call a cut-off turn never
+ * answered is dropped: a provider rejects an unanswered tool call.
+ */
+export function turnMessages(events: TurnEvent[]): HistoryMessage[] {
+  const messages: HistoryMessage[] = [];
+  let text = "";
+  let calls: RecordedToolCall[] = [];
+  let results: RecordedToolResult[] = [];
+
+  const flushStep = () => {
+    const answered = new Set(results.map((result) => result.toolCallId));
+    const keptCalls = calls.filter((call) => answered.has(call.toolCallId));
+    const asked = new Set(keptCalls.map((call) => call.toolCallId));
+    const assistant = assistantMessage(text, keptCalls);
+    if (assistant) messages.push(assistant);
+    const tool = toolMessage(
+      results.filter((result) => asked.has(result.toolCallId)),
+    );
+    if (tool) messages.push(tool);
+    text = "";
+    calls = [];
+    results = [];
+  };
+
+  for (const event of events) {
+    switch (event.kind) {
+      case "text":
+        // Text after a tool result opens the next step.
+        if (results.length) flushStep();
+        text += event.text;
+        break;
+      case "call":
+        if (results.length) flushStep();
+        calls.push(event.call);
+        break;
+      case "result":
+        results.push(event.result);
+        break;
+    }
+  }
+  // The last step, which the stream never closes with a following call.
+  flushStep();
+  return messages;
 }
 
 /**

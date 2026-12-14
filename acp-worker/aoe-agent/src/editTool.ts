@@ -40,28 +40,49 @@ export function applyEdit(
     throw new EditError("old_string and new_string are identical");
   }
 
-  const occurrences = countOccurrences(content, oldString);
-  if (occurrences === 0) {
+  if (replaceAll) {
+    const occurrences = countOccurrences(content, oldString);
+    if (occurrences === 0) {
+      throw new EditError("old_string was not found in the file");
+    }
+    return {
+      content: content.split(oldString).join(newString),
+      replacements: occurrences,
+    };
+  }
+
+  // Every start position counts here, so `aa` in `aaa` is ambiguous even
+  // though the two matches overlap.
+  const starts = countStarts(content, oldString);
+  if (starts === 0) {
     throw new EditError("old_string was not found in the file");
   }
-  if (occurrences > 1 && !replaceAll) {
+  if (starts > 1) {
     throw new EditError(
-      `old_string occurs ${occurrences} times; add more surrounding text or set replace_all`,
+      `old_string occurs ${starts} times; add more surrounding text or set replace_all`,
     );
   }
-
-  const replaced = replaceAll
-    ? content.split(oldString).join(newString)
-    : content.replace(oldString, () => newString);
-  return { content: replaced, replacements: replaceAll ? occurrences : 1 };
+  return { content: content.replace(oldString, () => newString), replacements: 1 };
 }
 
+/** Matches `split`/`join`, so the `replace_all` count matches what it writes. */
 function countOccurrences(haystack: string, needle: string): number {
   let count = 0;
   let index = haystack.indexOf(needle);
   while (index !== -1) {
     count += 1;
     index = haystack.indexOf(needle, index + needle.length);
+  }
+  return count;
+}
+
+/** Counts every start position, including overlapping matches. */
+function countStarts(haystack: string, needle: string): number {
+  let count = 0;
+  let index = haystack.indexOf(needle);
+  while (index !== -1) {
+    count += 1;
+    index = haystack.indexOf(needle, index + 1);
   }
   return count;
 }

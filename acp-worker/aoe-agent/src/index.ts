@@ -32,13 +32,7 @@ import {
   skillRoots,
   type SkillEntry,
 } from "./skills.ts";
-import {
-  assistantMessage,
-  completedToolRound,
-  toolMessage,
-  type RecordedToolCall,
-  type RecordedToolResult,
-} from "./history.ts";
+import { turnMessages, type TurnEvent } from "./history.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -55,6 +49,27 @@ interface SessionState {
 // module-level session map is equivalent to the old per-connection instance
 // state; no need to thread state through the connect handler.
 const sessions = new Map<string, SessionState>();
+
+/** One in-flight task per file, keyed by path. */
+const fileLocks = new Map<string, Promise<unknown>>();
+
+/**
+ * Run `task` after any earlier task for the same key has settled.
+ *
+ * Edit reads a whole file and writes it back, so two calls for one file that
+ * interleave lose the earlier write. ACP guards each `fs/*` request, not the
+ * read-modify-write between them.
+ */
+async function perFile<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = fileLocks.get(key) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(task);
+  fileLocks.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (fileLocks.get(key) === current) fileLocks.delete(key);
+  }
+}
 
 async function handlePrompt(
   params: acp.PromptRequest,
@@ -98,8 +113,7 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
-    const recordedCalls: RecordedToolCall[] = [];
-    const recordedResults: RecordedToolResult[] = [];
+    const turnEvents: TurnEvent[] = [];
     const namesById = new Map<string, string>();
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
@@ -111,6 +125,7 @@ async function handlePrompt(
             "";
           if (!delta) break;
           assistantBuffer += delta;
+          turnEvents.push({ kind: "text", text: delta });
           await update({
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: delta },
@@ -119,10 +134,13 @@ async function handlePrompt(
         }
         case "tool-call": {
           const name = part.toolName;
-          recordedCalls.push({
-            toolCallId: part.toolCallId,
-            toolName: name,
-            input: part.input,
+          turnEvents.push({
+            kind: "call",
+            call: {
+              toolCallId: part.toolCallId,
+              toolName: name,
+              input: part.input,
+            },
           });
           namesById.set(part.toolCallId, name);
           await update({
@@ -139,21 +157,15 @@ async function handlePrompt(
         case "tool-result":
         case "tool-error": {
           const failed = part.type === "tool-error";
-          if (part.type === "tool-error") {
-            recordedResults.push({
+          turnEvents.push({
+            kind: "result",
+            result: {
               toolCallId: part.toolCallId,
               toolName: namesById.get(part.toolCallId) ?? "",
-              output: part.error,
-              failed: true,
-            });
-          } else {
-            recordedResults.push({
-              toolCallId: part.toolCallId,
-              toolName: namesById.get(part.toolCallId) ?? "",
-              output: part.output,
+              output: part.type === "tool-error" ? part.error : part.output,
               failed,
-            });
-          }
+            },
+          });
           await update({
             sessionUpdate: "tool_call_update",
             toolCallId: part.toolCallId,
@@ -179,18 +191,10 @@ async function handlePrompt(
 
     // Keep the turn's tool calls and their results in the history, so a
     // follow-up prompt builds on what this session read, ran and edited
-    // instead of re-exploring the repository. A provider rejects an
-    // assistant message with empty content, so a blank turn is skipped, and
-    // a call a cut-off turn never answered is dropped rather than left
-    // dangling.
-    const round = completedToolRound(recordedCalls, recordedResults);
-    const assistant = assistantMessage(assistantBuffer, round.calls);
-    if (assistant) {
-      session.messages.push(assistant as unknown as ModelMessage);
-    }
-    const toolHistory = toolMessage(round.results);
-    if (toolHistory) {
-      session.messages.push(toolHistory as unknown as ModelMessage);
+    // instead of re-exploring the repository. One message pair per tool step
+    // keeps the order the turn took them in.
+    for (const message of turnMessages(turnEvents)) {
+      session.messages.push(message as unknown as ModelMessage);
     }
 
     // Persist only completed text exchanges, so the on-disk transcript stays
@@ -287,25 +291,26 @@ function buildTools(
           .optional()
           .describe("Replace every occurrence instead of requiring a unique one."),
       }),
-      execute: async ({ path, old_string, new_string, replace_all }) => {
-        const file = await client.request("fs/read_text_file", {
-          sessionId,
-          path,
-        });
-        let edited: EditResult;
-        try {
-          edited = applyEdit(file.content, old_string, new_string, replace_all);
-        } catch (err) {
-          if (err instanceof EditError) return { error: err.message };
-          throw err;
-        }
-        await client.request("fs/write_text_file", {
-          sessionId,
-          path,
-          content: edited.content,
-        });
-        return { ok: true, replacements: edited.replacements };
-      },
+      execute: ({ path, old_string, new_string, replace_all }) =>
+        perFile(path, async () => {
+          const file = await client.request("fs/read_text_file", {
+            sessionId,
+            path,
+          });
+          let edited: EditResult;
+          try {
+            edited = applyEdit(file.content, old_string, new_string, replace_all);
+          } catch (err) {
+            if (err instanceof EditError) return { error: err.message };
+            throw err;
+          }
+          await client.request("fs/write_text_file", {
+            sessionId,
+            path,
+            content: edited.content,
+          });
+          return { ok: true, replacements: edited.replacements };
+        }),
     }),
     Bash: tool({
       description:
