@@ -10,6 +10,7 @@ import {
   liveContent,
   liveMatches,
   liveTexts,
+  openLiveSession,
   openLiveTerminal,
   pushModeFrame,
   scroller,
@@ -445,5 +446,35 @@ test.describe("Live terminal glyph cell-width enforcement", () => {
     // The pure-ASCII line already honors the grid; it anchors the measurement.
     expect(Math.abs(ascii!.width - expected)).toBeLessThan(0.75);
     expect(Math.abs(mixed!.width - expected)).toBeLessThan(0.75);
+  });
+});
+
+test.describe("Live terminal image drop (desktop)", () => {
+  test.use(DESKTOP);
+
+  // #6979: as in a native terminal, dropping a screenshot types a path the agent can read.
+  test("dropping an image uploads it and types its path into the pane", async ({ page }) => {
+    const handle = await mockTerminalApis(page);
+    const uploads: unknown[] = [];
+    await page.route("**/api/sessions/*/paste-image", (r) => {
+      uploads.push(r.request().postDataJSON());
+      return r.fulfill({ json: { path: "/repo/.aoe-pasted-images/aoe-paste-1.png" } });
+    });
+    await openLiveSession(page, handle);
+    const url = page.url();
+
+    const dataTransfer = await page.evaluateHandle(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "Screenshot.png", { type: "image/png" }));
+      return dt;
+    });
+    for (const type of ["dragenter", "dragover", "drop"]) await scroller(page).dispatchEvent(type, { dataTransfer });
+
+    await expect
+      .poll(() => liveTexts(handle).some((t) => t.includes('"type":"paste"') && t.includes("aoe-paste-1.png")))
+      .toBe(true);
+    expect(uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
+    await expect(page.getByLabel("Live terminal input")).toBeFocused();
+    expect(page.url()).toBe(url);
   });
 });

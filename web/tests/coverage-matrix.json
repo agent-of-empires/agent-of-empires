@@ -620,6 +620,17 @@
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
+      "id": "terminal.live-image-drop",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/live-terminal-input.spec.ts", "src/components/__tests__/MobileLiveTerminal.paste.test.tsx"],
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/useTerminalInput.ts"
+      ],
+      "notes": "Dropping an image on the desktop terminal uploads it through paste-image, types the returned path into the pane and focuses it, without navigating the tab (#6979). Vitest covers several files with non-images skipped, the escaped path, and a read-only drop or non-file drag uploading nothing."
+    },
+    {
       "id": "terminal.live-glyph-cell-width",
       "kind": "mocked-playwright",
       "risk": "high",
