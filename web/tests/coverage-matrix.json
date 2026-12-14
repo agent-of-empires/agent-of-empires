@@ -4708,7 +4708,7 @@
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy."
+      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
     },
     {
       "id": "acp.switch-view-api",
