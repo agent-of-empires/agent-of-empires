@@ -3192,7 +3192,12 @@ fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
         ];
         parent_args.push(parent_flag);
         if let Some(image) = expected_image {
-            parent_args.extend(["--sandbox-image", image]);
+            parent_args.extend([
+                "--sandbox-image",
+                image,
+                "--hook-env",
+                "HOOK_VAR=from_parent",
+            ]);
         }
         h.run_cli_ok(&parent_args);
         h.run_cli_ok(&["serve", "--stop"]);
@@ -3203,6 +3208,9 @@ fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
             .iter_mut()
             .find(|s| s["title"].as_str() == Some("parent"))
             .expect("parent session present");
+        if expected_image.is_some() {
+            parent["sandbox_info"]["extra_env"] = serde_json::json!(["EXTRA_VAR=from_parent"]);
+        }
         parent["agent_session_id"] = serde_json::json!(parent_id);
         parent["agent_session_binding"] = serde_json::json!({
             "session_id": parent_id,
@@ -3245,6 +3253,16 @@ fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
         if let Some(image) = expected_image {
             assert_eq!(fork["sandbox_info"]["enabled"], true, "{fork}");
             assert_eq!(fork["sandbox_info"]["image"], image, "{fork}");
+            assert_eq!(
+                fork["sandbox_info"]["extra_env"],
+                serde_json::json!(["EXTRA_VAR=from_parent"]),
+                "{fork}"
+            );
+            assert_eq!(
+                fork["sandbox_info"]["before_start_hook_env"],
+                serde_json::json!(["HOOK_VAR=from_parent"]),
+                "{fork}"
+            );
         } else {
             assert!(!out.contains("Sandbox: enabled"), "{out}");
             assert!(fork["sandbox_info"].is_null(), "{fork}");
