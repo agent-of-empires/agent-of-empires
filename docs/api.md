@@ -612,7 +612,7 @@ Change the one sidebar grouping and sort the Daemon owns. The body is
 ```json
 {
   "group_by": "project" | "group",
-  "sort": "custom" | "newest" | "name",
+  "sort": "custom" | "newest" | "last_activity" | "name",
   "client": "tui" | "web",
   "web_plugin_sort": "Cost" | null
 }
@@ -857,7 +857,7 @@ Repository hook and MCP approvals are persisted against the source repository
 before provisioning begins. Failure to persist approval aborts creation.
 
 The optional `cli` object carries CLI selection intent: `parent`, `projects`,
-`command`, `fork_source`, `generated_name`, `no_submodules`, and `worktree_path_id`.
+`command`, `fork_source`, `generated_name`, `no_submodules`, `workspace`, `no_sandbox`, and `worktree_path_id`.
 Selectors, project registries, configuration and paths are resolved on the Daemon host.
 A `cli.parent` follows `parent_session_id`'s rules and codes: a missing or trashed parent is
 `400 parent_not_found`. The parent is checked
@@ -871,6 +871,7 @@ launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
 `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
+`cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
 Interrupting the CLI while launch is pending leaves the created session intact;
 inspect Daemon state before retrying launch.
@@ -1402,6 +1403,54 @@ what the agent printed back, or as a polling read-only view.
 curl -sS \
   -H "Authorization: Bearer $AOE_TOKEN" \
   "http://localhost:8080/api/sessions/abc123/output?lines=80&format=text"
+```
+
+## GET /api/sessions/{id}/surfaces
+
+What this Session's runtime can serve each Client, so a Client attaches to a
+surface that exists instead of inferring one from the view. Every value comes
+from the runtime alone: no `[[agent_integrations]]` declaration changes the
+document, and the read touches no instance directory.
+
+**Response fields**
+
+| Field | Notes |
+| --- | --- |
+| `runtime` | `pane` or `worker`. One of them owns the agent process. |
+| `terminal` | `{keys, live_send, attachment}` on a `pane` runtime, and `null` on a `worker` runtime, whose agent is a piped adapter with no terminal. |
+| `structured` | `{transcript, prompt, plan, approvals, keys}`. |
+
+`terminal.keys` is true because raw keys reach the agent's own program.
+`live_send` and `attachment` are `single` and `many` today: they are constants
+until the attachment record exists, which is a later change.
+
+On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
+`worker`, because that runtime's event log and ACP dispatch carry them. On a
+`pane` runtime all three are `none` today: core parses no provider transcript
+into its event log, and this surface has no way to deliver a composer prompt
+into a pane. A terminal prompt still reaches the pane by other paths, such as a
+keystroke or `create_session`'s initial prompt.
+`approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
+pane integration's prompt is read and answered by the TUI in process, so the
+Daemon serves no approval path a Client could reach. `keys` is false, because a
+structured surface carries no raw keys.
+
+**Responses**
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | the document above | Session found |
+| `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
+| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
+
+`surfaces` does not require write access, so it works under `--read-only`.
+
+**Example**
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $AOE_TOKEN" \
+  "http://localhost:8080/api/sessions/abc123/surfaces"
 ```
 
 ## GET /api/sessions/{id}/acp/replay?view=retained

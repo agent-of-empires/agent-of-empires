@@ -268,6 +268,25 @@ export function ModeSwitchFailedNotice({
   );
 }
 
+function stripTooltip(queued: QueuedPrompt[], agent: string): string {
+  if (queued.some((q) => q.waiting))
+    return "A message isn't sent yet. This browser sends it after your earlier message.";
+  if (queued.some((q) => q.pending))
+    return "A message isn't sent yet. This browser sends it when you're back online or reopen this chat.";
+  return `Sends when ${agent} is free, even if you close this tab.`;
+}
+
+function rowAction(
+  prompt: QueuedPrompt,
+  reason: QueuedReason,
+  blocked: boolean,
+  soloAliases: readonly string[],
+): QueuedAction {
+  if (prompt.waiting) return "dropOnly";
+  if (blocked) return "disabled";
+  return isClearAlias(prompt.text, soloAliases) ? reason.soloAction : reason.action;
+}
+
 interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
@@ -319,15 +338,7 @@ export function QueuedPromptsStrip({
     <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
         {/* The Daemon holds the queue, except rows it hasn't confirmed yet: those live only here. */}
-        <Tooltip
-          multiline
-          text={
-            heldReason ??
-            (queued.some((q) => q.pending)
-              ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-              : `Sends when ${agent} is free, even if you close this tab.`)
-          }
-        >
+        <Tooltip multiline text={heldReason ?? stripTooltip(queued, agent)}>
           <span
             tabIndex={0}
             data-testid="queued-strip-header"
@@ -384,9 +395,7 @@ export function QueuedPromptsStrip({
                 onStartAndSend={onStartAndSend}
                 onStopTurn={onStopTurn}
                 canSendNow={canSendNow}
-                action={
-                  sendBlocked ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
-                }
+                action={rowAction(q, reason, !!sendBlocked, soloAliases)}
                 disabledReason={
                   sendBlocked ??
                   reason.disabledReason ??

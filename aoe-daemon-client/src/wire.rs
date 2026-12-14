@@ -222,16 +222,24 @@ pub struct CliCreationOptions {
     /// `None` follows `worktree.workspace_by_default` on the Daemon host.
     #[serde(default)]
     pub workspace: Option<bool>,
+    /// Skip `sandbox.enabled_by_default` on the Daemon host.
+    #[serde(default)]
+    pub no_sandbox: bool,
     pub worktree_path_id: Option<String>,
 }
 
-/// Published suggestion that started a session. The server sets the profile.
+/// Published suggestion that started a session. The server sets the profile,
+/// and stamps `source_url` from the published item rather than taking it from
+/// the request, so a Session remembers what it was started for even after the
+/// item is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionOrigin {
     pub provider_id: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -472,7 +480,7 @@ pub struct WorkspaceOrderingPatch {
     pub base_groups: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
-/// The row order a move under Name or Newest first shows, which it commits as the shared
+/// The row order a move under any sort but Custom shows, which it commits as the shared
 /// Custom order with the move. The move is refused as stale once `base` or `groups` no
 /// longer matches what is stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1829,6 +1837,9 @@ pub struct SessionResponse {
     /// Distinct from `last_accessed_at`: viewing or messaging a session bumps
     /// `last_accessed_at` but leaves `idle_entered_at` alone.
     pub idle_entered_at: Option<String>,
+    /// The latest transition into Idle, kept after the session leaves Idle. Only moves forward.
+    #[serde(default)]
+    pub last_idle_at: Option<String>,
     pub last_error: Option<String>,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]

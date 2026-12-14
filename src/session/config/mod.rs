@@ -1153,6 +1153,7 @@ pub struct SessionConfig {
         widget = "toggle",
         category = "Agents",
         web = "elevation:lets a repo's own hooks run unprompted on the host",
+        web_tab = "worktrees",
         summary = "Pre-trusts each host Session's folder when it starts, worktree or not. This also turns on the repository's own Agent settings file."
     )]
     pub pre_trust_agent_folders: bool,
@@ -1976,6 +1977,7 @@ pub struct SessionConfig {
         label = "Name the worktree folder after the Session title",
         widget = "toggle",
         category = "Worktree",
+        web_tab = "worktrees",
         summary = "Renaming a Session renames its worktree folder too. Stop the Session first."
     )]
     pub tie_workdir_to_name: bool,
@@ -3369,6 +3371,7 @@ pub struct WorktreeConfig {
         label = "Workspace by Default",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
+        advanced,
         repo = "deny"
     )]
     pub workspace_by_default: bool,
@@ -6084,7 +6087,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6105,6 +6107,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request

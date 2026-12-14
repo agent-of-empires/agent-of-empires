@@ -512,6 +512,7 @@
       "import_pending": "boolean",
       "last_accessed_at": "string",
       "last_auto_title": "string",
+      "last_idle_at": "string",
       "launch_executable": "string",
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
@@ -789,7 +790,8 @@
       "suggestion": {
         "id": "string",
         "profile": "string",
-        "provider_id": "string"
+        "provider_id": "string",
+        "source_url": "string"
       },
       "terminal_handoff": {
         "context": {

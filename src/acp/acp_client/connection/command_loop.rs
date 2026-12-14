@@ -557,6 +557,7 @@ impl Session {
         let req =
             NewSessionRequest::new(self.agent_cwd.clone()).mcp_servers(self.mcp_servers.clone());
         let connection = self.connection.clone();
+        let owner = self.shared.turns.current();
         let generation = ingress.begin();
         drop(transition_guard);
         let result = await_reset_request(deadline, || {
@@ -592,6 +593,7 @@ impl Session {
                 // session/new is the irreversible commit; the loop picks the
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
+                self.shared.turns.end(owner);
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -653,15 +655,19 @@ impl Session {
             }
         };
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
+        // Replaying buffered updates can start the turn this terminal closes.
+        let retained_owner = self.shared.turns.current();
+        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            self.shared.between_prompt.deactivate();
+        }
         self.shared
-            .emit(Event::PromptRuntimeError {
-                message: message.clone(),
-            })
-            .await;
-        self.shared
-            .emit(Event::Stopped {
-                reason: "session_reset_failed".into(),
-            })
+            .publish_terminal(
+                retained_owner,
+                "session_reset_failed".into(),
+                vec![Event::PromptRuntimeError {
+                    message: message.clone(),
+                }],
+            )
             .await;
         let outcome = if uncertain {
             ResetSessionOutcome::Unknown { message }

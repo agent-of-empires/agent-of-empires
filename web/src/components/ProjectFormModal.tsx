@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { McpAccessChoice, ProjectInfo } from "../lib/types";
-import { createProject, fetchSettings, projectTarget, updateProject } from "../lib/api";
+import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
+import { createProject, fetchAgents, fetchSettings, projectTarget, updateProject } from "../lib/api";
 import { MCP_ACCESS_HINT } from "../lib/mcpAccess";
 import { globalDefaultLabel, moreOptionsSummary, type OverrideChoice } from "../lib/projectMoreOptions";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
@@ -68,6 +68,21 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
   const initialAccess: McpAccessChoice = initial?.overrides?.mcp_access ?? "inherit";
   const [accessOverride, setAccessOverride] = useState<McpAccessChoice>(initialAccess);
   const [pluginDraft, setPluginDraft] = useState<PluginSettingsDraft>({});
+  const initialDefaultTool = initial?.overrides?.default_tool ?? "";
+  const [defaultTool, setDefaultTool] = useState(initialDefaultTool);
+  const [agents, setAgents] = useState<AgentInfo[] | null>(null);
+  const defaultToolChanged = defaultTool !== initialDefaultTool;
+  const defaultToolId = useId();
+
+  useEffect(() => {
+    let live = true;
+    void fetchAgents(profile).then((list) => {
+      if (live) setAgents(list ? list.filter((a) => a.kind === "custom" || a.installed) : null);
+    });
+    return () => {
+      live = false;
+    };
+  }, [profile]);
   const [moreOpen, setMoreOpen] = useState(() => safeGetItem(MORE_OPTIONS_KEY) === "open");
   // Base branch takes focus only in a form that opens with More options already open: opening it here leaves
   // focus on the disclosure, so a second Space closes it again.
@@ -105,8 +120,6 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
 
   const handleSubmit = async () => {
     if (isEdit) {
-      setSubmitting(true);
-      setError(null);
       const toPatchValue = (c: OverrideChoice): boolean | null => (c === "inherit" ? null : c === "on");
       const overrides = {
         ...(worktreeOverride !== initialWorktreeChoice ? { worktree_enabled: toPatchValue(worktreeOverride) } : {}),
@@ -114,15 +127,26 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
           ? { smart_rename: toPatchValue(smartRenameOverride) }
           : {}),
         ...(sandboxOverride !== initialSandboxChoice ? { sandbox_enabled: toPatchValue(sandboxOverride) } : {}),
+        ...(defaultToolChanged ? { default_tool: defaultTool || null } : {}),
         ...(accessOverride !== initialAccess
           ? { mcp_access: accessOverride === "inherit" ? null : accessOverride }
           : {}),
         ...(Object.keys(pluginDraft).length > 0 ? { plugin_settings: pluginDraft } : {}),
       };
-      const result = await updateProject(initial.path, projectTarget(initial.scope, profile), {
-        default_base_branch: baseBranch.trim() || null,
+      const trimmedBaseBranch = baseBranch.trim();
+      const patch = {
+        ...(trimmedBaseBranch !== (initial.default_base_branch ?? "").trim()
+          ? { default_base_branch: trimmedBaseBranch || null }
+          : {}),
         ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-      });
+      };
+      if (Object.keys(patch).length === 0) {
+        onClose();
+        return;
+      }
+      setSubmitting(true);
+      setError(null);
+      const result = await updateProject(initial.path, projectTarget(initial.scope, profile), patch);
       if (!result.ok) {
         setSubmitting(false);
         setError(result.error || "Update failed");
@@ -148,6 +172,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
         worktree_enabled: worktreeOverride === "inherit" ? undefined : worktreeOverride === "on",
         smart_rename: smartRenameOverride === "inherit" ? undefined : smartRenameOverride === "on",
         sandbox_enabled: sandboxOverride === "inherit" ? undefined : sandboxOverride === "on",
+        default_tool: defaultTool || undefined,
         mcp_access: accessOverride === "inherit" ? undefined : accessOverride,
         plugin_settings: Object.keys(pluginDraft).length > 0 ? pluginDraft : undefined,
       },
@@ -311,6 +336,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                     worktree: worktreeOverride,
                     container: sandboxOverride,
                     rename: smartRenameOverride,
+                    agent: defaultTool,
                     mcpAccess: accessOverride,
                   })}
                 </span>
@@ -355,6 +381,30 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) 
                   </select>
                 </div>
               ))}
+
+              <div className={FIELD}>
+                <label htmlFor={defaultToolId} className={labelClass}>
+                  Default agent
+                </label>
+                <select
+                  id={defaultToolId}
+                  value={defaultTool}
+                  onChange={(e) => setDefaultTool(e.target.value)}
+                  className={fieldClass}
+                >
+                  <option value="">Use profile default</option>
+                  {agents?.map((a) => (
+                    <option key={a.name} value={a.name}>
+                      {a.display_name}
+                    </option>
+                  ))}
+                  {initialDefaultTool && !agents?.some((a) => a.name === initialDefaultTool) && (
+                    <option value={initialDefaultTool}>
+                      {agents ? `${initialDefaultTool} (not available)` : initialDefaultTool}
+                    </option>
+                  )}
+                </select>
+              </div>
 
               <div className={FIELD}>
                 <label htmlFor="project-mcp-access" className={labelClass}>

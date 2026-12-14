@@ -485,10 +485,25 @@ test.describe("agents and presets", () => {
 
     await w.getByRole("radio", { name: /yolo-sandbox/ }).click();
     // A pick returns to the form.
+    await showMoreOptions(page);
     for (const label of ["Run in a safe container", "Yolo mode"]) {
       await expect(switchNamed(page, label)).toHaveAttribute("aria-checked", "true");
     }
     expect(settingsProfiles).toContain("yolo-sandbox");
+  });
+
+  test("at 375px, the Profile row shows the served Profile's whole name", async ({ page }) => {
+    await startWizard(page, {
+      servedProfile: "client-work",
+      profiles: [
+        { name: "default", is_default: true },
+        { name: "client-work", is_default: false },
+      ],
+    });
+    await page.setViewportSize({ width: 375, height: 812 });
+    const value = wizard(page).getByText("Server default (client-work)");
+    await expect(value).toBeVisible();
+    expect(await value.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
   });
 
   test("sandbox toggle is disabled when Docker is not running", async ({ page }) => {

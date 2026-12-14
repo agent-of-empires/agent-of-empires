@@ -71,6 +71,15 @@ fn screen_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> String {
         .collect()
 }
 
+fn rows_of(dialog: &mut NewSessionDialog, width: u16, height: u16) -> Vec<String> {
+    screen_of(dialog, width, height)
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(width.into())
+        .map(|row| row.iter().collect())
+        .collect()
+}
+
 fn draw(dialog: &mut NewSessionDialog) -> ratatui::buffer::Buffer {
     crate::tui::dialogs::test_render::draw(100, 40, |f, theme| dialog.render(f, f.area(), theme))
 }
@@ -495,15 +504,16 @@ fn focused_row(dialog: &NewSessionDialog) -> &'static str {
     .map_or("none", |(name, _)| name)
 }
 
-/// Path, Agent and Title lead, after a suggestion's Prompt, and More options folds the rest.
+/// Path, Profile, Agent and Title lead, after a suggestion's Prompt, and More options folds the rest.
 /// Sub-options live in Ctrl+P overlays, so turning worktree or sandbox on adds no stop.
 #[test]
 fn tab_walks_the_visible_rows_in_both_directions() {
-    // (tools, suggested, container runtime, worktree on, unfolded, Tab order from the first row)
-    type Case<'a> = (&'a [&'a str], bool, bool, bool, bool, &'a [&'a str]);
+    // (tools, profiles, suggested, container runtime, worktree on, unfolded, Tab order from the first row)
+    type Case<'a> = (&'a [&'a str], usize, bool, bool, bool, bool, &'a [&'a str]);
     let cases: &[Case] = &[
         (
             &["claude"],
+            1,
             false,
             false,
             false,
@@ -512,6 +522,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
         ),
         (
             &["claude"],
+            1,
             false,
             false,
             true,
@@ -520,6 +531,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
         ),
         (
             &["claude", "opencode"],
+            1,
             false,
             false,
             false,
@@ -528,6 +540,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
         ),
         (
             &["claude", "opencode"],
+            1,
             false,
             true,
             false,
@@ -538,16 +551,39 @@ fn tab_walks_the_visible_rows_in_both_directions() {
         ),
         (
             &["claude", "opencode"],
+            1,
             true,
             false,
             false,
             false,
             &["prompt", "path", "tool", "title", "issue", "more"],
         ),
+        (
+            &["claude", "opencode"],
+            2,
+            false,
+            false,
+            false,
+            false,
+            &["path", "profile", "tool", "title", "more"],
+        ),
+        (
+            &["claude", "opencode"],
+            2,
+            true,
+            false,
+            false,
+            false,
+            &[
+                "prompt", "path", "profile", "tool", "title", "issue", "more",
+            ],
+        ),
     ];
-    for (tools, suggested, docker, worktree, unfolded, order) in cases {
+    for (tools, profiles, suggested, docker, worktree, unfolded, order) in cases {
         let fresh = || {
             let mut dialog = NewSessionDialog::new_with_tools(tools.to_vec(), TEST_PATH.into());
+            dialog.available_profiles = (0..*profiles).map(|i| format!("profile{i}")).collect();
+            dialog.profile_descriptions = vec![None; *profiles];
             if *suggested {
                 dialog.set_suggestion("Review".to_string(), github_origin());
             }
@@ -563,7 +599,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             assert_eq!(
                 focused_row(&dialog),
                 *expected,
-                "{tools:?} unfolded {unfolded}"
+                "{tools:?} with {profiles} profiles unfolded {unfolded}"
             );
         }
         let mut dialog = fresh();
@@ -572,7 +608,7 @@ fn tab_walks_the_visible_rows_in_both_directions() {
             assert_eq!(
                 focused_row(&dialog),
                 *expected,
-                "{tools:?} unfolded {unfolded}"
+                "{tools:?} with {profiles} profiles unfolded {unfolded}"
             );
         }
     }
@@ -661,7 +697,7 @@ fn the_folded_summary_names_what_differs_from_a_plain_session() {
                 d.profile_descriptions = vec![None, None];
                 d.profile_index = 1;
             },
-            "profile work",
+            "",
         ),
         (
             |d| {
@@ -1258,7 +1294,7 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
         dialog.available_profiles = names.iter().map(|s| s.to_string()).collect();
         dialog.profile_descriptions = names.iter().map(|_| None).collect();
         dialog.profile_index = 0;
-        focus(&mut dialog, |f| f.profile);
+        dialog.focused_field = dialog.field_indices().profile;
         dialog
     };
 
@@ -1271,6 +1307,7 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
     ] {
         dialog.handle_key(key(code));
         assert_eq!(dialog.selected_profile(), want);
+        assert_eq!(focused_row(&dialog), "profile");
     }
 
     // A lone profile is not a picker, so the row does not cycle.
@@ -3257,14 +3294,7 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
     dialog.more_options = true;
     dialog.set_suggestion("Review PR 4562".to_string(), github_origin());
     dialog.error_message = Some(format!("{} end-of-error", "word ".repeat(36)));
-    let screen = screen_of(&mut dialog, 80, 24);
-    let rows: Vec<String> = screen
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(80)
-        .map(|row| row.iter().collect())
-        .collect();
-    let all = rows.join("\n");
+    let all = rows_of(&mut dialog, 80, 24).join("\n");
     for label in [
         "From GitHub",
         "Profile",
@@ -3280,6 +3310,20 @@ fn a_full_suggestion_dialog_fits_80_by_24() {
         "end-of-error",
     ] {
         assert!(all.contains(label), "{label}: {all}");
+    }
+}
+
+#[test]
+fn the_profile_row_sits_between_path_and_agent_while_more_options_is_folded() {
+    for (description, height) in [(None, 1), (Some("Client work".to_string()), 2)] {
+        let mut dialog = multi_tool_dialog();
+        dialog.available_profiles = vec!["default".to_string(), "work".to_string()];
+        dialog.profile_descriptions = vec![description, None];
+        let rows = rows_of(&mut dialog, 100, 40);
+        let row_of = |label: &str| rows.iter().position(|row| row.contains(label));
+        let path = row_of("Path:").expect("Path row");
+        assert_eq!(row_of("Profile:"), Some(path + 1), "{rows:#?}");
+        assert_eq!(row_of("Agent:"), Some(path + 1 + height), "{rows:#?}");
     }
 }
 

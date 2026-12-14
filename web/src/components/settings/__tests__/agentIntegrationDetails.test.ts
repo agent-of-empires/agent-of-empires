@@ -40,6 +40,7 @@ describe("agentIntegrationDetails", () => {
             model_flag: "--model",
             yolo: { kind: "env", key: "AUTO", value: "1" },
             container_env: { HOME_DIR: "/tmp\u001b[2J" },
+            env: { ID_FILE: "{instance_dir}/session_id" },
             install_hint: "install \u202enow",
             host_only: true,
             send_keys_enter_delay_ms: 150,
@@ -59,6 +60,7 @@ describe("agentIntegrationDetails", () => {
       "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
+      'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
       "resume: flags --continue / --new",
       "capture: omp (host pane_scoped, sandbox unsupported)",
@@ -70,6 +72,41 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("keeps one launch environment entry from reading as two", () => {
+    const envLine = (env: Record<string, string>) =>
+      agentIntegrationDetails({ tool: "agent", launch: { env } }).find((line) =>
+        line.startsWith("launch environment:"),
+      );
+    // Unquoted, this value renders exactly as the two-entry declaration below.
+    expect(envLine({ FIRST: "one, SECOND=two" })).toBe('launch environment: FIRST="one, SECOND=two"');
+    expect(envLine({ FIRST: "one", SECOND: "two" })).toBe('launch environment: FIRST="one", SECOND="two"');
+    // A quote or backslash in the value is escaped, or it ends the quoting early.
+    expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
+    expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
+  });
+
+  it("discloses declared pane rules", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        detection: {
+          mode: "native_or_pane",
+          pane: [
+            { status: "running", contains: "Working" },
+            { status: "waiting", regex: "^proceed\\?" },
+            { status: "running", regex: "a\u202eb" },
+          ],
+        },
+      }),
+    ).toEqual([
+      "detection: native_or_pane",
+      'pane rule: running when it matches contains "Working"',
+      "pane rule: waiting when it matches regex ^proceed\\?",
+      "pane rule: running when it matches regex a\\u{202e}b",
+      "native replies: no",
+    ]);
   });
 
   it("discloses alternative launch variants", () => {
