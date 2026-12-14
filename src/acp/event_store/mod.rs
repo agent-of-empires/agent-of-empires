@@ -261,20 +261,23 @@ impl EventStore {
 
     #[track_caller]
     fn conn(&self) -> MutexGuard<'_, Connection> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         read_stats::record("writer_conn");
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        conn
     }
 
     #[track_caller]
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
         match self.read_conn.as_ref() {
             Some(conn) => {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
                 read_stats::record("shared_read_conn");
-                conn.lock().unwrap_or_else(|p| p.into_inner())
+                conn
             }
             None => {
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
                 read_stats::record("writer_conn");
-                self.conn.lock().unwrap_or_else(|p| p.into_inner())
+                conn
             }
         }
     }

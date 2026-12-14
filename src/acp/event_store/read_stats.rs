@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -35,9 +35,10 @@ impl ReadStats {
     }
 
     /// Counts since the last call, most frequent first.
-    fn take(&self) -> Vec<(Site, u64)> {
+    fn take(&self) -> (Vec<(Site, u64)>, Instant) {
         let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
-        Self::sorted(std::mem::take(&mut *counts).into_iter().collect())
+        let rows = Self::sorted(std::mem::take(&mut *counts).into_iter().collect());
+        (rows, Instant::now())
     }
 
     fn sorted(mut rows: Vec<(Site, u64)>) -> Vec<(Site, u64)> {
@@ -48,21 +49,25 @@ impl ReadStats {
 
 static GLOBAL: LazyLock<ReadStats> = LazyLock::new(ReadStats::default);
 
+fn start_window(stats: &ReadStats) -> Instant {
+    stats.take().1
+}
+
 /// Count one acquisition of kind `kind` at the caller's call site.
 #[track_caller]
 pub(super) fn record(kind: &'static str) {
     GLOBAL.record(kind, Location::caller());
 }
 
-fn log_window(stats: &ReadStats, period: Duration) {
-    let rows = stats.take();
+fn log_window(stats: &ReadStats, started_at: Instant) -> Instant {
+    let (rows, ended_at) = stats.take();
     if rows.is_empty() {
-        return;
+        return ended_at;
     }
     let total: u64 = rows.iter().map(|(_, n)| n).sum();
     tracing::info!(
         target: "acp.event_store",
-        window_s = period.as_secs(),
+        window_s = ended_at.duration_since(started_at).as_secs_f64(),
         total,
         sites = rows.len(),
         "read_stats window"
@@ -76,16 +81,18 @@ fn log_window(stats: &ReadStats, period: Duration) {
             "read_stats site"
         );
     }
+    ended_at
 }
 
 /// Log the window's counts every `period` until `shutdown`.
 pub(crate) async fn report_every(period: Duration, shutdown: CancellationToken) {
+    let mut window_started = start_window(&GLOBAL);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(period) => {}
         }
-        log_window(&GLOBAL, period);
+        window_started = log_window(&GLOBAL, window_started);
     }
 }
 
@@ -117,8 +124,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("read", busy, 3), ("writer_conn", quiet, 1)]
         );
-        assert_eq!(stats.take().len(), 2);
-        assert!(stats.take().is_empty(), "a window starts empty");
+        assert_eq!(stats.take().0.len(), 2);
+        assert!(stats.take().0.is_empty(), "a window starts empty");
+    }
+
+    #[test]
+    fn starting_a_window_discards_preexisting_counts() {
+        let stats = ReadStats::default();
+        stats.record("before", Location::caller());
+        let started_at = start_window(&stats);
+        stats.record("after", Location::caller());
+
+        let (rows, ended_at) = stats.take();
+        assert_eq!(
+            rows.iter()
+                .map(|((kind, _, _), _)| *kind)
+                .collect::<Vec<_>>(),
+            ["after"]
+        );
+        assert!(ended_at >= started_at);
     }
 
     #[test]
