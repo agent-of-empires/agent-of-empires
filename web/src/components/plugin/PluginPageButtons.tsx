@@ -1,12 +1,16 @@
 import { useLocation } from "react-router-dom";
+import type { PluginPage } from "../../lib/api";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import { pluginPagePath } from "../../lib/pluginPages";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
 
-/** One TopBar button per plugin page, beside the palette pill; absent until a plugin declares one. */
-export function PluginPageButtons() {
-  const pages = usePluginPages();
+const inSidebar = (page: PluginPage) => page.placement === "sidebar";
+
+/** One TopBar button per header page, beside the palette pill. Sidebar pages join them while the sidebar is hidden,
+ *  so none is left only in the palette. */
+export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean }) {
+  const pages = usePluginPages()?.filter((page) => !sidebarVisible || !inSidebar(page));
   const { pathname } = useLocation();
 
   if (!pages?.length) return null;
@@ -35,6 +39,29 @@ export function PluginPageButtons() {
       })}
     </div>
   );
+}
+
+/** A wide screen's sidebar rows for pages placed there, in the sidebar's actions; icon only on the compact rail. */
+export function PluginPageSidebarRows({ compact, rowClass }: { compact: boolean; rowClass: string }) {
+  const pages = usePluginPages()?.filter(inSidebar);
+
+  if (!pages?.length) return null;
+  return pages.map((page) => {
+    const path = pluginPagePath(page);
+    return (
+      <button
+        key={path}
+        type="button"
+        onClick={() => requestNavigate(path)}
+        className={`${rowClass} ${compact ? "justify-center" : ""}`}
+        aria-label={compact ? page.title : undefined}
+        title={compact ? page.title : undefined}
+      >
+        <PluginIdentityIcon icon={page.icon} />
+        {!compact && <span className="truncate">{page.title}</span>}
+      </button>
+    );
+  });
 }
 
 /** A phone's drawer lists the plugin pages above its footer controls, in place of the TopBar's buttons. */

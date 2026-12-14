@@ -336,7 +336,7 @@ export function TopBar({
             </div>
           )}
           {/* A phone with the session drawer lists plugin pages there instead. */}
-          {!phoneFloat && <PluginPageButtons />}
+          {!phoneFloat && <PluginPageButtons sidebarVisible={sidebarColumnVisible} />}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>
       </div>
