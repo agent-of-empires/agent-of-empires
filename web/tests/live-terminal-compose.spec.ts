@@ -132,8 +132,10 @@ test.describe("Live terminal mobile controls", () => {
 
   test("the default key row fits one line, and an eight-key row still does not scroll", async ({ page }) => {
     const handle = await openLiveTerminal(page, { mobile: true });
-    const row = ["Escape", "Tab", "Ctrl", "Paste from clipboard"];
+    const row = ["Escape", "Tab", "Paste from clipboard"];
     for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+    // Ctrl is in the catalog, not the default row.
+    await expect(page.getByRole("button", { name: "Ctrl", exact: true })).toHaveCount(0);
     // Compose sits in the typing bar, not the row.
     await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
     await expect(page.locator("[data-terminal-typing-bar]").getByRole("button", { name: "Compose" })).toBeVisible();

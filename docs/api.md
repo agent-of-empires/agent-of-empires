@@ -1420,10 +1420,9 @@ session's configuration, and the read touches no instance directory.
 | `terminal` | `{keys, live_send, attachment}` on a `pane` runtime, and `null` on a `worker` runtime, whose agent is a piped adapter with no terminal. |
 | `structured` | `{transcript, prompt, plan, approvals, keys}`. |
 
-`terminal.keys` is true when raw keys reach the agent's own program.
-`live_send` is `single` because one Client holds the key writer and another
-takes over from it, and `attachment` is `many` because every viewer reads the
-one stream the pane forwards.
+`terminal.keys` is true because raw keys reach the agent's own program.
+`live_send` and `attachment` are `single` and `many` today: they are constants
+until the attachment record exists, which is a later change.
 
 `structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
 runtime whose agent integration declares `session.transcript.provide`, and
@@ -1456,7 +1455,7 @@ not the pane could be woken to read it.
 | --- | --- | --- |
 | `200` | the document above | Session found |
 | `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
-| `404` | `{"error": "not_found"}` | Outside CityHall mode, and no session has that id |
+| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
 
 `surfaces` does not require write access, so it works under `--read-only`.
 

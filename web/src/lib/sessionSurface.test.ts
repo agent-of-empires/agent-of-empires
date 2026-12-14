@@ -60,11 +60,16 @@ describe("resolveSurface", () => {
     expect(resolveSurface(null, "structured", "terminal", "failed", "structured")).toBe("terminal");
   });
 
-  it("keeps the cards of a pane this device drew as cards until the document answers", () => {
-    // The device keeps the ids it drew as cards, so a pending read for one of them is the
-    // cards again, not a terminal that would mount and dial the pane.
-    expect(resolveSurface(null, "structured", "terminal", "pending", "structured")).toBe("structured");
-    expect(resolveSurface(null, "auto", "structured", "pending", "structured")).toBe("structured");
+  it("predicts cards for an unopened pane only while this device keeps its id", () => {
+    // The tap prediction and the keyboard decision read the same set the stack keeps. A
+    // device that has chosen the terminal for its panes keeps no ids, so tapping one of
+    // them opens the terminal it will draw, with the keyboard a terminal needs.
+    const drawn = { id: "pane-1", view: "terminal" as const };
+    expect(unopenedSurface(drawn, new Set([drawn.id]))).toBe("structured");
+    expect(selectionRaisesKeyboard(drawn, "structured")).toBe(false);
+
+    expect(unopenedSurface(drawn, new Set())).toBe("terminal");
+    expect(selectionRaisesKeyboard(drawn, "terminal")).toBe(true);
   });
 
   it("draws the surface this device asked for when the runtime serves it", () => {
