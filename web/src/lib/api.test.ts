@@ -293,7 +293,7 @@ const requestCases: RequestCase[] = [
         attachments: [{ kind: "image", mime_type: "image/png", data: "AA", name: "a.png" }],
       },
       respond: json({ id: "q1", seq: 3 }),
-      result: "accepted",
+      result: { id: "q1", seq: 3 },
     },
   ],
   [
@@ -304,7 +304,7 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: true },
+    { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
   ["GET /api/devices", () => api.fetchDevices()],

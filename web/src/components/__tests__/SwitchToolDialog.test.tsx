@@ -306,13 +306,13 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     openRowMenu(makeWorkspace("w", [makeSession({ id: "s1", view: "terminal", tool: "claude", has_worktree: true })]));
     fireEvent.click(screen.getByTestId("sidebar-context-menu-switch-agent"));
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-    expect(screen.queryByTestId("switch-tool-option-settl")).toBeNull();
+    expect(screen.queryByTestId("switch-tool-option-hostx")).toBeNull();
   });
 
   it("returns focus to the row after the row menu's dialog closes", async () => {
@@ -329,7 +329,7 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     for (const [isSandboxed, listed] of [
@@ -348,7 +348,7 @@ describe("SwitchToolDialog", () => {
         />,
       );
       expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-      expect(!!screen.queryByTestId("switch-tool-option-settl")).toBe(listed);
+      expect(!!screen.queryByTestId("switch-tool-option-hostx")).toBe(listed);
       cleanup();
     }
   });
@@ -382,7 +382,7 @@ describe("SwitchToolDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async () =>
-        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("settl", true), host_only: true }]),
+        jsonResponse([agent("claude", true), agent("codex", true), { ...agent("hostx", true), host_only: true }]),
       ),
     );
     render(
@@ -397,6 +397,6 @@ describe("SwitchToolDialog", () => {
       />,
     );
     expect(await screen.findByTestId("switch-tool-option-codex")).toBeTruthy();
-    expect(screen.queryByTestId("switch-tool-option-settl")).toBeNull();
+    expect(screen.queryByTestId("switch-tool-option-hostx")).toBeNull();
   });
 });

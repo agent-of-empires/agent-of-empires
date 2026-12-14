@@ -143,7 +143,7 @@ pub(crate) fn instance() -> Value {
         "plugin_meta": {"aoe.web": {"key": "value"}},
         "created_by_plugin": "aoe.web",
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
-        "suggestion": {"provider_id": "p", "id": "i", "profile": "default"},
+        "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     let rest = json!({
         "pending_initial_turn": {
@@ -170,6 +170,7 @@ pub(crate) fn instance() -> Value {
             "origin": "cli",
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
+        "prompt_receipts": { "prompt-id": "delivered" },
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,

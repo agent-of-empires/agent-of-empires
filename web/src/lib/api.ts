@@ -2254,6 +2254,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2272,10 +2273,15 @@ const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
-async function queueWrite(sessionId: string, init: RequestInit, successStatus: number): Promise<QueueWriteOutcome> {
+async function queueWrite<T>(
+  sessionId: string,
+  init: RequestInit,
+  successStatus: number,
+  read: (response: Response) => T | Promise<T>,
+): Promise<T | "unconfirmed" | "refused"> {
   try {
     const response = await fetch(queuePath(sessionId), init);
-    if (response.status === successStatus) return "accepted";
+    if (response.status === successStatus) return await read(response);
     if (
       (response.status >= 400 && response.status < 500 && response.status !== 408) ||
       (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
@@ -2289,7 +2295,7 @@ async function queueWrite(sessionId: string, init: RequestInit, successStatus: n
 }
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id that identifies the optimistic row. A 200 can also acknowledge prior delivery or Clear. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2299,7 +2305,7 @@ export async function enqueueServerPrompt(
     attachments?: QueueAttachmentUpload[];
   },
   signal?: AbortSignal,
-): Promise<QueueWriteOutcome> {
+) {
   const request = jsonInit(
     "POST",
     {
@@ -2316,7 +2322,12 @@ export async function enqueueServerPrompt(
     { "X-Aoe-Prompt-Origin": "dashboard" },
   );
   request.signal = signal;
-  return queueWrite(sessionId, request, 200);
+  return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
+    sessionId,
+    request,
+    200,
+    (response) => response.json(),
+  );
 }
 
 /** The session's server queue, ordered by `seq` (GET /queue), or `null` when the request fails or
@@ -2330,8 +2341,19 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
@@ -2358,7 +2380,12 @@ export async function clearServerQueue(
     } catch {
       return "refused" as const;
     }
-    return queueWrite(sessionId, { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) }, 204);
+    return queueWrite(
+      sessionId,
+      { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) },
+      204,
+      () => "accepted" as const,
+    );
   };
   const first = await sendClear();
   if (first !== "unconfirmed") return first;

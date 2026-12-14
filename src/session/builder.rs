@@ -737,7 +737,7 @@ pub(crate) fn plan_instance(
     existing_branches: &[&str],
     profile: &str,
 ) -> Result<InstancePlan> {
-    // Host-only agents (e.g. settl) cannot run in a sandbox or use worktrees.
+    // Host-only agents cannot run in a sandbox or use worktrees.
     let is_host_only = crate::agents::get_agent(&params.tool).is_some_and(|a| a.host_only);
     if is_host_only && params.sandbox {
         bail!(

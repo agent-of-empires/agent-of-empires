@@ -273,8 +273,8 @@ pub(super) async fn run_connection_task<W, R>(
                             .notification(notification, wire_bytes)
                             .await?;
                         match admitted {
-                            Some((notification, _guard)) => {
-                                shared.handle_notification(notification, true).await;
+                            Some((admitted, _guard)) => {
+                                shared.handle_notification(admitted, true).await;
                             }
                             None => shared.settle_discarded().await,
                         }

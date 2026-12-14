@@ -83,8 +83,8 @@ export interface AcpContext {
   markRestartFailed: (epoch: number, message: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
-  editQueuedPrompt: (id: string, text: string) => void;
-  clearQueue: (ids: readonly string[]) => void;
+  editQueuedPrompt: Session["editQueuedPrompt"];
+  clearQueue: Session["clearQueue"];
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
   sendNowInterruptsTurn: boolean;

@@ -1,7 +1,9 @@
 //! The v3 runner control socket: connecting, establishing a session, and
 //! routing ACP frames over it.
 
-use crate::acp::control_protocol::{self, ControlBody, PromptCompletedMarker, SessionReplayed};
+use crate::acp::control_protocol::{
+    self, AgentErrorOrigin, ControlBody, PromptCompletedMarker, SessionReplayed,
+};
 use agent_client_protocol::v1::schema::PromptResponse;
 use agent_client_protocol::JsonRpcMessage as _;
 use std::collections::{HashMap, VecDeque};
@@ -112,9 +114,32 @@ enum PromptCompletion {
 #[derive(Default)]
 struct ShimCorrelation {
     reverse: HashMap<i64, u64>,
-    forward: HashMap<u64, serde_json::Value>,
+    forward: HashMap<u64, ShimRequest>,
     /// Negative and descending so it never collides with a crate-minted id.
     next_synthetic: i64,
+}
+
+#[derive(Clone)]
+struct ShimRequest {
+    id: serde_json::Value,
+    is_reset: bool,
+}
+
+// The ACP SDK only carries error data across the synthetic duplex.
+const RESET_UNCONFIRMED_FIELD: &str = "_aoe_reset_unconfirmed";
+
+pub(super) fn take_reset_unconfirmed(error: &mut agent_client_protocol::Error) -> bool {
+    let Some(serde_json::Value::Object(fields)) = error.data.as_mut() else {
+        return false;
+    };
+    let Some(unconfirmed) = fields
+        .remove(RESET_UNCONFIRMED_FIELD)
+        .and_then(|value| value.as_bool())
+    else {
+        return false;
+    };
+    error.data = fields.remove("original");
+    unconfirmed
 }
 
 /// Process-wide, so forward ids stay monotonic across attaches.
@@ -640,8 +665,8 @@ pub(super) async fn connect_runner_control_v3(
                     }
                     // Forward lane: resolve the crate's own pending request.
                     Ok(Some((ControlBody::AgentResult { call_id, result }, _))) => {
-                        let id = reader_correlation.lock().await.forward.remove(&call_id);
-                        if let Some(id) = id {
+                        let request = reader_correlation.lock().await.forward.remove(&call_id);
+                        if let Some(ShimRequest { id, .. }) = request {
                             let line = serde_json::json!({
                                 "jsonrpc": "2.0", "id": id, "result": result,
                             });
@@ -656,9 +681,30 @@ pub(super) async fn connect_runner_control_v3(
                             }
                         }
                     }
-                    Ok(Some((ControlBody::AgentError { call_id, error }, _))) => {
-                        let id = reader_correlation.lock().await.forward.remove(&call_id);
-                        if let Some(id) = id {
+                    Ok(Some((
+                        ControlBody::AgentError {
+                            call_id,
+                            mut error,
+                            origin,
+                        },
+                        _,
+                    ))) => {
+                        let request = reader_correlation.lock().await.forward.remove(&call_id);
+                        if let Some(ShimRequest { id, is_reset }) = request {
+                            if is_reset {
+                                let unconfirmed = match origin {
+                                    Some(AgentErrorOrigin::Adapter) => false,
+                                    Some(AgentErrorOrigin::Runner) => true,
+                                    // A detached runner from before the origin field can reattach.
+                                    None => error.code == control_protocol::DAEMON_GONE,
+                                };
+                                let mut data =
+                                    serde_json::json!({ RESET_UNCONFIRMED_FIELD: unconfirmed });
+                                if let Some(original) = error.data.take() {
+                                    data["original"] = original;
+                                }
+                                error.data = Some(data);
+                            }
                             let line = serde_json::json!({
                                 "jsonrpc": "2.0", "id": id, "error": error,
                             });
@@ -739,7 +785,13 @@ pub(super) async fn connect_runner_control_v3(
                     continue;
                 };
                 let call_id = pump_correlation.lock().await.forward_id();
-                forward = Some((call_id, id));
+                forward = Some((
+                    call_id,
+                    ShimRequest {
+                        id,
+                        is_reset: method == "session/new",
+                    },
+                ));
                 ControlBody::AgentCall {
                     call_id,
                     method: method.to_string(),
@@ -778,7 +830,7 @@ pub(super) async fn connect_runner_control_v3(
             let wire = match control_protocol::encode_frame(&frame) {
                 Ok(wire) => wire,
                 Err(error) => {
-                    if let Some((_, id)) = forward.take() {
+                    if let Some((_, ShimRequest { id, .. })) = forward.take() {
                         let response = serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -813,12 +865,12 @@ pub(super) async fn connect_runner_control_v3(
                 }
             };
 
-            if let Some((call_id, id)) = forward.as_ref() {
+            if let Some((call_id, request)) = forward.as_ref() {
                 pump_correlation
                     .lock()
                     .await
                     .forward
-                    .insert(*call_id, id.clone());
+                    .insert(*call_id, request.clone());
             }
             let write_failed = {
                 let mut writer = pump_write.lock().await;
@@ -833,7 +885,7 @@ pub(super) async fn connect_runner_control_v3(
                 }
             };
             if write_failed {
-                if let Some((call_id, id)) = forward {
+                if let Some((call_id, ShimRequest { id, is_reset })) = forward {
                     pump_correlation.lock().await.forward.remove(&call_id);
                     let response = serde_json::json!({
                         "jsonrpc": "2.0",
@@ -841,6 +893,7 @@ pub(super) async fn connect_runner_control_v3(
                         "error": {
                             "code": control_protocol::DAEMON_GONE,
                             "message": "runner control transport closed",
+                            "data": { RESET_UNCONFIRMED_FIELD: is_reset },
                         },
                     });
                     let _ = shim_write_line(&pump_shim_write, &response).await;

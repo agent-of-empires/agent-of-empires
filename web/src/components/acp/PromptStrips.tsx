@@ -271,7 +271,7 @@ export function ModeSwitchFailedNotice({
 interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
-  onEdit: (id: string, text: string) => void;
+  onEdit: (id: string, text: string) => Promise<boolean>;
   onClear: (ids: string[]) => void;
   clearing?: boolean;
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
@@ -310,10 +310,14 @@ export function QueuedPromptsStrip({
   const touchOnly = useIsMobileInput();
   const [expanded, setExpanded] = useState(false);
   if (queued.length === 0) return null;
+  const heldReason = queued.some((q) => q.held)
+    ? "Delivery unconfirmed. Remove all held prompts to continue."
+    : undefined;
+  const sendBlocked = heldReason ?? blockedReason;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
   const visible = queued.slice(0, layout.visibleCount);
   const paused = queued.filter((q) => q.clearPending).length;
-  const detail = paused ? `${paused} paused after Clear` : reason.reason;
+  const queueReason = heldReason ?? (paused ? `${paused} paused after Clear` : reason.reason);
   return (
     <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
@@ -321,11 +325,12 @@ export function QueuedPromptsStrip({
         <Tooltip
           multiline
           text={
-            paused
+            heldReason ??
+            (paused
               ? "This browser won't resend paused messages. You can remove them individually."
               : queued.some((q) => q.pending)
                 ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-                : `Sends when ${agent} is free, even if you close this tab.`
+                : `Sends when ${agent} is free, even if you close this tab.`)
           }
         >
           <span
@@ -338,9 +343,9 @@ export function QueuedPromptsStrip({
               {`${paused ? "Queue" : reason.label} (${queued.length})`}
             </span>
             {/* Sentence case after the label; at a narrow width it wraps under it rather than truncating. */}
-            {detail && (
+            {queueReason && (
               <span data-testid="queued-strip-reason" className="min-w-0 wrap-anywhere">
-                · {detail}
+                · {queueReason}
               </span>
             )}
           </span>
@@ -386,10 +391,10 @@ export function QueuedPromptsStrip({
                 onStopTurn={onStopTurn}
                 canSendNow={canSendNow}
                 action={
-                  blockedReason ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
+                  sendBlocked ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
                 }
                 disabledReason={
-                  blockedReason ??
+                  sendBlocked ??
                   reason.disabledReason ??
                   // Only a "sends …" reason reads as a sentence after "this message".
                   (reason.reason?.startsWith("sends ") ? `Waiting: this message ${reason.reason}` : undefined)
@@ -400,7 +405,7 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      {!clearing && (
+      {!clearing && visible.some((q) => !q.held) && (
         <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-meta text-text-secondary">
           {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
         </p>
@@ -448,7 +453,7 @@ function QueuedPromptRow({
   prompt: QueuedPrompt;
   clearing: boolean;
   onRemove: () => void;
-  onEdit: (text: string) => void;
+  onEdit: (text: string) => Promise<boolean>;
   onSendNow: () => void;
   onStartAndSend?: () => void;
   onStopTurn?: () => void;
@@ -469,11 +474,11 @@ function QueuedPromptRow({
         <QueuedPromptEditor
           key={prompt.id}
           initial={prompt.text}
+          held={Boolean(prompt.held)}
           onCancel={() => setEditing(false)}
-          onSave={(text) => {
+          onSave={async (text) => {
             const trimmed = text.trim();
-            if (trimmed && trimmed !== prompt.text) onEdit(trimmed);
-            setEditing(false);
+            return trimmed && trimmed !== prompt.text ? onEdit(trimmed) : true;
           }}
         />
       ) : (
@@ -482,9 +487,9 @@ function QueuedPromptRow({
           <div className={isLong && rowExpanded ? "max-h-48 overflow-y-auto" : ""}>
             <button
               type="button"
-              disabled={clearing}
+              disabled={clearing || prompt.held}
               onClick={() => setEditing(true)}
-              title={clearing ? undefined : "Click to edit"}
+              title={clearing || prompt.held ? undefined : "Click to edit"}
               className={[
                 "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
@@ -494,6 +499,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"
@@ -623,25 +629,39 @@ function QueuedRowAction({
 
 function QueuedPromptEditor({
   initial,
+  held,
   onCancel,
   onSave,
 }: {
   initial: string;
+  held: boolean;
   onCancel: () => void;
-  onSave: (text: string) => void;
+  onSave: (text: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState(initial);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const saving = useRef(false);
+  const save = () => {
+    if (held || saving.current) return;
+    saving.current = true;
+    void onSave(draft).then((saved) => {
+      saving.current = false;
+      if (saved && textarea.current?.value === draft) onCancel();
+    });
+  };
   return (
     <>
       <textarea
+        ref={textarea}
         autoFocus
         value={draft}
+        readOnly={held}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => onSave(draft)}
+        onBlur={save}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
-            onSave(draft);
+            save();
           } else if (e.key === "Escape") {
             e.preventDefault();
             onCancel();
@@ -652,9 +672,10 @@ function QueuedPromptEditor({
       />
       <button
         type="button"
+        disabled={held}
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => onSave(draft)}
-        title="Save (Enter)"
+        onClick={save}
+        title={held ? "Delivery unconfirmed" : "Save (Enter)"}
         className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
         <Check className="h-3.5 w-3.5" />

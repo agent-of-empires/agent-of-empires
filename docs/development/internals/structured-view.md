@@ -294,14 +294,11 @@ Missing or malformed scopes return a client error. Duplicate and
 absent IDs are ignored. A `204` confirms persisted removal of matching rows.
 Attachment cleanup is best-effort.
 
-The Daemon remembers the last 100 cancelled IDs in each Session, separately
-from the last 100 delivered IDs. Bulk Clear records only rows it removed.
-Deleting a single prompt also cancels a pending enqueue if the row has not
-arrived yet. In that case the DELETE still returns `404` and preserves any
-prior delivery outcome. A failed write records no cancellation.
-A late `POST /api/sessions/{id}/queue` for a cancelled ID returns `200` with
-`{"id":"prompt-id","cleared":true}` without requeueing it. This history is
-in memory and ends when the Session is deleted or the Daemon restarts.
+The Daemon saves cancellation receipts with the queue, so a late enqueue
+cannot restore a removed row even after a restart. Bulk Clear records only
+rows it removes. A single DELETE also cancels a pending enqueue that has
+not arrived yet and still returns `404`. Existing delivery outcomes are preserved.
+See [prompt retries](../../api.md#retrying-a-structured-view-prompt) for replay responses.
 
 A failed write with a completed rollback returns `500` with
 `AoE-Error-Code: queue_clear_not_saved`. A `503` with
