@@ -2157,6 +2157,7 @@ mod tests {
                     generated_name: false,
                     no_submodules: false,
                     workspace: None,
+                    no_sandbox: false,
                     worktree_path_id: None,
                 }),
             };
