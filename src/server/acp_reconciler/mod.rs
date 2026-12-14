@@ -461,6 +461,9 @@ pub async fn reconcile_acp_workers(
         )
         .await
         .flatten() else {
+            if restart_requested.contains(&id) {
+                supervisor.note_explicit_retry(&id);
+            }
             continue;
         };
         target.in_flight_turn = in_flight;
@@ -2375,7 +2378,7 @@ mod tests {
                 let refused = plugin_message_turn(&state.session_service, id).await;
 
                 let observed = (
-                    matches!(refused, Err(SendTurnError::RevivalRefused)),
+                    matches!(refused, Err(SendTurnError::ContainerMissing)),
                     test_fixtures::calls_beyond_inspection(&calls, &calls_before),
                     test_fixtures::newest_startup_cause(&state, id),
                 );
@@ -2550,7 +2553,7 @@ mod tests {
         state.acp_event_store.test_set_unavailable(false);
 
         assert!(
-            matches!(result, Err(SendTurnError::RevivalRefused)),
+            matches!(result, Err(SendTurnError::ContainerMissing)),
             "not refused: {:?}",
             result.err().map(|e| e.to_string())
         );
@@ -2633,6 +2636,11 @@ mod tests {
         tick.run(&state).await;
         assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
         state.acp_supervisor.test_settle_stopping(&stopping);
+
+        state.acp_event_store.test_set_unavailable(true);
+        tick.run(&state).await;
+        assert!(tick.respawn_history.get(id).is_none_or(Vec::is_empty));
+        state.acp_event_store.test_set_unavailable(false);
 
         for attempt in 1..=2 {
             tick.run(&state).await;

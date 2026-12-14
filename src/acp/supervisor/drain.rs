@@ -276,7 +276,8 @@ impl<S: BroadcastSink> Drain<S> {
         while let Some(event) = inbound.recv().await {
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
-            if matches!(event, Event::AgentStartupError { .. }) && self.restart_intended(generation)
+            if matches!(event, Event::AgentStartupError { .. })
+                && (self.restart_intended(generation) || !self.owns_worker(generation))
             {
                 continue;
             }
@@ -431,6 +432,12 @@ impl<S: BroadcastSink> Drain<S> {
         }
         end.established = established;
         (end, rate_limit_write)
+    }
+
+    fn owns_worker(&self, epoch: u64) -> bool {
+        lock_recover(&self.lifecycle)
+            .running(&self.session_id)
+            .is_some_and(|(lease, _)| lease.epoch() == epoch)
     }
 
     /// Whether a restart is pending for the runner on record, or for that of the lease at `epoch`
@@ -1524,24 +1531,19 @@ pub(super) async fn probe_sandbox_container(name: String) -> ContainerState {
     // Also kills the probe when its caller is dropped.
     let _kill = cancel.clone().drop_guard();
     let began = tokio::time::Instant::now();
-    let mut state = ContainerState::Unknown;
-    while let Ok(answer) = tokio::time::timeout_at(
-        began + CONTAINER_ANSWER_DEADLINE,
-        ask_container_remains(&name, &cancel),
-    )
-    .await
-    {
+    loop {
+        let answer = tokio::time::timeout_at(
+            began + CONTAINER_ANSWER_DEADLINE,
+            ask_container_remains(&name, &cancel),
+        )
+        .await;
         match answer {
-            Some(false) => return ContainerState::Gone,
-            Some(true) => state = ContainerState::Present,
-            None => return ContainerState::Unknown,
+            Ok(Some(false)) => return ContainerState::Gone,
+            Ok(Some(true)) if began.elapsed() >= RESPAWN_BACKOFF => return ContainerState::Present,
+            Ok(Some(true)) => tokio::time::sleep(CONTAINER_REMOVAL_POLL).await,
+            Ok(None) | Err(_) => return ContainerState::Unknown,
         }
-        if began.elapsed() >= RESPAWN_BACKOFF {
-            break;
-        }
-        tokio::time::sleep(CONTAINER_REMOVAL_POLL).await;
     }
-    state
 }
 
 async fn restart_decision(workers: &Workers, session_id: &str) -> RestartDecision {
@@ -3611,6 +3613,9 @@ mode="$(cat ROOT/mode)"
 case "$mode" in
 unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;
 slow) echo $$ > ROOT/slow.pid; while :; do sleep 0.05; done ;;
+stalling)
+[ -e ROOT/stalled ] && while :; do sleep 0.05; done
+: > ROOT/stalled; printf '[{"State":{"Status":"running","Running":true}}]\n'; exit 0 ;;
 late) sleep 1; printf '[{"State":{"Status":"removing","Running":false}}]\n'; exit 0 ;;
 stopping)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
@@ -3618,7 +3623,7 @@ n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
 echo "Error: No such container: $3" >&2; exit 1 ;;
 meeting)
 : > ROOT/probe.$$
-i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 8 ]; do i=$((i + 1)); sleep 0.02; done
+i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done
 echo "Error: No such container: $3" >&2; exit 1 ;;
 vanishing|removing|dead|running|exited)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
@@ -3658,6 +3663,7 @@ exit 0
             generation: 0,
             carried: false,
             alongside_reaper: false,
+            late_worker_error: false,
             probes: None,
         };
         let rows = [
@@ -3903,6 +3909,14 @@ exit 0
                 ..ROW
             },
             ContainerGoneRow {
+                name: "a worker error arrives after the reaper reported the container",
+                record_deleted: true,
+                alongside_reaper: true,
+                late_worker_error: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
                 name: "gone, prompts carried by the lease",
                 carried: true,
                 reports_container_missing: true,
@@ -3912,6 +3926,13 @@ exit 0
         let mut problems = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             problems.extend(run_container_gone_row(tmp.path(), index, row).await);
+        }
+        std::fs::write(tmp.path().join("mode"), "stalling").unwrap();
+        let stalled = probe_sandbox_container("aoe-test-sandbox".into()).await;
+        if stalled != ContainerState::Unknown {
+            problems.push(format!(
+                "runtime stalls after one answer: {stalled:?}, want Unknown"
+            ));
         }
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));
     }
@@ -3934,6 +3955,7 @@ exit 0
         generation: u64,
         carried: bool,
         alongside_reaper: bool,
+        late_worker_error: bool,
         probes: Option<usize>,
     }
 
@@ -4039,9 +4061,15 @@ exit 0
                     .await
                     .unwrap();
             }
+            let late_tx = row.late_worker_error.then(|| inbound_tx.clone());
             drop(inbound_tx);
             if row.alongside_reaper {
                 reaped = sup.reap_user_stopped().await;
+            }
+            if let Some(late_tx) = late_tx {
+                let _ = late_tx
+                    .send(Event::startup_error("ACP connection failed: late"))
+                    .await;
             }
             if row.runtime == "slow" {
                 tokio::time::timeout(Duration::from_secs(5), launched.notified())
@@ -4139,6 +4167,16 @@ exit 0
                 note(format!(
                     "restart-pending sessions: {reaped:?}, want {want:?}"
                 ));
+            }
+        }
+        if row.runtime == "meeting" {
+            let probes = std::fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("probe."))
+                .count();
+            if probes != 2 {
+                note(format!("{probes} probes met, want 2"));
             }
         }
         if row.carried && !carried.is_empty() {

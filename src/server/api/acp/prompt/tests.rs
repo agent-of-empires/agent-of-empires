@@ -4300,7 +4300,7 @@ async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
         );
         let refused = matches!(
             submitted,
-            Err(PromptSubmitError::Turn(SendTurnError::RevivalRefused))
+            Err(PromptSubmitError::Turn(SendTurnError::ContainerMissing))
         );
         let rows_queued = state
             .session_service
@@ -4335,6 +4335,18 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
         home.path(),
         &mut state.instances.write().await[0],
     );
+    state.instances.write().await[0].pending_initial_turn =
+        Some(crate::session::PendingInitialTurn {
+            text: "queued before the prompt".to_string(),
+            attachments: Vec::new(),
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id: String::new(),
+            origin: crate::daemon::PromptOrigin::Unknown,
+            origin_session: None,
+        });
+    seed_native_row(&state).await;
     park_on_armed_rate_limit(&state, id);
     state.acp_supervisor.publish_startup_error_with_cause(
         id,
@@ -4369,6 +4381,9 @@ async fn a_prompt_whose_container_vanishes_before_the_send_is_queued() {
     let queued = state.session_service.queued_prompts_snapshot(id).await;
     assert_eq!(queued.len(), 1);
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(state.instances.read().await[0]
+        .pending_initial_turn
+        .is_none());
 }
 
 #[tokio::test]

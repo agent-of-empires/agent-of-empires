@@ -506,6 +506,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: `no_revive` was set and delivering this turn would have
     /// required resuming a worker that is not currently running.
     RevivalRefused,
+    /// Pre-publish: the sandbox container is gone, or whether it is can't be read.
+    ContainerMissing,
     /// Post-publish: the forward found the resumed worker gone.
     WorkerLostAfterPublish,
     /// Pre-publish: resuming the worker needs the sandbox login first.
@@ -589,6 +591,7 @@ impl std::fmt::Display for SendTurnError {
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
+            Self::ContainerMissing => write!(f, "the session waits for its sandbox container"),
             Self::LoginRequired(blocked) => write!(f, "{blocked}"),
             Self::HookFailed(message) => write!(f, "{message}"),
             Self::PromptReceipt { published: false } => {
@@ -1351,7 +1354,7 @@ impl SessionService {
             return Err(SendTurnError::RevivalRefused);
         }
         if needs_resume && self.waits_on_missing_container(id).await != Some(false) {
-            return Err(SendTurnError::RevivalRefused);
+            return Err(SendTurnError::ContainerMissing);
         }
         if needs_resume {
             let origin = match caller {

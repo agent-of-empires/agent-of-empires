@@ -238,6 +238,7 @@ pub async fn acp_prompt(
             SendTurnError::ResumeFailed(e) => resume_failed_response(&e),
             SendTurnError::WorkerNotReady
             | SendTurnError::AgentChanged
+            | SendTurnError::ContainerMissing
             | SendTurnError::WorkerLostAfterPublish => worker_not_ready(),
             SendTurnError::RevivalRefused => no_revive_refused(),
             // Unreachable for a User caller.
@@ -649,7 +650,7 @@ async fn submit_prompt_locked(
             return Err(PromptSubmitError::HookFailed { message, queued_id });
         }
         // The container went missing after the dispatch was chosen.
-        Err(SendTurnError::RevivalRefused) if !req.no_revive => {
+        Err(SendTurnError::ContainerMissing) => {
             let queued_id = keep_held_prompt(
                 state,
                 id,
@@ -663,6 +664,7 @@ async fn submit_prompt_locked(
                 },
             )
             .await?;
+            state.session_service.clear_pending_initial_turn(id).await;
             return Ok(PromptSubmitted::Accepted {
                 dispatch: PromptDispatch::Queued {
                     reason: QueueReason::WorkerDown,

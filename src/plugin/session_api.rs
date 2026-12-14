@@ -1395,6 +1395,11 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "no_revive",
             "reviving a stopped worker is required",
         ),
+        SendTurnError::ContainerMissing => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "container_missing",
+            "the session waits for its sandbox container; the message was not kept",
+        ),
         // Both callers keep the message and add its id (`login_required_queued`).
         SendTurnError::LoginRequired(blocked) => login_required_error(
             &blocked,
@@ -2159,19 +2164,29 @@ mod tests {
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
         seed_native_rows(&state).await;
-        let result = dispatch(
-            &deps,
-            &ctx_with(&["session.message"]),
-            "sessions.message.send",
-            &message_params("sess-msg-pending", "wake up"),
-        )
-        .await;
-        assert!(result.is_err(), "the fake agent cannot start");
-        assert_eq!(
-            state.instances.read().await[0].pending_initial_turn,
-            Some(seeded),
-            "a message refused before publication must keep the pending turn"
-        );
+        for held in [false, true] {
+            if held {
+                state.acp_supervisor.publish_startup_error_with_cause(
+                    "sess-msg-pending",
+                    "the container is gone".into(),
+                    Some(crate::acp::state::StartupCause::ContainerMissing),
+                );
+            }
+            let result = dispatch(
+                &deps,
+                &ctx_with(&["session.message"]),
+                "sessions.message.send",
+                &message_params("sess-msg-pending", "wake up"),
+            )
+            .await;
+            let refused = result.expect_err("neither a fake agent nor a missing container starts");
+            assert_eq!(kind(&refused) == "container_missing", held, "{refused:?}");
+            assert_eq!(
+                state.instances.read().await[0].pending_initial_turn,
+                Some(seeded.clone()),
+                "a message refused before publication must keep the pending turn"
+            );
+        }
     }
 
     #[tokio::test]
