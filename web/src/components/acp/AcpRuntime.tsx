@@ -64,6 +64,8 @@ export interface AcpContext {
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  queueClearState: Session["queueClearState"];
+  resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
@@ -81,7 +83,7 @@ export interface AcpContext {
   markRestartFailed: (epoch: number, message: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
-  editQueuedPrompt: (id: string, text: string) => void;
+  editQueuedPrompt: Session["editQueuedPrompt"];
   clearQueue: () => void;
   sendQueuedNow: Session["sendQueuedNow"];
   canSendQueuedNow: boolean;
@@ -250,6 +252,8 @@ export function AcpRuntime({
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
         sendPrompt: acp.sendPrompt,
+        queueClearState: acp.queueClearState,
+        resumeAfterClear: acp.resumeAfterClear,
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
         pendingAttachments,

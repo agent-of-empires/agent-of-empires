@@ -1,0 +1,302 @@
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { seedSessionViaAoeAdd } from "../helpers/aoeServe";
+import { test, expect, type ServeHandle } from "../helpers/liveTest";
+import {
+  HOLD,
+  chunk,
+  enableStructuredViewAndWait,
+  endTurn,
+  postAcp,
+  releaseTurn,
+  replayFrames,
+  script,
+  sessionIdByTitle,
+  startAcpSession,
+  waitForAcpReady,
+  waitForReplayContains,
+} from "../helpers/acp";
+
+type Prompt = { text: string; prompt_id: string; queued_prompt_id?: string };
+
+/** The proxy consumes the Daemon's response before closing the Client connection. */
+async function loseAcceptedResponse(send: () => Promise<Response>) {
+  let status: number | undefined;
+  const proxy = createServer((_req, res) => {
+    void (async () => {
+      const upstream = await send();
+      status = upstream.status;
+      await upstream.arrayBuffer();
+      res.destroy();
+    })().catch(() => res.writeHead(502).end());
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = proxy.address();
+    if (!addr || typeof addr === "string") throw new Error("proxy must bind a TCP port");
+    await expect(fetch(`http://127.0.0.1:${addr.port}`, { method: "POST" })).rejects.toThrow();
+    expect(status).toBe(202);
+  } finally {
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+  }
+}
+
+function driver(serve: ServeHandle, sessionId: string) {
+  const url = `${serve.baseUrl}/api/sessions/${sessionId}/queue`;
+  return {
+    prompt: (body: Prompt) => postAcp(serve.baseUrl, sessionId, "/prompt", body),
+    queue: async () => {
+      const response = await fetch(url);
+      expect(response.ok).toBe(true);
+      return (await response.json()) as { id: string; text: string; held?: boolean }[];
+    },
+    enqueue: (id: string, text: string) =>
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, text }),
+      }),
+    remove: (id?: string) => fetch(id ? `${url}/${id}` : url, { method: "DELETE" }),
+    edit: (id: string, text: string) =>
+      fetch(`${url}/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      }),
+  };
+}
+
+function agentPrompts(serve: ServeHandle) {
+  return readFileSync(join(serve.home, "fake-acp.log"), "utf8")
+    .split("\n")
+    .flatMap((line) => {
+      const payload = line.split("session/prompt prompt=")[1];
+      if (!payload) return [];
+      const blocks = JSON.parse(payload) as { type: string; text?: string }[];
+      return [
+        blocks
+          .filter((b) => b.type === "text")
+          .map((b) => b.text)
+          .join(""),
+      ];
+    });
+}
+
+async function waitForIdle(serve: ServeHandle, sessionId: string, promptId: string) {
+  type Frame = { event?: { UserPromptSent?: { prompt_id?: string }; Stopped?: { reason?: string } } };
+  await expect
+    .poll(async () => {
+      const frames = (await replayFrames(serve.baseUrl, sessionId)) as Frame[];
+      const sent = frames.findIndex((f) => f.event?.UserPromptSent?.prompt_id === promptId);
+      return sent >= 0 && frames.slice(sent + 1).some((f) => f.event?.Stopped?.reason === "prompt_complete");
+    })
+    .toBe(true);
+}
+
+test("a lost prompt reply leaves one busy queue row and the drained ID cannot come back", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "idempotent-busy",
+    fakeAcpScript: script(endTurn(chunk("held turn"), HOLD), endTurn(chunk("drain completed"))),
+  });
+  const api = driver(serve, sessionId);
+  expect((await api.prompt({ prompt_id: "start", text: "start busy turn" })).status).toBe(202);
+  await waitForReplayContains(serve.baseUrl, sessionId, "held turn");
+
+  const body = { prompt_id: "busy", text: "only one queued follow-up" };
+  await loseAcceptedResponse(() => api.prompt(body));
+  expect((await api.edit(body.prompt_id, "edited before replay")).status).toBe(204);
+  const replays = await Promise.all([api.prompt(body), api.prompt(body)]);
+  expect(replays.map((res) => res.status)).toEqual([202, 202]);
+  expect(await api.queue()).toMatchObject([{ id: body.prompt_id, text: "edited before replay" }]);
+
+  releaseTurn(serve);
+  await waitForReplayContains(serve.baseUrl, sessionId, "drain completed");
+  await expect.poll(api.queue).toEqual([]);
+  expect(agentPrompts(serve)).toEqual(["start busy turn", "edited before replay"]);
+  expect(await (await api.prompt(body)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+  expect(await (await api.enqueue(body.prompt_id, body.text)).json()).toEqual({ id: body.prompt_id, delivered: true });
+  expect(await api.queue()).toEqual([]);
+  const witness = { prompt_id: "witness", text: "after the drain" };
+  expect((await api.prompt(witness)).status).toBe(202);
+  await waitForIdle(serve, sessionId, witness.prompt_id);
+  expect(agentPrompts(serve)).toEqual(["start busy turn", "edited before replay", witness.text]);
+});
+
+test("a lost direct reply and a Daemon restart still produce one Agent turn per ID", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "idempotent-direct",
+    fakeAcpScript: script(endTurn(chunk("first completed"))),
+    seedFn: async (env) => {
+      await seedSessionViaAoeAdd({ title: "idempotent-direct" })(env);
+      await seedSessionViaAoeAdd({ title: "idempotent-other-session" })(env);
+    },
+  });
+  const api = driver(serve, sessionId);
+  const body = { prompt_id: "direct", text: "send once directly" };
+  await loseAcceptedResponse(() => api.prompt(body));
+  await waitForIdle(serve, sessionId, body.prompt_id);
+  const replay = await api.prompt(body);
+  expect(replay.status).toBe(202);
+  // This later submission witnesses the worker processing requests after the retry.
+  const witness = { prompt_id: "witness", text: "after the retry" };
+  expect((await api.prompt(witness)).status).toBe(202);
+  await waitForIdle(serve, sessionId, witness.prompt_id);
+  expect(agentPrompts(serve)).toEqual([body.text, witness.text]);
+  expect(await replay.json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+
+  const pid = serve.proc.pid;
+  await serve.restart();
+  expect(serve.proc.pid).not.toBe(pid);
+  await waitForAcpReady(serve.baseUrl, sessionId, 20_000, serve.home);
+  expect(await (await api.prompt(body)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+  expect(await (await api.enqueue(body.prompt_id, body.text)).json()).toEqual({ id: body.prompt_id, delivered: true });
+  expect(await api.queue()).toEqual([]);
+  const fresh = { ...body, prompt_id: "new-direct" };
+  expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
+  await waitForIdle(serve, sessionId, fresh.prompt_id);
+  expect(agentPrompts(serve)).toEqual([body.text, witness.text, body.text]);
+  const otherId = await sessionIdByTitle(serve.baseUrl, "idempotent-other-session");
+  await enableStructuredViewAndWait(serve.baseUrl, otherId, 20_000, serve.home);
+  const other = { ...body, text: "same ID in another session" };
+  expect((await driver(serve, otherId).prompt(other)).status).toBe(202);
+  await waitForIdle(serve, otherId, other.prompt_id);
+  expect(agentPrompts(serve)).toEqual([body.text, witness.text, body.text, other.text]);
+});
+
+test("drop and Clear retire queue IDs across restart while a new ID can still queue", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "idempotent-cleared",
+    fakeAcpScript: script(endTurn(chunk("held for clear"), HOLD)),
+  });
+  const api = driver(serve, sessionId);
+  expect((await api.prompt({ prompt_id: "start", text: "start held clear turn" })).status).toBe(202);
+  await waitForReplayContains(serve.baseUrl, sessionId, "held for clear");
+
+  for (const id of ["dropped", "cleared"]) {
+    expect((await api.enqueue(id, "same text")).status).toBe(200);
+    expect((await api.remove(id === "dropped" ? id : undefined)).status).toBe(204);
+    expect((await api.enqueue(id, "same text")).status).toBe(200);
+    expect(await api.queue()).toEqual([]);
+    expect(await (await api.prompt({ prompt_id: id, text: "same text" })).json()).toMatchObject({
+      disposition: "replayed",
+      outcome: "cleared",
+    });
+  }
+  expect((await api.enqueue("new", "same text")).status).toBe(200);
+  expect((await api.remove()).status).toBe(204);
+  await serve.restart();
+  for (const id of ["dropped", "cleared", "new"]) {
+    expect(await (await api.enqueue(id, "same text")).json()).toEqual({ id, cleared: true });
+  }
+  expect(await api.queue()).toEqual([]);
+});
+
+test("a steered ID runs once and Send now can still consume an edited row", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "idempotent-steering",
+    fakeAcpScript: script(endTurn(chunk("running for steering"), HOLD)),
+    extraEnv: { FAKE_ACP_STEERING: "1" },
+  });
+  const api = driver(serve, sessionId);
+  expect((await api.prompt({ prompt_id: "start", text: "start steerable turn" })).status).toBe(202);
+  await waitForReplayContains(serve.baseUrl, sessionId, ['"steering":true', "running for steering"], { mode: "all" });
+
+  const steer = { prompt_id: "steer", text: "steer once" };
+  await loseAcceptedResponse(() => api.prompt(steer));
+  expect(await (await api.prompt(steer)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+
+  expect((await api.enqueue("promoted", "before edit")).status).toBe(200);
+  expect((await api.edit("promoted", "promoted after edit")).status).toBe(204);
+  expect(await (await api.enqueue("promoted", "before edit")).json()).toMatchObject({ text: "promoted after edit" });
+  const sendNow = { prompt_id: "promoted", queued_prompt_id: "promoted", text: "promoted after edit" };
+  expect(await (await api.prompt(sendNow)).json()).toMatchObject({ disposition: "steered" });
+  expect(await (await api.prompt(sendNow)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+  expect(await api.queue()).toEqual([]);
+
+  // A fresh steer is an observable worker barrier for the preceding replays.
+  expect((await api.prompt({ prompt_id: "witness", text: "steering witness" })).status).toBe(202);
+  await waitForReplayContains(serve.baseUrl, sessionId, ["steered: promoted after edit", "steered: steering witness"], {
+    mode: "all",
+  });
+  const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+  expect(log.match(/handleRequest method=_session\/steering id=/g)).toHaveLength(3);
+  expect(agentPrompts(serve)).toEqual(["start steerable turn"]);
+});
+
+test("an adapter refusal using the runner's error code leaves the same reset ID retryable", async ({ spawnServe }) => {
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "refused-reset",
+    extraEnv: { FAKE_ACP_RESET_REPLY: "refused" },
+  });
+  const api = driver(serve, sessionId);
+  const reset = { prompt_id: "reset", text: "/clear" };
+  const refused = await api.prompt(reset);
+  expect(refused.status).toBe(500);
+  expect(await refused.text()).toContain("adapter refused the reset");
+
+  const accepted = await api.prompt(reset);
+  expect(accepted.status).toBe(202);
+  expect(await accepted.json()).toMatchObject({ disposition: "sent" });
+  expect(await (await api.prompt(reset)).json()).toMatchObject({ disposition: "replayed", outcome: "delivered" });
+  const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+  expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(3);
+});
+
+for (const fault of ["malformed", "conflicting", "exit"]) {
+  test(`an uncertain reset keeps follow-ups queued after restart (${fault})`, async ({ spawnServe }) => {
+    const { serve, sessionId } = await startAcpSession(spawnServe, {
+      title: "unconfirmed-reset-with-follow-up",
+      fakeAcpScript: script(endTurn(chunk("held before reset"), HOLD)),
+      extraEnv: { FAKE_ACP_RESET_REPLY: fault },
+    });
+    const api = driver(serve, sessionId);
+    expect((await api.prompt({ prompt_id: "start", text: "start" })).status).toBe(202);
+    await waitForReplayContains(serve.baseUrl, sessionId, "held before reset");
+    const reset = { prompt_id: "reset", text: "/clear" };
+    expect((await api.enqueue(reset.prompt_id, reset.text)).status).toBe(200);
+    expect((await api.enqueue("after", "after the reset")).status).toBe(200);
+    releaseTurn(serve);
+    await expect
+      .poll(async () => (await (await api.prompt(reset)).json()).outcome, { timeout: 8_000 })
+      .toBe("delivery_unknown");
+    const sendNow = { prompt_id: "after", queued_prompt_id: "after", text: "after the reset" };
+    const blocked = await api.prompt(sendNow);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.text()).toMatch(/remove/i);
+    const edit = await api.edit("reset", "replacement text");
+    expect(edit.status).toBe(409);
+    expect(await edit.text()).toMatch(/remove/i);
+    expect(await api.queue()).toMatchObject([
+      { id: "reset", text: "/clear" },
+      { id: "after", text: "after the reset" },
+    ]);
+
+    const expectedPrompts = ["start"];
+    if (fault === "malformed") {
+      // A new, explicit prompt can still use the live worker while the queue is held.
+      const fresh = { prompt_id: "fresh", text: "explicit prompt in the current context" };
+      expect(await (await api.prompt(fresh)).json()).toMatchObject({ disposition: "sent" });
+      await waitForIdle(serve, sessionId, fresh.prompt_id);
+      expectedPrompts.push(fresh.text);
+    }
+
+    await serve.restart();
+    expect(await (await api.prompt(reset)).json()).toMatchObject({
+      disposition: "replayed",
+      outcome: "delivery_unknown",
+    });
+    const reopened = await api.queue();
+    expect(reopened).toMatchObject([{ id: "reset", text: "/clear", held: true }, { id: "after" }]);
+    expect(reopened[1]).not.toHaveProperty("held");
+    expect(agentPrompts(serve)).toEqual(expectedPrompts);
+
+    expect((await api.remove("reset")).status).toBe(204);
+    await waitForIdle(serve, sessionId, sendNow.prompt_id);
+    expect(agentPrompts(serve)).toEqual([...expectedPrompts, sendNow.text]);
+    const log = readFileSync(join(serve.home, "fake-acp.log"), "utf8");
+    // If the runner exited, resuming it may mint a session. The held reset itself is never retried.
+    if (fault !== "exit") expect(log.match(/handleRequest method=session\/new id=/g)).toHaveLength(2);
+    expect(await (await api.enqueue("reset", "/clear")).json()).toEqual({ id: "reset", delivery_unknown: true });
+  });
+}

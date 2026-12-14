@@ -3677,6 +3677,7 @@ impl HomeView {
                     | ActionId::PreviewScrollUp
                     | ActionId::PreviewScrollDown
                     | ActionId::DismissUpdateBanner
+                    | ActionId::CancelImagePull
                     | ActionId::Activate
             )
         {
@@ -3802,7 +3803,8 @@ impl HomeView {
             ActionId::Profiles => self.show_profile_picker(),
             ActionId::Projects => {
                 let profile = self.config_profile();
-                self.projects_dialog = Some(ProjectsDialog::new(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
@@ -3905,8 +3907,8 @@ impl HomeView {
                     self.preview_explicit_tail = self.preview_scroll_offset == 0;
                 }
             }
-            // `App` handles the chord before the home view sees it.
-            ActionId::DismissUpdateBanner => {}
+            // `App` handles these chords before the home view sees them.
+            ActionId::DismissUpdateBanner | ActionId::CancelImagePull => {}
         }
         None
     }

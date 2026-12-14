@@ -6,6 +6,19 @@ use super::EventStore;
 use crate::acp::state::Event;
 use crate::events::{self, Order, SeqBound};
 
+/// The first event after the last gap in this batch, including a gap after the cursor.
+pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+    let mut gap_end = None;
+    for &(seq, _) in rows {
+        if seq > previous.saturating_add(1) {
+            gap_end = Some(seq);
+        }
+        // Transcript pages can start before the control checkpoint.
+        previous = previous.max(seq);
+    }
+    gap_end
+}
+
 /// One page of replayed events plus the cursor metadata for the next page.
 pub struct ReplayPage {
     /// Deserialised events for this page, oldest first.
@@ -63,6 +76,7 @@ impl std::ops::Deref for ReplaySnapshot {
 
 impl EventStore {
     /// All events with `seq < before`, oldest first.
+    #[track_caller]
     pub fn replay_before(&self, session_id: &str, before: u64) -> Vec<(u64, Event)> {
         let rows = events::scan(
             &self.reader(),
@@ -78,11 +92,13 @@ impl EventStore {
     }
 
     /// All events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_from(&self, session_id: &str, since: u64) -> Vec<(u64, Event)> {
         self.replay_page(session_id, since, None).events
     }
 
     /// Events with `since < seq <= through`, oldest first; none when the read fails.
+    #[track_caller]
     pub(crate) fn replay_through(
         &self,
         session_id: &str,
@@ -97,6 +113,7 @@ impl EventStore {
     }
 
     /// Like `replay_through`, with a failed read as an error.
+    #[track_caller]
     pub(crate) fn try_replay_through(
         &self,
         session_id: &str,
@@ -124,6 +141,7 @@ impl EventStore {
 
     /// The highest seq stored and the agent the last decodable
     /// `AgentSwitched` after `since` switched to, read in one snapshot.
+    #[track_caller]
     pub(crate) fn try_head_and_last_switch(
         &self,
         session_id: &str,
@@ -152,6 +170,7 @@ impl EventStore {
     }
 
     /// Up to `limit` events with `seq > since`, oldest first.
+    #[track_caller]
     pub fn replay_page(&self, session_id: &str, since: u64, limit: Option<usize>) -> ReplayPage {
         let page = self.page(session_id, SeqBound::After(since), Order::Asc, limit);
         trace!(
@@ -168,6 +187,7 @@ impl EventStore {
 
     /// Like `replay_page`, with the replay floor from the same snapshot. A failed read is an
     /// error, not an empty page.
+    #[track_caller]
     pub fn replay_page_with_floor(
         &self,
         session_id: &str,
@@ -198,6 +218,7 @@ impl EventStore {
     /// Up to `limit` events closest below `before`, oldest first. When older
     /// events remain, a leading partial turn is trimmed so pages start on a
     /// user turn boundary. A failed read is an empty page.
+    #[track_caller]
     pub fn replay_page_before(
         &self,
         session_id: &str,
@@ -212,6 +233,7 @@ impl EventStore {
     }
 
     /// Like `replay_page_before`, but a failed read is an error, not an empty page.
+    #[track_caller]
     pub fn try_replay_page_before(
         &self,
         session_id: &str,
@@ -255,6 +277,7 @@ impl EventStore {
     }
 
     /// Read one coherent retained page; `None` means the expected identity changed.
+    #[track_caller]
     pub(crate) fn retained_page(
         &self,
         session_id: &str,
@@ -338,6 +361,7 @@ impl EventStore {
         )))
     }
 
+    #[track_caller]
     fn page(
         &self,
         session_id: &str,
@@ -354,6 +378,7 @@ impl EventStore {
     }
 
     /// Read a page and run `extra` on the same snapshot connection.
+    #[track_caller]
     fn try_page_with<T>(
         &self,
         session_id: &str,

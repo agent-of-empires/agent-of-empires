@@ -72,14 +72,23 @@ function mergeSession(session: SessionResponse, previous: SessionResponse): Sess
 interface PushedStatus {
   status: SessionResponse["status"];
   cursor: RuntimeCursor;
+  /** When the push moved the row into Idle, so Last activity keeps ranking it by that until a list read carries the Daemon's stamp. */
+  idleAt?: string;
 }
 
 /** A pushed status wins over a row observation of the same epoch only while it is newer than that observation. */
 const outranks = (held: PushedStatus, observed: RuntimeCursor) =>
   held.cursor.epoch === observed.epoch && held.cursor.revision > observed.revision;
 
+function applyHeld(row: SessionResponse, held: PushedStatus): SessionResponse {
+  if (!held.idleAt) return { ...row, status: held.status };
+  const last =
+    row.last_idle_at && Date.parse(row.last_idle_at) >= Date.parse(held.idleAt) ? row.last_idle_at : held.idleAt;
+  return { ...row, status: held.status, last_idle_at: last };
+}
+
 function withPushedStatus(row: SessionResponse, observed: RuntimeCursor, held: PushedStatus | undefined) {
-  return held && outranks(held, observed) ? { ...row, status: held.status } : row;
+  return held && outranks(held, observed) ? applyHeld(row, held) : row;
 }
 
 export function useSessions() {
@@ -501,12 +510,13 @@ export function useSessions() {
     if (abandonedEpochs.current.has(cursor.epoch)) return;
     const held = pushedRef.current.get(id);
     if (held && held.cursor.epoch === cursor.epoch && held.cursor.revision >= cursor.revision) return;
-    pushedRef.current.set(id, { status, cursor });
+    const pushed: PushedStatus = { status, cursor, idleAt: status === "Idle" ? new Date().toISOString() : undefined };
+    pushedRef.current.set(id, pushed);
     setState((prev) => {
       if (prev.epoch !== cursor.epoch) return prev;
       const observed = prev.observedById[id];
       if (observed?.epoch === cursor.epoch && observed.revision >= cursor.revision) return prev;
-      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? { ...s, status } : s)) };
+      return { ...prev, sessions: prev.sessions.map((s) => (s.id === id ? applyHeld(s, pushed) : s)) };
     });
   }, []);
 
