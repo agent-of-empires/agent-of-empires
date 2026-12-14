@@ -3479,7 +3479,6 @@ mod tests {
     #[serial_test::serial]
     async fn a_crash_respawn_parks_only_when_the_sandbox_container_is_gone() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let (_home, tmp) = isolate_home();
         crate::session::config::update_config(|config| {
             config.sandbox.container_runtime = crate::session::ContainerRuntimeName::Docker
@@ -3505,64 +3504,286 @@ mod tests {
         std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         let _path = crate::session::test_support::path_prepended(&bin);
-        // (mode, container alive after the crash, parks)
-        for (mode, alive, parks) in [
-            ("gone", false, true),
-            ("present", true, false),
-            ("unreachable", false, false),
-            ("slow", false, false),
-        ] {
-            let id = format!("s-container-{mode}");
-            std::fs::write(tmp.path().join("mode"), mode).unwrap();
-            // The container exists while the worker runs.
-            std::fs::write(tmp.path().join("alive"), "").unwrap();
-            let control =
-                Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
-            control.alive(4242).alive(4343);
-            let launches = Arc::new(AtomicUsize::new(0));
-            let launched = Arc::new(tokio::sync::Notify::new());
-            let launcher: Launcher = {
+        const ROW: ContainerGoneRow = ContainerGoneRow {
+            name: "",
+            runtime: "gone",
+            record_deleted: false,
+            stop_file: false,
+            restart_marker: false,
+            attached: false,
+            sandboxed: true,
+            before_assignment: false,
+            reaper: false,
+            reports_container_missing: false,
+            launches: 0,
+            stopped: None,
+            left_to_reconciler: false,
+            restart_pending: false,
+        };
+        let rows = [
+            ContainerGoneRow {
+                name: "gone",
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "present",
+                runtime: "present",
+                launches: 1,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "unreachable",
+                runtime: "unreachable",
+                launches: 1,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "slow",
+                runtime: "slow",
+                launches: 1,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "gone, record deleted",
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "attached, gone",
+                attached: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "attached, gone, record deleted",
+                attached: true,
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "before assignment, gone, record deleted",
+                before_assignment: true,
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "before assignment, gone",
+                before_assignment: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, gone",
+                reaper: true,
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, attached, gone",
+                reaper: true,
+                attached: true,
+                record_deleted: true,
+                reports_container_missing: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "stop file",
+                stopped: Some(&["user_stopped"]),
+                record_deleted: true,
+                stop_file: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "restart marker",
+                stopped: Some(&["user_stopped"]),
+                record_deleted: true,
+                restart_marker: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "no sandbox",
+                stopped: Some(&["user_stopped"]),
+                record_deleted: true,
+                sandboxed: false,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "container exists, record deleted",
+                stopped: Some(&["user_stopped"]),
+                runtime: "present",
+                record_deleted: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "runtime unreachable, record deleted",
+                stopped: Some(&["user_stopped"]),
+                runtime: "unreachable",
+                record_deleted: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "before assignment, container exists",
+                runtime: "present",
+                before_assignment: true,
+                left_to_reconciler: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, stop file",
+                stopped: Some(&["user_stopped"]),
+                reaper: true,
+                record_deleted: true,
+                stop_file: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, restart marker",
+                stopped: Some(&["restart_pending"]),
+                reaper: true,
+                record_deleted: true,
+                restart_marker: true,
+                restart_pending: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, no sandbox",
+                stopped: Some(&["user_stopped"]),
+                reaper: true,
+                record_deleted: true,
+                sandboxed: false,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, container exists",
+                stopped: Some(&["user_stopped"]),
+                reaper: true,
+                runtime: "present",
+                record_deleted: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, runtime unreachable",
+                stopped: Some(&["user_stopped"]),
+                reaper: true,
+                runtime: "unreachable",
+                record_deleted: true,
+                ..ROW
+            },
+        ];
+        let mut problems = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            problems.extend(run_container_gone_row(tmp.path(), index, row).await);
+        }
+        assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
+    struct ContainerGoneRow {
+        name: &'static str,
+        runtime: &'static str,
+        record_deleted: bool,
+        stop_file: bool,
+        restart_marker: bool,
+        attached: bool,
+        sandboxed: bool,
+        before_assignment: bool,
+        reaper: bool,
+        reports_container_missing: bool,
+        launches: usize,
+        stopped: Option<&'static [&'static str]>,
+        left_to_reconciler: bool,
+        restart_pending: bool,
+    }
+
+    async fn run_container_gone_row(
+        root: &std::path::Path,
+        index: usize,
+        row: &ContainerGoneRow,
+    ) -> Vec<String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let id = format!("s-container-{index}");
+        std::fs::write(root.join("mode"), row.runtime).unwrap();
+        std::fs::write(root.join("alive"), "").unwrap();
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242).alive(4343);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launched = Arc::new(tokio::sync::Notify::new());
+        let launcher: Launcher = {
+            let (launches, launched) = (Arc::clone(&launches), Arc::clone(&launched));
+            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
                 let (launches, launched) = (Arc::clone(&launches), Arc::clone(&launched));
-                Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
-                    let (launches, launched) = (Arc::clone(&launches), Arc::clone(&launched));
-                    Box::pin(async move {
-                        let lease = config.launch_lease.as_ref().unwrap();
-                        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
-                        assert!(
-                            lease.record_runner(attested_test_identity(4343, config.generation))
-                        );
-                        save_attested_test_record(&id.0, 4343, config.generation);
-                        launches.fetch_add(1, Ordering::SeqCst);
-                        launched.notify_one();
-                        Err(AcpError::Spawn("dial deadline".into()))
-                    })
+                Box::pin(async move {
+                    let lease = config.launch_lease.as_ref().unwrap();
+                    lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                    assert!(lease.record_runner(attested_test_identity(4343, config.generation)));
+                    save_attested_test_record(&id.0, 4343, config.generation);
+                    launches.fetch_add(1, Ordering::SeqCst);
+                    launched.notify_one();
+                    Err(AcpError::Spawn("dial deadline".into()))
                 })
-            };
-            let sink = VecSink::new();
-            let sup = Arc::new(
-                Supervisor::new(sink.clone())
-                    .with_process_control(control.clone())
-                    .with_launcher(launcher),
-            );
-            save_attested_test_record(&id, 4242, 0);
-            let socket = worker_registry::socket_path_for(&id).unwrap();
-            let mut config = runner_config(socket);
-            config.sandbox_info = Some(sandbox_info());
-            let lease = sup
-                .test_install_runner(&id, config, Some(attested_test_identity(4242, 0)))
-                .await;
+            })
+        };
+        let sink = VecSink::new();
+        let sup = Arc::new(
+            Supervisor::new(sink.clone())
+                .with_process_control(control.clone())
+                .with_launcher(launcher),
+        );
+        save_attested_test_record(&id, 4242, 0);
+        if row.stop_file {
+            let record = worker_registry::load(&id).unwrap().unwrap();
+            worker_registry::request_stop(&record).unwrap();
+        }
+        let identity = attested_test_identity(4242, 0);
+        let lease = if row.attached {
+            sup.test_install_attached_in_container(&id, identity, "aoe-test-sandbox")
+                .await
+        } else {
+            let mut config = runner_config(worker_registry::socket_path_for(&id).unwrap());
+            config.sandbox_info = row.sandboxed.then(sandbox_info);
+            sup.test_install_runner(&id, config, Some(identity)).await
+        };
+        if row.restart_marker {
+            worker_registry::mark_restart_pending(&id, 0);
+        }
+        if row.record_deleted {
+            worker_registry::delete(&id).unwrap();
+        }
+        let mut problems = Vec::new();
+        let mut note = |what: String| problems.push(format!("{}: {what}", row.name));
+
+        let mut reaped = Vec::new();
+        if row.reaper {
+            if row.runtime != "present" {
+                std::fs::remove_file(root.join("alive")).unwrap();
+            }
+            reaped = sup.reap_user_stopped().await;
+        } else {
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
             let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None);
-            if !alive {
-                std::fs::remove_file(tmp.path().join("alive")).unwrap();
+            if row.runtime != "present" {
+                std::fs::remove_file(root.join("alive")).unwrap();
+            }
+            if row.before_assignment {
+                inbound_tx
+                    .send(Event::startup_error(
+                        "ACP connection failed: agent transport closed",
+                    ))
+                    .await
+                    .unwrap();
             }
             drop(inbound_tx);
-            if mode == "slow" {
+            if row.runtime == "slow" {
                 tokio::time::timeout(Duration::from_secs(5), launched.notified())
                     .await
                     .expect("a slow probe must not hold back the respawn");
                 // The cap kills the blocked inspect rather than leaving it to its own timeout.
-                let pid: i32 = std::fs::read_to_string(tmp.path().join("slow.pid"))
+                let pid: i32 = std::fs::read_to_string(root.join("slow.pid"))
                     .unwrap()
                     .trim()
                     .parse()
@@ -3577,41 +3798,89 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
-            tokio::time::timeout(Duration::from_secs(5), drain)
-                .await
-                .expect("drain task must finish")
-                .unwrap();
-
-            assert_eq!(
-                launches.load(Ordering::SeqCst),
-                usize::from(!parks),
-                "{mode}"
-            );
-            let typed: Vec<String> = sink
-                .frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|(_, _, event)| match event {
-                    Event::AgentStartupError {
-                        message,
-                        cause: Some(StartupCause::ContainerMissing),
-                    } => Some(message.clone()),
-                    _ => None,
-                })
-                .collect();
-            let expected: &[&str] = if parks {
-                &["This Session's sandbox container is gone. Recreate it or start a new Session and container."]
-            } else {
-                &[]
-            };
-            assert_eq!(typed, expected, "{mode}");
-            assert_eq!(
-                sup.worker_state(&id).await,
-                AcpWorkerState::Absent,
-                "{mode}"
-            );
+            match tokio::time::timeout(Duration::from_secs(5), drain).await {
+                Ok(joined) => joined.unwrap(),
+                Err(_) => note("the drain task did not finish".into()),
+            }
         }
+
+        if launches.load(Ordering::SeqCst) != row.launches {
+            note(format!(
+                "launches: {}, want {}",
+                launches.load(Ordering::SeqCst),
+                row.launches
+            ));
+        }
+        let startup_errors: Vec<(String, Option<StartupCause>)> = sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, event)| match event {
+                Event::AgentStartupError { message, cause } => {
+                    Some((message.clone(), cause.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let missing: Vec<&str> = startup_errors
+            .iter()
+            .filter(|(_, cause)| matches!(cause, Some(StartupCause::ContainerMissing)))
+            .map(|(message, _)| message.as_str())
+            .collect();
+        let expected: &[&str] = if row.reports_container_missing {
+            &["This Session's sandbox container is gone. Recreate it or start a new Session and container."]
+        } else {
+            &[]
+        };
+        if missing != expected {
+            note(format!(
+                "container_missing errors: {missing:?}, want {expected:?}"
+            ));
+        }
+        if row.reports_container_missing
+            && !matches!(
+                startup_errors.last(),
+                Some((_, Some(StartupCause::ContainerMissing)))
+            )
+        {
+            note(format!(
+                "the newest startup error is not container_missing: {:?}",
+                startup_errors.last()
+            ));
+        }
+        let stopped = stopped_reasons(&sink, &id);
+        if row.reports_container_missing && stopped.len() != 1 {
+            note(format!("the turn ends exactly once, got {stopped:?}"));
+        }
+        if let Some(want) = row.stopped {
+            if stopped != want {
+                note(format!("stopped: {stopped:?}, want {want:?}"));
+            }
+        }
+        if sup.take_startup_failures().contains(&id) != row.left_to_reconciler {
+            note(format!(
+                "left to the reconciler: {}, want {}",
+                !row.left_to_reconciler, row.left_to_reconciler
+            ));
+        }
+        if row.reaper {
+            let want: Vec<String> = row
+                .restart_pending
+                .then(|| id.clone())
+                .into_iter()
+                .collect();
+            if reaped != want {
+                note(format!(
+                    "restart-pending sessions: {reaped:?}, want {want:?}"
+                ));
+            }
+        }
+        let state = sup.worker_state(&id).await;
+        if state != AcpWorkerState::Absent {
+            note(format!("worker state: {state:?}, want Absent"));
+        }
+        problems
     }
 
     fn seed_row(id: &str) -> (crate::session::Storage, String) {

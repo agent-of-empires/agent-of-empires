@@ -248,6 +248,7 @@ struct WorkerHandle {
     launch_epoch: u64,
     lease: Lease,
     native_session_id: Option<String>,
+    container: Option<String>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {

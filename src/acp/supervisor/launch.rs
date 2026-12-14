@@ -812,6 +812,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease,
+                container: None,
             },
         );
         drop(workers);
