@@ -254,3 +254,25 @@ describe("useCommandActions Take control", () => {
     expect(find(actionsFor({ activeSessionId: "a" }), "action:take-control")).toBeUndefined();
   });
 });
+
+describe("useCommandActions device surface", () => {
+  const choose = vi.fn();
+
+  it("offers the device's own default, not a choice for one Session", () => {
+    // The stored preference applies to every Session this browser draws, so neither label may
+    // read as a setting for the Session that is open.
+    const cards = find(actionsFor({ deviceSurface: { surface: "terminal", choose } }), "action:choose-device-surface")!;
+    expect(cards.title).toBe("Default this device to cards");
+    expect(cards.subtitle).toBe("every Session on this browser");
+    cards.perform();
+    expect(choose).toHaveBeenCalledWith("structured");
+
+    const terminal = find(
+      actionsFor({ deviceSurface: { surface: "structured", choose } }),
+      "action:choose-device-surface",
+    )!;
+    expect(terminal.title).toBe("Default this device to the terminal");
+    terminal.perform();
+    expect(choose).toHaveBeenCalledWith("terminal");
+  });
+});
