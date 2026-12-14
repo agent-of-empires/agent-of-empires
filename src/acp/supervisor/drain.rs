@@ -3521,8 +3521,7 @@ mod tests {
         );
     }
 
-    /// A crash respawn parks a sandboxed Session whose container is known gone, and goes
-    /// ahead when the runtime can't say: an error, or a probe slower than the backoff.
+    /// A sandboxed Session whose worker ended is reported as gone only when the runtime says its container is.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_crash_respawn_parks_only_when_the_sandbox_container_is_gone() {
@@ -3542,10 +3541,18 @@ mode="$(cat ROOT/mode)"
 case "$mode" in
 unreachable) echo 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2; exit 1 ;;
 slow) echo $$ > ROOT/slow.pid; while :; do sleep 0.05; done ;;
+stopping)
+n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
+[ $n -eq 1 ] && cp ROOT/stop-body "$(cat ROOT/stop-path)"
+echo "Error: No such container: $3" >&2; exit 1 ;;
+meeting)
+: > ROOT/probe.$$
+i=0; while [ $(ls ROOT/probe.* | wc -l) -lt 2 ] && [ $i -lt 100 ]; do i=$((i + 1)); sleep 0.02; done
+echo "Error: No such container: $3" >&2; exit 1 ;;
 vanishing|removing|dead|running|exited)
 n=$(($(cat ROOT/calls) + 1)); echo $n > ROOT/calls
 status=$mode
-[ "$mode" = vanishing ] && { status=running; [ $n -gt 2 ] && status=missing; }
+[ "$mode" = vanishing ] && { status=running; [ $n -gt 1 ] && status=missing; }
 [ "$mode" = removing ] && { status=running; [ $n -gt 1 ] && status=removing; }
 [ "$status" = missing ] && { echo "Error: No such container: $3" >&2; exit 1; }
 running=false; [ "$status" = running ] && running=true
@@ -3577,11 +3584,16 @@ exit 0
             stopped: None,
             left_to_reconciler: false,
             restart_pending: false,
+            generation: 0,
+            carried: false,
+            alongside_reaper: false,
+            probes: None,
         };
         let rows = [
             ContainerGoneRow {
                 name: "gone",
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3606,12 +3618,14 @@ exit 0
                 name: "gone, record deleted",
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "attached, gone",
                 attached: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3619,6 +3633,7 @@ exit 0
                 attached: true,
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3626,12 +3641,14 @@ exit 0
                 before_assignment: true,
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "before assignment, gone",
                 before_assignment: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3639,6 +3656,7 @@ exit 0
                 reaper: true,
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3647,6 +3665,7 @@ exit 0
                 attached: true,
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3733,29 +3752,33 @@ exit 0
                 ..ROW
             },
             ContainerGoneRow {
-                name: "vanishing after two running answers",
+                name: "vanishing after one running answer",
                 runtime: "vanishing",
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
-                name: "reaper, vanishing after two running answers",
+                name: "reaper, vanishing after one running answer",
                 runtime: "vanishing",
                 reaper: true,
                 record_deleted: true,
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "removing for good",
                 runtime: "removing",
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
                 name: "dead",
                 runtime: "dead",
                 reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
             ContainerGoneRow {
@@ -3769,6 +3792,66 @@ exit 0
                 runtime: "exited",
                 stopped: Some(&["user_stopped"]),
                 record_deleted: true,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "stop lands during the probe",
+                runtime: "stopping",
+                record_deleted: true,
+                stopped: Some(&["user_stopped"]),
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, stop lands during the probe",
+                runtime: "stopping",
+                reaper: true,
+                record_deleted: true,
+                stopped: Some(&["user_stopped"]),
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "restart marker of generation 7",
+                stopped: Some(&["user_stopped"]),
+                record_deleted: true,
+                restart_marker: true,
+                generation: 7,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, restart marker of generation 7",
+                stopped: Some(&["restart_pending"]),
+                reaper: true,
+                record_deleted: true,
+                restart_marker: true,
+                restart_pending: true,
+                generation: 7,
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "reaper, restart marker, the runtime is not asked",
+                runtime: "dead",
+                stopped: Some(&["restart_pending"]),
+                reaper: true,
+                record_deleted: true,
+                restart_marker: true,
+                restart_pending: true,
+                probes: Some(0),
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "drain and reaper probe the same container together",
+                runtime: "meeting",
+                record_deleted: true,
+                alongside_reaper: true,
+                reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
+                ..ROW
+            },
+            ContainerGoneRow {
+                name: "gone, prompts carried by the lease",
+                carried: true,
+                reports_container_missing: true,
+                stopped: Some(&["user_stopped"]),
                 ..ROW
             },
         ];
@@ -3794,6 +3877,10 @@ exit 0
         stopped: Option<&'static [&'static str]>,
         left_to_reconciler: bool,
         restart_pending: bool,
+        generation: u64,
+        carried: bool,
+        alongside_reaper: bool,
+        probes: Option<usize>,
     }
 
     async fn run_container_gone_row(
@@ -3806,6 +3893,11 @@ exit 0
         std::fs::write(root.join("mode"), row.runtime).unwrap();
         std::fs::write(root.join("alive"), "").unwrap();
         std::fs::write(root.join("calls"), "0").unwrap();
+        for probe in std::fs::read_dir(root).unwrap().flatten() {
+            if probe.file_name().to_string_lossy().starts_with("probe.") {
+                std::fs::remove_file(probe.path()).unwrap();
+            }
+        }
         let control =
             Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
         control.alive(4242).alive(4343);
@@ -3832,12 +3924,26 @@ exit 0
                 .with_process_control(control.clone())
                 .with_launcher(launcher),
         );
-        save_attested_test_record(&id, 4242, 0);
+        save_attested_test_record(&id, 4242, row.generation);
         if row.stop_file {
             let record = worker_registry::load(&id).unwrap().unwrap();
             worker_registry::request_stop(&record).unwrap();
         }
-        let identity = attested_test_identity(4242, 0);
+        if row.runtime == "stopping" {
+            let record = worker_registry::load(&id).unwrap().unwrap();
+            worker_registry::request_stop(&record).unwrap();
+            let stop_file = worker_registry::workers_dir()
+                .unwrap()
+                .join(format!("{id}.stop"));
+            std::fs::write(root.join("stop-body"), std::fs::read(&stop_file).unwrap()).unwrap();
+            std::fs::write(
+                root.join("stop-path"),
+                stop_file.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            std::fs::remove_file(&stop_file).unwrap();
+        }
+        let identity = attested_test_identity(4242, row.generation);
         let lease = if row.attached {
             sup.test_install_attached_in_container(&id, identity, "aoe-test-sandbox")
                 .await
@@ -3846,8 +3952,12 @@ exit 0
             config.sandbox_info = row.sandboxed.then(sandbox_info);
             sup.test_install_runner(&id, config, Some(identity)).await
         };
+        let carried = crate::acp::acp_client::CarriedPrompts::for_test(&["queued"]);
+        if row.carried {
+            lease.set_carried_prompts(carried.clone());
+        }
         if row.restart_marker {
-            worker_registry::mark_restart_pending(&id, 0);
+            worker_registry::mark_restart_pending(&id, row.generation);
         }
         if row.record_deleted {
             worker_registry::delete(&id).unwrap();
@@ -3876,6 +3986,9 @@ exit 0
                     .unwrap();
             }
             drop(inbound_tx);
+            if row.alongside_reaper {
+                reaped = sup.reap_user_stopped().await;
+            }
             if row.runtime == "slow" {
                 tokio::time::timeout(Duration::from_secs(5), launched.notified())
                     .await
@@ -3962,7 +4075,7 @@ exit 0
                 !row.left_to_reconciler, row.left_to_reconciler
             ));
         }
-        if row.reaper {
+        if row.reaper || row.alongside_reaper {
             let want: Vec<String> = row
                 .restart_pending
                 .then(|| id.clone())
@@ -3972,6 +4085,19 @@ exit 0
                 note(format!(
                     "restart-pending sessions: {reaped:?}, want {want:?}"
                 ));
+            }
+        }
+        if row.carried && !carried.is_empty() {
+            note("the lease still carries prompts after the park".into());
+        }
+        if let Some(want) = row.probes {
+            let probes: usize = std::fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            if probes != want {
+                note(format!("the runtime was asked {probes} times, want {want}"));
             }
         }
         let state = sup.worker_state(&id).await;

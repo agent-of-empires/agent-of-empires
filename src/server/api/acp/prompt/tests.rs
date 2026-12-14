@@ -4226,3 +4226,104 @@ async fn sandbox_login_send_keeps_the_turn_when_the_before_start_hook_fails() {
         "the pending turn stays"
     );
 }
+
+/// A prompt typed on the CLI to a session that waits on a missing container is queued, whether
+/// or not a stop or a rate-limit park also holds the session. Nothing is started (#6971).
+#[tokio::test]
+#[serial_test::serial]
+async fn a_prompt_to_a_session_waiting_on_a_missing_container_is_queued() {
+    // (name, stop file, parked on a rate limit)
+    let rows = [
+        ("held", false, false),
+        ("held, stop file", true, false),
+        ("held, rate-limit parked", false, true),
+        ("held, rate-limit parked, stop file", true, true),
+    ];
+    let mut failures = Vec::new();
+    for (name, stop_file, parked) in rows {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let id = "sess-gone-queued";
+        let (state, launches) = failing_start_state(id, false).await;
+        state.acp_supervisor.publish_startup_error_with_cause(
+            id,
+            "the container is gone".into(),
+            Some(crate::acp::state::StartupCause::ContainerMissing),
+        );
+        state.acp_supervisor.flush_events();
+        if parked {
+            let store = &state.acp_event_store;
+            store
+                .record(
+                    id,
+                    2,
+                    &Event::RateLimit {
+                        info: crate::acp::state::RateLimitInfo {
+                            status: "limited".into(),
+                            resets_at: Some(
+                                crate::time::Timestamp::now() + crate::time::Duration::days(3),
+                            ),
+                            kind: "usage".into(),
+                        },
+                    },
+                )
+                .unwrap();
+            store
+                .record(
+                    id,
+                    3,
+                    &Event::Stopped {
+                        reason: "rate_limited".into(),
+                    },
+                )
+                .unwrap();
+            state.acp_supervisor.hydrate_seqs([(id.to_string(), 3)]);
+        }
+        if stop_file {
+            settle_stop_fence(id);
+        }
+
+        let submitted = submit_prompt(
+            &state,
+            &SessionCaller::User,
+            id,
+            PromptSubmission {
+                text: "hello",
+                uploads: &[],
+                prompt_id: None,
+                queued_prompt_id: None,
+                no_revive: false,
+                refuse_if_ignored: false,
+                origin: crate::daemon::PromptOrigin::Cli,
+            },
+        )
+        .await;
+
+        let queued = matches!(
+            submitted,
+            Ok(PromptSubmitted::Accepted {
+                dispatch: PromptDispatch::Queued { .. },
+                queued_id: Some(_),
+                ..
+            })
+        );
+        let refused = matches!(
+            submitted,
+            Err(PromptSubmitError::Turn(SendTurnError::RevivalRefused))
+        );
+        let rows_queued = state
+            .session_service
+            .queued_prompts_snapshot(id)
+            .await
+            .len();
+        let launched = launches.load(std::sync::atomic::Ordering::SeqCst);
+        let worker = state.acp_supervisor.worker_state(id).await;
+        if (queued, rows_queued, launched, worker)
+            != (true, 1, 0, crate::daemon::AcpWorkerState::Absent)
+        {
+            failures.push(format!(
+                "{name}: (queued, rows in the queue, launches, worker) = ({queued}, {rows_queued}, {launched}, {worker:?}), refused as a revival: {refused}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
