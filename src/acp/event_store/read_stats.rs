@@ -1,4 +1,4 @@
-//! Counts event-store connection acquisitions by call site and logs the totals once a minute.
+//! Counts event-store connection acquisitions by call site and reports a 60-second window.
 //!
 //! `pooled_read` and `shared_read_conn` count read acquisitions; `writer_conn` also counts writes.
 //! Replay methods preserve their caller location. Other reads report the store-internal site that
