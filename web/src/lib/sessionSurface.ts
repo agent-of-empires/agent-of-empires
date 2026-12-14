@@ -51,6 +51,20 @@ export function preferredSurface(preference: SurfacePreference, view: "terminal"
 }
 
 /**
+ * The surface a Session this device has not opened will draw. A preference is not knowledge:
+ * nothing here has read that Session's document, and a pane's cards come from a plugin feed a
+ * pane may not have, so only a Session this device already drew as cards is known to serve
+ * them. Every other one draws the surface its runtime serves, which is the rule
+ * `resolveSurface` applies while it has no document.
+ */
+export function unopenedSurface(
+  session: { id: string; view?: "terminal" | "structured" },
+  cardSessions: ReadonlySet<string>,
+): Surface {
+  return sessionRuntime(session) === "structured" || cardSessions.has(session.id) ? "structured" : "terminal";
+}
+
+/**
  * Whether selecting a Session raises a phone's keyboard, given the surface this device draws
  * for it. A terminal has an input, and a worker's cards have a composer; a pane's plugin-fed
  * cards have neither, so keys buffered for one would only reach the agent once this device

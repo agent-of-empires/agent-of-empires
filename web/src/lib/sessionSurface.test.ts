@@ -10,13 +10,20 @@ import {
   selectionRaisesKeyboard,
   sessionRuntime,
   structuredCandidates,
+  unopenedSurface,
 } from "./sessionSurface";
 import type { SessionResponse } from "./types";
 
 const pane = (transcript: SessionSurfaces["structured"]["transcript"]): SessionSurfaces => ({
   runtime: "pane",
   terminal: { keys: true, live_send: "single", attachment: "many" },
-  structured: { transcript, prompt: "none", plan: "none", approvals: "none", keys: false },
+  structured: {
+    transcript,
+    prompt: "none",
+    plan: "none",
+    approvals: "none",
+    keys: false,
+  },
 });
 
 const worker: SessionSurfaces = {
@@ -149,6 +156,26 @@ describe("selectionRaisesKeyboard", () => {
     ["pane on cards", "terminal", "structured", false],
   ])("%s", (_name, view, surface, expected) => {
     expect(selectionRaisesKeyboard({ view }, surface)).toBe(expected);
+  });
+});
+
+describe("unopenedSurface", () => {
+  const paneSession = { id: "p", view: "terminal" } as SessionResponse;
+  const worker = { id: "w", view: "structured" } as SessionResponse;
+
+  it("draws the runtime's own surface for a Session this device has not read", () => {
+    expect(unopenedSurface(paneSession, new Set())).toBe("terminal");
+    expect(unopenedSurface(worker, new Set())).toBe("structured");
+  });
+
+  it("keeps the cards a pane is known to serve, from what this device already drew", () => {
+    expect(unopenedSurface(paneSession, new Set(["p"]))).toBe("structured");
+  });
+
+  it("raises the keyboard for the terminal a pane will draw with cards preferred", () => {
+    // The prediction spends the tap's gesture: a pane's cards need a feed this device has not
+    // read, and iOS cannot raise the keyboard once the terminal has been drawn instead.
+    expect(selectionRaisesKeyboard(paneSession, unopenedSurface(paneSession, new Set()))).toBe(true);
   });
 });
 

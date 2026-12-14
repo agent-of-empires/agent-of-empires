@@ -75,13 +75,7 @@ import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDeviceSurface } from "./hooks/useSessionSurfaces";
-import {
-  preferredSurface,
-  selectionRaisesKeyboard,
-  sessionRuntime,
-  structuredCandidates,
-  type Surface,
-} from "./lib/sessionSurface";
+import { selectionRaisesKeyboard, structuredCandidates, unopenedSurface, type Surface } from "./lib/sessionSurface";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -1043,13 +1037,18 @@ function AppContent({
     [deviceSurface.canChoose, deviceSurface.choose, surface],
   );
   // The surface this device draws for a Session: the resolved one for the open Session, whose
-  // document this dashboard reads, and the preference for another until it is opened.
+  // document this dashboard reads, and for one it has not opened the surface it will actually
+  // draw. The preference cannot stand in for the document here: a pane draws cards only where
+  // its plugin feeds them, so a tap that predicted cards for one has already spent the gesture
+  // that raises a phone's keyboard on a terminal it then draws.
   const drawnSurface = useCallback(
     (session: SessionResponse | undefined): Surface =>
       session && session.id === activeSessionId
         ? surface
-        : preferredSurface(deviceSurface.preference, sessionRuntime(session ?? {})),
-    [activeSessionId, surface, deviceSurface.preference],
+        : session
+          ? unopenedSurface(session, deviceSurface.cardSessions)
+          : "terminal",
+    [activeSessionId, surface, deviceSurface.cardSessions],
   );
   // Whether this device draws that Session as cards, which its own runtime does not decide.
   const drawsCards = useCallback(
