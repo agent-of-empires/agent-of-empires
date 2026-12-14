@@ -3649,17 +3649,14 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let custom = unlisted_custom_names(custom_agents, &available);
-        available.extend(custom.iter().cloned());
+        let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
-            custom_agents
-                .iter()
-                .filter(|(_, command)| !command.trim().is_empty())
-                .map(|(name, _)| name.as_str()),
+            [],
         );
         let found_plugins = if login_shell {
             plugin_agents_available(&plugin_agents, true, cancel, force)
@@ -3673,12 +3670,16 @@ impl AvailableTools {
         available.extend(
             plugin_agents
                 .iter()
-                .filter(|agent| found_plugins.contains(agent.tool))
+                .filter(|agent| {
+                    found_plugins.contains(agent.tool)
+                        && !global_custom.iter().any(|name| name == agent.tool)
+                })
                 .map(|agent| agent.tool.to_string()),
         );
+        global_custom.retain(|name| !found_plugins.contains(name));
         Self {
             available,
-            global_custom: custom,
+            global_custom,
         }
     }
 
@@ -4571,6 +4572,41 @@ mod tests {
                 .for_session(&blanked)
                 .available_list(),
             [bundle]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn blanking_a_custom_agent_keeps_the_installed_plugin_it_shadowed() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let executable = home.path().join("bin/hostplug");
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_host_only_agent_plugin();
+        let session = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: ["hostplug", "custom-only"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let cached = AvailableTools::from_detected(
+            HashSet::new(),
+            false,
+            None,
+            false,
+            Some(&session("wrapper")),
+        );
+        assert_eq!(cached.available_list(), ["custom-only", "hostplug"]);
+        assert_eq!(
+            cached.for_session(&session("")).available_list(),
+            ["hostplug"]
         );
     }
 
