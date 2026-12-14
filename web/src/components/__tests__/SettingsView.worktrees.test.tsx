@@ -192,15 +192,17 @@ describe("Worktrees", () => {
     expect(preview().textContent).toBe("For my-app on fix-login → ~/wt/fix-login");
   });
 
-  it("keeps the preview on the text the field shows after Enter", async () => {
+  it("keeps the preview on the text the field shows after Enter, and on what is typed next", async () => {
     renderTab("worktrees");
     await screen.findByText("Where worktrees go");
     fireEvent.focus(pathInput());
     fireEvent.change(pathInput(), { target: { value: "~/a/{branch}" } });
     fireEvent.keyDown(pathInput(), { key: "Enter" });
     await waitFor(() => expect(api.updateSettings).toHaveBeenCalledTimes(1));
-    fireEvent.change(pathInput(), { target: { value: "~/b/{branch}" } });
     expect(preview().textContent).toBe(`For my-app on fix-login → ${previewWorktreePath(pathInput().value)}`);
+    fireEvent.change(pathInput(), { target: { value: "~/b/{branch}" } });
+    expect(pathInput().value).toBe("~/b/{branch}");
+    expect(preview().textContent).toBe("For my-app on fix-login → ~/b/fix-login");
   });
 
   it("saves a session row from this page to the session section", async () => {

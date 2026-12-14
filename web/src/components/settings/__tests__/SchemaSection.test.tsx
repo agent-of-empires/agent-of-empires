@@ -131,6 +131,23 @@ describe("SchemaSection", () => {
     );
   });
 
+  it.each([
+    ["text", "old", ["first", "second"], ["first", "second"]],
+    ["number", 1, ["2", "3"], [2, 3]],
+  ] as const)("keeps typing in a %s field after Enter, and saves it on the next Enter", (kind, saved, typed, sent) => {
+    const { container, onSaveField } = mount([descriptor({ field: "image", label: "Image", widget: { kind } })], {
+      image: saved,
+    });
+    const input = container.querySelector("input")!;
+    fireEvent.focus(input);
+    for (const value of typed) {
+      fireEvent.change(input, { target: { value } });
+      expect(input.value).toBe(value);
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    expect(onSaveField.mock.calls).toEqual(sent.map((value) => ["sandbox", "image", value]));
+  });
+
   it("validates env_list entries before saving", () => {
     const { onSaveField } = mount(
       [descriptor({ field: "environment", label: "Env", widget: { kind: "list" }, validation: { rule: "env_list" } })],
