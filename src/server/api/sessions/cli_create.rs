@@ -488,8 +488,6 @@ fn resolve_host_creation(
             None => {
                 body.sandbox = false;
                 body.sandbox_image = None;
-                body.extra_env.clear();
-                body.hook_env.clear();
             }
         }
     } else {
