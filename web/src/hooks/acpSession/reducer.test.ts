@@ -683,3 +683,37 @@ describe("reconnect cursor", () => {
     expect(next.lastSeq).toBe(6);
   });
 });
+
+describe("bounded reset rows (#6787)", () => {
+  const msg = (seq: number, text: string): ActivityRow => ({ id: `msg-${seq}`, kind: "message", text, at: "t" });
+  const texts = (s: AcpState) => s.activity.map((r) => `${r.id}:${r.text}`);
+  // A message straddling base_seq is one row per chunk, so the snapshot never holds half of a row.
+  const older = [msg(9, "Hel"), msg(10, "lo ")];
+  const snapshotRows = [msg(11, "wor"), msg(12, "ld")];
+  const whole = ["msg-9:Hel", "msg-10:lo ", "msg-11:wor", "msg-12:ld"];
+
+  it.each([
+    ["snapshot, then the older page", true],
+    ["older page, then the snapshot", false],
+  ])("assembles a message across base_seq: %s", (_label, snapshotFirst) => {
+    const start = empty();
+    const next = snapshotFirst
+      ? run(start, { kind: "transcript_snapshot", rows: snapshotRows }, { kind: "prepend", rows: older, oldestSeq: 9 })
+      : run(
+          start,
+          { kind: "frames", frames: [], rows: [...older, msg(11, "wor")], oldestSeq: 9 },
+          { kind: "transcript_snapshot", rows: snapshotRows },
+        );
+    expect(texts(next)).toEqual(whole);
+  });
+
+  it("drop_rows clears the rows and their cursor but keeps control state", () => {
+    const held: AcpState = { ...empty(), activity: older, oldestSeq: 9, lastSeq: 12, serverTurnActive: true };
+    expect(run(held, { kind: "drop_rows" })).toMatchObject({
+      activity: [],
+      oldestSeq: 0,
+      lastSeq: 12,
+      serverTurnActive: true,
+    });
+  });
+});

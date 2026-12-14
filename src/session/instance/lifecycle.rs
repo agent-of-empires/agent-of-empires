@@ -233,7 +233,7 @@ impl Instance {
         };
         self.status = Status::Idle;
         self.idle_dormant_since = None;
-        self.idle_entered_at = None;
+        self.set_idle_entry(None);
         self.last_error.clear();
         self.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
         Ok(generation)
@@ -276,7 +276,7 @@ impl Instance {
                 return Ok(false);
             }
             stored.status = self.status;
-            stored.idle_entered_at = self.idle_entered_at;
+            stored.set_idle_entry(self.idle_entered_at);
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
@@ -314,7 +314,7 @@ impl Instance {
                 return Ok(());
             }
             stored.status = status;
-            stored.idle_entered_at = if idle { self.idle_entered_at } else { None };
+            stored.set_idle_entry(self.idle_entered_at.filter(|_| idle));
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
@@ -331,7 +331,7 @@ impl Instance {
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.status = status;
-        self.idle_entered_at = if idle { self.idle_entered_at } else { None };
+        self.set_idle_entry(self.idle_entered_at.filter(|_| idle));
         Ok(())
     }
 
@@ -428,7 +428,7 @@ impl Instance {
             if let Some(status) = status {
                 stored.status = status;
                 if status != Status::Idle {
-                    stored.idle_entered_at = None;
+                    stored.set_idle_entry(None);
                 }
             }
             acquired = Some((generation, stored.lifecycle_reservation.clone()));
@@ -443,7 +443,7 @@ impl Instance {
         if let Some(status) = status {
             self.status = status;
             if status != Status::Idle {
-                self.idle_entered_at = None;
+                self.set_idle_entry(None);
             }
         }
         Ok(generation)
@@ -460,7 +460,7 @@ impl Instance {
         }
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         true
     }
@@ -482,7 +482,7 @@ impl Instance {
         self.lifecycle_reservation = None;
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         Ok(())
     }
@@ -858,6 +858,24 @@ mod tests {
                 assert!(owner.lifecycle_reservation_is_owned(LifecycleOperation::Stop, next));
             }
         }
+    }
+
+    #[test]
+    fn stopping_an_idle_row_keeps_its_idle_time_for_last_activity() {
+        let mut row = Instance::new("s", "/tmp/x");
+        let idled = row.created_at + crate::time::Duration::hours(1);
+        row.status = Status::Idle;
+        row.idle_entered_at = Some(idled);
+        let generation = row
+            .try_acquire_lifecycle_reservation(
+                LifecycleOperation::Stop,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )
+            .unwrap();
+        assert!(row.finish_lifecycle_status(LifecycleOperation::Stop, generation, Status::Stopped));
+        assert_eq!(row.idle_entered_at, None);
+        assert_eq!(row.last_activity_at(), idled);
     }
 
     #[test]

@@ -62,6 +62,20 @@ pub(crate) fn resolve_cli_parent<'a>(
     Ok(parent)
 }
 
+pub(crate) fn unknown_agent_message<'a>(
+    description: &str,
+    custom_agents: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut names = crate::agents::agent_names();
+    names.extend(custom_agents);
+    names.sort_unstable();
+    names.dedup();
+    format!(
+        "{description}\nSupported built-in and configured custom agents: {}",
+        names.join(", ")
+    )
+}
+
 pub(super) async fn resolve_cli_creation(
     state: &super::AppState,
     mut body: CreateSessionBody,
@@ -264,13 +278,9 @@ fn resolve_host_creation(
         "--generated-name does not apply to a workspace"
     );
     let unknown_tool = |description: &str| {
-        let mut names = crate::agents::agent_names();
-        names.extend(config.session.custom_agents.keys().map(String::as_str));
-        names.sort_unstable();
-        names.dedup();
-        format!(
-            "{description}\nSupported built-in and configured custom agents: {}",
-            names.join(", ")
+        unknown_agent_message(
+            description,
+            config.session.custom_agents.keys().map(String::as_str),
         )
     };
     let configured_custom_agents: Vec<&str> = config
@@ -304,10 +314,19 @@ fn resolve_host_creation(
         )
         .is_some()
     };
+    // The bundled agent is not a registered tool, so the substring match below would
+    // turn its name into the agent that owns its alias. Name it exactly first.
+    let bundled_tool = |name: &str| name.trim() == crate::acp::quickstart::BUNDLED_AGENT;
+    let normalize_tool = |name: &str| {
+        if bundled_tool(name) {
+            Some(crate::acp::quickstart::BUNDLED_AGENT.to_string())
+        } else {
+            crate::agents::resolve_tool_name(name).map(str::to_owned)
+        }
+    };
     let explicit_tool = !body.tool.trim().is_empty() || options.command.is_some();
     if let Some(command) = options.command.as_deref() {
-        body.tool = crate::agents::resolve_tool_name(command)
-            .map(str::to_owned)
+        body.tool = normalize_tool(command)
             .or_else(|| plugin_tool(command))
             .with_context(|| unknown_tool(&format!("Unknown tool in command: {command}")))?;
         if command.trim().contains(' ')
@@ -340,8 +359,8 @@ fn resolve_host_creation(
                 );
             }
             body.tool = name.to_owned();
-        } else if let Some(tool) = crate::agents::resolve_tool_name(name) {
-            body.tool = tool.to_owned();
+        } else if let Some(tool) = normalize_tool(name) {
+            body.tool = tool;
         } else if let Some(tool) = plugin_tool(name) {
             body.tool = tool;
         } else {
@@ -365,17 +384,15 @@ fn resolve_host_creation(
                     {
                         Some(name.to_owned())
                     } else {
-                        crate::agents::resolve_tool_name(name)
-                            .map(str::to_owned)
-                            .or_else(|| plugin_tool(name))
+                        normalize_tool(name).or_else(|| plugin_tool(name))
                     }
                 })
             })
             .or_else(|| available.available_list().first().cloned())
             .unwrap_or_else(|| "claude".to_owned());
         if !config.session.custom_agents.contains_key(&body.tool) {
-            if let Some(name) = crate::agents::resolve_tool_name(&body.tool) {
-                body.tool = name.to_owned();
+            if let Some(name) = normalize_tool(&body.tool) {
+                body.tool = name;
             }
         }
     }
@@ -410,8 +427,23 @@ fn resolve_host_creation(
             );
         }
     }
+    let bundled_identity =
+        super::session_tool_identity(&body.tool, profile, std::path::Path::new(&body.path))
+            == Some(super::ToolIdentity::Bundled);
+    if bundled_identity {
+        if body.view.is_none() {
+            body.view = Some(crate::session::View::Structured);
+        } else {
+            anyhow::ensure!(
+                body.view == Some(crate::session::View::Structured),
+                "{} runs only in Structured view",
+                body.tool
+            );
+        }
+    }
     body.yolo_mode |= config.session.yolo_mode_default;
-    body.sandbox |= config.sandbox.enabled_by_default
+    body.sandbox |= !options.no_sandbox
+        && config.sandbox.enabled_by_default
         && crate::containers::get_container_runtime().is_available();
     if body.sandbox {
         body.sandbox_image = Some(
@@ -454,7 +486,9 @@ fn resolve_host_creation(
                 bail!("{error}");
             }
             warnings.push(format!("{error}; using terminal view"));
-            body.view = Some(crate::session::View::Terminal);
+            if !bundled_identity {
+                body.view = Some(crate::session::View::Terminal);
+            }
         }
     }
     if body
@@ -619,6 +653,59 @@ provider_versions = ["^18"]
         };
         assert_eq!(created(&repo), "project-agent");
         assert_eq!(created(home.path()), "profile-agent");
+    }
+
+    /// A project default of the bundled agent stays that agent, not the agent
+    /// that owns a substring of its name, and an explicit unknown tool is refused.
+    #[test]
+    #[serial_test::serial]
+    fn a_project_default_of_the_bundled_agent_creates_structured_not_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        crate::session::update_config(|config| {
+            config.session.default_tool = Some("claude".into());
+            config.acp.structured_view = crate::session::config::StructuredView::Terminal;
+        })
+        .unwrap();
+        let scope = crate::session::ProjectScope::Global;
+        let mut project = crate::session::Project::new("repo", repo.to_string_lossy(), scope);
+        project.overrides.default_tool = Some(crate::acp::quickstart::BUNDLED_AGENT.into());
+        crate::session::projects::add("default", scope, project, false).unwrap();
+
+        let body: CreateSessionBody =
+            serde_json::from_value(serde_json::json!({ "path": repo, "tool": "" })).unwrap();
+        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
+            .expect("a project default of the bundled agent resolves");
+        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
+        assert_eq!(body.view, Some(crate::session::View::Structured));
+
+        let body: CreateSessionBody = serde_json::from_value(
+            serde_json::json!({ "path": repo, "tool": crate::acp::quickstart::BUNDLED_AGENT }),
+        )
+        .unwrap();
+        let (body, _) = resolve_host_creation(body, Default::default(), None, "default")
+            .expect("an explicit bundled agent resolves");
+        assert_eq!(body.tool, crate::acp::quickstart::BUNDLED_AGENT);
+        assert_eq!(body.view, Some(crate::session::View::Structured));
+
+        let body: CreateSessionBody = serde_json::from_value(
+            serde_json::json!({ "path": repo, "tool": "definitely-unknown-tool" }),
+        )
+        .unwrap();
+        let refused = match resolve_host_creation(body, Default::default(), None, "default") {
+            Ok(_) => panic!("an unknown tool is refused"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            refused.contains("Unknown tool: definitely-unknown-tool"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("Supported built-in and configured custom agents:"),
+            "{refused}"
+        );
     }
 
     /// A request that already names its agent does not need the project registry,

@@ -311,4 +311,32 @@ describe("McpServers add / edit / delete", () => {
     await waitFor(() => expect(screen.queryByLabelText("delete fs")).toBeNull());
     confirm.mockRestore();
   });
+
+  it("keeps unrelated server rows mounted when a duplicate server name appears and disappears", async () => {
+    const other = { ...OWNED, name: "other" };
+    const docsGlobal = { ...OWNED, name: "docs" };
+    const docsNative = { ...OWNED, name: "docs", provenance: "agent-native:claude" };
+    const kept = { ...OWNED, name: "stale", provenance: "agent-native:claude" };
+
+    dropMcpServer.mockResolvedValue(true);
+    fetchMcpServers
+      .mockResolvedValueOnce(response({ effective: [other, docsGlobal], keptOnRemoval: [kept] }))
+      .mockResolvedValueOnce(
+        response({ effective: [other, docsNative], disabled: [docsGlobal], keptOnRemoval: [kept] }),
+      )
+      .mockResolvedValueOnce(response({ effective: [other, docsGlobal] }));
+
+    render(<McpServers />);
+    const otherEdit = await screen.findByLabelText("edit other");
+    const otherRowBefore = otherEdit.closest('[data-testid="mcp-server-row"]');
+    expect(otherRowBefore).not.toBeNull();
+
+    fireEvent.click(screen.getByText("Drop"));
+    await waitFor(() => expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(3));
+    expect(screen.getByLabelText("edit other").closest('[data-testid="mcp-server-row"]')).toBe(otherRowBefore);
+
+    fireEvent.click(screen.getByText("Drop"));
+    await waitFor(() => expect(screen.getAllByTestId("mcp-server-row")).toHaveLength(2));
+    expect(screen.getByLabelText("edit other").closest('[data-testid="mcp-server-row"]')).toBe(otherRowBefore);
+  });
 });
