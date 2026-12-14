@@ -2973,6 +2973,7 @@ fn a_session_on_an_agent_not_offered_here_carries_nothing() {
 #[serial_test::serial]
 fn inherited_modes_stop_where_the_form_does() {
     let temp_home = tempfile::tempdir().expect("temp home");
+    let _reload = crate::plugin::ReloadRegistryOnDrop;
     let _home = crate::session::test_support::isolate_home(temp_home.path());
 
     let mut dialog = multi_tool_dialog();
@@ -2988,10 +2989,11 @@ fn inherited_modes_stop_where_the_form_does() {
     );
 
     let mut dialog =
-        NewSessionDialog::new_with_tools(vec!["claude", "settl"], TEST_PATH.to_string());
+        NewSessionDialog::new_with_tools(vec!["claude", "hostplug"], TEST_PATH.to_string());
     dialog.docker_available = true;
-    dialog.inherit_session(&source_session("settl", true, false));
-    assert_eq!(dialog.selected_tool(), "settl");
+    crate::session::test_support::install_host_only_agent_plugin();
+    dialog.inherit_session(&source_session("hostplug", true, false));
+    assert_eq!(dialog.selected_tool(), "hostplug");
     assert!(
         !dialog.sandbox_enabled,
         "a host-only agent is never sandboxed"

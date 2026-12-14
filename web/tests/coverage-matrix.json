@@ -686,7 +686,7 @@
         "web/src/lib/arrowJoystick.ts",
         "web/src/components/TerminalTypingBar.tsx"
       ],
-      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so. The default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
+      "notes": "Compose opens from a button beside the typing bar, with the keyboard open or closed; Return adds a line, and Send or Ctrl or Cmd+Enter sends. It keeps one draft per Session terminal in this browser's storage, across Session switches and reloads, never shared between Sessions and swept only once its Session is gone: minimizing (the chevron, a swipe down, the backdrop, Escape) closes the sheet and the keyboard together and keeps it and the bar's button and a row's Compose key say Draft with a dot; a delivered Send clears it; the bin discards it with an Undo toast that restores the exact text until the draft is opened or written again, which also dismisses the toast. With the draft open in two tabs, Send or the bin in a sheet whose text another tab has since replaced leaves that newer draft, offering no Undo (\"Send from a sheet left open in another tab keeps the newer draft that tab saved\" and its Discard row), including when this tab's copy was one storage refused. If storage refuses the draft, the sheet keeps it until a reload and says so, even when another tab's earlier writes are announced after the refusal; another tab's write after the refusal replaces it, even one its clear then removed. Drafts stored before ids (v1.28.0) are read while this page has no draft stored, and nothing copies them. A store removes the old key only while it holds the text this page read, so a v1.28.0 tab's later draft is kept and shows once this page's draft is sent, discarded or cleared, also when storage refuses writes. The default key row no longer has a Compose key. A row that adds the key leaves the bar without one while the row is shown; with Key bar on Only with keyboard and the row hidden, the bar keeps its button. The bar's button is hidden before the socket opens and at a password prompt, where a row's Compose key is disabled. If the socket drops while the sheet is open, Send keeps the sheet and its draft and says in the sheet, until the next edit or until Send would work again, that the terminal isn't connected or is still connecting, queueing nothing. A repeat-key or scrollbar-arrow hold, or a scrollbar drag, ends when its terminal is deselected and doesn't resume, and the scroll notches the scrollbar has queued (a page's, for one) are dropped; a right or middle button never holds. A row stored before the default changed that still equals the old default follows the new one, once."
     },
     {
       "id": "terminal.arrow-joystick-gesture",
@@ -744,6 +744,21 @@
         "web/src/hooks/useSelectionHold.ts",
         "web/src/hooks/useTerminalGestureBoundary.ts"
       ]
+    },
+    {
+      "id": "terminal.shift-drag-copy",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/live-terminal-shift-select.spec.ts",
+        "src/components/__tests__/MobileLiveTerminal.shiftSelection.test.tsx"
+      ],
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/useShiftSelection.ts",
+        "web/src/components/live-terminal/useTerminalInput.ts"
+      ],
+      "notes": "On the desktop live terminal, Shift+drag selects rendered text from the press point, replacing an earlier selection, on the normal screen and on a mouse app's screen; it sends the app no mouse report and copies the selection on release with each row's trailing blanks trimmed, also without the async clipboard write, keeping the selection and the input's focus. Output pauses from the Shift press until the release, so the selection starts at the pressed text when output repaints the pressed row, scrolls it, or moves the cursor off it before the drag moves on; a cancelled pointer, a release outside the terminal or the window losing focus ends the pause. A copy event on the focused hidden input takes that selection, and one reaching outside the terminal is left to the browser; the spec dispatches the event, since it can't press a native Cmd+C."
     },
     {
       "id": "terminal.mobile-ime-word-commit",
@@ -1563,7 +1578,7 @@
         "web/src/components/FocusSessionGone.tsx",
         "web/public/sw.js"
       ],
-      "notes": "The Session menu's More lists Show only this Session, which reloads the current window as `/session/<id>?focus=1`, and, on desktop, Open in its own window; the palette offers both under the same names. A focus window hides the sidebar, the dashboard link and the switching shortcuts, titles the tab after its session, shows a dismissible first-use note, and reports its focus session with its presence; its All Sessions button, which replaces the sidebar toggle and the logo, reloads the window back to the regular view. Because both transitions load a new document, the service worker reads the current mode from the window's URL: it sends pushes about other sessions to the OS rather than a focus window's toasts, and never navigates a focus window to another session on a notification click. A focus window counts badges and sounds for its own session only; the spec checks that a plugin link to another session, a plugin page button, the settings shortcut and a palette settings entry each open a new window while the focus window keeps its URL, and that a trashed or deleted session shows a screen naming it whose Show all Sessions button reloads to the dashboard. A router navigation that changes the mode, such as an in-app link to a `?focus=1` URL, reloads the document so the service worker sees it (spec and `useFocusMode.test.tsx`). Background session creates started elsewhere add their session without a toast in a focus window. The palette offers neither enter command for a trashed session. Server-side push scoping and presence expiry are covered by `web_watch_follows_foreground_windows_and_their_focus`, `web_presence_writes_prune_abandoned_windows`, `due_events_hold_sessions_a_window_shows_until_it_stops_showing_them` and `presence_is_recorded_per_window_with_its_focus`."
+      "notes": "The Session menu's More lists Show only this Session, which reloads the current window as `/session/<id>?focus=1`, and, on desktop, Open in its own window; the palette offers both under the same names. A focus window hides the sidebar, the dashboard link and the switching shortcuts, titles the tab after its session, shows a dismissible first-use note, and reports its focus session with its presence; its All Sessions button, which replaces the sidebar toggle and the logo, reloads the window back to the regular view. Because both transitions load a new document, the service worker reads the current mode from the window's URL: it sends pushes about other sessions to the OS rather than a focus window's toasts, and never navigates a focus window to another session on a notification click. A focus window counts badges and sounds for its own session only; the spec checks that a plugin link to another session, a plugin page button, the settings shortcut and a palette settings entry each open a new window while the focus window keeps its URL, and that a trashed or deleted session shows a screen naming it whose Show all Sessions button reloads to the dashboard. The spec also checks that Open in its own window leaves the dashboard's plugin sort marker set. A router navigation that changes the mode, such as an in-app link to a `?focus=1` URL, reloads the document so the service worker sees it (spec and `useFocusMode.test.tsx`). Background session creates started elsewhere add their session without a toast in a focus window. The palette offers neither enter command for a trashed session. Server-side push scoping and presence expiry are covered by `web_watch_follows_foreground_windows_and_their_focus`, `web_presence_writes_prune_abandoned_windows`, `due_events_hold_sessions_a_window_shows_until_it_stops_showing_them` and `presence_is_recorded_per_window_with_its_focus`."
     },
     {
       "id": "notifications.service-worker-clear",
@@ -1882,6 +1897,14 @@
         "web/src/components/SkillsManager.tsx",
         "web/src/components/SuggestionRow.tsx"
       ]
+    },
+    {
+      "id": "profiles.edit-links",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
+      "components": ["web/src/components/profiles/ProfilesSection.tsx"],
+      "notes": "A Profile's Edit configuration buttons each open their Settings page scoped to the Profile with ?profile=, Trash included, so the Profile's trash overrides stay reachable."
     },
     {
       "id": "profiles.hooks-readonly",
@@ -4843,6 +4866,22 @@
       "notes": "In Chromium, a completed Space/Enter hold submits once and its release adds nothing; release, Tab, window blur, or page hiding before 800ms submits nothing."
     },
     {
+      "id": "acp.needs-you-bar",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/acp-needs-you-bar.spec.ts",
+        "src/components/acp/NeedsYouBar.test.tsx",
+        "src/components/acp/needsYou.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/NeedsYouBar.tsx",
+        "web/src/components/acp/NeedsYouSheet.tsx",
+        "web/src/components/acp/needsYou.ts"
+      ],
+      "notes": "On a phone, pending approvals, plans and questions show in a bar just above the composer that stays while the composer is folded, oldest first by requested_at across kinds with a count; a new request never opens the sheet. Answer opens the sheet on the oldest, answering with the inline card's own buttons (a destructive one keeps its hold: a tap sends nothing); an answer, here or elsewhere, shows the next at the same place, and the last closes sheet and bar. Show in chat, Escape and a swipe down fold it, keeping typed answers and returning focus to Answer; Show in chat scrolls to the card; a reopened sheet sits at the bottom. An answer in the sheet sends one request while the chat's card is also mounted. A refused answer keeps the sheet on that request. Keep planning denies a plan and focuses the composer, sending nothing else, unless the user opened, folded or stepped the sheet, or pressed, clicked or typed in it, before the reply, however the queue moved on by itself (a press counts from its start, so holding the next request's Allow keeps the sheet open); like the card's buttons it is disabled while the Daemon is disconnected. The folded sheet stays mounted, hidden and inert, and another modal's focus trap passes over it when choosing the top modal. The sheet and the chat's card share one draft, one decision in flight and one link launch per request; the sheet stays on the request shown as others come and go; focus stays on a stepping arrow, and moves to the composer's collapse control when the last request goes while the sheet holds it, or while it is open and the focused answer button, disabled while it sends, has dropped focus to the page. Wide screens show the inline cards only."
+    },
+    {
       "id": "acp.plan-modal",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -4972,9 +5011,24 @@
       "id": "acp.lost-queued-response",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-lost-queued-response.spec.ts", "src/hooks/acpSession/reducer.test.ts"],
-      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
-      "notes": "#5401: a prompt the daemon queued whose POST response never reaches the tab clears the busy Stop button and the ghost user bubble once the queue lists it, and the prompt shows once."
+      "specs": [
+        "tests/acp-lost-queued-response.spec.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/PromptStrips.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useAcpSession.ts"
+      ],
+      "notes": "A prompt whose reply is lost clears the busy Stop button and ghost bubble once the queue lists it. A disconnected POST retries with the same ID and reconciles the replay. The hook reuses that ID in the worker-not-ready fallback and retires cleared rows. It keeps a held row visible after an uncertain replay or a failed removal. An accepted submission clears its draft even if its queue row has since drained. An edit that reaches the server before its row closes the editor only when the enqueue or a follow-up PATCH confirms the text. Reopening preserves a pending edit and reconciliation keeps the latest text. If reconciliation fails after the server accepts the POST, the client reports the error and follows the server's row through drain. An intentional repeat gets a new ID."
+    },
+    {
+      "id": "acp.prompt-idempotency",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-prompt-idempotency.spec.ts"],
+      "notes": "#6722: A controlled proxy drops the reply after the Daemon accepts. Concurrent retries retain one edited queue row, and replay after drain never readds it. Direct sends and steers reach the fake ACP Agent once per ID, including a direct replay after Daemon restart. Drop and Clear suppress late enqueues across restart, and Send now still promotes the edited row. A malformed or contradictory reset reply or an Agent exit before replying holds the queue across restart. GET /queue marks the held row, Send now and edits are blocked, and dropping the marked row lets the follow-up drain. An explicit Agent refusal with the same numeric code as a runner failure leaves the ID retryable."
     },
     {
       "id": "acp.queued-strip-tooltip",
@@ -4995,7 +5049,8 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "The queue strip explains an unconfirmed delivery, leaves the held row removable, and disables Send now while it holds the queue."
     },
     {
       "id": "acp.submit-repins-transcript",
@@ -6106,7 +6161,7 @@
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
       "components": ["web/src/hooks/useAcpSession.ts"],
-      "notes": "Queue lists reconcile after Clear (#6279). Tests cover both admission paths, independent Session reads and sends, Clear deadlines, retiring old cached retries, and re-listing after manual recovery (#6602)."
+      "notes": "Queue lists reconcile after Clear (#6279). Held rows stay visible until Clear all succeeds. Tests cover both admission paths, independent Session reads and sends, Clear deadlines, retiring old cached retries, and re-listing after manual recovery (#6602)."
     },
     {
       "id": "acp.story.queue-clear-order",
@@ -6133,7 +6188,8 @@
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx"
-      ]
+      ],
+      "notes": "Keyboard recall skips held rows. The editor keeps its draft if the row becomes held or the save is refused. Only one explicit save per row can be in flight, and an accepted edit clears only the draft it saved."
     },
     {
       "id": "acp.story.composer-toolbar-insert",
@@ -7204,7 +7260,7 @@
       "risk": "low",
       "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
-      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
+      "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
     },
     {
       "id": "sidebar.list-options-name",

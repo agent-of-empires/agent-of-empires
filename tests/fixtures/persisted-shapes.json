@@ -585,6 +585,9 @@
         }
       },
       "project_path": "string",
+      "prompt_receipts": {
+        "prompt-id": "string"
+      },
       "queued_prompt_next_seq": "number",
       "queued_prompts": [
         {
@@ -785,7 +788,8 @@
       "suggestion": {
         "id": "string",
         "profile": "string",
-        "provider_id": "string"
+        "provider_id": "string",
+        "source_url": "string"
       },
       "terminal_handoff": {
         "context": {

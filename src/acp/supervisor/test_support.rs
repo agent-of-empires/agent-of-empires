@@ -225,6 +225,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    pub(crate) async fn test_insert_worker_reset_error(
+        &self,
+        session_id: &str,
+        outcome: crate::acp::acp_client::ResetSessionOutcome,
+    ) {
+        let (client, _tx) = AcpClient::fake_for_test_reset_error(
+            AcpSessionId(format!("acp-{session_id}")),
+            outcome,
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
