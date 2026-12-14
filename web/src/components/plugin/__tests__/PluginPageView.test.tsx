@@ -53,12 +53,14 @@ function Host({
   readOnly = false,
   link = null,
   onBack = () => {},
+  initial = null,
 }: {
+  initial?: string | null;
   readOnly?: boolean;
   link?: string | null;
   onBack?: () => void;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(initial);
   return (
     <PluginPageView
       pluginId="acme.kit"
@@ -523,6 +525,16 @@ describe("PluginPageView", () => {
     expect(h.openSession.mock.calls).toEqual([["u/v", "/session/u%2Fv"]]);
     expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
     expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
+  });
+
+  it("keeps a reloaded split's session while the first poll has not named the page yet", async () => {
+    h.pages = null;
+    h.mint.mockResolvedValue(true);
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    const { rerender } = render(<Host initial="s" />);
+    h.pages = [board];
+    rerender(<Host initial="s" />);
+    expect(await screen.findByText("session s")).toBeTruthy();
   });
 
   it("drops the split's session when a narrowed viewport turns the split off", async () => {

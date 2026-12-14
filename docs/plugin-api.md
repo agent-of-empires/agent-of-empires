@@ -909,8 +909,8 @@ id = "my_pane"
 | `title` | string | page only | Page name shown in the dashboard. Required on a `page`. |
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
-| `split_view` | bool | no | Page only; requires `api_version >= 44`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session below the page. See [Page bridge](#page-bridge). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
+| `split_view` | bool | no | Page only; requires `api_version >= 44`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session below the page. See [Page bridge](#page-bridge). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |

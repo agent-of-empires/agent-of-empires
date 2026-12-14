@@ -212,10 +212,11 @@ export function PluginPageView({
   }, [split, onSelectSession]);
   // Off, whether toggled, on a narrowed viewport or with the page gone, the split drops its session, so the dashboard stops treating it as open.
   useEffect(() => {
-    // Narrowing and frame loss have no handler to do this in.
+    // Narrowing and frame loss have no handler to do this in. Not before the first poll: until then no page has
+    // declared split view, and a reload would lose `?session=`.
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (!split && selectedSessionId) onSelectSession(null);
-  }, [split, selectedSessionId, onSelectSession]);
+    if (!split && selectedSessionId && pages !== null) onSelectSession(null);
+  }, [split, selectedSessionId, onSelectSession, pages]);
   useEffect(() => {
     shownRef.current = shown;
     port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
