@@ -1158,8 +1158,8 @@ pub fn replies_configured(instance: &Instance) -> bool {
 /// Whether an approved integration declares that it feeds this Session's pane transcript, which
 /// is what makes the structured surface of a pane runtime drawable. Deliberately not gated on
 /// live status: a stopped or archived pane keeps the turns it recorded, and `acp_replay` reads
-/// them, so discovery has to outlast the process. A `custom_agents` or `agent_command_override`
-/// entry for the tool launches another program, which feeds nothing.
+/// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
+/// another program, which feeds nothing.
 pub fn transcript_provided(instance: &Instance) -> bool {
     !instance.is_structured()
         && super::registry().active().any(|plugin| {
