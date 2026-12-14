@@ -2,8 +2,8 @@
 //!
 //! AoE owns only what it wrote: every install records the files it placed and
 //! their content hash, so an update or an uninstall touches those files and
-//! nothing else. A target AoE did not install is left untouched and the install
-//! is refused before any file is written.
+//! nothing else. A target AoE cannot prove it wrote is left untouched and the
+//! install is refused before any file is written.
 
 use std::path::{Path, PathBuf};
 
@@ -51,7 +51,8 @@ pub struct Extension {
     pub display_name: String,
     /// Installed plugin directory the sources are read from.
     pub plugin_dir: PathBuf,
-    /// Absolute host config directory the files are written under.
+    /// Absolute host config directory the files are written under, with every
+    /// symlink already resolved.
     pub config_dir: PathBuf,
     pub files: Vec<ExtensionFile>,
 }
@@ -62,8 +63,7 @@ impl Extension {
         self.config_dir.join(target)
     }
 
-    /// The extension one declaration describes, or `None` when the host has no
-    /// home directory to place it in.
+    /// The extension one declaration describes.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_declaration(
         plugin_id: &str,
@@ -73,7 +73,8 @@ impl Extension {
         plugin_dir: &Path,
         declaration: &AgentExtensionDeclaration,
         home: &Path,
-        session: &crate::session::config::SessionConfig,
+        config: &crate::session::Config,
+        profile: &str,
     ) -> Self {
         Self {
             plugin_id: plugin_id.to_string(),
@@ -81,7 +82,7 @@ impl Extension {
             tool: tool.to_string(),
             display_name: display_name.to_string(),
             plugin_dir: plugin_dir.to_path_buf(),
-            config_dir: resolve_config_dir(declaration, tool, home, session),
+            config_dir: resolve_config_dir(declaration, tool, home, config, profile),
             files: declaration
                 .files
                 .iter()
@@ -100,22 +101,59 @@ fn resolve_config_dir(
     declaration: &AgentExtensionDeclaration,
     tool: &str,
     home: &Path,
-    session: &crate::session::config::SessionConfig,
+    config: &crate::session::Config,
+    profile: &str,
 ) -> PathBuf {
-    if let Some(root) = session.agent_config_dir_for(tool, home) {
-        return root;
+    if let Some(root) = config.session.agent_config_dir_for(tool, home) {
+        return resolved_root(&root);
     }
+    let host_env = host_environment(config, profile);
     if let Some(value) = declaration
         .config_dir_env_var
         .as_deref()
-        .and_then(std::env::var_os)
-        .filter(|value| !value.is_empty())
+        .and_then(|var| crate::hooks::resolve_config_dir_override(var, &host_env))
         .map(PathBuf::from)
         .filter(|value| value.is_absolute())
     {
-        return value;
+        return resolved_root(&value);
     }
-    home.join(&declaration.config_dir)
+    resolved_root(&home.join(&declaration.config_dir))
+}
+
+/// The Session's host environment, which its launch exports: the layer core
+/// inherits for the profile, then the profile's own configured entries.
+fn host_environment(config: &crate::session::Config, profile: &str) -> Vec<String> {
+    let mut env: Vec<String> = crate::session::environment::inherited_host_env(profile)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    env.extend(config.environment.iter().cloned());
+    env
+}
+
+/// `dir` with every symlink resolved, so the write anchors on a real directory
+/// rather than a link a process sharing the sandbox could swap. A directory that
+/// does not exist yet is resolved through its nearest existing ancestor.
+fn resolved_root(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = dir.canonicalize() {
+        return canonical;
+    }
+    let mut existing = dir;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) {
+        match existing.canonicalize() {
+            Ok(canonical) => {
+                let mut root = canonical;
+                root.extend(tail.iter().rev());
+                return root;
+            }
+            Err(_) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+        }
+    }
+    dir.to_path_buf()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,11 +179,14 @@ struct RecordedFile {
 }
 
 impl Record {
-    /// Whether AoE wrote `target` and it still holds exactly what it wrote.
-    fn owns(&self, target: &str, contents: &str) -> bool {
-        self.files
-            .iter()
-            .any(|file| file.target == target && file.sha256 == digest(contents.as_bytes()))
+    /// Whether AoE wrote `target` in this exact directory and it still holds
+    /// exactly what it wrote.
+    fn owns(&self, config_dir: &Path, target: &str, contents: &[u8]) -> bool {
+        self.config_dir == config_dir
+            && self
+                .files
+                .iter()
+                .any(|file| file.target == target && file.sha256 == digest(contents))
     }
 }
 
@@ -154,6 +195,17 @@ impl Record {
 pub struct Uninstall {
     pub removed: Vec<String>,
     pub kept: Vec<String>,
+}
+
+/// What one target holds, as far as AoE can prove.
+enum Target {
+    /// No entry at the path.
+    Missing,
+    /// A regular file with these bytes.
+    Present(Vec<u8>),
+    /// An entry AoE cannot read or verify: a symlink, a directory, or a file it
+    /// cannot open.
+    Unverifiable,
 }
 
 fn records_dir() -> Result<PathBuf> {
@@ -238,7 +290,7 @@ fn records_for_plugin(plugin_id: &str) -> Result<Vec<Record>> {
 ///
 /// Two active plugins claiming the same tool make the offer ambiguous, so
 /// neither is offered until one of them stops claiming it.
-pub fn offer(tool: &str, config: &crate::session::Config) -> Option<Extension> {
+pub fn offer(tool: &str, config: &crate::session::Config, profile: &str) -> Option<Extension> {
     let home = dirs::home_dir()?;
     let registry = crate::plugin::registry();
     let mut offers: Vec<Extension> = registry
@@ -260,7 +312,8 @@ pub fn offer(tool: &str, config: &crate::session::Config) -> Option<Extension> {
                         dir,
                         declaration,
                         &home,
-                        &config.session,
+                        config,
+                        profile,
                     ))
                 })
         })
@@ -290,7 +343,7 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
     }))
 }
 
-/// Targets that already exist and that AoE did not install.
+/// Targets that already exist and that AoE did not install, or cannot verify.
 pub fn external_files(extension: &Extension) -> Vec<String> {
     let record = load_record(&extension.plugin_id, &extension.tool)
         .ok()
@@ -299,10 +352,13 @@ pub fn external_files(extension: &Extension) -> Vec<String> {
         .files
         .iter()
         .filter_map(|file| {
-            let current = read_target(extension, &file.target).ok().flatten()?;
-            let owned = record
-                .as_ref()
-                .is_some_and(|record| record.owns(&file.target, &current));
+            let owned = match read_target(extension, &file.target) {
+                Target::Present(bytes) => record
+                    .as_ref()
+                    .is_some_and(|record| record.owns(&extension.config_dir, &file.target, &bytes)),
+                Target::Missing => return None,
+                Target::Unverifiable => false,
+            };
             (!owned).then(|| extension.host_path(&file.target).display().to_string())
         })
         .collect()
@@ -312,8 +368,12 @@ pub fn external_files(extension: &Extension) -> Vec<String> {
 ///
 /// An extension the user already answered for is not asked about again, and one
 /// whose files another tool owns is left alone rather than offered and refused.
-pub fn pending_offer(tool: &str, config: &crate::session::Config) -> Option<Extension> {
-    let extension = offer(tool, config)?;
+pub fn pending_offer(
+    tool: &str,
+    config: &crate::session::Config,
+    profile: &str,
+) -> Option<Extension> {
+    let extension = offer(tool, config, profile)?;
     match decided(&extension) {
         Ok(Some(State::Installed)) | Ok(Some(State::Skipped)) => None,
         // An update is offered only while AoE still owns every target file.
@@ -330,81 +390,184 @@ pub fn pending_offer(tool: &str, config: &crate::session::Config) -> Option<Exte
 
 /// Write every declared file, then record them as AoE's.
 ///
-/// One target AoE did not install refuses the whole install, so a refusal never
-/// leaves a half-written extension or an overwritten user file.
+/// One target AoE cannot prove it wrote refuses the whole install before any
+/// file is written, so a refusal never leaves a half-written extension or an
+/// overwritten user file.
 pub fn install(extension: &Extension) -> Result<()> {
-    let record = load_record(&extension.plugin_id, &extension.tool)?;
+    // Plugin install, update and removal hold this lock, so an acceptance cannot
+    // race its plugin's removal.
+    let _operation = crate::plugin::install::begin_operation()?;
+    verify_installed_instance(extension)?;
+
+    let mut record = load_record(&extension.plugin_id, &extension.tool)?;
+    if let Some(old) = record.take() {
+        if old.config_dir != extension.config_dir {
+            // The declaration moved the directory: retire what AoE still owns
+            // under the old one before writing anything under the new one.
+            remove_recorded(&old)?;
+        } else {
+            record = Some(old);
+        }
+    }
+
     let mut planned = Vec::with_capacity(extension.files.len());
     for file in &extension.files {
         let source = extension.plugin_dir.join(&file.source);
         let contents = std::fs::read(&source)
             .with_context(|| format!("reading {} from the plugin", source.display()))?;
-        let existing = read_target(extension, &file.target).with_context(|| {
-            format!(
+        let target = read_target(extension, &file.target);
+        let owned = record.as_ref().is_some_and(|record| match &target {
+            Target::Present(bytes) => record.owns(&extension.config_dir, &file.target, bytes),
+            Target::Missing | Target::Unverifiable => false,
+        });
+        match target {
+            Target::Missing => {}
+            Target::Present(_) if owned => {}
+            Target::Present(_) => bail!(
+                "{} already exists and AoE did not install it; AoE left it untouched. Move it away, or remove the extension, and try again",
+                extension.host_path(&file.target).display()
+            ),
+            Target::Unverifiable => bail!(
                 "{} exists and AoE cannot tell whether it installed it; AoE left it untouched",
                 extension.host_path(&file.target).display()
-            )
-        })?;
-        if let Some(current) = existing {
-            if !record
-                .as_ref()
-                .is_some_and(|record| record.owns(&file.target, &current))
-            {
-                bail!(
-                    "{} already exists and AoE did not install it; AoE left it untouched. Move it away, or remove the extension, and try again",
-                    extension.host_path(&file.target).display()
-                );
-            }
+            ),
         }
         planned.push((file, contents));
     }
+
+    // Targets the previous declaration installed in the same directory and this
+    // one omits are retired here, so a rename leaves nothing behind that a later
+    // removal would not know about.
+    if let Some(record) = &record {
+        for file in &record.files {
+            if extension
+                .files
+                .iter()
+                .any(|planned| planned.target == file.target)
+            {
+                continue;
+            }
+            crate::session::remove_file_no_follow_if(
+                &record.config_dir,
+                Path::new(&file.target),
+                |bytes| digest(bytes) == file.sha256,
+            )
+            .with_context(|| {
+                format!(
+                    "removing {}",
+                    record.config_dir.join(&file.target).display()
+                )
+            })?;
+        }
+    }
+
+    let mut written: Vec<RecordedFile> = Vec::with_capacity(planned.len());
     for (file, contents) in &planned {
-        crate::session::replace_file_no_follow(
+        if let Err(error) = crate::session::replace_file_no_follow(
             &extension.config_dir,
             Path::new(&file.target),
             contents,
-        )
-        .with_context(|| format!("writing {}", extension.host_path(&file.target).display()))?;
+        ) {
+            // Keep whatever already landed on disk owned, so a retry or a plugin
+            // removal finds it instead of reading it as the user's file.
+            if !written.is_empty() {
+                save_record(&record_for(extension, Choice::Installed, written.clone()))?;
+            }
+            return Err(error).with_context(|| {
+                format!("writing {}", extension.host_path(&file.target).display())
+            });
+        }
+        written.push(RecordedFile {
+            target: file.target.clone(),
+            sha256: digest(contents),
+        });
     }
-    save_record(&Record {
+
+    save_record(&record_for(extension, Choice::Installed, written))
+}
+
+fn record_for(extension: &Extension, choice: Choice, files: Vec<RecordedFile>) -> Record {
+    Record {
         schema_version: RECORD_SCHEMA_VERSION,
         plugin_id: extension.plugin_id.clone(),
         plugin_version: extension.plugin_version.clone(),
         tool: extension.tool.clone(),
         config_dir: extension.config_dir.clone(),
-        choice: Choice::Installed,
-        files: planned
-            .iter()
-            .map(|(file, contents)| RecordedFile {
-                target: file.target.clone(),
-                sha256: digest(contents),
-            })
-            .collect(),
-    })
+        choice,
+        files,
+    }
+}
+
+/// Refuse an acceptance that no longer names the installed plugin, because the
+/// plugin may have been updated, disabled or removed while the offer was open.
+fn verify_installed_instance(extension: &Extension) -> Result<()> {
+    let manifest_path = extension.plugin_dir.join("aoe-plugin.toml");
+    let text = std::fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "reading {}; the companion extension was not installed",
+            manifest_path.display()
+        )
+    })?;
+    let manifest = aoe_plugin_api::PluginManifest::from_toml_str(&text).with_context(|| {
+        format!(
+            "parsing {}; the companion extension was not installed",
+            manifest_path.display()
+        )
+    })?;
+    if manifest.id.as_str() != extension.plugin_id || manifest.version != extension.plugin_version {
+        bail!(
+            "the plugin {} is now {}, not {}; open a new Session to review its companion extension",
+            extension.plugin_id,
+            manifest.version,
+            extension.plugin_version
+        );
+    }
+    let declared = manifest
+        .agent_integrations
+        .iter()
+        .filter(|integration| integration.tool == extension.tool)
+        .find_map(|integration| integration.extension.as_ref())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the plugin {} no longer declares a companion extension for {}; nothing was installed",
+                extension.plugin_id,
+                extension.tool
+            )
+        })?;
+    let mut declared: Vec<(String, String)> = declared
+        .files
+        .iter()
+        .map(|file| (file.source.clone(), file.target.clone()))
+        .collect();
+    let mut offered: Vec<(String, String)> = extension
+        .files
+        .iter()
+        .map(|file| (file.source.clone(), file.target.clone()))
+        .collect();
+    declared.sort();
+    offered.sort();
+    if declared != offered {
+        bail!(
+            "the plugin {} changed the files of its companion extension; open a new Session to review them",
+            extension.plugin_id
+        );
+    }
+    Ok(())
 }
 
 /// Record that the user does not want this extension, so the offer is not
 /// repeated for this plugin and tool.
 ///
-/// Declining an update keeps the files AoE installed and still owns; only the
-/// recorded version moves to the one the user declined.
+/// Declining an update keeps the files AoE installed, the directory it wrote
+/// them in, and its ownership of them; only the answered version moves.
 pub fn skip(extension: &Extension) -> Result<()> {
     if let Some(mut record) = load_record(&extension.plugin_id, &extension.tool)?
         .filter(|record| record.choice == Choice::Installed && !record.files.is_empty())
     {
         record.plugin_version = extension.plugin_version.clone();
-        record.config_dir = extension.config_dir.clone();
         return save_record(&record);
     }
-    save_record(&Record {
-        schema_version: RECORD_SCHEMA_VERSION,
-        plugin_id: extension.plugin_id.clone(),
-        plugin_version: extension.plugin_version.clone(),
-        tool: extension.tool.clone(),
-        config_dir: extension.config_dir.clone(),
-        choice: Choice::Skipped,
-        files: Vec::new(),
-    })
+    save_record(&record_for(extension, Choice::Skipped, Vec::new()))
 }
 
 /// Remove the files AoE installed and still owns.
@@ -434,38 +597,38 @@ pub fn uninstall_plugin(plugin_id: &str) -> Result<Uninstall> {
 }
 
 fn remove_recorded(record: &Record) -> Result<Uninstall> {
-    let extension = Extension {
-        plugin_id: record.plugin_id.clone(),
-        plugin_version: record.plugin_version.clone(),
-        tool: record.tool.clone(),
-        display_name: record.tool.clone(),
-        plugin_dir: PathBuf::new(),
-        config_dir: record.config_dir.clone(),
-        files: Vec::new(),
-    };
     let mut outcome = Uninstall::default();
     for file in &record.files {
-        let Some(current) = read_target(&extension, &file.target)? else {
-            continue;
-        };
-        if digest(current.as_bytes()) == file.sha256 {
-            std::fs::remove_file(extension.host_path(&file.target)).with_context(|| {
-                format!("removing {}", extension.host_path(&file.target).display())
-            })?;
-            outcome
-                .removed
-                .push(extension.host_path(&file.target).display().to_string());
-        } else {
-            outcome
-                .kept
-                .push(extension.host_path(&file.target).display().to_string());
+        let path = record.config_dir.join(&file.target);
+        let removed = crate::session::remove_file_no_follow_if(
+            &record.config_dir,
+            Path::new(&file.target),
+            |bytes| digest(bytes) == file.sha256,
+        )
+        .with_context(|| format!("removing {}", path.display()))?;
+        if removed {
+            outcome.removed.push(path.display().to_string());
+        } else if std::fs::symlink_metadata(&path).is_ok() {
+            outcome.kept.push(path.display().to_string());
         }
     }
     Ok(outcome)
 }
 
-fn read_target(extension: &Extension, target: &str) -> Result<Option<String>> {
-    crate::session::read_file_no_follow(&extension.config_dir, Path::new(target))
+fn read_target(extension: &Extension, target: &str) -> Target {
+    let path = extension.host_path(target);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Target::Missing,
+        Err(_) => Target::Unverifiable,
+        Ok(metadata) if !metadata.is_file() => Target::Unverifiable,
+        Ok(_) => match crate::session::read_file_no_follow_bytes(
+            &extension.config_dir,
+            Path::new(target),
+        ) {
+            Ok(Some(bytes)) => Target::Present(bytes),
+            _ => Target::Unverifiable,
+        },
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -509,6 +672,11 @@ mod tests {
 
     impl Fixture {
         fn extension(&self, version: &str) -> Extension {
+            self.extension_with(version, &[FIRST, SECOND])
+        }
+
+        fn extension_with(&self, version: &str, targets: &[&str]) -> Extension {
+            self.publish_manifest(version, targets);
             Extension {
                 plugin_id: "acme.omp".to_string(),
                 plugin_version: version.to_string(),
@@ -516,17 +684,30 @@ mod tests {
                 display_name: "OMP".to_string(),
                 plugin_dir: self.plugin_dir.clone(),
                 config_dir: self.temp.path().join(".omp/agent"),
-                files: vec![
-                    ExtensionFile {
+                files: targets
+                    .iter()
+                    .map(|target| ExtensionFile {
                         source: SOURCE.to_string(),
-                        target: FIRST.to_string(),
-                    },
-                    ExtensionFile {
-                        source: SOURCE.to_string(),
-                        target: SECOND.to_string(),
-                    },
-                ],
+                        target: target.to_string(),
+                    })
+                    .collect(),
             }
+        }
+
+        /// The installed manifest the acceptance is checked against.
+        fn publish_manifest(&self, version: &str, targets: &[&str]) {
+            let files = targets
+                .iter()
+                .map(|target| {
+                    format!("[[agent_integrations.extension.files]]\nsource = \"{SOURCE}\"\ntarget = \"{target}\"\n")
+                })
+                .collect::<String>();
+            let manifest = format!(
+                "id = \"acme.omp\"\nname = \"Acme\"\nversion = \"{version}\"\napi_version = 41\n\n\
+                 [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp\"\n\n\
+                 [agent_integrations.extension]\nconfig_dir = \".omp/agent\"\n{files}"
+            );
+            std::fs::write(self.plugin_dir.join("aoe-plugin.toml"), manifest).unwrap();
         }
 
         fn content(&self, extension: &Extension, target: &str) -> String {
@@ -577,6 +758,33 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn install_refuses_a_symlink_it_cannot_verify() {
+        let fixture = fixture();
+        let extension = fixture.extension("1.0.0");
+        let outside = fixture.temp.path().join("outside.js");
+        std::fs::write(&outside, "not AoE's").unwrap();
+        std::fs::create_dir_all(extension.host_path(FIRST).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, extension.host_path(FIRST)).unwrap();
+
+        let error = install(&extension).unwrap_err().to_string();
+
+        assert!(error.contains("left it untouched"), "{error}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "not AoE's");
+        assert!(
+            std::fs::symlink_metadata(extension.host_path(FIRST))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is left as found"
+        );
+        assert_eq!(
+            external_files(&extension),
+            vec![extension.host_path(FIRST).display().to_string()]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn an_update_replaces_what_aoe_wrote_and_stops_at_a_users_edit() {
         let fixture = fixture();
         let first = fixture.extension("1.0.0");
@@ -599,6 +807,45 @@ mod tests {
         let error = install(&third).unwrap_err().to_string();
         assert!(error.contains("left it untouched"), "{error}");
         assert_eq!(fixture.content(&third, SECOND), "mine");
+        assert_eq!(
+            fixture.content(&third, FIRST),
+            "v2",
+            "a conflict at the second target must leave the first exactly as it was"
+        );
+        assert_eq!(
+            decided(&third).unwrap(),
+            Some(State::UpdateAvailable),
+            "the recorded version still answers for the installed files"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_update_retires_a_target_the_new_declaration_omits() {
+        let fixture = fixture();
+        install(&fixture.extension("1.0.0")).unwrap();
+
+        let renamed = fixture.extension_with("2.0.0", &[FIRST]);
+        install(&renamed).unwrap();
+
+        assert!(renamed.host_path(FIRST).exists());
+        assert!(
+            !renamed.host_path(SECOND).exists(),
+            "a target the declaration dropped is removed, so removal knows every file"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_acceptance_for_a_plugin_that_changed_is_refused() {
+        let fixture = fixture();
+        let offered = fixture.extension("1.0.0");
+        fixture.publish_manifest("2.0.0", &[FIRST, SECOND]);
+
+        let error = install(&offered).unwrap_err().to_string();
+
+        assert!(error.contains("open a new Session"), "{error}");
+        assert!(!offered.host_path(FIRST).exists());
     }
 
     #[test]
@@ -644,6 +891,28 @@ mod tests {
         let outcome = uninstall(&second).unwrap();
         assert_eq!(outcome.removed.len(), 2, "{outcome:?}");
         assert!(!second.host_path(FIRST).exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn declining_an_update_keeps_the_directory_aoe_wrote_into() {
+        let fixture = fixture();
+        let installed = fixture.extension("1.0.0");
+        install(&installed).unwrap();
+        fixture.publish("v2");
+        let moved = fixture.extension("2.0.0");
+        let mut moved = Extension {
+            config_dir: fixture.temp.path().join(".omp/other"),
+            ..moved
+        };
+
+        skip(&moved).unwrap();
+
+        moved.config_dir = installed.config_dir.clone();
+        assert_eq!(decided(&moved).unwrap(), Some(State::Installed));
+        let outcome = uninstall(&moved).unwrap();
+        assert_eq!(outcome.removed.len(), 2, "{outcome:?}");
+        assert!(!installed.host_path(FIRST).exists());
     }
 
     #[test]

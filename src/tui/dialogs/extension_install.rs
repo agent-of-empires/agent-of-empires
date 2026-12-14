@@ -7,6 +7,7 @@ use ratatui::widgets::*;
 use super::DialogResult;
 use crate::plugin::companion_extension::Extension;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
+use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 pub struct ExtensionInstallDialog {
@@ -15,6 +16,9 @@ pub struct ExtensionInstallDialog {
     selected: bool, // true = Install, false = Skip
     is_update: bool,
     scroll_offset: u16,
+    /// Rows the question and file list occupy once wrapped, so scrolling
+    /// reaches the last one at any width.
+    content_rows: u16,
     install_button_area: Rect,
     skip_button_area: Rect,
     /// The hovered button. Visual only; never changes `selected`.
@@ -33,6 +37,7 @@ impl ExtensionInstallDialog {
             selected: true,
             is_update,
             scroll_offset: 0,
+            content_rows: 0,
             install_button_area: Rect::default(),
             skip_button_area: Rect::default(),
             hover: HoverState::default(),
@@ -95,8 +100,7 @@ impl ExtensionInstallDialog {
                 DialogResult::Continue
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let total_lines = self.build_content_lines().len() as u16;
-                if self.scroll_offset + 1 < total_lines {
+                if self.scroll_offset + 1 < self.content_rows {
                     self.scroll_offset += 1;
                 }
                 DialogResult::Continue
@@ -105,8 +109,24 @@ impl ExtensionInstallDialog {
         }
     }
 
-    fn build_content_lines(&self) -> Vec<Line<'_>> {
+    /// The question and file list, in source lines. Wrapping happens at render
+    /// time so a narrow dialog wraps rather than clips.
+    fn build_content_lines(&self) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        if self.is_update {
+            lines.push(Line::from(format!(
+                "The plugin for {} ships a new version of its companion extension. \
+                 Update it for this machine?",
+                self.extension.display_name
+            )));
+        } else {
+            lines.push(Line::from(format!(
+                "The plugin for {} ships an extension that runs inside the agent. \
+                 Install it for this machine?",
+                self.extension.display_name
+            )));
+        }
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Files AoE writes:",
             Style::default().bold(),
@@ -116,29 +136,24 @@ impl ExtensionInstallDialog {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "AoE records these files and replaces or removes only those it",
-        ));
-        lines.push(Line::from(
-            "wrote. A file it did not install stays exactly as it is.",
+            "AoE records these files and replaces or removes only those it wrote. \
+             A file it did not install stays exactly as it is.",
         ));
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "The extension runs inside the agent, so it can read what the",
+            "The extension runs inside the agent, so it can read what the agent sees, \
+             including prompts. Skipping it changes nothing else, and AoE does not ask \
+             again for this agent.",
         ));
-        lines.push(Line::from(
-            "agent sees, including prompts. Skipping it changes nothing else,",
-        ));
-        lines.push(Line::from("and AoE does not ask again for this agent."));
         lines
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let content_lines = self.build_content_lines();
-        // 8 rows of chrome: 2 block borders, 3 header, 2 buttons, 1 content top border.
-        let content_height = content_lines.len() as u16 + 8;
+        let height = content_lines.len() as u16 + 9;
 
         let dialog_width = 68.min(area.width.saturating_sub(4));
-        let dialog_height = (content_height + 6).min(area.height.saturating_sub(4));
+        let dialog_height = height.min(area.height.saturating_sub(4));
         let title = format!(" {} Companion Extension ", self.extension.display_name);
         let block = super::toned_dialog_block(title, theme.accent, theme.accent);
         let (_, inner) =
@@ -147,41 +162,24 @@ impl ExtensionInstallDialog {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // header
-                Constraint::Min(1),    // content
+                Constraint::Min(1),    // question and files, scrollable
                 Constraint::Length(2), // buttons
             ])
             .split(inner);
 
-        let header_text = if self.is_update {
-            format!(
-                "The plugin for {} ships a new version of its companion\nextension. Update it for this machine?",
-                self.extension.display_name
-            )
-        } else {
-            format!(
-                "The plugin for {} ships an extension that runs\ninside the agent. Install it for this machine?",
-                self.extension.display_name
-            )
-        };
-        let header = Paragraph::new(header_text)
-            .style(Style::default().fg(theme.text))
-            .wrap(Wrap { trim: true });
-        frame.render_widget(header, chunks[0]);
-
-        let visible_lines: Vec<Line> = content_lines
-            .into_iter()
-            .skip(self.scroll_offset as usize)
-            .collect();
-        let content_paragraph = Paragraph::new(visible_lines)
+        let width = chunks[0].width.max(1);
+        self.content_rows = content_lines
+            .iter()
+            .map(|line| wrapped_line_count(line, width))
+            .sum::<usize>() as u16;
+        if self.scroll_offset >= self.content_rows {
+            self.scroll_offset = self.content_rows.saturating_sub(1);
+        }
+        let content_paragraph = Paragraph::new(content_lines)
             .style(Style::default().fg(theme.dimmed))
             .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(theme.border)),
-            );
-        frame.render_widget(content_paragraph, chunks[1]);
+            .scroll((self.scroll_offset, 0));
+        frame.render_widget(content_paragraph, chunks[0]);
 
         let install_style = if self.selected {
             Style::default().fg(theme.running).bold()
@@ -205,28 +203,51 @@ impl ExtensionInstallDialog {
         let install_w = install_label.chars().count() as u16;
         let skip_w = skip_label.chars().count() as u16;
         let total = prefix + install_w + gap + skip_w;
-        let button_area = chunks[2];
+        let button_area = chunks[1];
         if button_area.width >= total {
             let left_pad = (button_area.width - total) / 2;
             let install_x = button_area.x + left_pad + prefix;
             let skip_x = install_x + install_w + gap;
             self.install_button_area = Rect::new(install_x, button_area.y, install_w, 1);
             self.skip_button_area = Rect::new(skip_x, button_area.y, skip_w, 1);
+            let buttons = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(install_label, install_style),
+                Span::raw("    "),
+                Span::styled(skip_label, skip_style),
+            ]);
+            frame.render_widget(
+                Paragraph::new(buttons).alignment(Alignment::Center),
+                Rect::new(button_area.x, button_area.y, button_area.width, 1),
+            );
         } else {
-            self.install_button_area = Rect::default();
-            self.skip_button_area = Rect::default();
+            // Too narrow for one row: stack the actions so both stay visible and
+            // clickable.
+            self.install_button_area = Rect::new(button_area.x, button_area.y, install_w, 1);
+            self.skip_button_area = Rect::new(button_area.x, button_area.y + 1, skip_w, 1);
+            for (label, style, row) in [
+                (install_label, install_style, button_area.y),
+                (skip_label, skip_style, button_area.y + 1),
+            ] {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(label, style)))
+                        .alignment(Alignment::Center),
+                    Rect::new(button_area.x, row, button_area.width, 1),
+                );
+            }
+            self.install_button_area = Rect::new(
+                button_area.x + button_area.width.saturating_sub(install_w) / 2,
+                button_area.y,
+                install_w,
+                1,
+            );
+            self.skip_button_area = Rect::new(
+                button_area.x + button_area.width.saturating_sub(skip_w) / 2,
+                button_area.y + 1,
+                skip_w,
+                1,
+            );
         }
-
-        let buttons = Line::from(vec![
-            Span::raw("  "),
-            Span::styled(install_label, install_style),
-            Span::raw("    "),
-            Span::styled(skip_label, skip_style),
-        ]);
-        frame.render_widget(
-            Paragraph::new(buttons).alignment(Alignment::Center),
-            button_area,
-        );
 
         if let Some(rect) = self
             .hover
@@ -242,6 +263,8 @@ mod tests {
     use super::*;
     use crate::plugin::companion_extension::ExtensionFile;
     use crate::tui::dialogs::test_keys::key;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
     use std::path::PathBuf;
 
     fn dialog() -> ExtensionInstallDialog {
@@ -264,6 +287,23 @@ mod tests {
             },
             is_update,
         )
+    }
+
+    fn render_at(dialog: &mut ExtensionInstallDialog, width: u16, height: u16) -> Buffer {
+        let theme = crate::tui::styles::load_theme("empire");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| dialog.render(frame, frame.area(), &theme))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn text(buffer: &Buffer) -> String {
+        buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
     }
 
     #[test]
@@ -316,6 +356,7 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        assert!(text.contains("new version"), "{text}");
         assert!(text.contains("stays exactly as it is"), "{text}");
     }
 
@@ -330,5 +371,47 @@ mod tests {
         assert!(dialog.handle_hover(21, 5));
         assert_eq!(dialog.hover.current(), Some(dialog.skip_button_area));
         assert!(dialog.selected, "hover must not flip the selection");
+    }
+
+    #[test]
+    fn a_narrow_dialog_keeps_both_actions_visible_and_clickable() {
+        let mut dialog = dialog();
+        let buffer = render_at(&mut dialog, 26, 20);
+        let drawn = text(&buffer);
+
+        assert!(drawn.contains("[Install (y)]"), "{drawn}");
+        assert!(drawn.contains("[Skip (Esc)]"), "{drawn}");
+        assert!(!dialog.install_button_area.is_empty());
+        assert!(!dialog.skip_button_area.is_empty());
+        assert!(
+            matches!(
+                dialog.handle_click(dialog.skip_button_area.x, dialog.skip_button_area.y),
+                Some(DialogResult::Cancel)
+            ),
+            "the stacked Skip control answers a click"
+        );
+    }
+
+    #[test]
+    fn scrolling_reaches_the_last_wrapped_row() {
+        let mut dialog = dialog();
+        render_at(&mut dialog, 26, 20);
+
+        let rows = dialog.content_rows;
+        assert!(rows > 10, "a 26-column dialog wraps the text: {rows}");
+        for _ in 0..40 {
+            dialog.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(
+            dialog.scroll_offset,
+            rows - 1,
+            "Down stops at the last wrapped row"
+        );
+
+        let scrolled = text(&render_at(&mut dialog, 26, 20));
+        assert!(
+            scrolled.contains("agent."),
+            "only the last wrapped row is left, so its tail is reachable: {scrolled}"
+        );
     }
 }

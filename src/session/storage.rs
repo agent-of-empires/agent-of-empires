@@ -371,7 +371,56 @@ fn split_no_follow_rel<'a>(
 /// is the fail-closed answer.
 #[cfg(unix)]
 pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
+    Ok(read_file_no_follow_impl(root, rel, || {})?.and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+/// [`read_file_no_follow`] without the UTF-8 decode, for callers that verify a
+/// file's bytes rather than parse them.
+#[cfg(unix)]
+pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
     read_file_no_follow_impl(root, rel, || {})
+}
+
+/// Delete `root`/`rel` when it is a regular file whose bytes satisfy `matches`.
+///
+/// The unlink runs through the parent-directory descriptor the no-follow walk
+/// opened, and the entry's identity is checked again right before it, so a link
+/// or a swap below `root` neither redirects the deletion nor removes a different
+/// file. `false` when the entry is missing, is not a regular file, or its bytes
+/// no longer satisfy `matches`.
+#[cfg(unix)]
+pub(crate) fn remove_file_no_follow_if(
+    root: &Path,
+    rel: &Path,
+    matches: impl Fn(&[u8]) -> bool,
+) -> Result<bool> {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::fstatat;
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+
+    let Some(entry) = open_no_follow(root, rel, || {})? else {
+        return Ok(false);
+    };
+    if !matches(&entry.bytes) {
+        return Ok(false);
+    }
+    let Ok(current) = fstatat(
+        &entry.dir,
+        entry.name.as_os_str(),
+        AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) else {
+        return Ok(false);
+    };
+    if current.st_dev as i64 != entry.device || current.st_ino as u64 != entry.inode {
+        return Ok(false);
+    }
+    unlinkat(
+        &entry.dir,
+        entry.name.as_os_str(),
+        UnlinkatFlags::NoRemoveDir,
+    )
+    .with_context(|| format!("removing {} under {}", rel.display(), root.display()))?;
+    Ok(true)
 }
 
 /// `after_inspect` runs once the final entry has been classified, before it is opened.
@@ -380,7 +429,29 @@ fn read_file_no_follow_impl(
     root: &Path,
     rel: &Path,
     after_inspect: impl FnOnce(),
-) -> Result<Option<String>> {
+) -> Result<Option<Vec<u8>>> {
+    open_no_follow(root, rel, after_inspect).map(|entry| entry.map(|entry| entry.bytes))
+}
+
+/// A regular file read through the no-follow walk, with the descriptor of the
+/// directory that holds it.
+#[cfg(unix)]
+struct AnchoredEntry {
+    dir: std::os::fd::OwnedFd,
+    name: std::ffi::OsString,
+    bytes: Vec<u8>,
+    /// `dev_t` and `ino_t` widen differently per platform, so both are stored
+    /// widened and compared the same way.
+    device: i64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn open_no_follow(
+    root: &Path,
+    rel: &Path,
+    after_inspect: impl FnOnce(),
+) -> Result<Option<AnchoredEntry>> {
     use nix::fcntl::{open, openat, OFlag};
     use nix::sys::stat::{fstat, Mode};
     use std::io::Read;
@@ -455,20 +526,55 @@ fn read_file_no_follow_impl(
     if !regular(after.st_mode) || after.st_dev != before.st_dev || after.st_ino != before.st_ino {
         return Ok(None);
     }
-    let mut content = String::new();
-    Ok(file.read_to_string(&mut content).ok().map(|_| content))
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(AnchoredEntry {
+        dir,
+        name: file_name.to_os_string(),
+        bytes,
+        device: after.st_dev as i64,
+        inode: after.st_ino as u64,
+    }))
 }
 
 /// Windows keeps the check-then-open the unix arm closes; the sandbox this guards against
 /// is Linux and macOS only.
 #[cfg(not(unix))]
 pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
+    Ok(read_file_no_follow_bytes(root, rel)?.and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
     split_no_follow_rel(rel, "read_file_no_follow")?;
     let path = root.join(rel);
     Ok(fs::symlink_metadata(&path)
         .is_ok_and(|metadata| metadata.is_file())
-        .then(|| fs::read_to_string(&path).ok())
+        .then(|| fs::read(&path).ok())
         .flatten())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn remove_file_no_follow_if(
+    root: &Path,
+    rel: &Path,
+    matches: impl Fn(&[u8]) -> bool,
+) -> Result<bool> {
+    split_no_follow_rel(rel, "remove_file_no_follow_if")?;
+    let path = root.join(rel);
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(false);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(false);
+    };
+    if !matches(&bytes) {
+        return Ok(false);
+    }
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    Ok(true)
 }
 
 /// Serial for the per-attempt temp name in [`replace_file_no_follow`], so two
@@ -5133,7 +5239,7 @@ mod tests {
             nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
         })
         .unwrap();
-        assert_eq!(content.as_deref(), Some("original"));
+        assert_eq!(content.as_deref(), Some(b"original".as_slice()));
 
         let writer = nix::fcntl::open(
             &path,

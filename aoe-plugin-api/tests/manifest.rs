@@ -388,8 +388,16 @@ fn an_extension_declares_relative_files_and_only_from_api_41() {
         format!("[agent_integrations.extension]\nconfig_dir = \"{config_dir}\"\n{files}")
     };
 
-    // At least one file: the table cannot be declared empty.
-    assert!(PluginManifest::from_toml_str(&manifest(&declared(".agent", ""))).is_err());
+    // At least one file: an otherwise valid API-41 manifest cannot declare the
+    // table with an explicit empty list.
+    let empty = format!(
+        "id = \"dev.example.extension\"\nname = \"Extension\"\nversion = \"0.1.0\"\napi_version = 41\n\n{}",
+        manifest(&declared(".agent", "files = []\n"))
+    );
+    let error = PluginManifest::from_toml_str(&empty)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("1 to 16 files"), "{error}");
 
     let parsed = parse(
         41,

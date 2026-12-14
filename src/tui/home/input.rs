@@ -8427,7 +8427,7 @@ impl HomeView {
             std::path::Path::new(&data.path),
         );
         if let Some(extension) =
-            crate::plugin::companion_extension::pending_offer(tool_name, &config)
+            crate::plugin::companion_extension::pending_offer(tool_name, &config, &data.profile)
         {
             let is_update = matches!(
                 crate::plugin::companion_extension::decided(&extension),
