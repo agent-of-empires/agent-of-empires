@@ -679,7 +679,7 @@ pub enum PagePlacement {
     /// An icon button in the top bar.
     #[default]
     Header,
-    /// A row in the sidebar (API v43).
+    /// A row in the sidebar (API v41).
     Sidebar,
 }
 
@@ -2801,8 +2801,8 @@ impl PluginManifest {
                 continue;
             }
             check(
-                self.api_version >= 43 || u.placement != Some(PagePlacement::Sidebar),
-                format!("ui[{i}].placement = \"sidebar\" requires api_version >= 43"),
+                self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
+                format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
             );
             // The id is a URL path segment of the page route.
             check(
@@ -3479,7 +3479,7 @@ mod tests {
     }
 
     #[test]
-    fn page_placement_is_page_only_and_sidebar_needs_api_43() {
+    fn page_placement_is_page_only_and_sidebar_needs_api_41() {
         let page = |api: u32, extra: &str| {
             format!(
                 "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
@@ -3490,32 +3490,32 @@ mod tests {
             ("placement = \"header\"\n", Some(PagePlacement::Header)),
             ("placement = \"sidebar\"\n", Some(PagePlacement::Sidebar)),
         ] {
-            let m = PluginManifest::from_toml_str(&page(43, extra)).expect("parses");
+            let m = PluginManifest::from_toml_str(&page(41, extra)).expect("parses");
             assert_eq!(m.ui[0].placement, want, "{extra:?}");
         }
         rejects(&[
             (
-                "sidebar before api_version 43",
-                page(42, "placement = \"sidebar\"\n"),
-                "placement = \"sidebar\" requires api_version >= 43",
+                "sidebar before api_version 41",
+                page(40, "placement = \"sidebar\"\n"),
+                "placement = \"sidebar\" requires api_version >= 41",
             ),
             (
                 "placement on another slot",
                 format!(
-                    "{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"sidebar\"\n"
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"sidebar\"\n"
                 ),
                 "only valid on a page slot",
             ),
             (
                 "the default placement on another slot",
                 format!(
-                    "{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"header\"\n"
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"header\"\n"
                 ),
                 "only valid on a page slot",
             ),
             (
                 "unknown placement",
-                page(43, "placement = \"footer\"\n"),
+                page(41, "placement = \"footer\"\n"),
                 "unknown variant",
             ),
         ]);
