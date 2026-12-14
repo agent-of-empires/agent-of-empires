@@ -172,17 +172,21 @@ fn resolve_host_creation(
             std::path::Path::new(&body.path),
         )?
     };
-    // A project's own agent outranks the profile default for sessions started in
-    // it. An explicit `--tool` and a fork's agent still win over both, so an
-    // unreadable registry must not refuse a request whose agent is already decided.
-    let needs_project_agent =
-        body.tool.trim().is_empty() && options.command.is_none() && inherited_tool.is_none();
-    if !body.scratch && needs_project_agent {
-        if let Some(tool) = crate::session::projects::default_tool_override(
+    // Skipped when the agent and sandbox are already decided, so an unreadable registry
+    // cannot refuse the request. Forks keep their source's agent and the profile's sandbox default.
+    let needs_project_agent = body.tool.trim().is_empty() && options.command.is_none();
+    let needs_project_sandbox = !(body.sandbox || options.no_sandbox);
+    if !body.scratch && inherited_tool.is_none() && (needs_project_agent || needs_project_sandbox) {
+        if let Some(project) = crate::session::projects::find_by_canonical_path_strict(
             profile,
             std::path::Path::new(&body.path),
         )? {
-            config.session.default_tool = Some(tool);
+            if project.overrides.default_tool.is_some() {
+                config.session.default_tool = project.overrides.default_tool;
+            }
+            if let Some(enabled) = project.overrides.sandbox_enabled {
+                config.sandbox.enabled_by_default = enabled;
+            }
         }
     }
     if !options.projects.is_empty() {
