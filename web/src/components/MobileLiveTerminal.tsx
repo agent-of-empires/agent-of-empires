@@ -772,7 +772,15 @@ export function MobileLiveTerminal({
   const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
-    <div className="absolute inset-0" data-live-terminal>
+    <div
+      className="absolute inset-0"
+      data-live-terminal
+      onDragOver={(e) => input.onDragOver(e.nativeEvent)}
+      onDrop={(e) => {
+        // Like click-to-type, a touch device keeps its keyboard closed.
+        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+      }}
+    >
       <div
         ref={scrollerRef}
         onScroll={onScrollerScroll}

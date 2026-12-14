@@ -247,24 +247,30 @@ impl ContainerRuntime {
         name: &str,
         command: &mut std::process::Command,
     ) -> Result<bool> {
-        self.container_exists_via(name, command, None)
+        Ok(self.inspect_existing(name, command, None)?.is_some())
     }
 
-    /// [`Self::does_container_exist`] that kills the probe once `cancel` fires.
-    pub fn does_container_exist_until_cancelled(
+    /// Whether the container exists and is not being removed. Kills the probe once `cancel` fires.
+    pub fn does_container_remain_until_cancelled(
         &self,
         name: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<bool> {
-        self.container_exists_via(name, &mut self.base.command(), Some(cancel))
+        let command = &mut self.base.command();
+        let Some(output) = self.inspect_existing(name, command, Some(cancel))? else {
+            return Ok(false);
+        };
+        let inspected: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let status = inspected.pointer("/0/State/Status").and_then(Value::as_str);
+        Ok(!matches!(status, Some("removing" | "dead")))
     }
 
-    fn container_exists_via(
+    fn inspect_existing(
         &self,
         name: &str,
         command: &mut std::process::Command,
         cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<bool> {
+    ) -> Result<Option<std::process::Output>> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 command.args(["container", "inspect", name]);
@@ -279,11 +285,11 @@ impl ContainerRuntime {
             None => self.base.probe_output(command)?,
         };
         if !output.status.success() {
-            return self
-                .base
-                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr));
+            self.base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr))?;
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(output))
     }
 
     pub fn is_container_running(&self, name: &str) -> Result<bool> {

@@ -519,6 +519,9 @@
         "generation": "number",
         "op": "string"
       },
+      "mcp_links": [
+        "string"
+      ],
       "mcp_toggles": {
         "docs": "boolean"
       },

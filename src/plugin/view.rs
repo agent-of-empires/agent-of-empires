@@ -48,6 +48,8 @@ pub struct PluginPageView {
     pub capabilities: Vec<String>,
     /// The page opted in to receive the `?link=` value of its dashboard URL.
     pub deep_link: bool,
+    /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
+    pub placement: &'static str,
     /// The page opted in to showing the session it opens in a pane below itself.
     pub split_view: bool,
 }
@@ -109,6 +111,7 @@ impl LoadedPlugin {
                 url: page_url(self.id(), &u.id),
                 capabilities: self.capability_ids(),
                 deep_link: u.deep_link,
+                placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
             })
     }

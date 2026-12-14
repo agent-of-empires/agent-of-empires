@@ -1207,6 +1207,76 @@ mod tests {
             .expect("spawn fake agent")
     }
 
+    /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
+    /// stdio` does, and reports its version in `_meta` with no `agentInfo`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_adapter_starts_with_its_declared_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = dir.path().join("zzgrok.sh");
+        let adapter = bin.join("zzgrok");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ $# -eq 2 ] && [ \"$1\" = agent ] && [ \"$2\" = stdio ] || exit 64\n\
+             while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  \
+             case $line in\n    \
+             *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"_meta\":{\"agentVersion\":\"1.0.112\"}}}\\n' \"$id\" ;;\n    \
+             *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sid-1\"}}\\n' \"$id\" ;;\n  \
+             esac\ndone\n",
+        )
+        .unwrap();
+        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
+        assert!(std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&adapter)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plugin = dir.path().join("plugin");
+        std::fs::create_dir_all(plugin.join("bin")).unwrap();
+        std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+
+        for (adapter_args, starts) in [
+            (r#"["agent", "stdio"]"#, true),
+            (r#"["agent stdio"]"#, false),
+            ("[]", false),
+        ] {
+            let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
+                "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
+                 adapter_args = {adapter_args}\n\
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n"
+            ))
+            .unwrap();
+            let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(
+                "acme.grok",
+                Some(&plugin),
+                "zzgrok",
+                &acp,
+                None,
+            )
+            .unwrap();
+            let mut config = reset_fake_spawn_config(&adapter, &cwd);
+            config.spec = resolved.spec;
+            let client = AcpClient::spawn(config, AcpSessionId("declared-args".into())).await;
+            assert_eq!(
+                client.is_ok(),
+                starts,
+                "adapter_args = {adapter_args}: {:?}",
+                client.as_ref().err()
+            );
+            if let Ok(client) = client {
+                let _ = client.shutdown().await;
+            }
+        }
+    }
+
     /// Events until the channel closes, as `kind[:detail]` strings; a startup
     /// error fails the test.
     #[cfg(unix)]
