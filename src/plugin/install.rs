@@ -2076,6 +2076,11 @@ fn remove_external(id: &str) -> Result<()> {
     // recorded, first so an interruption cannot lose it. The daemon clears the
     // rows once no worker of this plugin runs, now or at its next start.
     persist_suggestions_cleanup(id, true)?;
+    // The extension runs inside the agent, so it must not outlive the plugin
+    // that owns it. A file the user changed is kept and reported.
+    if let Err(error) = super::companion_extension::uninstall_plugin(id) {
+        bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed");
+    }
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;

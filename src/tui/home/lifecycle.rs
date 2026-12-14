@@ -168,6 +168,8 @@ impl HomeView {
             pending_repo_trust_recovery: None,
             hooks_install_dialog: None,
             pending_hooks_install_data: None,
+            extension_install_dialog: None,
+            pending_extension_install_data: None,
             volume_ignores_glob_dialog: None,
             pending_volume_ignores_glob_data: None,
             welcome_dialog: None,

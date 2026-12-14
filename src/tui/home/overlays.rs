@@ -122,6 +122,7 @@ impl HomeView {
             || self.context_menu.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.welcome_dialog.is_some()

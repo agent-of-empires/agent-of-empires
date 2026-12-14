@@ -22,6 +22,39 @@ fn render(env: &mut TestEnv) -> Buffer {
 /// clicked through `HomeView`, closes it via its own key handling.
 #[test]
 #[serial]
+fn the_extension_offer_takes_its_own_clicks_and_records_the_skip() {
+    use crate::plugin::companion_extension::{self, Extension, ExtensionFile, State};
+    let mut env = create_test_env_with_sessions(1);
+    env.view.open_new_session_dialog();
+    let app_dir = crate::session::get_app_dir().unwrap();
+    let extension = Extension {
+        plugin_id: "acme.omp".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        tool: "omp".to_string(),
+        display_name: "OMP".to_string(),
+        plugin_dir: app_dir.join("plugins/acme.omp"),
+        config_dir: app_dir.join("agent-config"),
+        files: vec![ExtensionFile {
+            source: "extension/aoe-status.js".to_string(),
+            target: "extensions/aoe-status.js".to_string(),
+        }],
+    };
+    env.view.extension_install_dialog = Some(crate::tui::dialogs::ExtensionInstallDialog::new(
+        &extension, false,
+    ));
+    let buf = render(&mut env);
+    let (x, y) = crate::tui::dialogs::test_render::find(&buf, "[Skip (Esc)]");
+    assert!(env.view.handle_dialog_click(x, y));
+    assert!(env.view.extension_install_dialog.is_none());
+    assert!(env.view.new_dialog.is_some(), "skipping keeps the session");
+    assert_eq!(
+        companion_extension::decided(&extension).unwrap(),
+        Some(State::Skipped)
+    );
+}
+
+#[test]
+#[serial]
 fn a_clicked_hint_closes_its_dialog_through_the_key_path() {
     use crate::session::config::SortOrder;
     use crate::tui::dialogs::test_render::find;

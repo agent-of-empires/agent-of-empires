@@ -1400,6 +1400,7 @@ impl HomeView {
             mcp_login_dialog,
             new_group_dialog,
             restart_dialog,
+            extension_install_dialog,
             hooks_install_dialog,
             volume_ignores_glob_dialog,
             repo_trust_dialog,
@@ -1981,6 +1982,7 @@ impl HomeView {
             || self.new_group_dialog.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.welcome_dialog.is_some()
