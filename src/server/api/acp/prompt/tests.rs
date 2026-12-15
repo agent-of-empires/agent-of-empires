@@ -430,6 +430,7 @@ fn park_on_armed_rate_limit(state: &AppState, id: &str) {
             2,
             &Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         )
         .expect("seed the park");
@@ -993,6 +994,7 @@ async fn conditional_cancel_after_the_turn_ended_is_stale_with_no_turn_seq() {
             3,
             &Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             },
             crate::time::Timestamp::now().as_millis(),
         )
@@ -2433,6 +2435,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     if busy {
@@ -4809,6 +4812,12 @@ async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure()
         super::super::PaneAnswer::Answered
     ));
     assert!(fixture.reply_path.exists());
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.reply_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
 
     let revived = super::super::PaneApprovals::with_store(store);
     let published = super::super::pane_published_approval(&instance, &revived)

@@ -9,9 +9,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
-    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentIntegrationContribution,
-    AgentKeyDeclaration, AgentProfileDeclaration, AgentResumeDeclaration, AgentTrustValue,
-    AgentYoloDeclaration,
+    AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentHookStatus,
+    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
+    AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
     AgentIntegrationPrompt, AgentIntegrationReply, AgentIntegrationResponse,
@@ -1275,6 +1275,30 @@ pub(crate) fn owns_status(
     }
 }
 
+/// Whether the session's declared agent reports a running turn through hooks, so its
+/// Idle is a hook write rather than the pane fallback's guess.
+pub(crate) fn declares_hook_status(instance: &Instance) -> bool {
+    if instance.is_structured() || !instance.may_be_declared() {
+        return false;
+    }
+    let Ok(config) = effective_config(instance) else {
+        return false;
+    };
+    if !config.session.agent_hooks {
+        return false;
+    }
+    instance
+        .declared_agent_in(&config.session)
+        .is_some_and(|agent| {
+            agent.contribution().hooks.as_ref().is_some_and(|hooks| {
+                hooks
+                    .events
+                    .iter()
+                    .any(|event| event.status == Some(AgentHookStatus::Running))
+            })
+        })
+}
+
 pub fn configured(instance: &Instance) -> bool {
     configured_for(instance, false)
 }
@@ -1771,15 +1795,17 @@ impl std::fmt::Display for ReportFailure {
 
 impl std::error::Error for ReportFailure {}
 
-/// Owner and liveness rules for a report.
+/// Owner, mode and size rules for a report or a durable reply.
 ///
 /// A sandboxed provider runs inside the container, where the writing uid is the
 /// container's (root in the AoE images), and on rootful Linux the host sees
 /// that uid unchanged. Only root can create a root-owned file, and root can
 /// already write any session's status, so this admits no writer that could not
-/// spoof one already. The report's pid is a container-namespace (or VM) pid, so
-/// the freshness bound is what proves it is live there.
-fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+/// spoof one already.
+fn check_file_shape(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
     let owner = meta.uid();
     if owner != nix::unistd::geteuid().as_raw() && !(sandboxed && owner == 0) {
         return Err(ReportFailure::rejected(
@@ -1799,11 +1825,29 @@ fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<
             "integration report exceeds size limit",
         ));
     }
+    Ok(())
+}
+
+/// Owner, mode, size and freshness rules for a report.
+///
+/// The report's pid is a container-namespace (or VM) pid, so the freshness
+/// bound is what proves it is live there.
+fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)?;
     let modified = meta.modified().map_err(ReportFailure::rejected)?;
     if !modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE) {
         return Err(ReportFailure::stale("integration report expired"));
     }
     Ok(())
+}
+
+/// Durable replies outlive the report window so recovery after a restart still
+/// finds them; only the owner, mode and size checks apply.
+fn check_reply_file(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)
 }
 
 /// One read of an integration report.
@@ -2185,7 +2229,7 @@ pub(crate) fn published_reply_choice(
     if bytes.len() > MAX_REPORT_BYTES {
         return None;
     }
-    check_file(&meta, instance.is_sandboxed()).ok()?;
+    check_reply_file(&meta, instance.is_sandboxed()).ok()?;
     let reply: StoredReply = serde_json::from_slice(&bytes).ok()?;
     if reply.schema_version != 1
         || reply.response_id.is_empty()
@@ -2335,6 +2379,7 @@ contains = "working"
 "#,
         )]));
 
+        assert!(crate::tmux::has_pane_detector("pane-rules-test", "helper"));
         let plan = crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
             .expect("a declaration with pane rules gives its agent a detector");
         for (screen, expected) in [
@@ -2742,6 +2787,29 @@ oneshot_flag = "-p"
             .unwrap_err()
             .to_string()
             .contains("size limit"));
+    }
+
+    #[test]
+    fn check_reply_file_ignores_age_and_keeps_shape_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reply.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false).is_ok());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("mode 0600"));
     }
 
     #[cfg(target_os = "linux")]
@@ -4201,6 +4269,105 @@ oneshot_flag = "-p"
                 "{expected}: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
+        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
+        use crate::session::Status;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let tool = |name: &str, event: &str, field: &str| {
+            format!(
+                r#"
+[[agent_integrations]]
+tool = "{name}"
+command = "{name}"
+
+[agent_integrations.hooks]
+settings_rel_path = ".{name}/hooks/aoe.json"
+format = "json_settings"
+
+[[agent_integrations.hooks.events]]
+event = "{event}"
+{field}
+"#
+            )
+        };
+        let manifest = format!(
+            r#"id = "acme.hooks-only"
+name = "Hooks only"
+version = "0.1.0"
+api_version = 36
+{}{}{}{}{}"#,
+            tool("hook-status", "UserPromptSubmit", "status = \"running\""),
+            tool("hook-idle-only", "Stop", "status = \"idle\""),
+            tool(
+                "hook-identity",
+                "SessionStart",
+                "identity_field = \"session_id\""
+            ),
+            tool("hook-custom", "UserPromptSubmit", "status = \"running\""),
+            tool("hook-override", "UserPromptSubmit", "status = \"running\""),
+        );
+        install_test_manifest("acme.hooks-only", &manifest);
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("hook-custom".into(), "hook-custom".into());
+            config
+                .session
+                .agent_command_override
+                .insert("hook-override".into(), "hook-override".into());
+        })
+        .unwrap();
+        super::super::reload_registry();
+
+        let shown = |tool: &str, view: crate::session::View, status: Status| {
+            let mut inst = Instance::new("hooks-shown-status", "/tmp");
+            inst.tool = tool.into();
+            inst.command = tool.into();
+            inst.view = view;
+            inst.status = status;
+            (
+                inst.shown_status(),
+                SessionRead::from_instance(&inst).status,
+            )
+        };
+        use crate::session::View::{Structured, Terminal};
+        let cases = [
+            ("hook-status", Terminal, Status::Idle, Status::Idle),
+            ("hook-status", Terminal, Status::Unknown, Status::Unknown),
+            ("hook-status", Structured, Status::Unknown, Status::Running),
+            ("hook-idle-only", Terminal, Status::Idle, Status::Running),
+            ("hook-identity", Terminal, Status::Idle, Status::Running),
+            ("hook-custom", Terminal, Status::Idle, Status::Running),
+            ("hook-override", Terminal, Status::Idle, Status::Running),
+        ];
+        for (tool, view, status, want) in cases {
+            let (shown_status, wire) = shown(tool, view, status);
+            assert_eq!(shown_status, want, "{tool} {view:?} {status:?}");
+            assert_eq!(
+                wire,
+                WireStatus::from(want),
+                "{tool} {view:?} {status:?} wire"
+            );
+        }
+
+        crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
+        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
+        assert_eq!(shown_status, Status::Running, "agent hooks off");
+        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
+
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
+        assert_eq!(shown_status, Status::Running, "unreadable config");
+        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
     }
 
     /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep

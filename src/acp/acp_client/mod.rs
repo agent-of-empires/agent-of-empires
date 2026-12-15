@@ -1537,6 +1537,7 @@ mod shutdown_tests {
                 events
                     .send(Event::Stopped {
                         reason: "filled".into(),
+                        initiator: None,
                     })
                     .await
                     .unwrap();
@@ -1549,6 +1550,7 @@ mod shutdown_tests {
                 events
                     .send(Event::Stopped {
                         reason: "blocked".into(),
+                        initiator: None,
                     })
                     .await
                     .unwrap();

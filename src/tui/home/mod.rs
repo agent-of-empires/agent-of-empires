@@ -374,6 +374,7 @@ pub struct HomeView {
     pub(super) sort_order: SortOrder,
     pub(super) group_by: GroupByMode,
     pub(super) row_tag_mode: crate::session::config::RowTagMode,
+    pub(super) one_letter_profile_tags: bool,
     pub(super) show_activity_age: bool,
     pub(super) show_structured_badge: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
@@ -462,6 +463,10 @@ pub struct HomeView {
     pub(super) telemetry_ask: bool,
     /// Click targets on that line: `true` shares, `false` declines.
     pub(super) telemetry_ask_targets: Vec<(bool, Rect)>,
+    /// Pending setting notices the schema can describe, oldest first; the first one shows.
+    pub(super) setting_notices: Vec<crate::session::config::SettingNotice>,
+    /// Click target of `dismiss` on that line while it is drawn.
+    pub(super) setting_notice_dismiss: Option<Rect>,
     pub(super) tips_dialog: Option<super::dialogs::TipsDialog>,
     pub(super) tips_unseen: usize,
     pub(super) pending_tip_pop: Option<&'static crate::tips::Tip>,

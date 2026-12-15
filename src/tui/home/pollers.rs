@@ -271,7 +271,7 @@ impl HomeView {
         if self.creating_stub_id.is_some() {
             return Err("A session is already being created");
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             return Err("No agent is available. Set one up before starting a suggestion");
         }
         let profile = self.config_profile();
