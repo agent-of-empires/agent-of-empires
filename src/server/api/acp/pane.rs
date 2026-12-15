@@ -8,7 +8,7 @@
 //! longer has to be the one that reads the snapshot and writes the pane.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aoe_plugin_api::agent_integration::{
@@ -193,7 +193,7 @@ impl PaneApprovals {
 }
 
 /// The accepted decisions a previous Daemon kept, newest first when over the cap.
-fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
+fn load_settled(path: &Path) -> HashMap<String, Settled> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
@@ -218,7 +218,7 @@ fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
     settled
 }
 
-fn save_settled(path: &PathBuf, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
+fn save_settled(path: &Path, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
