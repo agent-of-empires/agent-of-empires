@@ -2837,6 +2837,10 @@ async fn replay_managed_launch(
     }
     retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
 
+    // The migrations between the two Daemons take this lock, so refuse a bad one before the stop.
+    try_lock_serve().with_context(|| {
+        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
+    })?;
     if announce {
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
@@ -3218,6 +3222,10 @@ async fn stop_daemon_locked(
             );
         }
     }
+    // A lease that cannot be taken after the exit must be refused while the Daemon still runs.
+    transaction.try_lifetime().with_context(|| {
+        format!("Cannot use the lifetime lock; the Daemon (PID {pid}) was left running")
+    })?;
     anyhow::ensure!(
         crate::process::process_birth_identity(pid as u32)?.as_ref() == Some(&birth)
             && !process.exited()?,

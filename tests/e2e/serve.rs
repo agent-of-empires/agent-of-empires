@@ -4857,3 +4857,37 @@ fn stop_refuses_state_while_another_process_holds_the_lifetime_lease() {
         "the authorized Daemon must still have been stopped"
     );
 }
+
+/// Nothing may be signalled for a stop or restart that could not finish afterwards.
+#[test]
+#[parallel]
+fn an_invalid_lock_file_leaves_the_daemon_running() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = TuiTestHarness::new_in_tmp("stop_invalid_lock");
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let daemon = daemon_pid(&h).expect("the Daemon publishes its PID");
+    for (lock, action) in [
+        ("daemon/lifetime.lock", "--stop"),
+        ("daemon/lifetime.lock", "--restart"),
+        ("serve.lock", "--restart"),
+    ] {
+        let path = app.join(lock);
+        let valid = std::fs::metadata(&path).expect("lock file").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .expect("invalidate the lock file");
+        let stderr = h.run_cli_err(&["serve", action]);
+        std::fs::set_permissions(&path, valid).expect("restore the lock file");
+        assert!(
+            stderr.contains(&format!("the Daemon (PID {daemon}) was left running")),
+            "{lock} {action}: {stderr}"
+        );
+        assert!(
+            pid_alive(daemon as i32),
+            "{lock} {action} stopped the Daemon"
+        );
+        assert_eq!(daemon_pid(&h), Some(daemon), "{lock} {action}");
+    }
+    h.run_cli_ok(&["serve", "--stop"]);
+}
