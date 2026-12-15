@@ -4628,6 +4628,12 @@ exit 0
         let saved = app.join("serve.saved_passphrase");
         std::fs::write(&saved, original).unwrap();
         std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Otherwise the successor binds a random port another test may hold (#6362).
+        let successor_port = crate::harness::bind_saved_port(std::net::Ipv4Addr::LOCALHOST)
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(app.join("serve.last_port"), successor_port.to_string()).unwrap();
         let predecessor = daemon_pid(&h).unwrap();
         if reconnect_fails {
             h.spawn(&["--profile", "client-only"]);
@@ -4662,6 +4668,7 @@ exit 0
                         && running != original
                     {
                         let (port, token) = loopback_serve_endpoint(&h)?;
+                        assert_eq!(port, successor_port, "successor ignored serve.last_port");
                         if !login_status_required(port, &token)? {
                             return Err("successor passphrase gate is not ready".to_owned());
                         }
