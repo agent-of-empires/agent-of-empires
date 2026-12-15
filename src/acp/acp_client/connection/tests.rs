@@ -1738,7 +1738,9 @@ async fn request_error_then_eof_survives_public_event_backpressure() {
             seen.try_send(id.clone()).expect("one prompt");
             Vec::new()
         }).await;
-        fake.cmd_tx.send(ClientCmd::Prompt(PromptInput::text("retry this input"))).await.unwrap();
+        fake.cmd_tx.send(ClientCmd::Prompt(PromptInput::from(vec![
+            ContentBlock::Text(TextContent::new("retry this input")),
+        ]))).await.unwrap();
         let id = request.recv().await.expect("agent received the prompt");
         while !matches!(fake.event_rx.recv().await.expect("turn started before closure"), Event::TurnStarted { .. }) {}
         let queue = fake.event_queue.upgrade().expect("connection owns event queue");

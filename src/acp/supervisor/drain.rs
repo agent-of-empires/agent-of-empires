@@ -1771,12 +1771,12 @@ mod tests {
         let drain = recovery_test_drain(&supervisor, id);
         let (at_writer, arrived) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel();
-        sink.test_run_on_writer(move || {
+        supervisor.test_run_on_writer(move || {
             at_writer.send(()).unwrap();
             let _ = held.recv_timeout(Duration::from_secs(10));
         });
         arrived.recv_timeout(Duration::from_secs(5)).unwrap();
-        sink.test_fill_write_queue();
+        supervisor.test_fill_write_queue();
 
         let mut stale = Event::AcpSessionAssigned {
             acp_session_id: "stale-id".into(),
