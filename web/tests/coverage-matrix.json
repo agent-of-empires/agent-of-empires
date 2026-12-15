@@ -2074,6 +2074,19 @@
       "components": []
     },
     {
+      "id": "wizard.companion-extension-offer",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "components": [
+        "web/src/components/session-wizard/AgentExtensionDialog.tsx",
+        "web/src/components/session-wizard/ConfirmCreateDialog.tsx",
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "src/server/api/agent_extensions.rs"
+      ],
+      "notes": "The Daemon's offer for the agent's companion extension pauses a create: Install or Update answers through the decision endpoint, Skip answers skip, and a stale or refused answer shows a toast and still sends the create. The Daemon endpoint tests cover install, skip, a stale offer, and a target the user owns."
+    },
+    {
       "id": "modal.focus-trap",
       "kind": "vitest",
       "risk": "medium",

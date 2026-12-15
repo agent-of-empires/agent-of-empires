@@ -8,8 +8,8 @@ use tui_input::Input;
 use super::bindings::{self, ActionId};
 use super::live_send::LiveKey;
 use super::{
-    live_send, DragKind, HomeView, NamespaceIntent, PermissionResponseTarget, PreviewSelection,
-    TerminalMode, ViewMode,
+    live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
+    PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
 };
 use crate::session::config::repo_config;
 use crate::session::config::{
@@ -1833,6 +1833,44 @@ impl HomeView {
         }
         // These follow-ups to a new-session submit float over the still-open
         // dialog, so they route first, matching `handle_key`.
+        if let Some(offer) = self
+            .extension_install_dialog
+            .as_ref()
+            .map(|dialog| dialog.offer().clone())
+        {
+            let result = self
+                .extension_install_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.handle_click(col, row));
+            if let Some(result) = result {
+                let data = self.pending_extension_install_data.take();
+                match result {
+                    DialogResult::Continue => {}
+                    // Skipping is an answer, not a cancelled session.
+                    DialogResult::Cancel => {
+                        self.extension_install_dialog = None;
+                        if let Some(data) = &data {
+                            self.record_extension_skip(&offer, data);
+                        }
+                        if let Some(data) = data {
+                            self.pending_dialog_click_action =
+                                self.maybe_confirm_volume_ignores_globs(data);
+                        }
+                    }
+                    DialogResult::Submit(_) => {
+                        self.extension_install_dialog = None;
+                        if let Some(data) = &data {
+                            self.install_companion_extension(&offer, data);
+                        }
+                        if let Some(data) = data {
+                            self.pending_dialog_click_action =
+                                self.maybe_confirm_volume_ignores_globs(data);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(dialog) = &self.hooks_install_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 match result {
@@ -1849,7 +1887,7 @@ impl HomeView {
                                 self.hooks_install_dialog = None;
                                 if let Some(data) = self.pending_hooks_install_data.take() {
                                     self.pending_dialog_click_action =
-                                        self.maybe_confirm_volume_ignores_globs(data);
+                                        self.offer_companion_extension(data);
                                 }
                             }
                             Err(e) => {
@@ -2331,7 +2369,7 @@ impl HomeView {
                     return None;
                 }
 
-                self.maybe_confirm_volume_ignores_globs(data)
+                self.offer_companion_extension(data)
             }
         }
     }
@@ -2817,6 +2855,30 @@ impl HomeView {
             return None;
         }
 
+        if let Some(dialog) = &mut self.extension_install_dialog {
+            let result = dialog.handle_key(key);
+            let offer = dialog.offer().clone();
+            match result {
+                DialogResult::Continue => {}
+                // Skipping is an answer, not a cancelled session.
+                DialogResult::Cancel => {
+                    self.extension_install_dialog = None;
+                    if let Some(data) = self.pending_extension_install_data.take() {
+                        self.record_extension_skip(&offer, &data);
+                        return self.maybe_confirm_volume_ignores_globs(data);
+                    }
+                }
+                DialogResult::Submit(_) => {
+                    self.extension_install_dialog = None;
+                    if let Some(data) = self.pending_extension_install_data.take() {
+                        self.install_companion_extension(&offer, &data);
+                        return self.maybe_confirm_volume_ignores_globs(data);
+                    }
+                }
+            }
+            return None;
+        }
+
         if let Some(dialog) = &mut self.hooks_install_dialog {
             match dialog.handle_key(key) {
                 DialogResult::Continue => {}
@@ -2831,7 +2893,7 @@ impl HomeView {
                         Ok(()) => {
                             self.hooks_install_dialog = None;
                             if let Some(data) = self.pending_hooks_install_data.take() {
-                                return self.maybe_confirm_volume_ignores_globs(data);
+                                return self.offer_companion_extension(data);
                             }
                         }
                         Err(e) => tracing::warn!(target: "tui.input", "Failed to save config: {e}"),
@@ -8377,11 +8439,72 @@ impl HomeView {
         }
     }
 
+    /// Ask the Daemon for the agent's companion extension offer, then carry on
+    /// with the creation. An agent no plugin claims, or one the user already
+    /// answered for, creates the session without a prompt.
+    pub(super) fn offer_companion_extension(&mut self, data: NewSessionData) -> Option<Action> {
+        let tool_name = if data.tool.is_empty() {
+            "claude"
+        } else {
+            data.tool.as_str()
+        };
+        self.pending_extension_offer = Some(PendingExtensionOffer {
+            result: crate::tui::companion_extension::fetch_offer(
+                data.profile.clone(),
+                data.path.clone(),
+                tool_name.to_string(),
+                data.sandbox,
+            ),
+            data,
+        });
+        None
+    }
+
+    /// Send the install answer to the Daemon. The outcome lands in `tick_dialog`;
+    /// a failure leaves every target as it was and does not stop the session.
+    pub(super) fn install_companion_extension(
+        &mut self,
+        offer: &crate::daemon::AgentExtensionOffer,
+        data: &NewSessionData,
+    ) {
+        self.pending_extension_decision = Some(PendingExtensionDecision {
+            result: crate::tui::companion_extension::submit_decision(extension_decision(
+                offer,
+                data,
+                crate::daemon::AgentExtensionAction::Install,
+            )),
+            display_name: offer.display_name.clone(),
+            is_update: offer.is_update,
+            installed: true,
+        });
+    }
+
+    /// Send the skip answer to the Daemon so the offer is not repeated for this agent.
+    pub(super) fn record_extension_skip(
+        &mut self,
+        offer: &crate::daemon::AgentExtensionOffer,
+        data: &NewSessionData,
+    ) {
+        self.pending_extension_decision = Some(PendingExtensionDecision {
+            result: crate::tui::companion_extension::submit_decision(extension_decision(
+                offer,
+                data,
+                crate::daemon::AgentExtensionAction::Skip,
+            )),
+            display_name: offer.display_name.clone(),
+            is_update: false,
+            installed: false,
+        });
+    }
+
     /// Gate sandbox creation on a one-time confirmation when the resolved config has glob
     /// `volume_ignores`: those are expanded against the workspace at create time, a
     /// snapshot that won't shadow directories a build creates later inside the container
     /// (#2045). Shown once, unless acknowledged or no glob is configured.
-    fn maybe_confirm_volume_ignores_globs(&mut self, data: NewSessionData) -> Option<Action> {
+    pub(super) fn maybe_confirm_volume_ignores_globs(
+        &mut self,
+        data: NewSessionData,
+    ) -> Option<Action> {
         if data.sandbox && !Self::volume_ignores_globs_acknowledged() {
             if let Some(message) = Self::volume_ignores_glob_confirm_message(&data) {
                 self.volume_ignores_glob_dialog = Some(
@@ -8614,6 +8737,22 @@ impl HomeView {
             Some(c) => dialog.confirmed_by(c),
             None => dialog,
         }
+    }
+}
+
+/// The decision body for one offered extension and the creation it pauses.
+fn extension_decision(
+    offer: &crate::daemon::AgentExtensionOffer,
+    data: &NewSessionData,
+    action: crate::daemon::AgentExtensionAction,
+) -> crate::daemon::AgentExtensionDecision {
+    crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id.clone(),
+        plugin_version: offer.plugin_version.clone(),
+        tool: offer.tool.clone(),
+        profile: data.profile.clone(),
+        path: data.path.clone(),
+        action,
     }
 }
 
