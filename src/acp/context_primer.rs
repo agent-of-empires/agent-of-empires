@@ -196,7 +196,7 @@ fn fold_turns(events: &[(u64, Event)], before_seq: Option<u64>) -> Folded {
                     .plan_lines
                     .push(format!("Todos: {}/{} completed", done, todos.len()));
             }
-            Event::Stopped { reason } => {
+            Event::Stopped { reason, .. } => {
                 turns.extend(current.take());
                 ended_non_success =
                     reason == "rate_limited" || reason == RATE_LIMIT_EXHAUSTED_RETRIES_REASON;

@@ -156,6 +156,8 @@ tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
 `waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
+An omitted `sandbox` follows the project's own setting, then
+`sandbox.enabled_by_default`, when a container runtime is available.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
@@ -1291,6 +1293,18 @@ epoch, with matching lifecycle generation, profile, and live terminal identity.
 A successful terminal restart can still have canonical status `Starting`.
 Clients must not wait for `Idle` as an additional attachment grant.
 
+An unproved terminal launch or readiness check can return HTTP `409` with
+`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
+`observation_failed`, `stabilization_expired`, `ownership_unproven`, or
+`non_exclusive_pane`. For `non_exclusive_pane`, inspect the extra panes or linked
+window. Use Stop, then Start if you intend to stop the session. A refusal is
+not a ready target or a confirmed Agent exit. The response retains a mutation
+receipt when launch state was committed; no wake message or pending send is
+delivered. Clients validate any committed receipt before classifying this refusal,
+without requiring a response body. See
+[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
+for preservation and inspection guidance.
+
 ## GET and PUT /api/sessions/{id}/file
 
 GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
@@ -1519,7 +1533,7 @@ attachment is delivered. Genuine authority loss or an unknown outcome remains
 blocked until reconciled.
 
 A failed launch can still commit a lifecycle generation. The finite
-`aoe-error-code` values `start_failed`, `resume_failed`, and
+`aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
 `managed_resume_refused`, with valid same-epoch runtime receipt headers,
 acknowledge that preparation commit, not a successful
 launch. Clients must apply its snapshot before retrying. A later send or target
@@ -1527,6 +1541,12 @@ probe failure can likewise retain a preparation cursor; it does not acknowledge
 message delivery. Transport loss, local request-task failure, or malformed
 mutation receipts remain unknown; effect-free daemon refusals do not acknowledge
 a commit.
+
+A `launch_indeterminate` response with a valid committed receipt is a known
+refusal, not an unknown RPC outcome. It stays fenced until its snapshot is
+applied. The TUI then displays the refusal without quarantining the row or
+automatically attaching, sending, or replaying input; a new operation requires
+explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
@@ -1702,7 +1722,9 @@ If a write commits but canonical publication fails, the stop remains durable and
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
-the Daemon's default profile if no profile was specified. It sends `POST
+the Daemon's default profile if no profile was specified. If `/api/runtime`
+does not advertise `cli_terminal_stop: true`, the CLI asks the user to upgrade
+the Daemon instead of sending a stop request. Otherwise it sends `POST
 /api/sessions/{id}/stop-terminal` with the runtime epoch and
 `{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
 profile or view. The CLI does not fall back to a local stop or an unguarded
@@ -1722,6 +1744,8 @@ after a successful teardown. Use `aoe acp stop` for Structured sessions.
 A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
 
 A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
+
+For a Structured session, `POST /api/sessions/{id}/stop` also accepts `{"if_highest_seq": n, "initiator": "caller-token"}`. It commits the stop only if the stored history still ends at `n` and no newer sequence has been allocated. A mismatch returns `409 stale_target`; success includes `outcome.stopped_at_seq`. An unreadable history returns `503`. Combining `if_highest_seq` and `if_turn_seq`, using `if_highest_seq` for a Terminal session, or supplying a blank `initiator` returns `400 invalid_body`. When Structured teardown emits a `Stopped` event, its reason remains `user_stopped` and it includes the optional nonblank `initiator`. A stop with no owned worker or pending completion can succeed without emitting an event. Terminal stops do not record `initiator`.
 
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 

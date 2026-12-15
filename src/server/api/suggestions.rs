@@ -1145,6 +1145,7 @@ pub(super) async fn start_suggestion_with(
             auto_start: auto,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         },
     )
     .await;

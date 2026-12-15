@@ -1179,6 +1179,8 @@ pub enum Event {
     },
     Stopped {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
@@ -1576,7 +1578,7 @@ impl AcpState {
                 self.sidebar_phase = SidebarPhase::Error;
             }
             Event::CancelRequested { .. } => self.cancelling = true,
-            Event::Stopped { reason } => self.end_turn(&reason),
+            Event::Stopped { reason, .. } => self.end_turn(&reason),
             Event::IncompatibleAgent { detail } => {
                 self.startup_error = Some(detail);
                 self.sidebar_phase = SidebarPhase::Error;
@@ -2121,6 +2123,7 @@ pub(crate) mod test_support {
     pub(crate) fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         }
     }
 
@@ -4164,6 +4167,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "s2".into(),
