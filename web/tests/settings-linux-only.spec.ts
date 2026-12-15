@@ -3,7 +3,7 @@
 
 import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { test, expect, pressShortcut } from "./helpers/mockedTest";
+import { test, expect, observeFor, pressShortcut } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
 import type { Page } from "@playwright/test";
 
@@ -88,11 +88,12 @@ test("with /api/about slow, a Linux Daemon's Idle & sleep link opens straight on
   const asked = page.waitForRequest((r) => new URL(r.url()).pathname === "/api/about");
   await page.goto("/settings/idle-and-sleep");
   await asked;
-  // With the Settings code loaded and two frames drawn, a shell that rendered before the answer would show a page now.
+  // With the Settings code loaded, no page may appear while the answer is held. The window outlasts React's Suspense
+  // reveal throttle (up to 300 ms), so a shell that rendered before the answer shows its fallback page inside it.
   const chunk = settingsChunk();
   expect(chunk, "built Settings chunk").toBeTruthy();
   await page.evaluate((src) => import(src), `/assets/${chunk}`);
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await observeFor(page, 500, async () => expect(await page.locator("h2").count()).toBe(0));
   release();
 
   await expect(page.getByText("Run Sessions in systemd scopes")).toBeVisible();
