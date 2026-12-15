@@ -236,7 +236,11 @@ fn hook_command_session_id_sandbox(
     publisher: Option<&str>,
 ) -> String {
     let publisher_guard = publisher.map_or_else(String::new, |name| {
-        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ] || [ \"$AOE_AGENT_BIN\" = {name} ] || exit 0; ")
+        let names = std::iter::once(name)
+            .chain(crate::agents::retired_binaries(name).iter().copied())
+            .map(|name| format!(" || [ \"$AOE_AGENT_BIN\" = {name} ]"))
+            .collect::<String>();
+        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ]{names} || exit 0; ")
     });
     let selector = match field {
         HookIdentityField::SessionId => {
@@ -961,7 +965,8 @@ mod tests {
 
     /// Claude's Bash tool running `codex exec` (or Codex running `claude -p`) fires the nested
     /// agent's identity hook with the pane's inherited `AOE_*` environment. A publisher that names
-    /// its agent must only write from that agent's pane.
+    /// its agent must only write from that agent's pane, including one an earlier release launched
+    /// under a retired name.
     #[test]
     fn sandbox_session_id_command_skips_a_different_agents_publisher() {
         if !jq_available() {
@@ -972,6 +977,13 @@ mod tests {
         for (id, publisher, pane_agent, writes) in [
             ("same_agent", Some("codex"), Some("codex"), true),
             ("nested_other_agent", Some("codex"), Some("claude"), false),
+            (
+                "retired_name_pane",
+                Some("cursor-agent"),
+                Some("agent"),
+                true,
+            ),
+            ("grok_agent_pane", Some("grok"), Some("agent"), false),
             ("pane_without_agent_bin", Some("codex"), None, true),
             ("unnamed_publisher", None, Some("claude"), true),
         ] {

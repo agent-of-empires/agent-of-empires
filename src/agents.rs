@@ -413,6 +413,9 @@ pub struct AgentDef<'a> {
     /// Must not be combined with `ResumeStrategy::Subcommand`, which inserts after the binary.
     pub launch_subcommand: Option<&'a str>,
     pub aliases: &'a [&'a str],
+    /// Executable names an earlier release launched this agent as. They identify only a process
+    /// or pane that release started, never detection or a new launch.
+    pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
     /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
@@ -619,6 +622,7 @@ const fn agent(
         binary,
         launch_subcommand: None,
         aliases: &[],
+        retired_binaries: &[],
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
@@ -779,6 +783,7 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         ),
         display_name: "Cursor",
         // Not `agent`, which Grok Build's installer can take over.
+        retired_binaries: &["agent"],
         ..agent("cursor", "cursor-agent", "see https://docs.cursor.com/cli")
     },
     AgentDef {
@@ -1576,6 +1581,13 @@ pub(crate) fn native_definition(name: &str) -> Option<&'static AgentDef<'static>
 }
 
 /// The native definition a stored command runs, even while a declaration hides it.
+/// The names earlier releases launched the native agent whose binary is `binary` as.
+pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
+    native_agents()
+        .find(|agent| agent.binary == binary)
+        .map_or(&[], |agent| agent.retired_binaries)
+}
+
 pub(crate) fn execution_definition(
     tool: &str,
     command: &str,

@@ -65,9 +65,13 @@ pub async fn run(args: ExtractSessionIdArgs) -> Result<()> {
 /// pane's `AOE_*` environment, and the ancestor walk only counts copies of the pane's own binary.
 /// A hook that names its agent is accepted only from that agent's pane; an unnamed hook (an install
 /// predating `--agent`) or a pane without `AOE_AGENT_BIN` keeps the walk as its only guard.
+/// A pane an earlier release launched under a retired binary name is that agent's too.
 fn publisher_is_pane_agent(publisher: Option<&str>, pane_agent: Option<&str>) -> bool {
     match (publisher, pane_agent.filter(|agent| !agent.is_empty())) {
-        (Some(publisher), Some(pane_agent)) => publisher == pane_agent,
+        (Some(publisher), Some(pane_agent)) => {
+            publisher == pane_agent
+                || crate::agents::retired_binaries(publisher).contains(&pane_agent)
+        }
         _ => true,
     }
 }
@@ -388,6 +392,9 @@ mod tests {
             // `codex exec` under a Claude pane, and `claude -p` under a Codex pane.
             (Some("codex"), Some("claude"), false),
             (Some("claude"), Some("codex"), false),
+            // A Cursor pane an earlier release launched as `agent`, and Grok's `agent` never.
+            (Some("cursor-agent"), Some("agent"), true),
+            (Some("grok"), Some("agent"), false),
             // Panes launched before `AOE_AGENT_BIN`, and installs predating `--agent`.
             (Some("codex"), None, true),
             (Some("codex"), Some(""), true),
