@@ -555,6 +555,28 @@ describe("SettingsView navigation", () => {
       },
     );
 
+    it.each([
+      ["after focus left Settings for the body", false],
+      ["while focus sits outside Settings", true],
+    ])("leaves focus alone %s when an empty snapshot withdraws Suggestions", async (_, outside) => {
+      vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+      const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
+        vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
+      );
+      renderView("suggestions");
+      sidebarButton(outside ? "Suggestions" : "Sandbox")!.focus();
+      const elsewhere = document.body.appendChild(document.createElement("input"));
+      if (outside) elsewhere.focus();
+      else (document.activeElement as HTMLElement).blur();
+      const focused = document.activeElement;
+
+      (await asked)(NO_PROVIDERS);
+
+      await waitFor(() => expect(heading()).toBe("Theme"));
+      expect(document.activeElement).toBe(focused);
+      elsewhere.remove();
+    });
+
     it("leaves Suggestions out of the sidebar of another page while its snapshot loads", () => {
       vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise(() => {}));
       localStorage.setItem("aoe-settings-last-tab", "suggestions");
