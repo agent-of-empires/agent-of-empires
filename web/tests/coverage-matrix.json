@@ -6287,7 +6287,8 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx", "src/components/acp/queuedPromptsLayout.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"]
+      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"],
+      "notes": "When a full Daemon queue and local waiting rows exceed 200 messages, the expanded strip offers Clear first 200 and selects only those IDs. At 200 it still offers Clear all."
     },
     {
       "id": "acp.story.fold-failed-tool-card",

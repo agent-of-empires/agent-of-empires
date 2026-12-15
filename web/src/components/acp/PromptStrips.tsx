@@ -289,6 +289,9 @@ function rowAction(
   return isClearAlias(prompt.text, soloAliases) ? reason.soloAction : reason.action;
 }
 
+// Match MAX_CLEAR_IDS in src/server/api/queue.rs before cancelling local sends.
+const MAX_CLEAR_IDS = 200;
+
 interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
@@ -337,6 +340,12 @@ export function QueuedPromptsStrip({
   const sendBlocked = heldReason ?? blockedReason;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
   const visible = queued.slice(0, layout.visibleCount);
+  const clearRows = visible.slice(0, MAX_CLEAR_IDS);
+  const clearLabel = layout.collapsed
+    ? `Clear ${clearRows.length} shown`
+    : clearRows.length < visible.length
+      ? `Clear first ${clearRows.length}`
+      : "Clear all";
   const paused = queued.filter((q) => q.clearPending).length;
   const queueReason = heldReason ?? (paused ? `${paused} paused after Clear` : reason.reason);
   return (
@@ -364,10 +373,10 @@ export function QueuedPromptsStrip({
         {!clearing && queued.length > 1 && (
           <button
             type="button"
-            onClick={() => onClear(visible.map((q) => q.id))}
+            onClick={() => onClear(clearRows.map((q) => q.id))}
             className="shrink-0 uppercase tracking-wider text-text-subtle hover:text-text-secondary transition-colors"
           >
-            {layout.collapsed ? `Clear ${visible.length} shown` : "Clear all"}
+            {clearLabel}
           </button>
         )}
       </div>
