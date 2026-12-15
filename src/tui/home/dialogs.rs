@@ -73,6 +73,7 @@ impl HomeView {
         if self.setting_notices.is_empty() {
             return;
         }
+        self.setting_notice_dismiss = None;
         let key = self.setting_notices.remove(0).key;
         if let Err(error) = crate::session::config::update_app_state(|state| {
             state.setting_notices.retain(|notice| notice.key != key);

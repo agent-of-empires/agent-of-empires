@@ -1776,6 +1776,26 @@ fn telemetry_ask_omits_a_key_hint_home_binds_elsewhere() {
     keybinds::install(keybinds::Keymap::default());
 }
 
+#[test]
+#[serial]
+fn telemetry_ask_hint_and_key_agree_on_a_plus_home_binds_without_an_active_search() {
+    let mut env = create_test_env_with_sessions(1);
+    rebind_home_key_to_search_next("+");
+    assert!(env.view.home_takes_char('+'));
+    env.view.ask_telemetry();
+    let shown = render_home_to_string(&mut env.view, 120, 24);
+    let row = shown
+        .lines()
+        .find(|line| line.contains("Share anonymous usage counts?"))
+        .unwrap();
+    assert!(row.contains("share · - no"), "{row}");
+    assert!(!row.contains("+ share"), "{row}");
+
+    env.view.handle_key(key(KeyCode::Char('+')), None);
+    assert!(env.view.telemetry_ask, "the key must not answer");
+    restore_default_keybinds();
+}
+
 /// The line is answered only while it is on screen: live send relays `+` and `-` to the
 /// agent, so it hides the line, and keys ignore a line that was not drawn.
 #[test]
@@ -1999,6 +2019,31 @@ fn setting_notice_dismiss_control_survives_80_columns_and_a_click_dismisses() {
     assert!(env.view.handle_setting_notice_click(col, row));
     assert!(pending_notice_keys().is_empty());
     assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
+}
+
+#[test]
+#[serial]
+fn setting_notice_renders_on_rows_too_narrow_for_its_dismiss_control() {
+    for width in [8, 10] {
+        let mut env = create_test_env_with_sessions(1);
+        show_pending_notices(&mut env, vec![attach_mode_notice()]);
+        render_home_to_string(&mut env.view, width, 24);
+    }
+}
+
+#[test]
+#[serial]
+fn a_second_dot_before_the_next_render_leaves_the_next_notice_pending() {
+    let mut env = create_test_env_with_sessions(1);
+    let sidebar = setting_notice("session.sidebar_position", "left", "right");
+    show_pending_notices(&mut env, vec![attach_mode_notice(), sidebar]);
+    render_home_to_string(&mut env.view, 200, 24);
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(shown.contains("Sidebar position"), "{shown}");
 }
 
 /// `.` dismisses only while Home leaves it unbound, and only the hint follows that; the

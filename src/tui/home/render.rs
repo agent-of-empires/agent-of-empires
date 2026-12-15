@@ -5206,7 +5206,7 @@ impl HomeView {
             " {}",
             crate::tui::components::text::truncate_to_width(text, text_width)
         );
-        let gap = (dismiss_x - area.x) as usize - Span::raw(text.as_str()).width();
+        let gap = ((dismiss_x - area.x) as usize).saturating_sub(Span::raw(text.as_str()).width());
         let mut spans = vec![
             Span::styled(text, Style::default().fg(theme.text)),
             Span::raw(" ".repeat(gap)),

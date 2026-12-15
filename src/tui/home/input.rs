@@ -1005,7 +1005,6 @@ impl HomeView {
         true
     }
 
-    /// Click on the setting notice line's `dismiss`, clearing it like the key.
     pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
         if self.has_non_live_send_overlay() {
             return false;
@@ -3551,6 +3550,7 @@ impl HomeView {
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
                     && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>

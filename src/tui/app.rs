@@ -614,6 +614,15 @@ impl App {
         Ok(())
     }
 
+    fn handle_home_overlay_click(&mut self, col: u16, row: u16) -> bool {
+        self.home.handle_dialog_click(col, row)
+            || self.home.handle_sidebar_collapse_click(col, row)
+            || self.home.handle_diagnostics_click(col, row)
+            || self.home.handle_suggestions_pane_click(col, row)
+            || self.home.handle_telemetry_ask_click(col, row)
+            || self.home.handle_setting_notice_click(col, row)
+    }
+
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
     fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
@@ -998,13 +1007,7 @@ impl App {
                                                     // terminal while draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                                            || self.home.handle_dialog_click(mouse.column, mouse.row)
-                                                            || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                                            || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                                            || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
-                                                            || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
-                                    || self.home.handle_setting_notice_click(mouse.column, mouse.row)
-                                                            || self.home.handle_setting_notice_click(mouse.column, mouse.row)
+                                                            || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
                                                         } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                                             || self.home.handle_web_link_click(mouse.column, mouse.row)
@@ -1216,13 +1219,9 @@ impl App {
                                 {
                                     self.draw(terminal)?;
                                     None
-                                } else if self.home.handle_dialog_click(mouse.column, mouse.row)
-                                    || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                    || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                    || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                } else if self.handle_home_overlay_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                     || self.home.handle_web_link_click(mouse.column, mouse.row)
-                                    || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();
                                     self.draw(terminal)?;
@@ -5156,7 +5155,11 @@ mod tests {
 
     /// One frame, as the event loop draws before each key; returns the screen text.
     fn draw(app: &mut App) -> String {
-        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        draw_at(app, 100)
+    }
+
+    fn draw_at(app: &mut App, width: u16) -> String {
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
         screen.draw(|f| app.render(f)).unwrap();
         screen
             .backend()
@@ -7336,15 +7339,7 @@ mod tests {
     }
 
     fn draw_wide(app: &mut App) -> String {
-        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
-        screen.draw(|f| app.render(f)).unwrap();
-        screen
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
+        draw_at(app, 200)
     }
 
     fn pending_attach_mode_notice() -> crate::session::config::SettingNotice {
@@ -7386,6 +7381,28 @@ mod tests {
         let mut relaunched = start_app_with_claude();
         assert!(relaunched.home.changelog_dialog.is_none());
         assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn clicking_dismiss_on_a_setting_notice_clears_it_from_the_screen_and_state() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| {
+            state.has_seen_welcome = true;
+            state.has_responded_to_telemetry = true;
+            state.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+            state.setting_notices = vec![pending_attach_mode_notice()];
+        })
+        .unwrap();
+
+        let mut app = start_app_with_claude();
+        assert!(draw_wide(&mut app).contains("Open a Session with"));
+        let dismiss = app.home.setting_notice_dismiss.expect("dismiss is drawn");
+
+        assert!(app.handle_home_overlay_click(dismiss.x, dismiss.y));
+        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
     }
 
     #[tokio::test]
