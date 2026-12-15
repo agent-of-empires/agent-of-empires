@@ -750,6 +750,27 @@ describe("LiveTerminalView key bar setting", () => {
         expect(screen.getAllByRole("button", { name: "Compose" }), `${name}: one Compose control`).toHaveLength(1);
         cleanup();
       }
+
+      localStorage.setItem(
+        "aoe-web-settings",
+        JSON.stringify({
+          mobileToolbarKeys: ["esc", "tab", "shift-tab", "backspace", "enter", "paste", "home", "compose"],
+        }),
+      );
+      render(
+        <MobileKeyBarContext.Provider value="always">
+          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+        </MobileKeyBarContext.Provider>,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: TYPE }));
+      const openRow = document.querySelector("[data-terminal-toolbar]");
+      expect(openRow, "eight keys ending in compose, keyboard open: the row is shown").not.toBeNull();
+      expect(within(openRow!).queryByRole("button", { name: "Compose" })).toBeNull();
+      expect(
+        within(document.querySelector("[data-terminal-typing-bar]")!).getByRole("button", { name: "Compose" }),
+      ).toBeTruthy();
+      expect(screen.getAllByRole("button", { name: "Compose" }), "one Compose control").toHaveLength(1);
+      cleanup();
     } finally {
       localStorage.removeItem("aoe-web-settings");
     }

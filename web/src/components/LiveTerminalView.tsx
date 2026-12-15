@@ -738,7 +738,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && webSettings.mobileToolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && toolbarKeys.includes("compose") ? undefined : openCompose}
           joystick={
             webSettings.showArrowJoystick ? (
               // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
