@@ -452,6 +452,14 @@ impl DeclaredAgent {
     pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == capability)
+    }
 }
 
 /// Whether any active plugin declares a launch command for `tool`.
@@ -1282,20 +1290,9 @@ pub fn replies_configured(instance: &Instance) -> bool {
 /// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
 /// another program, which feeds nothing.
 pub fn transcript_provided(instance: &Instance) -> bool {
-    !instance.is_structured()
-        && super::registry().active().any(|plugin| {
-            plugin
-                .manifest
-                .capabilities
-                .iter()
-                .any(|c| c.as_str() == super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
-                && plugin
-                    .manifest
-                    .agent_integrations
-                    .iter()
-                    .any(|entry| entry.tool == instance.tool)
-        })
-        && custom_ownership(instance, &instance.tool) == CustomOwnership::Plugin
+    transcript_provider(instance).is_some_and(|agent| {
+        agent.has_capability(super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+    })
 }
 
 /// Where the session's effective configuration leaves a tool name.

@@ -4087,6 +4087,7 @@ id = "cron"
 name = "Cron"
 version = "1.0.0"
 api_version = 44
+capabilities = ["session.transcript.provide"]
 [[agent_integrations]]
 tool = "pane"
 command = "pane-cli"
@@ -4169,7 +4170,12 @@ command = "pane-cli"
         })
         .unwrap();
         let _registry = declaring_registry();
-        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let pane = declared_pane("pane");
+        assert!(
+            crate::plugin::agent_integration::transcript_provided(&pane),
+            "a wrapped pane is advertised as plugin-fed"
+        );
+        let (deps, _state, _dir) = test_deps(vec![pane]);
         let ctx = ctx_with(&["session.transcript.provide"]);
         let appended = dispatch(
             &deps,
