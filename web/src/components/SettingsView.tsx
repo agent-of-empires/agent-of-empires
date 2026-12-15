@@ -291,20 +291,21 @@ export function SettingsView({
     if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
     else if (anchorRequest) setAnchorRequest(null);
   }
-  // A URL page missing when Settings resolved it keeps the fallback until a navigation, so a page appearing later
-  // doesn't swap the one in use. Replaces (a Profile switch, the redirects) aren't navigations.
-  const [declined, setDeclined] = useState<string | null>(null);
-  const nextDeclined = tab && !allowedTab(tab) ? tab : declined === tab && !enteredAgain ? declined : null;
-  if (nextDeclined !== declined) setDeclined(nextDeclined);
-  const usable = allowedTab(tab) && nextDeclined !== tab;
-  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page,
-  // which a browser may still hold under an earlier tab's id.
-  const activeTab: TabId = usable ? tab : allowedTab(lastTab) ? lastTab : "theme";
+  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page, which a browser
+  // may still hold under an earlier tab's id. That page is held until a navigation, so one appearing later doesn't
+  // swap the page in use. Replaces (a Profile switch, the redirects) aren't navigations.
+  const [held, setHeld] = useState<{ tab: string | null; page: TabId } | null>(null);
+  const holding = held !== null && held.tab === tab && !enteredAgain;
+  const usable = !holding && allowedTab(tab);
+  const fallback: TabId = holding && allowedTab(held.page) ? held.page : allowedTab(lastTab) ? lastTab : "theme";
+  if (usable && held) setHeld(null);
+  else if (!usable && (held?.tab !== tab || held?.page !== fallback)) setHeld({ tab, page: fallback });
+  const activeTab: TabId = usable ? tab : fallback;
   const showList = !usable;
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
-      setDeclined((d) => (d === next ? null : d));
+      setHeld((h) => (h?.tab === next ? null : h));
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },

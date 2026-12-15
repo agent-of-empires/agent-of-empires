@@ -404,29 +404,38 @@ describe("SettingsView navigation", () => {
       vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(null));
     });
 
-    it("keeps the fallback page and its focus when the platform arrives, until the page is picked", async () => {
-      const { onSelectTab, setDaemonPlatform } = renderView("idle-and-sleep");
-      const font = await waitFor(() => {
-        const el = document.getElementById("font-family");
-        expect(el).not.toBeNull();
-        return el!;
-      });
-      font.focus();
-      expect(screen.queryAllByText("Idle & sleep")).toHaveLength(0);
+    it.each([
+      ["an Idle & sleep URL", "idle-and-sleep", null],
+      ["an Idle & sleep URL with Idle & sleep remembered", "idle-and-sleep", "idle-and-sleep"],
+      ["/settings with Idle & sleep remembered", null, "idle-and-sleep"],
+    ])(
+      "keeps the fallback page and its focus for %s when the platform arrives, until the page is picked",
+      async (_, tab, stored) => {
+        if (stored) localStorage.setItem("aoe-settings-last-tab", stored);
+        const { onSelectTab, setDaemonPlatform, showTab } = renderView(tab, undefined, { historyKey: "k1" });
+        const font = await waitFor(() => {
+          const el = document.getElementById("font-family");
+          expect(el).not.toBeNull();
+          return el!;
+        });
+        font.focus();
+        expect(screen.queryAllByText("Idle & sleep")).toHaveLength(0);
 
-      setDaemonPlatform("linux");
+        setDaemonPlatform("linux");
 
-      expect(heading()).toBe("Theme");
-      expect(document.activeElement).toBe(font);
-      expect(document.getElementById("font-family")).toBe(font);
-      const idle = sidebarButton("Idle & sleep");
-      expect(idle).toBeTruthy();
+        expect(heading()).toBe("Theme");
+        expect(document.activeElement).toBe(font);
+        expect(document.getElementById("font-family")).toBe(font);
+        const idle = sidebarButton("Idle & sleep");
+        expect(idle).toBeTruthy();
 
-      fireEvent.click(idle!);
-      expect(onSelectTab).toHaveBeenCalledWith("idle-and-sleep");
-      await waitFor(() => expect(heading()).toBe("Idle & sleep"));
-      expect(screen.getByText("Keep Sessions running")).toBeTruthy();
-    });
+        fireEvent.click(idle!);
+        expect(onSelectTab).toHaveBeenCalledWith("idle-and-sleep");
+        if (!tab) showTab("idle-and-sleep", "k2");
+        await waitFor(() => expect(heading()).toBe("Idle & sleep"));
+        expect(screen.getByText("Keep Sessions running")).toBeTruthy();
+      },
+    );
 
     it("keeps the fallback page through a Profile switch made after the platform arrives", async () => {
       localStorage.setItem("aoe-settings-last-tab", "sandbox");
