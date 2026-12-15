@@ -400,8 +400,10 @@ describe("SettingsView navigation", () => {
       prefs: { homepage: true, sidebar: true, refresh_minutes: 15, show_source_ref: false, provider_order: [] },
     };
     const sectionList = () => screen.queryByTestId("settings-section-list");
+    const listRow = (name: string) => within(sectionList()!).getByRole("button", { name: new RegExp(`^${name}`) });
     afterEach(() => {
       vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(null));
+      vi.unstubAllGlobals();
     });
 
     it.each([
@@ -520,14 +522,38 @@ describe("SettingsView navigation", () => {
       expect(sectionList()).not.toBeNull();
     });
 
-    it("leaves Suggestions for Theme when a Retry finds no providers", async () => {
+    it("leaves Suggestions for Theme when a Retry finds no providers, focusing Theme's row", async () => {
       renderView("suggestions");
       const retry = await screen.findByRole("button", { name: "Retry" });
       vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(NO_PROVIDERS));
+      retry.focus();
       fireEvent.click(retry);
       await waitFor(() => expect(heading()).toBe("Theme"));
       expect(sectionList()).not.toBeNull();
+      expect(document.activeElement).toBe(listRow("Theme"));
     });
+
+    it.each([
+      ["a wide screen's sidebar", true, "suggestions", null],
+      ["a phone's section list", false, null, "suggestions"],
+    ])(
+      "moves focus to Theme in %s when an empty snapshot withdraws the focused Suggestions button",
+      async (_, wide, tab, stored) => {
+        vi.stubGlobal("matchMedia", () => ({ matches: wide, addEventListener() {}, removeEventListener() {} }));
+        const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
+          vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
+        );
+        if (stored) localStorage.setItem("aoe-settings-last-tab", stored);
+        renderView(tab);
+        const navButton = wide ? sidebarButton : listRow;
+        navButton("Suggestions")!.focus();
+
+        (await asked)(NO_PROVIDERS);
+
+        await waitFor(() => expect(heading()).toBe("Theme"));
+        expect(document.activeElement).toBe(navButton("Theme"));
+      },
+    );
 
     it("leaves Suggestions out of the sidebar of another page while its snapshot loads", () => {
       vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise(() => {}));

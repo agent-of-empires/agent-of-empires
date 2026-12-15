@@ -1400,7 +1400,7 @@
         "web/src/components/settings/SettingsRedirect.tsx",
         "web/src/components/SettingsView.tsx"
       ],
-      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. A URL page that appears late doesn't swap the page in use. #6997."
+      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. A page that appears late doesn't swap the page in use, and an empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997."
     },
     {
       "id": "suggestions.review-and-start",

@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NavigationType } from "react-router-dom";
 import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
 
@@ -323,6 +323,19 @@ export function SettingsView({
   // The phone's section list shows a short value on some rows; each loads only while that list is on screen.
   const wideViewport = useIsWideViewport();
   const phoneList = showList && !wideViewport;
+  const lastFocused = useRef<Element | null>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sectionListRef = useRef<HTMLElement>(null);
+  const hadSuggestionsTab = useRef(hasSuggestionProviders);
+  // Withdrawing Suggestions removes its button or page; focus left there would fall to the body.
+  useLayoutEffect(() => {
+    const withdrawn = hadSuggestionsTab.current && !hasSuggestionProviders;
+    hadSuggestionsTab.current = hasSuggestionProviders;
+    if (!withdrawn || lastFocused.current?.isConnected !== false) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const nav = phoneList ? sectionListRef.current : sidebarRef.current;
+    nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
+  }, [hasSuggestionProviders, phoneList, activeTab]);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
   useEffect(() => {
@@ -991,7 +1004,10 @@ export function SettingsView({
 
   return (
     // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
-    <div className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent">
+    <div
+      className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent"
+      onFocus={(e) => (lastFocused.current = e.target)}
+    >
       <SettingsHeader
         onClose={onClose}
         saving={saving}
@@ -1008,6 +1024,7 @@ export function SettingsView({
       {/* Mobile: a grouped section list; picking one pushes its page. */}
       {showList && (
         <nav
+          ref={sectionListRef}
           data-testid="settings-section-list"
           className="md:hidden flex-1 overflow-y-auto px-4 pt-1 pb-3"
           style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
@@ -1024,6 +1041,7 @@ export function SettingsView({
                 {group.tabs.map((item) => (
                   <button
                     key={item.id}
+                    data-settings-tab={item.id}
                     onClick={() => onSelectTab(item.id)}
                     className="w-full flex items-center gap-3 min-h-12 px-4 text-[16px] text-left text-text-primary cursor-pointer active:bg-surface-700/60 [&:not(:last-child)]:shadow-[inset_0_-1px_0_color-mix(in_srgb,var(--color-surface-600)_45%,transparent)]"
                   >
@@ -1053,7 +1071,7 @@ export function SettingsView({
       <div className={`flex-1 min-h-0 ${showList ? "hidden md:flex" : "flex"}`}>
         {/* Side tabs (desktop only) */}
         {/* Styled as the session sidebar is: quiet captions, and the open section a filled pill. */}
-        <nav className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
+        <nav ref={sidebarRef} className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
           {sidebar.map((item, i) =>
             item.kind === "divider" ? (
               <div
@@ -1065,6 +1083,7 @@ export function SettingsView({
             ) : (
               <button
                 key={item.id}
+                data-settings-tab={item.id}
                 onClick={() => onSelectTab(item.id)}
                 aria-current={activeTab === item.id ? "page" : undefined}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-md text-[13px] md:text-body text-left cursor-pointer transition-colors ${
