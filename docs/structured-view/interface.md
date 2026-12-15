@@ -105,13 +105,13 @@ The daemon owns the queue, so any client reads the same entries and they survive
 
 In a collapsed dashboard queue, the Clear button counts the messages on screen. **Clear 1 shown** targets only the first message. Expand the queue to use **Clear all**. If the expanded queue has more than 200 messages, **Clear first 200** leaves the rest in order. In the TUI, **Ctrl+X** covers the rows counted in the queue strip when you press it. Prompts queued after either action stay queued.
 
-The dashboard waits only for an in-progress queue write for a selected message. A hidden message can keep sending while Clear finishes. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
+The dashboard can clear a selected message while it is still uploading. Hidden messages keep sending in order. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
 
 If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return.
 
 If the dashboard cannot confirm a Clear, it retries once with the same row IDs. Sending pauses in that session and the composer keeps the draft. If the result remains unknown, click **Resume sending** to refresh the queue, then send the draft yourself. The browser won't resend messages marked **Paused**, even if you reopen the chat. Use the row's remove button to discard a paused message.
 
-In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Clear cancels selected waiting messages immediately, even if the server refuses to clear other rows. Hidden messages keep their place. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
+In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Clear cancels selected waiting messages immediately, even if the server refuses to clear other rows. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
 
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 

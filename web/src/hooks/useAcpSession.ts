@@ -172,13 +172,8 @@ async function postReportingErrors(
 // earlier one posted. A removal or edit meanwhile finds no row on the server yet, so it is applied
 // to the POST, or after it when the POST was already in flight.
 interface QueuePosts {
-  tail?: Promise<unknown>;
-  posting?: {
-    id: string;
-    fresh: boolean;
-    response: ReturnType<typeof enqueueServerPrompt>;
-    confirm: (row: ServerQueuedPrompt) => void;
-  };
+  tail: Promise<unknown>;
+  posting?: { id: string; controller: AbortController };
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, { text: string; confirm: () => void }>;
@@ -240,8 +235,9 @@ function orderQueueAdmission(sessionId: string, task: (promptId: string) => Prom
   return run;
 }
 
-// 2 Mbps.
+// A replay timeout aborts the upload. The shorter composer deadline only releases the next send.
 const UPLOAD_BYTES_PER_MS = 250;
+const REPLAY_BYTES_PER_MS = 125;
 
 // Ids of the rows this page held back and sends itself. A view can still show one as pending after it was sent.
 const heldBackIds = new Set<string>();
@@ -299,7 +295,16 @@ async function beforeDeadline<T>(task: Promise<T>, ms: number): Promise<T | unde
   }
 }
 
-function resumeDeferredPosts(sessionId: string, deferred: ReadonlySet<string>): void {
+// List other devices' rows after one deadline, then reconcile any rows drained during a slow replay.
+async function waitForReplays(replays: Promise<void>, refresh: () => void): Promise<void> {
+  const finished = await beforeDeadline(
+    replays.then(() => true),
+    WRITE_RECEIPT_DEADLINE_MS,
+  );
+  if (!finished) void replays.then(refresh);
+}
+
+function resumeDeferredPosts(sessionId: string, deferred: ReadonlySet<string>, refresh: () => void): void {
   if (!deferred.size) return;
   const resumed = postQueuedInOrder(sessionId, async (entry) => {
     const rows = cacheGet(sessionId)?.queuedPrompts ?? [];
@@ -310,10 +315,10 @@ function resumeDeferredPosts(sessionId: string, deferred: ReadonlySet<string>): 
       }
     }
   });
-  trackQueueWrite(sessionId, resumed);
+  trackQueueWrite(sessionId, waitForReplays(resumed, refresh));
 }
 
-function startQueueClear(sessionId: string, visibleIds: readonly string[]): void {
+function startQueueClear(sessionId: string, visibleIds: readonly string[], refresh: () => void): void {
   if (!visibleIds.length) return;
   const order = admissionOrder(sessionId);
   if (order.clear) return;
@@ -349,22 +354,9 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
   const refuse = (message: string) => {
     reportError(message);
     finish();
-    resumeDeferredPosts(sessionId, deferred);
+    resumeDeferredPosts(sessionId, deferred, refresh);
   };
   const run = async () => {
-    const posting = queuePosts.get(sessionId)?.posting;
-    if (posting && ids.has(posting.id)) {
-      // A fresh ID in the queue confirms this write even if its reply is stalled.
-      if (posting.fresh) {
-        void listServerQueue(sessionId).then((rows) => {
-          const row = rows?.find((row) => row.id === posting.id);
-          if (row) posting.confirm(row);
-        });
-      }
-      if ((await beforeDeadline(posting.response, WRITE_RECEIPT_DEADLINE_MS)) === undefined)
-        return refuse("Clear timed out waiting for the selected message. Try again.");
-    }
-
     const pending = (cacheGet(sessionId)?.queuedPrompts ?? []).filter((q) => q.pending && ids.has(q.id));
     const storedIds = pending.filter((q) => !q.attachments?.length).map((q) => q.id);
     const releasePause = storedIds.length ? persistQueueClearPause(sessionId, storedIds) : undefined;
@@ -380,7 +372,10 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[]): void
       if (outcome === "unconfirmed") {
         pause("resumable");
       } else if (outcome === "accepted") {
+        // The Daemon has retired these IDs even if an enqueue is still in transit.
         markQueuedRemoved(sessionId, ids);
+        const posting = queuePosts.get(sessionId)?.posting;
+        if (posting && ids.has(posting.id)) posting.controller.abort();
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
       } else {
@@ -441,11 +436,12 @@ function showServerQueued(
 
 function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Promise<T>): Promise<T> {
   const entry: QueuePosts = queuePosts.get(sessionId) ?? {
+    tail: Promise.resolve(),
     posted: new Set<string>(),
     removed: new Set<string>(),
     edited: new Map(),
   };
-  const run = (entry.tail ?? Promise.resolve()).then(() => task(entry));
+  const run = entry.tail.then(() => task(entry));
   entry.tail = run;
   queuePosts.set(sessionId, entry);
   const settle = () => {
@@ -474,16 +470,16 @@ async function postQueuedRow(
   // A fresh fallback reuses the ID just retired from the waiting strip.
   if (!fresh && isQueuedReplayBlocked(sessionId, row.id)) return "deferred";
   const sent = entry.edited.get(row.id)?.text ?? row.text;
-  let confirm!: (row: ServerQueuedPrompt) => void;
-  const observed = new Promise<ServerQueuedPrompt>((resolve) => (confirm = resolve));
-  // A stalled replay blocks the first queue list. Allow 1 Mbit/s for the base64 upload.
+  const controller = new AbortController();
+  entry.posting = { id: row.id, controller };
   const bytes = row.attachments?.reduce((n, a) => n + a.dataB64.length, 0) ?? 0;
-  const signal = fresh ? undefined : AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS + Math.ceil(bytes / 125));
-  const response = Promise.race([enqueueServerPrompt(sessionId, { ...row, text: sent }, signal), observed]);
-  entry.posting = { id: row.id, fresh, response, confirm };
-  const saved = await response;
+  const timer = fresh
+    ? undefined
+    : setTimeout(() => controller.abort(), WRITE_RECEIPT_DEADLINE_MS + Math.ceil(bytes / REPLAY_BYTES_PER_MS));
+  const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent }, controller.signal);
+  clearTimeout(timer);
   entry.posting = undefined;
-  if (saved === "refused" || saved === "unconfirmed") return "post_failed";
+  if (saved === "refused" || saved === "unconfirmed") return entry.removed.has(row.id) ? "confirmed" : "post_failed";
   entry.posted.add(row.id);
   if ("delivered" in saved || "cleared" in saved || "delivery_unknown" in saved) {
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
@@ -570,13 +566,12 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
 
 async function markQueuedEdited(sessionId: string, id: string, text: string): Promise<boolean> {
   const entry = queuePosts.get(sessionId);
-  const tail = entry?.tail;
-  if (!entry || !tail) return false;
+  if (!entry) return false;
   return new Promise<boolean>((resolve) => {
     entry.edited.set(id, { text, confirm: () => resolve(true) });
     // A failed or skipped POST can finish without confirming the edit.
     const unconfirmed = () => resolve(false);
-    void tail.then(unconfirmed, unconfirmed);
+    void entry.tail.then(unconfirmed, unconfirmed);
   });
 }
 
@@ -883,11 +878,7 @@ export function useAcpSession(
     [sendPrompt],
   );
 
-  // The daemon owns and drains the queue; re-list on connect, at each turn change, and when the
-  // polled count changes (not whenever it differs: optimistic rows here differ until the next
-  // poll). The first list per session waits for rows the server never confirmed to be re-sent,
-  // once each; a rerun must not cancel that. A confirmed row missing from the server was
-  // drained and must not be re-created.
+  // Start replays once per Session. Polls share the same deadline while the replays continue in order.
   const queueMigrationRef = useRef(new Map<string, Promise<void>>());
   useEffect(() => {
     if (!sessionId) return;
@@ -917,10 +908,8 @@ export function useAcpSession(
     let cancelled = false;
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration) {
-      migration = migrateQueue(
-        sessionId,
-        queuedPromptsRef.current.filter((q) => q.pending),
-      );
+      const pending = queuedPromptsRef.current.filter((q) => q.pending);
+      migration = waitForReplays(migrateQueue(sessionId, pending), refreshQueue);
       queueMigrationRef.current.set(sessionId, migration);
     }
     const migrated = migration;
@@ -1003,7 +992,7 @@ export function useAcpSession(
       const write = editServerQueuedPrompt(sessionId, id, text).then((result) => {
         if (result === "saved") {
           // An in-flight POST still owns reconciliation of pending edits.
-          if (!queuePosts.get(sessionId)?.tail) {
+          if (!queuePosts.has(sessionId)) {
             dispatchQueueAction(sessionId, { kind: "confirm_queued_prompt", id, text });
           }
           return true;
@@ -1034,7 +1023,7 @@ export function useAcpSession(
 
   const clearQueue = useCallback(
     (ids: readonly string[]) => {
-      if (sessionId) startQueueClear(sessionId, ids);
+      if (sessionId) startQueueClear(sessionId, ids, refreshQueue);
     },
     [sessionId],
   );
