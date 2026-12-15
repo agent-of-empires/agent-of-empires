@@ -5,6 +5,7 @@ import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test, expect, observeFor, pressShortcut } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
+import { DESKTOP, iPhone13 } from "./helpers/viewports";
 import type { Page } from "@playwright/test";
 
 const SCHEMA = [
@@ -127,3 +128,57 @@ test("a macOS Daemon gets no Idle & sleep page, no search hits or palette entrie
   await expect(page.getByRole("heading", { name: "Idle & sleep", level: 2 })).toHaveCount(0);
   await expect(page.getByText("Keep Sessions running")).toHaveCount(0);
 });
+
+const sectionList = (page: Page) => page.getByTestId("settings-section-list");
+
+// Desktop falls back to Theme with Font in use; a phone falls back to its section list with a row focused.
+for (const { width, device, inUse, fallback, idleEntry } of [
+  {
+    width: "desktop",
+    device: DESKTOP,
+    inUse: (page: Page) => page.locator("#font-family"),
+    fallback: (page: Page) => page.getByRole("heading", { name: "Theme", level: 2 }),
+    idleEntry: idleAndSleep,
+  },
+  {
+    width: "phone",
+    device: iPhone13,
+    inUse: (page: Page) => sectionList(page).getByRole("button", { name: /^Theme/ }),
+    fallback: sectionList,
+    idleEntry: (page: Page) => sectionList(page).getByRole("button", { name: /^Idle & sleep/ }),
+  },
+]) {
+  test.describe(`at ${width} width`, () => {
+    test.use(device);
+
+    test("with Idle & sleep remembered and /api/about failing, a Retry that brings the page keeps the one in use and its focus", async ({
+      page,
+    }) => {
+      await page.addInitScript(() => localStorage.setItem("aoe-settings-last-tab", "idle-and-sleep"));
+      await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+      await mockSettingsApis(page, { schema: SCHEMA, settings: () => ({ systemd: {}, tmux: {} }) });
+      let up = false;
+      await page.route("**/api/about", (r) =>
+        up
+          ? r.fulfill({ json: { read_only: false, profile: "main", platform: "linux" } })
+          : r.fulfill({ status: 500, body: "down" }),
+      );
+
+      await page.goto("/settings/idle-and-sleep");
+      const retry = page.getByRole("button", { name: "Retry" });
+      await expect(retry).toBeVisible();
+      await expect(fallback(page)).toBeVisible();
+      await inUse(page).focus();
+      await expect(inUse(page)).toBeFocused();
+
+      up = true;
+      // A real click would focus Retry, and its banner leaves once /api/about answers.
+      await retry.dispatchEvent("click");
+
+      await expect(idleEntry(page)).toBeVisible();
+      await expect(fallback(page)).toBeVisible();
+      await expect(page.getByText("Keep Sessions running")).toHaveCount(0);
+      await expect(inUse(page)).toBeFocused();
+    });
+  });
+}

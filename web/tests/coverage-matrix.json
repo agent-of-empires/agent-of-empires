@@ -7363,7 +7363,7 @@
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": ["web/src/components/SettingsView.tsx"],
-      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415."
+      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first, and at desktop and phone widths a Retry that brings Idle & sleep after a failed /api/about, which keeps the page in use and its focus. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415, #6997."
     },
     {
       "id": "settings.search-empty-state",
