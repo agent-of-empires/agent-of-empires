@@ -167,6 +167,10 @@ struct Record {
     /// Absolute directory the recorded files were written under, so an
     /// uninstall needs no manifest.
     config_dir: PathBuf,
+    /// The directory the user last answered about, which differs from
+    /// `config_dir` after declining an update that moves the directory.
+    #[serde(default)]
+    asked_config_dir: PathBuf,
     choice: Choice,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<RecordedFile>,
@@ -183,6 +187,15 @@ impl Record {
     /// bytes can tell whether AoE still owns it.
     fn covers(&self, config_dir: &Path, target: &str) -> bool {
         self.config_dir == config_dir && self.files.iter().any(|file| file.target == target)
+    }
+
+    /// The last directory the user answered about.
+    fn answered_dir(&self) -> &Path {
+        if self.asked_config_dir.as_os_str().is_empty() {
+            &self.config_dir
+        } else {
+            &self.asked_config_dir
+        }
     }
 
     /// Whether AoE wrote `target` in this exact directory and it still holds
@@ -352,9 +365,11 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
     };
     Ok(Some(match record.choice {
         Choice::Skipped => State::Skipped,
-        // A destination the record does not own holds none of AoE's files, so a
-        // moved config directory is asked about again.
-        Choice::Installed if record.config_dir != extension.config_dir => State::UpdateAvailable,
+        // A destination the user has not answered about holds none of AoE's
+        // files, so a moved config directory is asked about again.
+        Choice::Installed if record.answered_dir() != extension.config_dir => {
+            State::UpdateAvailable
+        }
         Choice::Installed if record.plugin_version == extension.plugin_version => State::Installed,
         Choice::Installed if same_contents(&record, extension) => State::Installed,
         Choice::Installed => State::UpdateAvailable,
@@ -454,16 +469,10 @@ pub fn install(extension: &Extension) -> Result<()> {
     let _operation = crate::plugin::install::begin_operation()?;
     verify_installed_instance(extension)?;
 
-    let mut record = load_record(&extension.plugin_id, &extension.tool)?;
-    if let Some(old) = record.take() {
-        if old.config_dir != extension.config_dir {
-            // The declaration moved the directory: retire what AoE still owns
-            // under the old one before writing anything under the new one.
-            remove_recorded(&old)?;
-        } else {
-            record = Some(old);
-        }
-    }
+    let old = load_record(&extension.plugin_id, &extension.tool)?;
+    let in_place = old
+        .as_ref()
+        .filter(|record| record.config_dir == extension.config_dir);
 
     let mut planned = Vec::with_capacity(extension.files.len());
     for file in &extension.files {
@@ -471,7 +480,7 @@ pub fn install(extension: &Extension) -> Result<()> {
         let contents = std::fs::read(&source)
             .with_context(|| format!("reading {} from the plugin", source.display()))?;
         let target = read_target(extension, &file.target);
-        let owned = record.as_ref().is_some_and(|record| match &target {
+        let owned = in_place.is_some_and(|record| match &target {
             Target::Present(bytes) => record.owns(&extension.config_dir, &file.target, bytes),
             Target::Missing | Target::Unverifiable => false,
         });
@@ -496,29 +505,30 @@ pub fn install(extension: &Extension) -> Result<()> {
         planned.push((file, contents));
     }
 
-    // Targets the previous declaration installed in the same directory and this
-    // one omits are retired here, so a rename leaves nothing behind that a later
-    // removal would not know about.
-    if let Some(record) = &record {
-        for file in &record.files {
-            if extension
-                .files
-                .iter()
-                .any(|planned| planned.target == file.target)
-            {
-                continue;
-            }
-            crate::session::remove_file_no_follow_if(
-                &record.config_dir,
-                Path::new(&file.target),
-                |bytes| digest(bytes) == file.sha256,
-            )
-            .with_context(|| {
-                format!(
-                    "removing {}",
-                    record.config_dir.join(&file.target).display()
+    // Retire what the previous declaration owned and this one replaces: every
+    // file under a directory that moved, and the targets it no longer lists.
+    // Refusals above run before this, so a refused update keeps the old files.
+    if let Some(old) = &old {
+        if old.config_dir != extension.config_dir {
+            remove_recorded(old)?;
+        } else {
+            for file in &old.files {
+                if extension
+                    .files
+                    .iter()
+                    .any(|planned| planned.target == file.target)
+                {
+                    continue;
+                }
+                crate::session::remove_file_no_follow_if(
+                    &old.config_dir,
+                    Path::new(&file.target),
+                    |bytes| digest(bytes) == file.sha256,
                 )
-            })?;
+                .with_context(|| {
+                    format!("removing {}", old.config_dir.join(&file.target).display())
+                })?;
+            }
         }
     }
 
@@ -529,10 +539,22 @@ pub fn install(extension: &Extension) -> Result<()> {
             Path::new(&file.target),
             contents,
         ) {
-            // Keep whatever already landed on disk owned, so a retry or a plugin
-            // removal finds it instead of reading it as the user's file.
-            if !written.is_empty() {
-                save_record(&record_for(extension, Choice::Installed, written.clone()))?;
+            // Keep every file that is still AoE's owned: what already landed and
+            // the previous versions of the targets not yet replaced.
+            let mut kept = written.clone();
+            if let Some(old) = in_place {
+                for file in &old.files {
+                    if planned
+                        .iter()
+                        .any(|(planned, _)| planned.target == file.target)
+                        && !written.iter().any(|written| written.target == file.target)
+                    {
+                        kept.push(file.clone());
+                    }
+                }
+            }
+            if !kept.is_empty() {
+                save_record(&record_for(extension, Choice::Installed, kept))?;
             }
             return Err(error).with_context(|| {
                 format!("writing {}", extension.host_path(&file.target).display())
@@ -554,6 +576,7 @@ fn record_for(extension: &Extension, choice: Choice, files: Vec<RecordedFile>) -
         plugin_version: extension.plugin_version.clone(),
         tool: extension.tool.clone(),
         config_dir: extension.config_dir.clone(),
+        asked_config_dir: extension.config_dir.clone(),
         choice,
         files,
     }
@@ -626,6 +649,7 @@ pub fn skip(extension: &Extension) -> Result<()> {
         .filter(|record| record.choice == Choice::Installed && !record.files.is_empty())
     {
         record.plugin_version = extension.plugin_version.clone();
+        record.asked_config_dir = extension.config_dir.clone();
         return save_record(&record);
     }
     save_record(&record_for(extension, Choice::Skipped, Vec::new()))
@@ -1014,15 +1038,18 @@ mod tests {
         install(&installed).unwrap();
         fixture.publish("v2");
         let moved = fixture.extension("2.0.0");
-        let mut moved = Extension {
+        let moved = Extension {
             config_dir: fixture.temp.path().join(".omp/other"),
             ..moved
         };
 
         skip(&moved).unwrap();
 
-        moved.config_dir = installed.config_dir.clone();
-        assert_eq!(decided(&moved).unwrap(), Some(State::Installed));
+        assert_eq!(
+            decided(&moved).unwrap(),
+            Some(State::Installed),
+            "the declined offer at the new directory is not asked again"
+        );
         let outcome = uninstall(&moved).unwrap();
         assert_eq!(outcome.removed.len(), 2, "{outcome:?}");
         assert!(!installed.host_path(FIRST).exists());
@@ -1044,6 +1071,28 @@ mod tests {
             Some(State::UpdateAvailable),
             "the recorded answer covers the old directory, not this one"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_refused_update_that_moves_the_directory_keeps_the_old_files() {
+        let fixture = fixture();
+        let installed = fixture.extension("1.0.0");
+        install(&installed).unwrap();
+        let moved = Extension {
+            config_dir: fixture.temp.path().join(".omp/other"),
+            ..fixture.extension("2.0.0")
+        };
+        let conflict = moved.host_path(FIRST);
+        std::fs::create_dir_all(conflict.parent().unwrap()).unwrap();
+        std::fs::write(&conflict, "mine").unwrap();
+
+        let error = install(&moved).unwrap_err().to_string();
+
+        assert!(error.contains("left it untouched"), "{error}");
+        assert_eq!(fixture.content(&installed, FIRST), "v1");
+        assert_eq!(fixture.content(&installed, SECOND), "v1");
+        assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "mine");
     }
 
     #[test]

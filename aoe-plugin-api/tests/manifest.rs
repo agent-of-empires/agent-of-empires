@@ -428,13 +428,37 @@ fn an_extension_declares_relative_files_and_only_from_api_44() {
         declared(".agent", &file("ext/a.js", "/etc/a.js")),
         declared(".agent", &file("ext/a.js", "../a.js")),
         declared(".agent", &file("../a.js", "extensions/a.js")),
-        // One target, once.
+        // One target, once, with no alias or directory prefix.
         declared(
             ".agent",
             &format!(
                 "{}{}",
                 file("ext/a.js", "extensions/a.js"),
                 file("ext/b.js", "extensions/a.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a.js"),
+                file("ext/b.js", "extensions/A.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a"),
+                file("ext/b.js", "extensions/a/b.js")
+            ),
+        ),
+        declared(
+            ".agent",
+            &format!(
+                "{}{}",
+                file("ext/a.js", "extensions/a/b.js"),
+                file("ext/b.js", "extensions/a")
             ),
         ),
     ] {

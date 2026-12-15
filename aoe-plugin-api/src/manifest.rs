@@ -1595,11 +1595,20 @@ fn validate_agent_extension(
                 ),
             );
         }
+        let nested = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
         check(
-            !extension.files[..j]
-                .iter()
-                .any(|earlier| earlier.target == file.target),
-            format!("agent_integrations[{i}].extension.files[{j}].target must be unique"),
+            !extension.files[..j].iter().any(|earlier| {
+                earlier.target.eq_ignore_ascii_case(&file.target)
+                    || nested(&earlier.target, &file.target)
+                    || nested(&file.target, &earlier.target)
+            }),
+            format!(
+                "agent_integrations[{i}].extension.files[{j}].target must be unique and must not contain or alias another target"
+            ),
         );
     }
 }
