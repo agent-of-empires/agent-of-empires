@@ -1286,6 +1286,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     }
     events.push(Event::Stopped {
         reason: "prompt_complete".to_string(),
+        initiator: None,
     });
     events
 }

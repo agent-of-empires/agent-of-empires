@@ -1482,6 +1482,7 @@ mod tests {
                 1,
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             )
             .unwrap();
@@ -1493,6 +1494,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             ]
         };
@@ -1580,6 +1582,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             ]
         };
