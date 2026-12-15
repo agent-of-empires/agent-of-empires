@@ -1807,7 +1807,7 @@ for line in sys.stdin:
             resumed.send_prompt(prompt, &[]).await.unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
-                if let Event::Stopped { reason } =
+                if let Event::Stopped { reason, .. } =
                     tokio::time::timeout_at(deadline, resumed.next_event())
                         .await
                         .expect("prompt completion deadline")
@@ -2329,7 +2329,7 @@ async fn assert_original_turn_completed(
     let stops: Vec<_> = events
         .iter()
         .filter_map(|(_, event)| match event {
-            Event::Stopped { reason } => Some(reason.as_str()),
+            Event::Stopped { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();

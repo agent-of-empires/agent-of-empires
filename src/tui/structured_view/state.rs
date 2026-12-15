@@ -12,12 +12,12 @@ use ratatui_textarea::TextArea;
 use super::input::{Focus, Intent};
 use super::queue::QueueMirror;
 use super::reducer::AcpTranscript;
-use super::slash;
+use super::{slash, PromptDraft};
 use crate::acp::client::{HttpClient, PluginCommandView, WsHandle};
 use crate::acp::session_paths::SessionPathRoots;
 use crate::acp::state::{AvailableCommand, SessionNotice};
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::QueuedPromptEntry;
+use crate::daemon::QueuedPromptView;
 use crate::plugin::ui_state::{Notification, UiSnapshot};
 use crate::session::config::NoticePolicy;
 use crate::tui::components::hover::HoverState;
@@ -43,6 +43,8 @@ pub struct StructuredViewState {
     /// Row the last frame painted at the top of the transcript. Interior-mutable:
     /// the render borrows the state immutably.
     top_row: RefCell<Option<ScrollAnchor>>,
+    /// Row the last frame would paint at the top with the pane scrolled to the top.
+    head_row: RefCell<Option<ScrollAnchor>>,
     /// Row to find again after the projection changes height above the reader,
     /// set by a thought toggle taken while they are scrolled back.
     scroll_anchor: RefCell<Option<ScrollAnchor>>,
@@ -165,7 +167,7 @@ pub struct StructuredViewState {
     /// The text that refusal restored. A replay claims the composer only while
     /// it still holds exactly that, so a later edit is never submitted as a
     /// refused segment.
-    pub restored_prompt: Option<String>,
+    pub(super) restored_prompt: Option<PromptDraft>,
     /// Test-only: submits to accept without a daemon, leaving the submit lock
     /// held as a real `Sent` response would until the turn-start echo clears it.
     #[cfg(test)]
@@ -228,15 +230,23 @@ pub struct ScrollAnchor {
 }
 
 impl StructuredViewState {
-    /// Remember the row the frame painted at the top of the transcript.
-    pub fn note_top_row(&self, row: Option<ScrollAnchor>) {
+    /// Remember the row the frame painted at the top of the pane, and the one it
+    /// would paint there scrolled to the top.
+    pub fn note_top_row(&self, row: Option<ScrollAnchor>, head: Option<ScrollAnchor>) {
         *self.top_row.borrow_mut() = row;
+        *self.head_row.borrow_mut() = head;
     }
 
-    /// Hold onto that row so the next projection can put it back under the
-    /// reader, for a toggle that grows the transcript above them.
+    /// Hold onto the top row so the next projection can put it back under the
+    /// reader. At offset 0 that is the head row: the scroll there may not have
+    /// painted yet.
     pub fn anchor_scroll_to_top_line(&self) {
-        *self.scroll_anchor.borrow_mut() = self.top_row.borrow().clone();
+        let row = if self.scroll_offset.get() == 0 {
+            &self.head_row
+        } else {
+            &self.top_row
+        };
+        *self.scroll_anchor.borrow_mut() = row.borrow().clone();
     }
 
     /// The row the next frame should scroll back to, if any.
@@ -355,13 +365,11 @@ pub struct PluginNotifyState {
     pub pending: VecDeque<Notification>,
 }
 
-/// In-progress shell-history-style browse of the prompt queue. `index` points at
-/// the queued entry loaded into the composer; `stashed_draft` holds the text from
-/// before browsing, restored when ArrowDown walks past the newest entry.
+/// Queue browse cursor and the draft it displaced.
 #[derive(Debug, Clone)]
 pub struct RecallState {
     pub index: usize,
-    pub stashed_draft: String,
+    stashed_draft: PromptDraft,
 }
 
 /// Build a composer textarea with the shared placeholder + cursor styling.
@@ -511,6 +519,7 @@ impl StructuredViewState {
             focus: Focus::Composer,
             scroll_offset: Cell::new(u16::MAX), // stick to bottom; render clamps to the last row
             top_row: RefCell::new(None),
+            head_row: RefCell::new(None),
             scroll_anchor: RefCell::new(None),
             selected_approval: None,
             ws,
@@ -660,6 +669,13 @@ impl StructuredViewState {
         self.recall.is_some()
     }
 
+    pub(super) fn take_retry_id(&mut self, text: &str) -> Option<String> {
+        self.restored_prompt
+            .take()
+            .filter(|prompt| prompt.text == text)
+            .and_then(|prompt| prompt.id)
+    }
+
     /// Replace the composer contents with `text`, caret at the end.
     pub(crate) fn set_composer_text(&mut self, text: &str) {
         self.composer = new_composer_textarea();
@@ -685,7 +701,8 @@ impl StructuredViewState {
                 if delta >= 0 {
                     return;
                 }
-                let stashed_draft = self.composer.lines().join("\n");
+                let text = self.composer.lines().join("\n");
+                let id = self.take_retry_id(&text);
                 let index = len - 1;
                 // Own the recalled text so the `&self.queue` borrow ends before
                 // the `&mut self` set_composer_text call.
@@ -693,7 +710,7 @@ impl StructuredViewState {
                 self.set_composer_text(&recalled);
                 self.recall = Some(RecallState {
                     index,
-                    stashed_draft,
+                    stashed_draft: PromptDraft { text, id },
                 });
             }
             Some(mut r) => {
@@ -713,9 +730,7 @@ impl StructuredViewState {
                         self.set_composer_text(&recalled);
                         self.recall = Some(r);
                     } else {
-                        let draft = r.stashed_draft.clone();
-                        self.set_composer_text(&draft);
-                        self.recall = None;
+                        self.restore_recalled_draft(r.stashed_draft);
                     }
                 }
             }
@@ -726,7 +741,7 @@ impl StructuredViewState {
     /// browse pointed at the same entry across a server-side drain. The entry is
     /// tracked by stable id, so drains reindex it correctly; if it is gone the
     /// browse ends, leaving the composer text as a normal draft.
-    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptEntry>) {
+    pub fn set_queue_snapshot(&mut self, entries: Vec<QueuedPromptView>) {
         let browsed_id = self
             .recall
             .as_ref()
@@ -750,9 +765,13 @@ impl StructuredViewState {
     /// composer before browsing began (the `Esc` while browsing).
     pub fn recall_cancel_restore(&mut self) {
         if let Some(r) = self.recall.take() {
-            let draft = r.stashed_draft;
-            self.set_composer_text(&draft);
+            self.restore_recalled_draft(r.stashed_draft);
         }
+    }
+
+    fn restore_recalled_draft(&mut self, draft: PromptDraft) {
+        self.set_composer_text(&draft.text);
+        self.restored_prompt = draft.id.is_some().then_some(draft);
     }
 
     /// The current single-line slash query (without the leading slash),

@@ -969,7 +969,51 @@ async fn toggle(
         Some(on) => println!("{} is now {} {scope}", write.key, on_off(on)),
         None => println!("{} now inherits {scope}", write.key),
     }
+    if enabled.is_some() && write.key != "aoe" && !names_a_server(&client, &write).await {
+        eprintln!(
+            "warning: no switchable MCP server named \"{}\" in {}; the setting stays stored and applies if one appears",
+            printable(&write.key),
+            lookup_scope(&write)
+        );
+    }
     Ok(())
+}
+
+fn lookup_scope(write: &McpToggleWrite) -> String {
+    if let Some(session) = &write.session {
+        format!("the agent and profile of session {}", printable(session))
+    } else if let Some(project) = &write.project {
+        format!("project {}", printable(project))
+    } else if let Some(profile) = &write.profile {
+        format!("profile {} with its default agent", printable(profile))
+    } else {
+        "the default profile with its default agent".to_string()
+    }
+}
+
+fn lists_key(list: &McpToggleList, key: &str) -> bool {
+    list.rows.iter().any(|row| row.key == key && !row.unknown)
+}
+
+async fn names_a_server(client: &crate::acp::client::HttpClient, write: &McpToggleWrite) -> bool {
+    let mut query = Vec::new();
+    for (name, value) in [
+        ("profile", write.profile.as_deref()),
+        ("project", write.project.as_deref()),
+        ("session", write.session.as_deref()),
+    ] {
+        if let Some(value) = value {
+            query.push(format!("{name}={}", percent(value)));
+        }
+    }
+    let path = format!("/api/mcp/toggles?{}", query.join("&"));
+    let Ok(value) = client.mutate(Method::GET, &path, None).await else {
+        return true;
+    };
+    let Ok(list) = serde_json::from_value::<McpToggleList>(value) else {
+        return true;
+    };
+    lists_key(&list, &write.key)
 }
 
 fn on_off(enabled: bool) -> &'static str {
@@ -1456,12 +1500,10 @@ async fn toggle_rows(
     let client = crate::acp::client::HttpClient::new(
         crate::acp::client::daemon_manager::require_config_daemon().await?,
     )?;
-    let project = match profile {
-        Some(profile) => enclosing_project(
-            &registered_projects(&client, Some(profile)).await?,
-            &cwd.to_string_lossy(),
-        ),
-        None => None,
+    let project = match (registered_projects(&client, profile).await, profile) {
+        (Ok(projects), _) => enclosing_project(&projects, &cwd.to_string_lossy()),
+        (Err(_), None) => None,
+        (Err(error), Some(_)) => return Err(error),
     };
     let query = toggle_query(agent, profile, project.as_deref());
     Ok(serde_json::from_value(
@@ -2109,6 +2151,46 @@ mod tests {
             inherited: None,
             stored: None,
         }
+    }
+
+    #[test]
+    fn the_unknown_key_warning_ignores_unknown_rows_but_not_a_plugin_that_is_not_answering() {
+        let (_, list) = listing();
+        for (key, listed) in [
+            ("docs", true),
+            ("gone", false),
+            ("missing", false),
+            ("plugin:acme.x/y", true),
+            ("plugin:acme.a/old", false),
+        ] {
+            assert_eq!(lists_key(&list, key), listed, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_warning_names_the_scope_it_looked_in() {
+        let write = |profile: Option<&str>, project: Option<&str>, session: Option<&str>| {
+            lookup_scope(&McpToggleWrite {
+                key: "k".into(),
+                enabled: Some(true),
+                profile: profile.map(Into::into),
+                project: project.map(Into::into),
+                session: session.map(Into::into),
+            })
+        };
+        assert_eq!(
+            write(None, None, None),
+            "the default profile with its default agent"
+        );
+        assert_eq!(
+            write(Some("w"), None, None),
+            "profile w with its default agent"
+        );
+        assert_eq!(write(Some("w"), Some("/r"), None), "project /r");
+        assert_eq!(
+            write(None, None, Some("s1")),
+            "the agent and profile of session s1"
+        );
     }
 
     fn listing() -> (McpSurfaceView, McpToggleList) {

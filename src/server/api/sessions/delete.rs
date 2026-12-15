@@ -333,7 +333,6 @@ fn prune_unused_session_locks(state: &AppState, id: &str) {
     }
     drop(locks);
     state.session_service.forget_prompt_lock_blocking(id);
-    state.session_service.forget_delivered_prompts(id);
 }
 
 pub(super) async fn finish_structured_purge(
@@ -364,14 +363,30 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             )?;
             store.check_available()?;
             if structured {
-                state.acp_supervisor.forget_session(id)?;
-                state.acp_event_store.delete_session(id);
+                forget_structured_topic(&state, id, false)?;
             }
             prune_unused_session_locks(&state, id);
             Ok(())
         })
     })
     .await?)
+}
+
+/// Forget a Structured view session's runtime and delete its events, for a permanent purge or a
+/// handoff to Terminal. A failed Retry's rollback that resumes afterwards no longer owns the row,
+/// and anything it already allocated is refused by the writer, so neither can recreate the deleted
+/// topic. `checked` reports a failed delete.
+pub(crate) fn forget_structured_topic(
+    state: &AppState,
+    id: &str,
+    checked: bool,
+) -> anyhow::Result<()> {
+    state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    state.acp_supervisor.purge_session(id, checked)
 }
 
 fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {
@@ -391,8 +406,7 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
         "session identity was reused before abandoned runtime cleanup"
     );
     if instance.is_structured() {
-        state.acp_supervisor.forget_session(&instance.id)?;
-        state.acp_event_store.delete_session(&instance.id);
+        forget_structured_topic(&state, &instance.id, false)?;
     }
     prune_unused_session_locks(&state, &instance.id);
     crate::session::deletion::cleanup_abandoned_session(instance);
@@ -755,6 +769,20 @@ pub(crate) fn trash_sweep_interval() -> std::time::Duration {
     )
 }
 
+/// A row left Creating by a create the Daemon no longer runs, as a restart leaves it, keeps
+/// that create's Launch reservation for its whole TTL; this frees it so Delete or Trash runs.
+/// Call it inside a store update: a live create holds its registration until its row leaves
+/// Creating, and that move needs the store.
+pub(super) fn release_orphaned_launch(state: &AppState, row: &mut Instance) {
+    if row.status == Status::Creating && !state.session_service.has_active_creation(&row.id) {
+        let generation = row.lifecycle_generation;
+        row.release_lifecycle_reservation_if_owned(
+            crate::session::LifecycleOperation::Launch,
+            generation,
+        );
+    }
+}
+
 pub async fn delete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -818,10 +846,26 @@ pub async fn delete_session(
         let instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             use crate::session::SessionStore;
             let store = crate::server::session_store::NativeSessionStore::open(
-                worker_state,
+                worker_state.clone(),
                 &profile,
                 Some(worker_id.clone()),
             )?;
+            let row = store.load()?.into_iter().find(|row| row.id == worker_id);
+            if !row
+                .as_ref()
+                .is_some_and(|row| row.status == Status::Creating)
+            {
+                return Ok(row);
+            }
+            let _lifecycle = store
+                .storage()
+                .acquire_instance_lifecycle_lock(&worker_id)?;
+            (&store as &dyn SessionStore).update(|rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == worker_id) {
+                    release_orphaned_launch(&worker_state, row);
+                }
+                Ok(())
+            })?;
             Ok(store.load()?.into_iter().find(|row| row.id == worker_id))
         })
         .await

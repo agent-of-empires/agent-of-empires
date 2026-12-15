@@ -53,10 +53,18 @@ describe("TerminalComposeSheet", () => {
     expect(renderSheet("deliver").text.value).toBe("");
   });
 
-  it("keeps the draft per terminal across minimize, a swipe down, backdrop, and Escape", () => {
+  it("keeps the draft per terminal and drops the keyboard across minimize, a swipe down, backdrop, and Escape", () => {
     const sheet = renderSheet("keep-a");
+    const typingAtClose: boolean[] = [];
+    sheet.onClose.mockImplementation(() => {
+      typingAtClose.push(document.activeElement === sheet.text);
+      sheet.text.focus();
+    });
     expect(screen.getByRole("dialog", { name: "Compose a message to api" })).toBeTruthy();
     sheet.type("half written");
+    for (const name of [MINIMIZE, "Discard draft"]) {
+      expect(fireEvent.mouseDown(screen.getByRole("button", { name })), `${name} keeps focus mid-tap`).toBe(false);
+    }
     fireEvent.click(screen.getByRole("button", { name: MINIMIZE }));
     const header = screen.getByRole("button", { name: MINIMIZE }).closest(".touch-none")!;
     const swipe = (dy: number) => {
@@ -69,6 +77,7 @@ describe("TerminalComposeSheet", () => {
     fireEvent.click(document.querySelector("[data-compose-backdrop]")!);
     fireEvent.keyDown(sheet.text, { key: "Escape" });
     expect(sheet.onClose.mock.calls).toEqual([[false], [false], [false], [false]]);
+    expect(typingAtClose).toEqual([false, false, false, false]);
     expect(sheet.onSubmit).not.toHaveBeenCalled();
     sheet.unmount();
 

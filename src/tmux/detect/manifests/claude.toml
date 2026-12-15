@@ -41,6 +41,16 @@ priority = 980
 contains_any = ["do you want to", "would you like to proceed"]
 line_regex = ['^\s*\x{276F}\s*[1-9]\.']
 
+# A tool-permission prompt with bare `Yes`/`No` options. The row is indented,
+# unlike a typed reply at column 0, and the dialog's own footer must follow it,
+# so prose quoting the dialog does not match.
+[[rules]]
+extends = "approval_prompt"
+id = "approval_prompt_unnumbered"
+priority = 980
+contains_any = ["do you want to", "would you like to proceed"]
+regex = ['(?ms)^[ \t]+\x{276F}[ \t]*(?:Yes|No)\b.*^[^\n]*(?i:esc to cancel)']
+
 # The `AskUserQuestion` selection UI.
 [[rules]]
 id = "ask_user_question"

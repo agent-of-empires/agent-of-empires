@@ -18,15 +18,17 @@ release-plz force-pushes the release PR on every update, so edits made on its br
 
 ## Featured plugin pins
 
-`.github/workflows/featured-pins.yml` keeps `plugins/featured.toml` current on `main` in its own PR, branch `featured-pins`. It runs on every push to `main`, every three hours, and on `workflow_dispatch`. A plugin release moves no branch here, so the schedule is the trigger that notices one.
+`.github/workflows/featured-pins.yml` keeps `plugins/featured.toml` current on `main` with one PR per plugin, on branch `featured-pin/<plugin id>`. It runs on every push to `main`, every three hours, and on `workflow_dispatch`. A plugin release moves no branch here, so the schedule is the trigger that notices one.
+
+One PR per plugin keeps a held or unpinnable release from delaying the others: each branch carries only its plugin's pins, and each review is about that plugin's source trees. The run pins all plugins in one job, then opens or updates each branch and PR independently.
 
 The pins live on `main` rather than in the release PR because a nightly builds `main`: a pin carried only by the release PR reaches no binary until the next stable release, a week away at typical cadence, while a merged pin reaches the next nightly. The release PR that is open at the time picks the pins up on its next refresh.
 
 `cargo run -p aoe-featured-pins` pins every release above each plugin's newest pinned version: it lists the plugin repository's published stable GitHub Releases, clones each missing tag, and hashes the tree with the same `tree_hash` an install verifies against. It needs an authenticated `gh` for the release list. A release this `aoe` cannot pin (a `release-binary` worker, or a manifest it cannot parse) is reported and skipped so it does not block the releases above it, and the PR still opens with the pins that landed; a transient failure such as a clone or hash error stops that plugin there and is retried on the next run.
 
-The hash records which tree an install must match; it is not itself the review. The pin PR's body and its `chore(plugins): pin featured plugin releases` commit list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
+The hash records which tree an install must match; it is not itself the review. A pin PR's body and its `chore(plugins): pin featured plugin releases for <plugin id>` commit list `https://github.com/<plugin repo>/tree/<tag>` for every pin the run added, and those trees are what the reviewer approves: read each one, diffed against that plugin's previously pinned release, before approving. The header of `plugins/featured.toml` states the same contract for a pin added by hand.
 
-Run `cargo run -p aoe-featured-pins` locally to see what it would add.
+Run `cargo run -p aoe-featured-pins` locally to see what it would add, or `cargo run -p aoe-featured-pins -- --only <plugin id>` for one plugin.
 
 ## Rebuilding an existing tag
 

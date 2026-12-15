@@ -14,7 +14,7 @@ type SnoozeUnit = keyof typeof UNITS;
 const FIELD =
   "rounded border border-surface-700 bg-surface-900 px-2 py-1 text-sm text-text-primary focus:border-brand-600 focus:outline-none";
 const SUBMIT =
-  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-primary hover:bg-brand-500 cursor-pointer transition-colors";
+  "rounded bg-brand-600 px-3 py-1 text-sm font-medium text-text-on-brand hover:bg-brand-hover cursor-pointer transition-colors";
 
 function customMinutes(value: string, unit: SnoozeUnit): number | string {
   const n = Number.parseInt(value, 10);
@@ -67,7 +67,7 @@ export function SnoozeModal({
       label="Snooze session"
       heading="Snooze"
       title={title}
-      subtitle={<div className="mt-1 text-[11px] text-text-dim">How long should this session sit out?</div>}
+      subtitle={<div className="mt-1 text-meta text-text-secondary">How long should this session sit out?</div>}
       onCancel={onCancel}
     >
       <div className="flex flex-col py-2">
@@ -134,7 +134,7 @@ export function SnoozeModal({
         <button
           onClick={onCancel}
           data-testid="snooze-modal-cancel"
-          className="text-sm text-text-dim hover:text-text-primary cursor-pointer transition-colors"
+          className="text-sm text-text-secondary hover:text-text-primary cursor-pointer transition-colors"
         >
           Cancel
         </button>
@@ -156,10 +156,10 @@ function SnoozeSection({
 }) {
   return (
     <div className="px-4 py-3 border-t border-surface-700/40">
-      <div className="text-[11px] font-mono uppercase tracking-widest text-text-muted mb-2">{label}</div>
+      <div className="text-[11px] md:text-meta font-mono uppercase tracking-widest text-text-muted mb-2">{label}</div>
       <div className="flex items-center gap-2">{children}</div>
       {error && (
-        <div role="alert" data-testid={errorTestId} className="mt-1 text-[11px] text-status-error">
+        <div role="alert" data-testid={errorTestId} className="mt-1 text-[11px] md:text-meta text-status-error">
           {error}
         </div>
       )}

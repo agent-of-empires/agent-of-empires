@@ -827,26 +827,37 @@ pub(crate) async fn start_server(
     } else {
         match crate::session::get_app_dir() {
             Ok(app_dir) => {
-                // Session RPCs need the automation-policy ledger; if it cannot
-                // open, workers still run but session RPCs answer
-                // service_unavailable (fail closed on limits, not open).
-                let session_rpc = match crate::plugin::automation_policy::AutomationPolicy::open(
-                    &app_dir.join("plugin_events.db"),
-                ) {
-                    Ok(policy) => Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
-                        session_service: Arc::clone(&session_service),
-                        policy: Arc::new(policy),
-                        profile: profile.to_string(),
-                        cityhall_mode,
-                    })),
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "plugin.host",
-                            "plugin session RPCs disabled: automation policy store failed: {e:#}"
-                        );
-                        None
-                    }
-                };
+                // Session RPCs need the automation-policy ledger and the message key
+                // store; if either cannot open, workers still run but session RPCs
+                // answer service_unavailable (fail closed on limits, not open).
+                let plugin_db = app_dir.join("plugin_events.db");
+                let session_rpc =
+                    match crate::plugin::automation_policy::AutomationPolicy::open(&plugin_db)
+                        .context("automation policy store")
+                        .and_then(|policy| {
+                            Ok((
+                                policy,
+                                crate::plugin::message_keys::MessageKeys::open(&plugin_db)
+                                    .context("message key store")?,
+                            ))
+                        }) {
+                        Ok((policy, message_keys)) => {
+                            Some(Arc::new(crate::plugin::session_api::SessionRpcDeps {
+                                session_service: Arc::clone(&session_service),
+                                policy: Arc::new(policy),
+                                message_keys,
+                                profile: profile.to_string(),
+                                cityhall_mode,
+                            }))
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "plugin.host",
+                                "plugin session RPCs disabled: {e:#}"
+                            );
+                            None
+                        }
+                    };
                 match crate::plugin::host::PluginHost::new(
                     &app_dir,
                     profile,
@@ -1210,6 +1221,7 @@ pub(crate) async fn start_server(
         allowed_origins,
         instance_locks,
         idempotency_locks,
+        access_requests: Default::default(),
         create_progress: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
@@ -1220,6 +1232,7 @@ pub(crate) async fn start_server(
         ),
         summary_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),
         retry_starting: std::sync::Mutex::new(std::collections::HashMap::new()),
+        boot_seeds: std::sync::Mutex::new(std::collections::HashMap::new()),
         summary_semaphore: tokio::sync::Semaphore::new(
             crate::session::conversation_summary::MAX_CONCURRENT,
         ),
@@ -1279,8 +1292,21 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed acp sessions' status from the on-disk event log before any background task runs.
-    seed_acp_statuses(state.clone()).await;
+    // Seed structured sessions' status before workers start; quiet sessions
+    // without a usable checkpoint finish in the background, then the connect
+    // seeds warm, so the boot fold of a session is not repeated.
+    let boot_seed = seed_acp_statuses(state.clone()).await;
+    crate::task_util::spawn_supervised(
+        "acp.warm_connect_seeds",
+        crate::task_util::PanicPolicy::Log,
+        {
+            let state = state.clone();
+            async move {
+                let _ = boot_seed.await;
+                super::acp_ws::warm_connect_seeds(state).await;
+            }
+        },
+    );
     let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
     let mut failed_repairs = std::collections::HashSet::new();
     if !state.read_only {
@@ -1431,6 +1457,19 @@ pub(crate) async fn start_server(
         .work
         .spawn("server.maintenance_loop", async move {
             maintenance_loop(maintenance_state, sandbox_health_tx).await;
+        });
+
+    // Per-call-site counts of event-store reads, logged once a minute. Diagnostic only.
+    let read_stats_shutdown = state.shutdown.clone();
+    state
+        .runtime
+        .work
+        .spawn("server.event_store_read_stats", async move {
+            crate::acp::event_store::read_stats::report_every(
+                std::time::Duration::from_secs(60),
+                read_stats_shutdown,
+            )
+            .await;
         });
 
     // File-watch wire-up: register the initial per-profile subscriptions

@@ -53,23 +53,25 @@ export function PasskeySettings() {
       </h3>
       {loadFailed && (
         <div className="flex items-center gap-3 mb-3">
-          <p className="font-body text-[13px] text-status-error">Could not load passkeys</p>
+          <p className="font-body text-[13px] md:text-body text-status-error">Could not load passkeys</p>
           <button
             type="button"
             onClick={load}
-            className="text-[13px] font-medium text-text-secondary border border-surface-700 rounded-lg px-2 py-1 hover:bg-surface-700/30"
+            className="text-[13px] md:text-body font-medium text-text-secondary border border-surface-700 rounded-lg px-2 py-1 hover:bg-surface-700/30"
           >
             Retry
           </button>
         </div>
       )}
-      {passkeys === null && !loadFailed && <p className="font-mono text-[11px] text-text-muted">Loading...</p>}
+      {passkeys === null && !loadFailed && (
+        <p className="font-mono text-[11px] md:text-meta text-text-muted">Loading...</p>
+      )}
       {passkeys?.map((p) => (
         <div key={p.credential_id} className="flex items-center justify-between gap-3 py-3 border-b border-surface-700">
           <div className="min-w-0">
-            <p className="font-body text-[13px] font-medium text-text-primary">{p.label}</p>
-            <p className="font-body text-[11px] text-text-secondary">{p.origin}</p>
-            <p className="font-body text-[11px] text-text-muted">
+            <p className="font-body text-[13px] md:text-body font-medium text-text-primary">{p.label}</p>
+            <p className="font-body text-[11px] md:text-meta text-text-secondary">{p.origin}</p>
+            <p className="font-body text-[11px] md:text-meta text-text-muted">
               {p.last_used_at_ms ? `last used ${new Date(p.last_used_at_ms).toLocaleString()}` : "never used"}
             </p>
           </div>
@@ -77,13 +79,13 @@ export function PasskeySettings() {
             type="button"
             onClick={() => onRemove(p.credential_id)}
             disabled={busy}
-            className="shrink-0 text-[13px] font-medium text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
+            className="shrink-0 text-[13px] md:text-body font-medium text-status-error border border-status-error/40 rounded px-2 py-1 hover:bg-status-error/10 disabled:opacity-50"
           >
             Remove
           </button>
         </div>
       ))}
-      {error && <p className="font-body text-[13px] text-status-error mt-2">{error}</p>}
+      {error && <p className="font-body text-[13px] md:text-body text-status-error mt-2">{error}</p>}
       {canAdd && (passkeys !== null || loadFailed) && (
         <div className="mt-4 flex items-center gap-2">
           <input
@@ -92,13 +94,13 @@ export function PasskeySettings() {
             onChange={(e) => setLabel(e.target.value)}
             maxLength={64}
             aria-label="Passkey label"
-            className="min-w-0 flex-1 px-2 py-1.5 bg-surface-900 border border-surface-700/60 rounded text-text-primary text-[13px] focus:outline-none focus:ring-2 focus:ring-brand-600"
+            className="min-w-0 flex-1 px-2 py-1.5 bg-surface-900 border border-surface-700/60 rounded text-text-primary text-[13px] md:text-body focus:outline-none focus:ring-2 focus:ring-brand-600"
           />
           <button
             type="button"
             onClick={onAdd}
             disabled={busy}
-            className="shrink-0 text-[13px] font-medium text-text-secondary border border-surface-700 rounded-lg px-3 py-1.5 hover:bg-surface-700/30 disabled:opacity-50"
+            className="shrink-0 text-[13px] md:text-body font-medium text-text-secondary border border-surface-700 rounded-lg px-3 py-1.5 hover:bg-surface-700/30 disabled:opacity-50"
           >
             {busy ? "Waiting..." : "Add a passkey for this device"}
           </button>

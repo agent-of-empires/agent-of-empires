@@ -42,7 +42,10 @@ export function GroupCombobox({
   const [open, setOpen] = useState(false);
   // By option identity, so groups arriving after typing don't move it onto another row.
   const [highlight, setHighlight] = useState<string | null>(null);
-  const [placement, setPlacement] = useState<{ up: boolean; maxHeight: number }>({ up: true, maxHeight: LIST_MAX });
+  const [placement, setPlacement] = useState<{ up: boolean; maxHeight: number }>({
+    up: true,
+    maxHeight: LIST_MAX,
+  });
   const [edited, setEdited] = useState(!showAllUntilEdited);
   const listFor = (text: string, isEdited: boolean) => {
     const result = groupOptions(groups, isEdited ? text : "");
@@ -210,13 +213,13 @@ export function GroupCombobox({
                   pick(option);
                 }}
                 className={`flex min-h-11 cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-[15px] md:text-sm md:min-h-0 ${
-                  i === active ? "bg-surface-700/60 text-text-primary" : "text-text-subtle"
+                  i === active ? "bg-surface-700/60 text-text-primary" : "text-text-secondary"
                 }`}
               >
                 {option.kind === "group" ? (
                   <>
                     <span className="truncate font-mono">{option.group.path}</span>
-                    <span className="shrink-0 text-xs text-text-subtle">
+                    <span className="shrink-0 text-meta">
                       {option.group.session_count} {option.group.session_count === 1 ? "session" : "sessions"}
                       {option.group.archived && " · archived"}
                     </span>
@@ -229,7 +232,7 @@ export function GroupCombobox({
               </li>
             ))}
           </ul>
-          <p className="min-h-0 shrink overflow-y-auto border-t border-surface-700/60 px-3 py-2 text-xs text-text-subtle">
+          <p className="min-h-0 shrink overflow-y-auto border-t border-surface-700/60 px-3 py-2 text-meta text-text-secondary">
             {noGroups && !value.trim() ? (
               "No groups yet. Type a name to create one."
             ) : (

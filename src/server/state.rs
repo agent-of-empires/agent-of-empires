@@ -224,6 +224,8 @@ pub struct AppState {
     /// the daemon has ever seen. See #3156.
     pub idempotency_locks:
         Arc<RwLock<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// What sessions asked their user to raise or link, one pending request each.
+    pub(crate) access_requests: super::access_requests::AccessRequests,
     /// Keyed hook progress with immutable creation-origin visibility.
     pub create_progress: super::create_progress::CreateProgressRegistry,
     /// Disk config resolutions performed by `list_sessions`, one per unique
@@ -259,6 +261,8 @@ pub struct AppState {
     pub summary_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Structured sessions a Retry holds at `Starting`, each with the attempt that owns it.
     pub(crate) retry_starting: super::acp_events::RetryStarting,
+    /// Structured sessions whose boot status seed is still deferred.
+    pub(crate) boot_seeds: super::acp_events::BootSeeds,
     /// Global cap on concurrent conversation-summary one-shots. Separate from
     /// `smart_rename_semaphore` (permits=2) and sized to 1: a summary runs the
     /// agent over the whole transcript, so it is slower and costlier than a

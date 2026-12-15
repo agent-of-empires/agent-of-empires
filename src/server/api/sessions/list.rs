@@ -103,6 +103,7 @@ pub(crate) async fn project_sessions(
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             // Archived and trashed rows render stopped; skip the resume check.
             if !inst.is_archived() && !inst.is_trashed() {
                 session.context_resume = Some(context_resume_with(inst, || {
@@ -564,11 +565,40 @@ impl SessionFilter {
 struct ScopedSessions<'a> {
     rows: &'a [SessionResponse],
     filter: &'a SessionFilter,
+    /// The confined caller: other rows hide their pending request and links.
+    owner: Option<&'a str>,
 }
 
 impl serde::Serialize for ScopedSessions<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.rows.iter().filter(|row| self.filter.matches(row)))
+        serializer.collect_seq(
+            self.rows
+                .iter()
+                .filter(|row| self.filter.matches(row))
+                .map(|row| ScopedRow {
+                    row,
+                    owner: self.owner,
+                }),
+        )
+    }
+}
+
+struct ScopedRow<'a> {
+    row: &'a SessionResponse,
+    owner: Option<&'a str>,
+}
+
+impl serde::Serialize for ScopedRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let foreign = self.owner.is_some_and(|owner| owner != self.row.id);
+        if foreign && (self.row.access_request.is_some() || !self.row.mcp_links.is_empty()) {
+            let mut row = self.row.clone();
+            row.access_request = None;
+            row.mcp_links.clear();
+            row.serialize(serializer)
+        } else {
+            self.row.serialize(serializer)
+        }
     }
 }
 
@@ -594,13 +624,17 @@ pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
     confined: bool,
+    owner: Option<String>,
 }
 
 impl SessionsView {
     /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
-    /// workspace, repository and group orders and the trashed count cover every session.
-    pub(crate) fn confined(mut self) -> Self {
+    /// workspace, repository and group orders and the trashed count cover every session. Rows
+    /// other than `caller`'s own hide their pending request and links, which name sessions and
+    /// search keywords the caller may not see.
+    pub(crate) fn confined(mut self, caller: String) -> Self {
         self.confined = true;
+        self.owner = Some(caller);
         self
     }
 }
@@ -632,6 +666,7 @@ impl serde::Serialize for SessionsView {
             sessions: ScopedSessions {
                 rows,
                 filter: &self.filter,
+                owner: self.owner.as_deref(),
             },
             workspace_ordering,
             repository_order,
@@ -665,6 +700,7 @@ pub(crate) async fn list_sessions_envelope(
         snapshot: state.runtime.snapshot(state).await?,
         filter,
         confined: false,
+        owner: None,
     })
 }
 
@@ -1568,6 +1604,7 @@ mod workspace_ordering_tests {
             created_at: "2025-01-01T00:00:00Z".to_string(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             last_error: None,
             branch: branch.map(str::to_string),
             main_repo_path: None,
@@ -1577,6 +1614,8 @@ mod workspace_ordering_tests {
             worktree_created_at: None,
             is_sandboxed: false,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
+            access_request: None,
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,

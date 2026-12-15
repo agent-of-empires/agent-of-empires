@@ -9,9 +9,6 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::RemoteHomeState;
-use crate::daemon::{
-    ContextResumeAvailability, ContextResumeIndeterminateReason, ContextResumeUnavailableReason,
-};
 use crate::plugin::ui_state::Tone;
 use crate::tui::components::{fixed_width, truncate_to_width};
 use crate::tui::plugin_ui;
@@ -25,8 +22,7 @@ const SELECTED_ROW_CONTRAST_RATIO: f32 = 3.0;
 const ROW_COLUMN_MAX_WIDTH: usize = 24;
 const TITLE_WIDTH: usize = 24;
 const STATUS_WIDTH: usize = 10;
-const CONTEXT_WIDTH: usize = 11;
-const ROW_PREFIX_WIDTH: usize = 2 + 1 + TITLE_WIDTH + 2 + STATUS_WIDTH + 2 + CONTEXT_WIDTH + 2;
+const ROW_PREFIX_WIDTH: usize = 2 + 1 + TITLE_WIDTH + 2 + STATUS_WIDTH + 2;
 const PATH_GAP_WIDTH: usize = 2;
 
 /// One plugin's `row-column` text plus the tone to paint it in.
@@ -95,42 +91,6 @@ fn selected_row_style(style: Style, theme: &Theme) -> Style {
     }
 }
 
-/// The picker lists structured rows only, so the reachable values are
-/// `agent_handshake_required`, `fork_pending`, `no_target`, and absent (older
-/// daemon). The rest are terminal-only and stay unreachable here until the
-/// daemon can answer `session/load` capability for a structured row the way
-/// `structured_fork_capable` answers `session/fork`.
-fn context_resume_summary(availability: Option<ContextResumeAvailability>) -> &'static str {
-    match availability {
-        Some(ContextResumeAvailability::Available) => "ctx:yes",
-        Some(ContextResumeAvailability::Indeterminate { .. }) => "ctx:check",
-        Some(ContextResumeAvailability::Unavailable { .. }) => "ctx:no",
-        None => "ctx:?",
-    }
-}
-
-fn context_resume_detail(availability: Option<ContextResumeAvailability>) -> &'static str {
-    match availability {
-        Some(ContextResumeAvailability::Available) => "available",
-        Some(ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::RuntimeCheckRequired,
-        }) => "runtime check required",
-        Some(ContextResumeAvailability::Indeterminate {
-            reason: ContextResumeIndeterminateReason::AgentHandshakeRequired,
-        }) => "agent handshake required",
-        Some(ContextResumeAvailability::Unavailable { reason }) => match reason {
-            ContextResumeUnavailableReason::AgentUnsupported => "agent unsupported",
-            ContextResumeUnavailableReason::SandboxUnsupported => "sandbox unsupported",
-            ContextResumeUnavailableReason::CommandUnsupported => "command unsupported",
-            ContextResumeUnavailableReason::ForcedFresh => "forced fresh",
-            ContextResumeUnavailableReason::InvalidTarget => "invalid target",
-            ContextResumeUnavailableReason::ForkPending => "fork pending",
-            ContextResumeUnavailableReason::PreviousFailure => "previous failure",
-            ContextResumeUnavailableReason::NoTarget => "no target",
-        },
-        None => "not reported",
-    }
-}
 pub fn render(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHomeState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -218,13 +178,6 @@ Press r to refresh, q to quit.",
                     format!("{}  ", fixed_width(&s.status, STATUS_WIDTH)),
                     readable(status_style),
                 ),
-                Span::styled(
-                    format!(
-                        "{}  ",
-                        fixed_width(context_resume_summary(s.context_resume), CONTEXT_WIDTH)
-                    ),
-                    readable(status_style),
-                ),
             ];
             if plugin_width > 0 {
                 let (cells, width) = &plugin_cells[idx];
@@ -265,7 +218,6 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
             Style::default().fg(theme.hint),
         ));
     }
-    let selected = state.sessions.get(state.cursor);
     spans.push(Span::styled(
         " j/k=navigate · Enter=open · r=refresh · q=quit ",
         Style::default().fg(theme.hint),
@@ -278,15 +230,6 @@ fn render_footer(frame: &mut Frame, area: Rect, theme: &Theme, state: &RemoteHom
         spans.push(Span::styled(
             format!("· s=sort ({mode}) "),
             Style::default().fg(theme.hint),
-        ));
-    }
-    if let Some(session) = selected {
-        spans.push(Span::styled(
-            format!(
-                " · context resume: {} ",
-                context_resume_detail(session.context_resume),
-            ),
-            Style::default().fg(theme.dimmed),
         ));
     }
     let block = Block::default().borders(Borders::TOP);
@@ -317,9 +260,6 @@ mod tests {
                 title: format!("session {id}"),
                 project_path: format!("/tmp/{id}"),
                 status: "idle".to_string(),
-                context_resume: Some(ContextResumeAvailability::Indeterminate {
-                    reason: ContextResumeIndeterminateReason::AgentHandshakeRequired,
-                }),
             })
             .collect();
         state.plugin_ui = serde_json::from_value(json!({
@@ -385,10 +325,10 @@ mod tests {
 
     #[test]
     fn plugin_column_shows_text_and_pads_rows_without_a_cell() {
-        // Highlight, title, status and context-resume columns occupy 54 cells
-        // before the path when no plugin column is present.
+        // Highlight, title and status columns occupy 41 cells before the path
+        // when no plugin column is present.
         let painted = rows(&state_with(&["s1"], json!([])));
-        assert_eq!(column_of(&painted, "/tmp/s1"), 54);
+        assert_eq!(column_of(&painted, "/tmp/s1"), 41);
         // s2 has no cell; both rows must start the path at the same column.
         let state = state_with(
             &["s1", "s2"],
@@ -623,7 +563,7 @@ mod tests {
                 column_of(&painted, "/tmp/s2"),
                 "title {title:?} status {status:?}: {painted:?}"
             );
-            assert_eq!(column_of(&painted, "/tmp/s1"), 54, "{painted:?}");
+            assert_eq!(column_of(&painted, "/tmp/s1"), 41, "{painted:?}");
         }
     }
 
@@ -665,25 +605,5 @@ mod tests {
                 "{style:?}"
             );
         }
-    }
-
-    #[test]
-    fn missing_context_metadata_is_visible_without_disabling_enter() {
-        let mut state = state_with(&["s1"], json!([]));
-        state.sessions[0].context_resume = None;
-
-        let painted = rows(&state);
-        assert!(
-            painted.iter().any(|line| line.contains("ctx:?")),
-            "{painted:?}"
-        );
-        assert!(
-            painted.iter().any(|line| line.contains("not reported")),
-            "{painted:?}"
-        );
-        assert!(
-            painted.iter().any(|line| line.contains("Enter=open")),
-            "{painted:?}"
-        );
     }
 }

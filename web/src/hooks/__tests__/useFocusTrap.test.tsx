@@ -79,6 +79,25 @@ describe("useFocusTrap", () => {
     expect(document.activeElement).toBe(screen.getByRole("radio", { name: "unpicked first" }));
   });
 
+  it.each(["hidden", "inert"] as const)("brings Tab back in past a %s modal mounted after it", (folded) => {
+    render(
+      <>
+        <Page open />
+        <div {...{ [folded]: true }}>
+          <div role="dialog" aria-modal="true">
+            <button>folded</button>
+          </div>
+        </div>
+      </>,
+    );
+    button("outside").focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(button("first"));
+    button("outside").focus();
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("radio", { name: "unpicked first" }));
+  });
+
   it("leaves the key to a modal opened inside it, and does nothing while inactive", () => {
     render(<Page open />);
     button("nested").focus();

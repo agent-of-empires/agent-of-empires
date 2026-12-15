@@ -938,11 +938,58 @@ impl HomeView {
         hit
     }
 
-    /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
-    /// offer it as an answer.
+    /// The running web dashboard's URL, for the header link and the palette. None during a
+    /// runtime takeover, where the Serve key does nothing either.
+    pub(super) fn web_dashboard_link(&self) -> Option<&str> {
+        let connected = self.sidebar_source == crate::tui::session_feed::SidebarSource::Daemon;
+        if !self.serve_running || !connected || web_plugin_disabled() {
+            return None;
+        }
+        self.serve_url.as_deref()
+    }
+
+    /// Open the web dashboard in the browser. The flash never names the URL, which can
+    /// carry the token.
+    pub(super) fn open_web_dashboard(&mut self) {
+        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
+            return;
+        };
+        let status = match crate::util::open_url::open_url(&url) {
+            Ok(()) => "opened the web dashboard".to_owned(),
+            Err(e) => {
+                crate::tui::clipboard::copy_to_clipboard(&url);
+                format!("{e}; copied the web dashboard link")
+            }
+        };
+        self.flash_status(status);
+    }
+
+    /// Whether the sidebar header's web link takes clicks and shows hover; gated like the
+    /// tips badge.
+    pub(super) fn web_link_clickable(&self) -> bool {
+        !self.has_non_live_send_overlay() && self.diff_view.is_none()
+    }
+
+    /// Click on the sidebar header's web link.
+    pub fn handle_web_link_click(&mut self, col: u16, row: u16) -> bool {
+        if !self.web_link_clickable() {
+            return false;
+        }
+        let hit = self
+            .web_link_rect
+            .is_some_and(|r| r.contains(Position::from((col, row))));
+        if hit {
+            self.open_web_dashboard();
+        }
+        hit
+    }
+
+    /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
+    /// offer it.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
+            || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
             || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
                 .is_some()
     }
@@ -956,6 +1003,20 @@ impl HomeView {
             return false;
         };
         self.answer_telemetry_ask(opt_in);
+        true
+    }
+
+    pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(dismiss) = self.setting_notice_dismiss else {
+            return false;
+        };
+        if !crate::tui::dialogs::contains(dismiss, col, row) {
+            return false;
+        }
+        self.dismiss_setting_notice();
         true
     }
 
@@ -2256,7 +2317,9 @@ impl HomeView {
                 if self.is_creation_pending() {
                     self.cancel_creation();
                 } else {
-                    self.new_dialog = None;
+                    if let Some(dialog) = self.new_dialog.take() {
+                        dialog.remember_choices();
+                    }
                     // Backing out of `n` with a selection is the most contextual
                     // moment for the new-from-selection tip; queue it (a no-op until
                     // earned). Submit skips the pop so creation isn't interrupted and
@@ -2286,7 +2349,7 @@ impl HomeView {
                     data.command_override.clone()
                 };
                 let config = crate::session::config::load_config().ok().flatten();
-                let hooks_enabled = resolved_config.session.agent_status_hooks;
+                let hooks_enabled = resolved_config.session.agent_hooks;
                 let acknowledged = config
                     .as_ref()
                     .map(|c| c.app_state.has_acknowledged_agent_hooks)
@@ -2483,7 +2546,9 @@ impl HomeView {
                         ConfirmDialog::new(
                             "Turn on auto start",
                             &format!(
-                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away, and after each refresh, this kind's suggestions start with their preset, up to 3 per refresh and once each. A suggestion with no single Start project, or whose hooks need a review, stays a normal suggestion with a note.\n\nTurn it on?"
+                                "Auto start launches an agent on text written by others (issue and PR content) with no human check.{yolo}\n\nRight away and from each refresh, this kind's suggestions start with their preset: up to {cap} per refresh, and {in_flight} running at once in a project. One with no single Start project, or whose hooks need a review, stays a suggestion with a note.\n\nTurn it on?",
+                                cap = crate::plugin::suggestions::DEFAULT_CAP,
+                                in_flight = crate::plugin::suggestions::DEFAULT_IN_FLIGHT,
                             ),
                             "suggestion_auto_start",
                         )
@@ -3540,8 +3605,10 @@ impl HomeView {
                 SidebarPosition::Right => self.shrink_list(),
             },
             KeyCode::Left | KeyCode::Char('h') => self.collapse_group_at_cursor(),
+            // Only Right enters the suggestions pane: with `l` too, `h` looked like the
+            // way back out but toggles the row instead. Tab and Enter also enter.
             KeyCode::Right | KeyCode::Char('l') => {
-                if self.focus_suggestions_pane() {
+                if key.code == KeyCode::Right && self.focus_suggestions_pane() {
                     return None;
                 }
                 if let Some(Item::Group {
@@ -3559,11 +3626,23 @@ impl HomeView {
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
                     && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.answer_telemetry_ask(c == '+');
+            }
+            // After the registry, so a user binding on `.` still wins. Only a line on
+            // screen takes the key.
+            KeyCode::Char('.')
+                if self.setting_notice_dismiss.is_some()
+                    && !self.home_takes_char('.')
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.dismiss_setting_notice();
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
@@ -3701,6 +3780,7 @@ impl HomeView {
                     | ActionId::PreviewScrollUp
                     | ActionId::PreviewScrollDown
                     | ActionId::DismissUpdateBanner
+                    | ActionId::CancelImagePull
                     | ActionId::Activate
             )
         {
@@ -3826,7 +3906,8 @@ impl HomeView {
             ActionId::Profiles => self.show_profile_picker(),
             ActionId::Projects => {
                 let profile = self.config_profile();
-                self.projects_dialog = Some(ProjectsDialog::new(&profile));
+                self.projects_dialog =
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
@@ -3929,8 +4010,8 @@ impl HomeView {
                     self.preview_explicit_tail = self.preview_scroll_offset == 0;
                 }
             }
-            // `App` handles the chord before the home view sees it.
-            ActionId::DismissUpdateBanner => {}
+            // `App` handles these chords before the home view sees them.
+            ActionId::DismissUpdateBanner | ActionId::CancelImagePull => {}
         }
         None
     }
@@ -3947,7 +4028,7 @@ impl HomeView {
         // nothing to create, so point at setup instead. Keeps `'N'` and the group menu's
         // New Session in step with `'n'` and the empty-sidebar menu.
         let tools = self.dialog_tools();
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4001,9 +4082,11 @@ impl HomeView {
                 list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
             let mut dialog =
                 NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
-            let has_prefilled_path = prefill_path.is_some();
+            dialog.set_recent_sessions(self.instances());
+            // With the path known, the user lands on naming the session.
             if let Some(path) = prefill_path {
                 dialog.set_path(path);
+                dialog.focus_title();
             }
             if let Some(group) = prefill_group {
                 dialog.set_group(group);
@@ -4015,12 +4098,6 @@ impl HomeView {
                 .and_then(|id| self.get_instance(id))
             {
                 dialog.inherit_session(inst);
-            }
-            // Skip to the title whenever the path is genuinely prefilled, inherited or
-            // borrowed, so the user lands on naming. Only an empty group leaves focus on
-            // the default cwd to be confirmed.
-            if has_prefilled_path {
-                dialog.focus_title();
             }
             self.new_dialog = Some(dialog);
             // The user just used N, so they've discovered it; suppress the tip
@@ -4176,7 +4253,7 @@ impl HomeView {
             ));
             return;
         }
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -4294,6 +4371,7 @@ impl HomeView {
             &current_profile,
             profiles,
         );
+        dialog.set_recent_sessions(self.instances());
         dialog.set_path(repo_path);
         if !group_path.is_empty() {
             dialog.set_group(group_path);
@@ -4880,6 +4958,17 @@ impl HomeView {
             });
         }
 
+        if self.web_dashboard_link().is_some() {
+            entries.push(PaletteCommand {
+                id: "open-web-dashboard",
+                title: "Open web dashboard".to_string(),
+                group: PaletteGroup::Actions,
+                keywords: vec!["web", "dashboard", "browser", "serve"],
+                hotkey: String::new(),
+                payload: PaletteAction::OpenWebDashboard,
+            });
+        }
+
         self.command_palette = Some(CommandPaletteDialog::new(entries));
     }
 
@@ -4937,6 +5026,10 @@ impl HomeView {
             PaletteAction::ToolSession(tool_name) => self.activate_tool(tool_name, false),
             PaletteAction::OpenLink(url) => {
                 self.open_link(&url);
+                None
+            }
+            PaletteAction::OpenWebDashboard => {
+                self.open_web_dashboard();
                 None
             }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
@@ -6308,7 +6401,7 @@ impl HomeView {
             ));
             return;
         }
-        if !tools.any_available() {
+        if !tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -6322,12 +6415,9 @@ impl HomeView {
         let current_profile = self.config_profile();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        self.new_dialog = Some(NewSessionDialog::new(
-            tools,
-            existing_groups,
-            &current_profile,
-            profiles,
-        ));
+        let mut dialog = NewSessionDialog::new(tools, existing_groups, &current_profile, profiles);
+        dialog.set_recent_sessions(self.instances());
+        self.new_dialog = Some(dialog);
     }
 
     /// Open the tips overlay from `crate::tips`, shared by the palette, the `?` screen
@@ -7230,10 +7320,18 @@ impl HomeView {
         let badge_changed = badge_hover != self.tips_badge_hovered;
         self.tips_badge_hovered = badge_hover;
 
+        // Tracked under overlays too, so the highlight is right the instant one closes;
+        // `render_web_link` paints it only while the link is clickable.
+        let web_link_changed = self
+            .web_link_hover
+            .update(col, row, self.web_link_rect.as_slice())
+            && self.web_link_clickable();
+
         overlay_changed
             || footer_changed
             || diagnostics_changed
             || badge_changed
+            || web_link_changed
             || prev_idx != new_idx
     }
 
@@ -7428,7 +7526,7 @@ impl HomeView {
     fn open_restart_dialog(&mut self) {
         // Match the new-session paths: bail with the no-agents modal when no tool is
         // installed, rather than opening a picker with an empty tool list.
-        if !self.available_tools.any_available() {
+        if !self.available_tools.any_in_profiles() {
             self.show_no_agents();
             return;
         }
@@ -7454,7 +7552,6 @@ impl HomeView {
         let current_extra_args = inst.extra_args.clone();
         let profiles =
             list_profiles_for_display().unwrap_or_else(|_| vec![current_profile.clone()]);
-        let tools: Vec<String> = self.available_tools.available_list().to_vec();
         self.session_dialog_target = self.selected_dialog_target();
         self.restart_dialog = Some(RestartDialog::new(
             &current_title,
@@ -7463,7 +7560,7 @@ impl HomeView {
             &current_command,
             &current_extra_args,
             profiles,
-            tools,
+            self.available_tools.clone(),
         ));
     }
 

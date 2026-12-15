@@ -133,15 +133,21 @@ impl McpAuthStore {
         Ok(self
             .read()?
             .into_values()
-            .map(|login| StoredLoginSummary {
-                id: login.key.id(),
-                has_token: login.token.is_some(),
-                expires_at: login.token.as_ref().and_then(|token| token.expires_at),
-                needs_login: login.needs_login,
-                scopes: login.scopes,
-                key: login.key,
-            })
+            .map(StoredLogin::into_summary)
             .collect())
+    }
+}
+
+impl StoredLogin {
+    pub fn into_summary(self) -> StoredLoginSummary {
+        StoredLoginSummary {
+            id: self.key.id(),
+            has_token: self.token.is_some(),
+            expires_at: self.token.as_ref().and_then(|token| token.expires_at),
+            needs_login: self.needs_login,
+            scopes: self.scopes,
+            key: self.key,
+        }
     }
 }
 
