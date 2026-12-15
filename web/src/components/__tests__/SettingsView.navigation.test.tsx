@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi, beforeEach } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
 import { NavigationType } from "react-router-dom";
@@ -556,25 +556,47 @@ describe("SettingsView navigation", () => {
     );
 
     it.each([
-      ["after focus left Settings for the body", false],
-      ["while focus sits outside Settings", true],
-    ])("leaves focus alone %s when an empty snapshot withdraws Suggestions", async (_, outside) => {
+      ["after focus left Settings for the body", (_: HTMLElement) => (document.activeElement as HTMLElement).blur()],
+      ["while focus sits outside Settings", (outside: HTMLElement) => outside.focus()],
+      [
+        "after focus left Settings for another control, then the body",
+        (outside: HTMLElement) => {
+          outside.focus();
+          outside.blur();
+        },
+      ],
+    ])("leaves focus alone %s when an empty snapshot withdraws Suggestions", async (_, leave) => {
       vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
       const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
         vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
       );
       renderView("suggestions");
       sidebarButton("Suggestions")!.focus();
-      const elsewhere = document.body.appendChild(document.createElement("input"));
-      if (outside) elsewhere.focus();
-      else (document.activeElement as HTMLElement).blur();
+      const outside = document.body.appendChild(document.createElement("input"));
+      onTestFinished(() => outside.remove());
+      leave(outside);
       const focused = document.activeElement;
 
       (await asked)(NO_PROVIDERS);
 
       await waitFor(() => expect(heading()).toBe("Theme"));
       expect(document.activeElement).toBe(focused);
-      elsewhere.remove();
+    });
+
+    it("moves focus to Theme when the window lost focus from the Suggestions button before an empty snapshot", async () => {
+      vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+      const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
+        vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
+      );
+      renderView("suggestions");
+      const suggestions = sidebarButton("Suggestions")!;
+      suggestions.focus();
+      fireEvent.blur(suggestions);
+
+      (await asked)(NO_PROVIDERS);
+
+      await waitFor(() => expect(heading()).toBe("Theme"));
+      expect(document.activeElement).toBe(sidebarButton("Theme"));
     });
 
     it("leaves Suggestions out of the sidebar of another page while its snapshot loads", () => {
