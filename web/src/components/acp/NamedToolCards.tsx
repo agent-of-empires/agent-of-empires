@@ -49,12 +49,12 @@ import {
   formatDurationSeconds,
   isAcpBookkeepingKey,
   statusFor,
-  useInputJson,
   useToolArgs,
   useToolCardExpansion,
   type ToolCardProps,
 } from "./ToolCardChrome";
 import { ToolErrorBody } from "./ToolErrorBody";
+import { ToolInputBlock, ToolOutputBlock } from "./ToolPayload";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 const ICON = "h-3.5 w-3.5";
@@ -73,6 +73,7 @@ function ArgsCard({
   meta,
   subBody,
   outputMaxLines,
+  proseOutput = false,
 }: ToolCardProps & {
   icon: React.ReactNode;
   label: string;
@@ -80,11 +81,11 @@ function ArgsCard({
   meta?: React.ReactNode;
   subBody?: React.ReactNode;
   outputMaxLines: number;
+  proseOutput?: boolean;
 }) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
-  const inputJson = useInputJson(tool, args);
   const output = result?.text ?? "";
   const hasBody = Boolean((args && Object.keys(args).length > 0) || output);
   return (
@@ -101,9 +102,9 @@ function ArgsCard({
       onToggle={status === "err" || hasBody ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasUserArgs(args) && <RawBlock label="input" text={inputJson} />}
+          {hasUserArgs(args) && <ToolInputBlock rawText={tool.args_preview} />}
           {output && status !== "err" && (
-            <HighlightedBlock text={output} language="markdown" maxLines={outputMaxLines} />
+            <ToolOutputBlock text={output} maxLines={outputMaxLines} prose={proseOutput} />
           )}
         </ToolErrorBody>
       }
@@ -180,6 +181,7 @@ export function SkillToolCard({ tool, result, skillName }: ToolCardProps & { ski
       primary={skillName}
       meta={skillSource && <ProvenanceBadge label={badgeLabel(skillSource)} tone={badgeTone(skillSource)} />}
       outputMaxLines={16}
+      proseOutput
     />
   );
 }
@@ -536,7 +538,6 @@ export function SpecialToolCard({ tool, result, name }: ToolCardProps & { name: 
   const output = result?.text ?? "";
   // A wakeup's `prompt` is a loop sentinel or a repeat of the user's input.
   const omit = name === "ScheduleWakeup" ? "prompt" : undefined;
-  const inputJson = useInputJson(tool, args, omit);
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== omit)
     : Boolean(tool.args_preview);
@@ -553,8 +554,8 @@ export function SpecialToolCard({ tool, result, name }: ToolCardProps & { name: 
       endedAt={result?.at}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasRawInput && <RawBlock label="input" text={inputJson} />}
-          {output && status !== "err" && <RawBlock label="output" text={output} />}
+          {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
+          {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }
     />

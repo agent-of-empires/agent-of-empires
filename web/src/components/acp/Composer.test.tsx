@@ -209,7 +209,7 @@ describe("toolbar and send", () => {
         fireEvent(window, new Event("pagehide"));
       } else {
         rerender(<Harness {...props} queueClearState="unconfirmed" />);
-        expect(screen.getByText(/Clear all is unconfirmed/).closest('[role="status"]')).not.toBeNull();
+        expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
         fireEvent.submit(textarea().form!);
       }
 

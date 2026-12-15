@@ -785,7 +785,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/queue",
             post(api::queue_enqueue)
                 .get(api::queue_list)
-                .delete(api::queue_clear)
+                .patch(api::queue_clear)
                 .layer(read_only.clone()),
         )
         .route(

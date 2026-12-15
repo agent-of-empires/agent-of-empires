@@ -143,6 +143,8 @@ pub enum HttpError {
     PluginAlreadyInstalled,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
+    #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
+    ScopedQueueClearUnsupported,
     #[error(
         "that turn is no longer running (current turn_seq: {}, highest_seq: {highest_seq}); nothing was changed",
         turn_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
@@ -973,14 +975,19 @@ impl HttpClient {
         Ok(())
     }
 
-    /// `DELETE /api/sessions/{id}/queue`: drop every queued prompt.
-    pub async fn queue_clear(&self, session_id: &str) -> Result<(), HttpError> {
+    /// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.
+    pub async fn queue_clear(&self, session_id: &str, ids: &[&str]) -> Result<(), HttpError> {
         let url = format!(
             "{}/api/sessions/{}/queue",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
-        let res = self.execute(self.http.delete(&url)).await?;
+        // A legacy Daemon can only clear the whole queue via DELETE.
+        let body = serde_json::json!({ "remove_ids": ids });
+        let res = self.execute(self.http.patch(&url).json(&body)).await?;
+        if res.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(HttpError::ScopedQueueClearUnsupported);
+        }
         check_status(res, session_id)?;
         Ok(())
     }
