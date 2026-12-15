@@ -33,12 +33,11 @@ pub(crate) fn run_in(path: &Path, state: &Path) -> Result<()> {
             version: "1.28.0".into(),
         };
         registered = register(state, notice);
-        if registered.is_err() {
-            return false;
+        if registered.is_ok() {
+            session.insert("default_attach_mode".into(), "live_send".into());
+            info!(target: "migrations.v074", path = %path.display(), "moved session.default_attach_mode to live_send");
         }
-        session.insert("default_attach_mode".into(), "live_send".into());
-        info!(target: "migrations.v074", path = %path.display(), "moved session.default_attach_mode to live_send");
-        true
+        registered.is_ok()
     })?;
     registered
 }
@@ -92,5 +91,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    const TMUX_CONFIG: &str = "[session]\ndefault_attach_mode = \"tmux\"\n";
+
+    #[test]
+    fn a_failed_notice_write_leaves_the_config_on_tmux() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let state = dir.path().join("state.toml");
+        std::fs::write(&config, TMUX_CONFIG).unwrap();
+        std::fs::create_dir(&state).unwrap();
+
+        assert!(run_in(&config, &state).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), TMUX_CONFIG);
+    }
+
+    #[test]
+    fn a_state_file_that_is_not_toml_keeps_its_bytes_while_the_config_moves_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let state = dir.path().join("state.toml");
+        std::fs::write(&config, TMUX_CONFIG).unwrap();
+        std::fs::write(&state, "not = [toml").unwrap();
+
+        run_in(&config, &state).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[session]\ndefault_attach_mode = \"live_send\"\n"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), b"not = [toml");
     }
 }

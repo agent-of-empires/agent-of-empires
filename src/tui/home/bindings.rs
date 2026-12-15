@@ -384,21 +384,23 @@ pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
 /// collide with a context-guarded binding that is not active yet.
 pub(super) fn binds_chord_in_any_context(key: &KeyEvent, strict: bool) -> bool {
     keybinds::with_active(|km| {
-        BINDINGS.iter().any(|b| {
-            b.context != Context::AppOnly
-                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
-        })
+        BINDINGS
+            .iter()
+            .any(|b| b.context != Context::AppOnly && binding_matches(km, b, key, strict))
     })
 }
 
 pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     BINDINGS
         .iter()
-        .find(|b| {
-            context_holds(b.context, ctx)
-                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
-        })
+        .find(|b| context_holds(b.context, ctx) && binding_matches(km, b, key, strict))
         .map(|b| b.id)
+}
+
+fn binding_matches(km: &Keymap, binding: &Binding, key: &KeyEvent, strict: bool) -> bool {
+    km.chords(binding, strict)
+        .iter()
+        .any(|c| chord_matches(c, key))
 }
 
 /// A plugin-contributed action a key resolved to: a plugin id plus the command

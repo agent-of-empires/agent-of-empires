@@ -1930,8 +1930,6 @@ fn restore_default_keybinds() {
     crate::tui::home::keybinds::install(crate::tui::home::keybinds::Keymap::default());
 }
 
-/// The line names the setting's label and key, both option labels, the release and the
-/// Settings category; an option with no label shows as the stored value.
 #[test]
 #[serial]
 fn setting_notice_names_the_setting_both_values_the_release_and_the_category() {
@@ -1958,8 +1956,6 @@ fn setting_notice_names_the_setting_both_values_the_release_and_the_category() {
     }
 }
 
-/// A notice for a key the schema lacks is skipped without being deleted, and the next
-/// pending one shows.
 #[test]
 #[serial]
 fn setting_notice_for_an_unknown_key_is_skipped_and_the_next_one_shows() {
@@ -1976,8 +1972,6 @@ fn setting_notice_for_an_unknown_key_is_skipped_and_the_next_one_shows() {
     );
 }
 
-/// The oldest notice shows first; dismissing it shows the next, and the file holds none
-/// once both are dismissed.
 #[test]
 #[serial]
 fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed() {
@@ -2002,8 +1996,6 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert!(!last.contains("Open a Session with"));
 }
 
-/// At 80 columns the dismiss control stays on screen and a click on it dismisses; a click
-/// elsewhere does not.
 #[test]
 #[serial]
 fn setting_notice_dismiss_control_survives_80_columns_and_a_click_dismisses() {
@@ -2046,8 +2038,6 @@ fn a_second_dot_before_the_next_render_leaves_the_next_notice_pending() {
     assert!(shown.contains("Sidebar position"), "{shown}");
 }
 
-/// `.` dismisses only while Home leaves it unbound, and only the hint follows that; the
-/// `dismiss` label keeps working for a click either way.
 #[test]
 #[serial]
 fn setting_notice_dot_key_and_hint_follow_whether_home_binds_dot() {
