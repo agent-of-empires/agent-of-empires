@@ -19,7 +19,7 @@ async function openToolCard(page: Page, about?: Record<string, unknown>) {
             id: "wrap-1",
             name: "mcp__demo__echo",
             kind: "other",
-            args_preview: JSON.stringify({ text: LONG }),
+            args_preview: JSON.stringify({ data: LONG }),
             started_at: new Date().toISOString(),
           },
         },

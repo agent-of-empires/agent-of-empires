@@ -529,6 +529,11 @@ describe("subagents", () => {
     expect(JSON.parse(smuggled!)[key]).toEqual(expected);
   });
 
+  it("keeps a number a double would round as its recorded digits", () => {
+    const [part] = toolParts([toolStart("x", { args_preview: '{"id":9007199254740993,"n":1.50}' })]);
+    expect(part!.argsText).toContain('"id":9007199254740993');
+  });
+
   // The server transcript drops raw_name; the client keeps the wire name from the first
   // Append across the retitling Patch, so drive the reducer's delta path.
   describe("off-protocol subagent tools", () => {

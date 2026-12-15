@@ -156,6 +156,8 @@ tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
 `waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
+An omitted `sandbox` follows the project's own setting, then
+`sandbox.enabled_by_default`, when a container runtime is available.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
@@ -1802,7 +1804,7 @@ An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
 - `queued` includes `queued_id`. Read the current queue for the row.
 - `delivered` means the Daemon submitted the prompt to its worker command queue,
   or confirmed a driven session reset. The worker may still be processing the command.
-- `cleared` means the row was removed without delivery.
+- `cleared` means the ID was cancelled before delivery, even if the cancellation arrived before the enqueue.
 - `delivery_unknown` means the Daemon could not confirm a worker handoff.
   The Daemon keeps the ID reserved. If the prompt came from the queue, its row
   holds the queue until the row is removed.

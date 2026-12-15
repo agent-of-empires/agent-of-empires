@@ -1204,6 +1204,42 @@ describe("AdapterCard across late answers and its own departure", () => {
     expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
   });
 
+  it("hands focus on when it leaves while its Recreate dialog holds focus", async () => {
+    const held = vi.fn();
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {}, onLeaveWithFocus: held },
+      { closed: true },
+    );
+    // With the update status known, Recreate waits under Details.
+    openDetails(view.getByTestId);
+    fireEvent.click(view.getByTestId("startup-error-recreate-container"));
+    const dialog = await view.findByRole("dialog");
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    // Another Device's restart clears the refusal, which removes the card and its dialog.
+    view.rerender(<></>);
+    expect(held).toHaveBeenCalledTimes(1);
+  });
+
+  it("moves focus to Details when a late update answer moves the focused Recreate there", async () => {
+    let answerUpdate: (status: unknown) => void = () => {};
+    fetchUpdateStatus.mockReturnValue(new Promise((resolve) => (answerUpdate = resolve)));
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {} },
+      { closed: true },
+    );
+    view.getByRole("button", { name: "Recreate container" }).focus();
+    await act(async () =>
+      answerUpdate({ update_command: "aoe update", update_check_mode: "notify", current_version: "1.0.0" }),
+    );
+    await waitFor(() => expect(view.getByTestId("startup-error-copy-command")).toBeTruthy());
+    expect(view.queryByTestId("startup-error-recreate-container"), "Recreate moved under closed Details").toBeNull();
+    expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
+  });
+
   it("hands focus on when it leaves while holding it, and leaves focus elsewhere alone", async () => {
     const held = vi.fn();
     const view = await renderScreen(incompatible(), info(), { onLeaveWithFocus: held }, { closed: true });

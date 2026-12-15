@@ -108,6 +108,126 @@ test("a Start refused after the card left still says so when the card comes back
   expect((await failed.boundingBox())!.y, "above the card").toBeLessThan((await card.boundingBox())!.y);
 });
 
+test("an adapter card that holds focus when its refusal clears leaves it on the transcript", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    title: "phone-adapter-focus",
+    initialEvents: [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "adapter refused" } },
+    ],
+  });
+  await page.route("**/api/sessions/*/acp/install-info", (r) =>
+    r.fulfill({ json: { agent: "claude", display_name: "Claude", sandboxed: false } }),
+  );
+  await openStructuredSession(page, mock);
+  const card = stateCard(page, "adapter");
+  await expect(card).toBeVisible();
+  const details = card.getByTestId("startup-error-details");
+  await details.focus();
+  await expect(details).toBeFocused();
+  mock.pushEvents([{ AcpSessionAssigned: { acp_session_id: "acp-2" } }]);
+  await expect(card).toHaveCount(0);
+  await expect(page.getByTestId("acp-viewport")).toBeFocused();
+});
+
+test("an adapter card whose Recreate dialog holds focus when its refusal clears leaves it on the transcript", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "phone-adapter-dialog-focus",
+    sessionFields: { is_sandboxed: true },
+    initialEvents: [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "adapter refused" } },
+    ],
+  });
+  await page.route("**/api/sessions/*/acp/install-info", (r) =>
+    r.fulfill({ json: { agent: "claude", display_name: "Claude", sandboxed: true } }),
+  );
+  await openStructuredSession(page, mock);
+  const card = stateCard(page, "adapter");
+  await card.getByRole("button", { name: "Details" }).click();
+  await card.getByRole("button", { name: "Recreate container" }).click();
+  const confirm = page.getByTestId("recreate-container-confirm");
+  await expect(confirm).toBeFocused();
+  // Another Device's restart gets the adapter running, which removes the card and its dialog.
+  mock.pushEvents([{ AcpSessionAssigned: { acp_session_id: "acp-2" } }]);
+  await expect(card).toHaveCount(0);
+  await expect(page.getByTestId("acp-viewport")).toBeFocused();
+});
+
+for (const errorFirst of [false, true]) {
+  test(`a Start whose launch fails with a startup error leaves the failure to its card (the error ${errorFirst ? "before" : "after"} the spawn's answer)`, async ({
+    page,
+  }) => {
+    const mock = await mockAcpSession(page, {
+      title: "phone-start-refused-adapter",
+      acpSessionId: "acp-1",
+      sessionFields: { acp_agent: "claude", acp_worker_state: "absent" },
+      initialEvents: [stopped("user_stopped")],
+    });
+    await page.route("**/api/sessions/*/acp/install-info", (r) =>
+      r.fulfill({ json: { agent: "claude", display_name: "Claude", sandboxed: false } }),
+    );
+    let refuse: () => void = () => {};
+    const spawned = new Promise<void>((started) =>
+      page.route("**/api/sessions/*/acp/spawn", async (r) => {
+        started();
+        await new Promise<void>((go) => (refuse = go));
+        await r.fulfill({ status: 500, json: { error: "spawn_failed", message: "the adapter was refused" } });
+      }),
+    );
+    const refusal = [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "adapter refused" } },
+    ];
+    await openStructuredSession(page, mock);
+    await stateCard(page, "stopped").getByRole("button", { name: "Start" }).tap();
+    await spawned;
+    const failed = page.getByTestId("start-failed");
+    const answered = page.waitForResponse("**/api/sessions/*/acp/spawn");
+    if (errorFirst) {
+      mock.pushEvents(refusal);
+      await expect(stateCard(page, "adapter")).toBeVisible();
+      refuse();
+      await answered;
+      // Two frames after the answer, so its failure would have rendered.
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    } else {
+      refuse();
+      await answered;
+      await expect(failed, "a refusal with no startup event yet shows").toBeVisible();
+      mock.pushEvents(refusal);
+      await expect(stateCard(page, "adapter")).toBeVisible();
+    }
+    await expect(failed, "the card alone reports it").toHaveCount(0);
+  });
+}
+
 const ADAPTER_CASES = [
   {
     name: "an adapter the web dashboard may update",

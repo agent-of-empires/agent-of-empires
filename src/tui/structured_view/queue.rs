@@ -55,12 +55,10 @@ impl QueueMirror {
         }
     }
 
-    /// Drop every entry (after a clear POST succeeds).
     pub fn clear(&mut self) {
         self.items.clear();
     }
 
-    #[cfg(test)]
     pub fn entries(&self) -> &[QueuedPromptView] {
         &self.items
     }

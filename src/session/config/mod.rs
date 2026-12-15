@@ -1036,6 +1036,17 @@ pub struct AppStateConfig {
     /// shape. See `GET`/`PATCH /api/app-state/web-ui-state`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub web_ui_state: std::collections::BTreeMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setting_notices: Vec<SettingNotice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingNotice {
+    pub key: String,
+    pub from: String,
+    pub to: String,
+    pub version: String,
 }
 
 /// Whether a scratch session (no repo, so never repo-config-overridden) follows the global

@@ -246,6 +246,16 @@ pub(crate) fn resolve_offer_tool(
     resolved
 }
 
+/// Whether a session in `path` is sandboxed when its caller did not say: the project's own
+/// setting, then the configured default, given an available runtime.
+pub(super) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
+    let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
+    let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
+        .and_then(|project| project.overrides.sandbox_enabled)
+        .unwrap_or(config.sandbox.enabled_by_default);
+    Ok(enabled && crate::containers::get_container_runtime().is_available())
+}
+
 fn resolve_host_creation(
     mut body: CreateSessionBody,
     options: crate::daemon::CliCreationOptions,
