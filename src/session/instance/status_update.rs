@@ -665,7 +665,8 @@ impl Instance {
                 && hook
                     .age
                     .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
-                && tmux::has_pane_detector(&self.source_profile, &pane_tool);
+                && (tmux::has_pane_detector(&self.source_profile, &pane_tool)
+                    || self.pane_is_stale_shell(metadata, &session));
             if !stale_running {
                 self.status = hook.status;
                 // An Error keeps its explanation, as the manifest path does.
@@ -2018,16 +2019,10 @@ provider_versions = ["^18"]
         assert_eq!(poll_forks(&mut inst), 0, "an unchanged hook and screen");
         assert_eq!(poll_forks(&mut inst), 0, "and again");
 
-        let status = crate::hooks::hook_status_dir(&inst.id)
-            .expect("hook dir")
-            .join("status");
-        std::fs::File::options()
-            .write(true)
-            .open(&status)
-            .and_then(|file| {
-                file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
-            })
-            .expect("rewrite the hook mtime");
+        set_hook_status_mtime(
+            &inst.id,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(5),
+        );
         assert!(poll_forks(&mut inst) > 0, "a hook write captures");
         assert_eq!(poll_forks(&mut inst), 0, "once");
 
@@ -3005,6 +3000,17 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         metadata
     }
 
+    fn set_hook_status_mtime(instance_id: &str, modified: std::time::SystemTime) {
+        let status = crate::hooks::hook_status_dir(instance_id)
+            .expect("hook dir")
+            .join("status");
+        std::fs::File::options()
+            .write(true)
+            .open(&status)
+            .and_then(|file| file.set_modified(modified))
+            .expect("rewrite the hook mtime");
+    }
+
     fn write_hook_status(instance_id: &str, status: &str) {
         use std::os::unix::fs::PermissionsExt;
         let base = crate::hooks::hook_base_path();
@@ -3081,51 +3087,41 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
     #[test]
     #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     fn a_stale_running_hook_stays_running_without_a_pane_detector() {
         const PROFILE: &str = "stale-running-hook-detector-test";
-        const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(901);
+        let _app = crate::session::test_support::isolate_app_dir();
+        let (_base, _path, _tmp) = crate::hooks::test_support::BaseGuard::ready();
 
-        for (tool, expect_running) in [("detectorless-agent", true), ("kiro", false)] {
+        for (tool, pane_command, want) in [
+            ("detectorless-agent", "detectorless-agent", Status::Running),
+            ("detectorless-agent", "bash", Status::Unknown),
+            ("kiro", "kiro", Status::Unknown),
+        ] {
             let _registry = install_status_rules(PROFILE, tool, Vec::new());
 
             let mut inst = Instance::new("stale-running", "/tmp/stale-running");
             inst.source_profile = PROFILE.to_string();
             inst.tool = tool.to_string();
+            inst.command = tool.to_string();
             inst.status = Status::Running;
-            assert!(
-                !tmux::detect::has_manifest(tool),
-                "fixture invariant: {tool} must be on the legacy hook path"
-            );
-            assert_eq!(
-                crate::agents::get_agent(tool).is_some(),
-                tool == "kiro",
-                "fixture invariant: only kiro has a hand-written detector"
-            );
             write_hook_status(&inst.id, "running");
-            let status_file = crate::hooks::hook_status_dir(&inst.id)
-                .expect("hook dir")
-                .join("status");
-            std::fs::File::options()
-                .write(true)
-                .open(&status_file)
-                .expect("open status file")
-                .set_modified(std::time::SystemTime::now() - STALE_AGE)
-                .expect("age the hook write");
+            set_hook_status_mtime(
+                &inst.id,
+                std::time::SystemTime::now()
+                    - LEGACY_RUNNING_HOOK_MAX_AGE
+                    - std::time::Duration::from_secs(1),
+            );
 
             let name = tmux::Session::generate_name(&inst.id, &inst.title);
             let guard = crate::tmux::SessionCacheGuard::capture();
             guard.force_present(&[name.as_str()]);
 
-            let metadata = agent_pane_metadata(tool, None);
+            let metadata = agent_pane_metadata(pane_command, None);
             inst.update_status_with_metadata_inner(Some(&metadata), None);
             crate::hooks::cleanup_hook_status_dir(&inst.id);
 
-            assert_eq!(
-                inst.status == Status::Running,
-                expect_running,
-                "{tool}: a stale `running` hook polled to {:?}",
-                inst.status
-            );
+            assert_eq!(inst.status, want, "{tool} in a {pane_command} pane");
         }
     }
 
