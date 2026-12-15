@@ -291,6 +291,15 @@ fn frozen_v1_26_0_app_dir_upgrades_to_current_schema() -> Result<()> {
     );
     assert_eq!(upgraded["state"]["group_by"], "group");
     assert_eq!(upgraded["state"]["sort_order"], "custom");
+    assert_eq!(
+        upgraded["state"]["setting_notices"],
+        json!([{
+            "key": "session.default_attach_mode",
+            "from": "tmux",
+            "to": "live_send",
+            "version": "1.28.0"
+        }])
+    );
 
     let config = &upgraded["config"];
     assert_eq!(config["theme"]["name"], "dracula");
