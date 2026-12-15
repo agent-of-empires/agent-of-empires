@@ -337,6 +337,8 @@ pub struct ResolvedHookEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SidecarHookEvent {
     pub name: &'static str,
+    /// Native matcher limiting the event, for installers whose format has one.
+    pub matcher: Option<&'static str>,
     pub status: HookStatus,
     pub identity_field: Option<HookIdentityField>,
 }
@@ -402,6 +404,7 @@ pub enum SidecarFormat {
     HermesYaml,
     KiroJson,
     KimiToml,
+    VibeToml,
 }
 
 pub struct AgentDef<'a> {
@@ -484,8 +487,20 @@ const fn matched_hook(
 const fn sidecar(name: &'static str, status: HookStatus) -> SidecarHookEvent {
     SidecarHookEvent {
         name,
+        matcher: None,
         status,
         identity_field: None,
+    }
+}
+
+const fn matched_sidecar(
+    name: &'static str,
+    matcher: &'static str,
+    status: HookStatus,
+) -> SidecarHookEvent {
+    SidecarHookEvent {
+        matcher: Some(matcher),
+        ..sidecar(name, status)
     }
 }
 
@@ -563,6 +578,25 @@ pub(crate) const KIMI_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
     sidecar("PermissionResult", HookStatus::Running),
     sidecar("Stop", HookStatus::Idle),
     sidecar("StopFailure", HookStatus::Idle),
+];
+
+/// Subagents fire `pre_agent` and `post_agent` with their own session; the `main` matcher
+/// keeps only the pane's root agent. `session_start` never fires for a subagent and fires again
+/// on `/clear`, resume and fork, so the identity follows the conversation the pane shows.
+pub(crate) const VIBE_SIDECAR_EVENTS: &[SidecarHookEvent] = &[
+    SidecarHookEvent {
+        identity_field: Some(HookIdentityField::SessionId),
+        ..sidecar("session_start", HookStatus::Idle)
+    },
+    matched_sidecar("pre_agent", "main", HookStatus::Running),
+    sidecar("pre_tool", HookStatus::Running),
+    sidecar("post_tool", HookStatus::Running),
+    matched_sidecar(
+        "notification",
+        "re:approval_requested|question_asked",
+        HookStatus::Waiting,
+    ),
+    matched_sidecar("post_agent", "main", HookStatus::Idle),
 ];
 
 const fn session_support(
@@ -691,7 +725,26 @@ pub static AGENTS: &[AgentDef<'static>] = &[
         detection: DetectionMethod::RunWithArg("vibe", "--version"),
         yolo: Some(YoloMode::CliFlag("--agent auto-approve")),
         detect_status: status_detection::detect_vibe_status,
-        session_support: resume_only(ResumeStrategy::Flag("--resume")),
+        sidecar_hooks: Some(SidecarHooks {
+            host_config_subpath: ".vibe/hooks.toml",
+            sandbox_config_subpath: ".vibe/sandbox/hooks.toml",
+            install: crate::hooks::install_vibe_hooks_with_events,
+            uninstall: crate::hooks::uninstall_vibe_hooks,
+            post_install_host: None,
+            selected_agent_hooks: None,
+            format: SidecarFormat::VibeToml,
+            events: VIBE_SIDECAR_EVENTS,
+            sibling_settings: &[],
+            post_install_note: None,
+        }),
+        // A sandbox publishes its id too, but managed resume cannot attest a Vibe store
+        // inside a container yet, so a captured id would only make the restart refuse.
+        session_support: session_support(
+            ResumeStrategy::Flag("--resume"),
+            SessionCaptureBackend::HookSidecar,
+            SessionCaptureContext::PaneScoped,
+            SessionCaptureContext::Unsupported,
+        ),
         display_name: "Mistral Vibe",
         ..agent("vibe", "vibe", "pip install mistral-vibe")
     },
@@ -1759,7 +1812,7 @@ pub fn resolved_sidecar_hook_events(
         .iter()
         .map(|event| ResolvedHookEvent {
             name: event.name.to_string(),
-            matcher: None,
+            matcher: event.matcher.map(str::to_string),
             status: Some(
                 overrides
                     .and_then(|map| map.get(event.name).copied())
@@ -2137,7 +2190,7 @@ mod tests {
             assert_eq!(agent.oneshot_cheap_model().is_some(), name == "claude");
 
             let expected = match agent.name {
-                "claude" | "codex" => Some(HookIdentityField::SessionId),
+                "claude" | "codex" | "vibe" => Some(HookIdentityField::SessionId),
                 "cursor" => Some(HookIdentityField::ConversationIdOrSessionId),
                 "hermes" => Some(HookIdentityField::HermesForegroundSessionId),
                 _ => None,
