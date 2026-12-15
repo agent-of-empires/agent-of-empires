@@ -1557,6 +1557,21 @@ pub(crate) fn retired_binaries(binary: &str) -> &'static [&'static str] {
         .map_or(&[], |agent| agent.retired_binaries)
 }
 
+/// Every name the native agent launched as `binary` runs as: its binary and its retired names, whichever
+/// of them `binary` is. A name no agent retired stands alone.
+pub(crate) fn binary_family(binary: &str) -> Vec<&str> {
+    native_agents()
+        .find(|agent| agent.binary == binary || agent.retired_binaries.contains(&binary))
+        .map_or_else(
+            || vec![binary],
+            |agent| {
+                std::iter::once(agent.binary)
+                    .chain(agent.retired_binaries.iter().copied())
+                    .collect()
+            },
+        )
+}
+
 /// The native definition a stored command runs, even while a declaration hides it.
 pub(crate) fn execution_definition(
     tool: &str,

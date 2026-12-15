@@ -244,20 +244,38 @@ fn hook_command_session_id_host(field: HookIdentityField, publisher: Option<&str
     )
 }
 
-/// A second `AOE_AGENT_BIN` ancestor marks a nested agent, whose id must not
-/// replace the pane's; with no launch pid in the container the walk runs to root.
+/// A second ancestor of the pane's agent marks a nested one, whose id must not replace the pane's;
+/// with no launch pid in the container the walk runs to root. An ancestor is that agent by any name
+/// its binary has had, or by the file the launch resolved (`AOE_AGENT_EXE`), which can be named
+/// otherwise: Claude's native install runs as its version.
 fn hook_command_session_id_sandbox(
     base: &str,
     field: HookIdentityField,
     publisher: Option<&str>,
 ) -> String {
-    let publisher_guard = publisher.map_or_else(String::new, |name| {
-        let names = std::iter::once(name)
+    let family = publisher.map_or_else(Vec::new, |name| {
+        std::iter::once(name)
             .chain(crate::agents::retired_binaries(name).iter().copied())
-            .map(|name| format!(" || [ \"$AOE_AGENT_BIN\" = {name} ]"))
-            .collect::<String>();
-        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ]{names} || exit 0; ")
+            .collect()
     });
+    let any_of = |value: &str| {
+        family
+            .iter()
+            .map(|name| format!(" || [ \"{value}\" = {name} ]"))
+            .collect::<String>()
+    };
+    let publisher_guard = if family.is_empty() {
+        String::new()
+    } else {
+        let names = any_of("$AOE_AGENT_BIN");
+        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ]{names} || exit 0; ")
+    };
+    // The guard above leaves only panes of this family, so its names need no look at the pane's.
+    let family_names = if family.len() > 1 {
+        any_of("$A")
+    } else {
+        String::new()
+    };
     let selector = match field {
         HookIdentityField::SessionId => {
             r#"if (.session_id|type)=="string" then .session_id else empty end"#
@@ -277,10 +295,11 @@ fn hook_command_session_id_sandbox(
          LS=$(LC_ALL=C ls -ldn \"$D\" 2>/dev/null) || exit 0; \
          set -- $LS; M=\"$1\"; \
          case \"$M\" in drwx------|drwx------.|drwx------+|drwx------@) ;; *) exit 0 ;; esac; \
-         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; N=0; P=$PPID; \
+         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; E=\"${{AOE_AGENT_EXE:-}}\"; N=0; P=$PPID; \
          while [ -n \"$B\" ] && [ \"${{P:-0}}\" -gt 0 ]; do \
-         A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); \
-         [ \"${{A##*/}}\" = \"$B\" ] && N=$((N + 1)); \
+         A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); A=\"${{A##*/}}\"; \
+         X=; [ -z \"$E\" ] || {{ X=$(readlink /proc/$P/exe 2>/dev/null); X=\"${{X% (deleted)}}\"; }}; \
+         {{ [ \"$A\" = \"$B\" ]{family_names} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
          P=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$P/status 2>/dev/null); \
          done; \
          [ \"$N\" -le 1 ] || exit 0; \
@@ -433,6 +452,8 @@ mod tests {
                     &common[..],
                     &[
                         "D=\"/tmp/aoe-hooks/$AOE_INSTANCE_ID\"",
+                        "E=\"${AOE_AGENT_EXE:-}\"",
+                        "readlink /proc/$P/exe",
                         "command -v jq >/dev/null 2>&1 || exit 0",
                         "jq -r ",
                         ".session_id|type",
@@ -966,26 +987,132 @@ mod tests {
             return;
         }
         let tmp = TempDir::new().unwrap();
-        let agent = tmp.path().join("aoe-fake-agent");
-        std::os::unix::fs::symlink("/bin/sh", &agent).unwrap();
-        let hook = hook_command_session_id_sandbox(
-            tmp.path().to_str().unwrap(),
-            HookIdentityField::SessionId,
-            None,
-        );
+        let link = |name: &str, to: &Path| {
+            let path = tmp.path().join(name);
+            std::os::unix::fs::symlink(to, &path).unwrap();
+            path
+        };
+        let sh = Path::new("/bin/sh");
+        let agent = link("aoe-fake-agent", sh);
+        let wrapper = link("aoe-fake-wrapper", sh);
+        let cursor = link("cursor-agent", sh);
+        let retired = link("agent", sh);
+        // Claude's native install: `claude` links to a file named for its version.
+        let version = tmp.path().join("2.1.347");
+        std::fs::copy(std::fs::canonicalize(sh).unwrap(), &version).unwrap();
+        let version = std::fs::canonicalize(&version).unwrap();
+        let claude = link("claude", &version);
         let payload = r#"{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#;
-        for (id, script, writes) in [
-            ("pane_agent", r#"eval "$HOOK"; true"#, true),
+        let own = r#"eval "$HOOK"; true"#;
+        let nested = r#""$NESTED" -c 'eval "$HOOK"; true'; true"#;
+        for (id, outer, bin, exe, publisher, inner, writes) in [
+            (
+                "pane_agent",
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
+                None,
+                true,
+            ),
             (
                 "nested_agent",
-                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
+                Some(&agent),
+                false,
+            ),
+            (
+                "wrapped_agent",
+                &wrapper,
+                "aoe-fake-agent",
+                None,
+                None,
+                Some(&agent),
+                true,
+            ),
+            (
+                "version_pane",
+                &version,
+                "claude",
+                Some(&version),
+                Some("claude"),
+                None,
+                true,
+            ),
+            (
+                "version_nested",
+                &version,
+                "claude",
+                Some(&version),
+                Some("claude"),
+                Some(&claude),
+                false,
+            ),
+            (
+                "version_twice",
+                &version,
+                "claude",
+                Some(&version),
+                Some("claude"),
+                Some(&version),
+                false,
+            ),
+            (
+                "cursor_pane",
+                &cursor,
+                "cursor-agent",
+                None,
+                Some("cursor-agent"),
+                None,
+                true,
+            ),
+            (
+                "retired_in_cursor",
+                &cursor,
+                "cursor-agent",
+                None,
+                Some("cursor-agent"),
+                Some(&retired),
+                false,
+            ),
+            (
+                "retired_pane",
+                &retired,
+                "agent",
+                None,
+                Some("cursor-agent"),
+                None,
+                true,
+            ),
+            (
+                "cursor_in_retired",
+                &retired,
+                "agent",
+                None,
+                Some("cursor-agent"),
+                Some(&cursor),
                 false,
             ),
         ] {
-            run_hook(&agent, script, id, payload, |c| {
-                c.env("AGENT", &agent)
-                    .env("HOOK", &hook)
-                    .env("AOE_AGENT_BIN", "aoe-fake-agent");
+            let hook = hook_command_session_id_sandbox(
+                tmp.path().to_str().unwrap(),
+                HookIdentityField::SessionId,
+                publisher,
+            );
+            let script = if inner.is_some() { nested } else { own };
+            run_hook(outer, script, id, payload, |c| {
+                c.env("HOOK", &hook)
+                    .env("AOE_AGENT_BIN", bin)
+                    .env_remove("AOE_AGENT_EXE");
+                if let Some(inner) = inner {
+                    c.env("NESTED", inner);
+                }
+                if let Some(exe) = exe {
+                    c.env("AOE_AGENT_EXE", exe);
+                }
             });
             assert_eq!(
                 tmp.path().join(id).join("session_id").exists(),

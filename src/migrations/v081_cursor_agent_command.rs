@@ -3,9 +3,9 @@
 //!
 //! Before the rename that command was Cursor's own launch, so it carried prompt attestation and
 //! managed recovery; after it, a wrapper that gets neither. Every Cursor install aoe detects
-//! provides `cursor-agent`, and an `agent` that is not Cursor's never ran Cursor. A session row's
-//! `command` and a config's `[session.agent_command_override]` entry are cleared only when they
-//! are `agent` exactly.
+//! provides `cursor-agent`, and an `agent` that is not Cursor's never ran Cursor. This covers a session
+//! row's `command` and a config's `[session.agent_command_override]` entry. A command that runs `agent`
+//! with arguments keeps them and runs `cursor-agent`, as a restart refuses one it can't tell is Cursor's.
 
 use super::config_file;
 use super::sessions_file::{self, SessionList};
@@ -16,6 +16,34 @@ use tracing::info;
 
 const TOOL: &str = "cursor";
 const RETIRED: &str = "agent";
+const BINARY: &str = "cursor-agent";
+
+/// What a saved command that runs `agent` becomes: the default (empty) for the bare name, else the same
+/// command on Cursor's binary, after any plain `NAME=value` before it. None for any other command.
+fn renamed(command: &str) -> Option<String> {
+    if command == RETIRED {
+        return Some(String::new());
+    }
+    let mut at = 0;
+    loop {
+        let rest = command[at..].trim_start();
+        let start = command.len() - rest.len();
+        let word = rest.split_whitespace().next()?;
+        let end = start + word.len();
+        if word == RETIRED {
+            return Some(format!("{}{BINARY}{}", &command[..start], &command[end..]));
+        }
+        let (name, value) = word.split_once('=')?;
+        let plain = |text: &str| {
+            text.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-./:,".contains(&b))
+        };
+        if name.is_empty() || !plain(name) || !plain(value) {
+            return None;
+        }
+        at = end;
+    }
+}
 
 pub fn run() -> Result<()> {
     run_in(&crate::session::get_app_dir()?)
@@ -26,32 +54,35 @@ fn run_in(app_dir: &Path) -> Result<()> {
         let SessionList::Rows(content, rows) = sessions_file::read_rows(&path, "v081") else {
             continue;
         };
-        if !rows.iter().any(|row| {
-            row.get("tool").and_then(Value::as_str) == Some(TOOL)
-                && row.get("command").and_then(Value::as_str) == Some(RETIRED)
-        }) {
+        if !rows
+            .iter()
+            .any(|row| row_command(row.get("tool"), row.get("command")).is_some())
+        {
             continue;
         }
         crate::session::backup_before_migration(&path)
             .with_context(|| format!("Failed to back up {}", path.display()))?;
-        let cleared = sessions_file::heal_rows(&path, &content, |row| {
-            if row.get("tool").and_then(Value::as_str) != Some(TOOL)
-                || row.get("command").and_then(Value::as_str) != Some(RETIRED)
-            {
+        let changed = sessions_file::heal_rows(&path, &content, |row| {
+            let Some(command) = row_command(row.get("tool"), row.get("command")) else {
                 return false;
-            }
-            row.insert("command".into(), Value::String(String::new()));
+            };
+            row.insert("command".into(), Value::String(command));
             true
         })?;
-        info!(target: "migrations.v081", path = %path.display(), cleared, "cleared Cursor commands saved as agent");
+        info!(target: "migrations.v081", path = %path.display(), changed, "moved Cursor commands saved as agent to cursor-agent");
     }
     for path in config_file::all_configs(app_dir)? {
-        clear_override(&path)?;
+        move_override(&path)?;
     }
     Ok(())
 }
 
-fn clear_override(path: &Path) -> Result<()> {
+fn row_command(tool: Option<&Value>, command: Option<&Value>) -> Option<String> {
+    tool.and_then(Value::as_str).filter(|tool| *tool == TOOL)?;
+    renamed(command.and_then(Value::as_str)?)
+}
+
+fn move_override(path: &Path) -> Result<()> {
     config_file::rewrite(path, |doc| {
         let Some(overrides) = doc
             .get_mut("session")
@@ -61,11 +92,20 @@ fn clear_override(path: &Path) -> Result<()> {
         else {
             return false;
         };
-        if overrides.get(TOOL).and_then(toml::Value::as_str) != Some(RETIRED) {
-            return false;
+        match overrides
+            .get(TOOL)
+            .and_then(toml::Value::as_str)
+            .and_then(renamed)
+        {
+            None => return false,
+            Some(command) if command.is_empty() => {
+                overrides.remove(TOOL);
+            }
+            Some(command) => {
+                overrides.insert(TOOL.into(), toml::Value::String(command));
+            }
         }
-        overrides.remove(TOOL);
-        info!(target: "migrations.v081", path = %path.display(), "cleared the Cursor command override agent");
+        info!(target: "migrations.v081", path = %path.display(), "moved the Cursor command override from agent");
         true
     })
 }
@@ -77,7 +117,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn clears_only_a_cursor_command_of_exactly_agent() {
+    fn renames_only_a_saved_command_that_runs_agent() {
+        for (command, want) in [
+            ("agent", Some("")),
+            ("agent --model x", Some("cursor-agent --model x")),
+            (
+                "  agent  --model 'a b'",
+                Some("  cursor-agent  --model 'a b'"),
+            ),
+            (
+                "CURSOR_CONFIG_DIR=/tmp/c agent --force",
+                Some("CURSOR_CONFIG_DIR=/tmp/c cursor-agent --force"),
+            ),
+            ("", None),
+            ("cursor-agent --model x", None),
+            ("agent-wrapper --model x", None),
+            ("/opt/agent --model x", None),
+            ("my-wrapper agent", None),
+            ("KEY='a b' agent", None),
+        ] {
+            assert_eq!(renamed(command).as_deref(), want, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn moves_only_a_cursor_rows_command_off_agent() {
         let app = tempfile::tempdir().unwrap();
         let sessions = app.path().join("sessions.json");
         std::fs::write(
@@ -100,7 +164,7 @@ mod tests {
             read(),
             json!([
                 {"id": "a", "tool": "cursor", "command": ""},
-                {"id": "b", "tool": "cursor", "command": "agent --model x"},
+                {"id": "b", "tool": "cursor", "command": "cursor-agent --model x"},
                 {"id": "c", "tool": "grok", "command": "agent"},
                 {"id": "d", "tool": "cursor", "command": ""},
             ])
@@ -111,10 +175,10 @@ mod tests {
     }
 
     #[test]
-    fn clears_only_a_cursor_override_of_exactly_agent() {
+    fn moves_only_a_cursor_override_off_agent() {
         assert_rewrites(
             "config.toml",
-            clear_override,
+            move_override,
             &[
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent\"\nclaude = \"claude-dev\"\n"),
@@ -122,7 +186,7 @@ mod tests {
                 ),
                 (
                     Some("[session.agent_command_override]\ncursor = \"agent --x\"\n"),
-                    Some("[session.agent_command_override]\ncursor = \"agent --x\"\n"),
+                    Some("[session.agent_command_override]\ncursor = \"cursor-agent --x\"\n"),
                 ),
                 (Some("[session]\n"), Some("[session]\n")),
                 (None, None),
