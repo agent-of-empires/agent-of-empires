@@ -34,7 +34,7 @@ import {
   rememberFileEditLocation,
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
-import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
@@ -553,6 +553,7 @@ function AppContent({
   }, []);
 
   const location = useLocation();
+  const navigationType = useNavigationType();
   const rawNavigate = useNavigate();
   const navigate = useCallback(
     (to: To | number, options?: NavigateOptions) => {
@@ -2824,6 +2825,7 @@ function AppContent({
             }}
             profile={searchParams.get("profile")}
             historyKey={location.key}
+            navigationType={navigationType}
             onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
             presetFocus={
               searchParams.get("preset_provider") && searchParams.get("preset_criterion")

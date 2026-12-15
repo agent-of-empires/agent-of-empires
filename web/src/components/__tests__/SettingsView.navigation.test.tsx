@@ -3,7 +3,9 @@
 import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
+import { NavigationType } from "react-router-dom";
 import * as api from "../../lib/api";
+import type { SuggestionsSnapshot } from "../../lib/types";
 
 const { SETTINGS } = vi.hoisted(() => ({
   SETTINGS: { sandbox: {}, updates: {}, acp: {}, session: {}, systemd: {}, logging: {}, theme: { name: "zinc" } },
@@ -81,6 +83,7 @@ function renderView(
   const onSelectTab = vi.fn();
   const onShowList = vi.fn();
   let key = mode.historyKey;
+  let navigationType: NavigationType | undefined;
   let platform = mode.daemonPlatform;
   let shown = tab;
   const view = (t: string | null) => (
@@ -92,6 +95,7 @@ function renderView(
       onServerAboutRefresh={() => {}}
       field={field}
       historyKey={key}
+      navigationType={navigationType}
       readOnly={mode.readOnly}
       cityhall={mode.cityhall}
       daemonPlatform={platform}
@@ -99,12 +103,12 @@ function renderView(
   );
   const { rerender } = render(view(tab));
   /** The route changing from outside, as browser Back does; `entry` is the history entry it lands on. */
-  const showTab = (t: string | null, entry = key) => {
+  const showTab = (t: string | null, entry = key, type = NavigationType.Push) => {
     key = entry;
+    navigationType = type;
     shown = t;
     rerender(view(t));
   };
-  /** The Daemon's platform arriving or changing while the view stays open. */
   const setDaemonPlatform = (next: string | undefined) => {
     platform = next;
     rerender(view(shown));
@@ -113,6 +117,8 @@ function renderView(
 }
 
 import { resetSettingsStore } from "../../lib/settingsStore";
+
+const heading = () => screen.getByRole("heading", { level: 2 }).textContent;
 
 beforeEach(resetSettingsStore);
 
@@ -132,7 +138,7 @@ describe("SettingsView navigation", () => {
 
     cleanup();
     renderView(null);
-    expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Notifications");
+    expect(heading()).toBe("Notifications");
   });
 
   it("a hand-written row hit opens its page and scrolls to and highlights the row", async () => {
@@ -330,7 +336,7 @@ describe("SettingsView navigation", () => {
     ])("read-only %s keeps Logs and its log level, showing the viewer: %s", async (readOnly, viewer) => {
       renderView("logs", undefined, { readOnly });
       await screen.findByText("level");
-      expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Logs");
+      expect(heading()).toBe("Logs");
       expect(!!screen.queryByTestId("logs-viewer")).toBe(viewer);
     });
 
@@ -346,7 +352,7 @@ describe("SettingsView navigation", () => {
     it("reopens a last page remembered under an earlier tab's id", () => {
       localStorage.setItem("aoe-settings-last-tab", "diff");
       renderView(null);
-      expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Layout");
+      expect(heading()).toBe("Layout");
     });
 
     it("shows the theme, Profile count and device count on the phone's list once each loads", async () => {
@@ -386,18 +392,16 @@ describe("SettingsView navigation", () => {
   });
 
   describe("a page that becomes available while Settings is open", () => {
-    const heading = () => screen.getByRole("heading", { level: 2 }).textContent;
     const sidebarButton = (name: string) =>
       screen.getAllByRole("button", { name }).find((b) => !b.closest('[data-testid="settings-section-list"]'));
-    const snapshot = (providers: unknown[]) =>
-      ({
-        providers,
-        items: [],
-        prefs: { homepage: true, sidebar: true, refresh_minutes: 15, show_source_ref: false, provider_order: [] },
-      }) as unknown as NonNullable<Awaited<ReturnType<typeof api.fetchSuggestions>>>;
+    const NO_PROVIDERS: SuggestionsSnapshot = {
+      providers: [],
+      items: [],
+      prefs: { homepage: true, sidebar: true, refresh_minutes: 15, show_source_ref: false, provider_order: [] },
+    };
+    const sectionList = () => screen.queryByTestId("settings-section-list");
     afterEach(() => {
       vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(null));
-      vi.mocked(api.fetchProfiles).mockImplementation(() => Promise.resolve([{ name: "main", is_default: true }]));
     });
 
     it("keeps the fallback page and its focus when the platform arrives, until the page is picked", async () => {
@@ -432,24 +436,55 @@ describe("SettingsView navigation", () => {
           { name: "other", is_default: false },
         ]),
       );
-      const { setDaemonPlatform } = renderView("idle-and-sleep");
-      await screen.findByRole("option", { name: "other" });
-      expect(heading()).toBe("Sandbox");
+      try {
+        const { setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
+        await screen.findByRole("option", { name: "other" });
+        expect(heading()).toBe("Sandbox");
 
+        setDaemonPlatform("linux");
+        expect(heading()).toBe("Sandbox");
+
+        fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
+        showTab("idle-and-sleep", "k2", NavigationType.Replace);
+        await waitFor(() => expect(api.fetchSettings).toHaveBeenCalledWith("other"));
+        expect(heading()).toBe("Sandbox");
+      } finally {
+        vi.mocked(api.fetchProfiles).mockImplementation(() => Promise.resolve([{ name: "main", is_default: true }]));
+      }
+    });
+
+    it("shows the held page only once a navigation lands on it, never while another page is picked", () => {
+      const { onSelectTab, setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
       setDaemonPlatform("linux");
+
+      fireEvent.click(sidebarButton("Sandbox")!);
+      expect(onSelectTab).toHaveBeenCalledWith("sandbox");
+      expect(heading()).not.toBe("Idle & sleep");
+      showTab("sandbox", "k2");
       expect(heading()).toBe("Sandbox");
 
-      fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
-      expect(heading()).toBe("Sandbox");
+      showTab("idle-and-sleep", "k3");
+      expect(heading()).toBe("Idle & sleep");
+    });
+
+    it("opens the held page when a push lands on the same URL, as the command palette does", () => {
+      const { setDaemonPlatform, showTab } = renderView("idle-and-sleep", undefined, { historyKey: "k1" });
+      setDaemonPlatform("linux");
+      expect(heading()).toBe("Theme");
+
+      showTab("idle-and-sleep", "k2");
+
+      expect(heading()).toBe("Idle & sleep");
     });
 
     it("keeps a phone's section list when the platform arrives", () => {
       const { setDaemonPlatform } = renderView("idle-and-sleep");
-      expect(screen.queryByTestId("settings-section-list")).not.toBeNull();
+      expect(sectionList()).not.toBeNull();
 
       setDaemonPlatform("linux");
 
-      expect(screen.queryByTestId("settings-section-list")).not.toBeNull();
+      expect(sectionList()).not.toBeNull();
+      expect(heading()).toBe("Theme");
     });
 
     it.each([
@@ -467,20 +502,30 @@ describe("SettingsView navigation", () => {
       ["Theme", null],
       ["Sandbox", "sandbox"],
     ])("leaves Suggestions for %s once its snapshot arrives without providers", async (page, stored) => {
-      vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(snapshot([])));
+      vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(NO_PROVIDERS));
       if (stored) localStorage.setItem("aoe-settings-last-tab", stored);
       renderView("suggestions");
       expect(screen.queryByText("Loading suggestions…")).not.toBeNull();
       await waitFor(() => expect(heading()).toBe(page));
       expect(screen.queryByText("Loading suggestions…")).toBeNull();
+      expect(sectionList()).not.toBeNull();
     });
 
     it("leaves Suggestions for Theme when a Retry finds no providers", async () => {
       renderView("suggestions");
       const retry = await screen.findByRole("button", { name: "Retry" });
-      vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(snapshot([])));
+      vi.mocked(api.fetchSuggestions).mockImplementation(() => Promise.resolve(NO_PROVIDERS));
       fireEvent.click(retry);
       await waitFor(() => expect(heading()).toBe("Theme"));
+      expect(sectionList()).not.toBeNull();
+    });
+
+    it("leaves Suggestions out of the sidebar of another page while its snapshot loads", () => {
+      vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise(() => {}));
+      localStorage.setItem("aoe-settings-last-tab", "suggestions");
+      renderView("theme");
+      expect(heading()).toBe("Theme");
+      expect(screen.queryAllByRole("button", { name: "Suggestions" })).toHaveLength(0);
     });
   });
 

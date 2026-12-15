@@ -1,5 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { NavigationType } from "react-router-dom";
 import { CARD, CAPTION, PHONE_BANNER_CARD } from "../lib/surfaces";
 
 import { useServerDown } from "../lib/connectionState";
@@ -175,6 +176,8 @@ interface Props {
   presetFocus?: PresetFocus;
   /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
   historyKey?: string;
+  /** How the router reached that entry: a replace keeps a page held on the fallback. */
+  navigationType?: NavigationType;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -227,17 +230,17 @@ export function SettingsView({
   onOpenSuggestions,
   presetFocus,
   historyKey,
+  navigationType,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
   const storedTab = safeGetItem(LAST_TAB_KEY);
   const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
-  // A failed load keeps the tab, so its error and Retry stay reachable. A page the URL or last visit names stays while
-  // its snapshot loads, so it doesn't open on the fallback first.
+  // A failed load keeps the tab, so its error and Retry stay reachable; the page about to open stays while it loads.
   const hasSuggestionProviders =
     (suggestions.snapshot?.providers.length ?? 0) > 0 ||
     suggestions.failed ||
-    (suggestions.snapshot === null && (tab === "suggestions" || lastTab === "suggestions"));
+    (suggestions.snapshot === null && (tab === "suggestions" || (!tab && lastTab === "suggestions")));
   // Seed empty rather than "default" so the initial
   // useEffect-gated loadSettings doesn't fire a wasted
   // fetchSettings("default") against a profile that may not exist.
@@ -276,31 +279,32 @@ export function SettingsView({
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
-  // A URL page that wasn't available when Settings resolved it stays on the fallback until a page is picked,
-  // so a page appearing later doesn't swap the one in use.
-  const [declined, setDeclined] = useState<string | null>(null);
-  const nextDeclined = tab && !allowedTab(tab) ? tab : declined === tab ? declined : null;
-  if (nextDeclined !== declined) setDeclined(nextDeclined);
-  const usable = allowedTab(tab) && nextDeclined !== tab;
-  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page,
-  // which a browser may still hold under an earlier tab's id.
-  const activeTab: TabId = usable ? tab : allowedTab(lastTab) ? lastTab : "theme";
-  const showList = !usable;
   // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
   // after its fetch can't be revealed over a newer choice.
   const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
   // Whether the jump's own history entry has opened; any entry after it, Back to the same tab included, drops it.
   const [anchorEntryOpened, setAnchorEntryOpened] = useState(false);
   const [seenHistoryKey, setSeenHistoryKey] = useState(historyKey);
+  const enteredAgain = seenHistoryKey !== historyKey && navigationType !== NavigationType.Replace;
   if (seenHistoryKey !== historyKey) {
     setSeenHistoryKey(historyKey);
     if (anchorRequest && !anchorEntryOpened) setAnchorEntryOpened(true);
     else if (anchorRequest) setAnchorRequest(null);
   }
+  // A URL page missing when Settings resolved it keeps the fallback until a navigation, so a page appearing later
+  // doesn't swap the one in use. Replaces (a Profile switch, the redirects) aren't navigations.
+  const [declined, setDeclined] = useState<string | null>(null);
+  const nextDeclined = tab && !allowedTab(tab) ? tab : declined === tab && !enteredAgain ? declined : null;
+  if (nextDeclined !== declined) setDeclined(nextDeclined);
+  const usable = allowedTab(tab) && nextDeclined !== tab;
+  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page,
+  // which a browser may still hold under an earlier tab's id.
+  const activeTab: TabId = usable ? tab : allowedTab(lastTab) ? lastTab : "theme";
+  const showList = !usable;
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
-      setDeclined(null);
+      setDeclined((d) => (d === next ? null : d));
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },
