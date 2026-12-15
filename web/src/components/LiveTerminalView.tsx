@@ -643,8 +643,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       onFocus={(e) => {
         const target = e.target;
         const inRow =
-          target instanceof Element &&
-          !!target.closest("[data-terminal-toolbar], [data-terminal-typing-bar]");
+          target instanceof Element && !!target.closest("[data-terminal-toolbar], [data-terminal-typing-bar]");
         if (inRow) {
           const from = e.relatedTarget;
           const fromTerminal =
