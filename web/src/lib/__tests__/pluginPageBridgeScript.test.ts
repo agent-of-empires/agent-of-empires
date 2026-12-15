@@ -106,7 +106,7 @@ describe("plugin-page-bridge.js", () => {
   });
 
   it("attach uses a port the page opened first", async () => {
-    const { win } = openPage();
+    const { win, realParent } = openPage();
     win.eval(`
       const channel = new MessageChannel();
       window.__port1 = channel.port1;
@@ -114,6 +114,7 @@ describe("plugin-page-bridge.js", () => {
     `);
     const posts = listen(win.__port2!);
     win.aoePageBridge.attach(win.__port1!);
+    expect(new win.MessageEvent("message", { source: realParent }).source).toBe(win.parent);
     touch(win, "touchstart", win.document.body, 12, 8);
     await flush();
     expect(posts.at(-1)).toMatchObject({ method: "input.touch", id: "g1" });
@@ -178,7 +179,9 @@ describe("plugin-page-bridge.js", () => {
           method: "input.key",
           params: { key: init.key, typing: target === input },
         });
-        expect(event.defaultPrevented).toBe(matched.preventDefault);
+        // A bare key is not cancelled here. Cancelling it before the page's later
+        // listeners would look like the page had claimed it, and afterwards is too late.
+        expect(event.defaultPrevented).toBe(shortcut.trigger.scope === "textless" ? false : matched.preventDefault);
       } else {
         expect(posts.length, shortcut.id).toBe(before);
       }
@@ -246,25 +249,72 @@ describe("plugin-page-bridge.js", () => {
     expect(posts.some((message) => message.method === "input.key")).toBe(false);
   });
 
-  it("a pointer claim does not drop the next touch, and the page wins a bare key", async () => {
+  it("a mouse pointer claim leaves the next touch, and a touch pointer claim drops it", async () => {
     const { win, doc } = openPage();
     const { posts } = await connect(win);
     const el = doc.createElement("div");
     doc.body.appendChild(el);
-    win.aoeGesture.claim(new win.Event("pointerdown", { bubbles: true }));
+    const mouse = new win.Event("pointerdown", { bubbles: true });
+    Object.defineProperty(mouse, "pointerType", { value: "mouse" });
+    win.aoeGesture.claim(mouse);
     touch(win, "touchstart", el, 40, 10);
     await flush();
     expect(posts.at(-1)).toMatchObject({ method: "input.touch", params: { phase: "start" } });
 
+    const finger = new win.Event("pointerdown", { bubbles: true });
+    Object.defineProperty(finger, "pointerType", { value: "touch" });
+    win.aoeGesture.claim(finger);
+    const before = posts.length;
+    touch(win, "touchstart", el, 80, 10);
+    await flush();
+    expect(posts.length).toBe(before);
+
     el.addEventListener("keydown", (event) => event.preventDefault());
     const bare = key(win, el, { key: "n", code: "KeyN" });
     const chord = key(win, el, { key: "k", code: "KeyK", metaKey: true, ctrlKey: true });
+    expect(chord.defaultPrevented).toBe(true);
     await flush();
     expect(bare.defaultPrevented).toBe(true);
     expect(posts.filter((message) => message.method === "input.key")).toEqual([
       expect.objectContaining({ params: expect.objectContaining({ key: "k" }) }),
     ]);
-    expect(chord.defaultPrevented).toBe(true);
+  });
+
+  it("lets a later document listener and a window listener keep a bare key", async () => {
+    const posted = async (listenOn: "document" | "window") => {
+      const { win, doc } = openPage();
+      const { posts } = await connect(win);
+      const target = listenOn === "document" ? doc : win;
+      target.addEventListener("keydown", (event) => {
+        if (event.key === "n") event.preventDefault();
+      });
+      const bare = key(win, doc.body, { key: "n", code: "KeyN" });
+      const chord = key(win, doc.body, { key: "k", code: "KeyK", metaKey: true, ctrlKey: true });
+      expect(chord.defaultPrevented).toBe(true);
+      await flush();
+      expect(bare.defaultPrevented).toBe(true);
+      return posts.filter((message) => message.method === "input.key").map((message) => message.params?.key);
+    };
+    expect(await posted("document")).toEqual(["k"]);
+    expect(await posted("window")).toEqual(["k"]);
+  });
+
+  it("reports a text input focused after a checkbox in the same open shadow", async () => {
+    const { win, doc } = openPage();
+    const { posts } = await connect(win);
+    const host = doc.createElement("div");
+    const root = host.attachShadow({ mode: "open" });
+    const box = doc.createElement("input");
+    box.type = "checkbox";
+    const field = doc.createElement("input");
+    root.append(box, field);
+    doc.body.appendChild(host);
+    box.focus();
+    field.focus();
+    await flush();
+    expect(posts.filter((message) => message.method === "input.focus").at(-1)).toMatchObject({
+      params: { keyboard: true },
+    });
   });
 
   it("posts the touch end when the touched node is already gone", async () => {

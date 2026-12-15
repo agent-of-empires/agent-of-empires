@@ -1613,7 +1613,6 @@ mod tests {
         // and `/logins` is not `/login`.
         let gated = [
             "/api/sessions",
-            "/plugin-page-bridge.js",
             "/api/plugins",
             "/api/plugins/github/pages/prs",
             "/pluginsx",

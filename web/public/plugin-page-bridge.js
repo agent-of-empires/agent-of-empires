@@ -5,6 +5,7 @@
   var seq = 0;
   var channels = [];
   var claimed = typeof WeakSet === "function" ? new WeakSet() : null;
+  var watched = typeof WeakSet === "function" ? new WeakSet() : null;
   var arm = false;
   var current = null;
 
@@ -46,11 +47,21 @@
     if (active && active !== document.body && active !== document.documentElement && active.blur) active.blur();
   }
 
+  function restoreParent() {
+    if (!realParent || realParent === window) return;
+    try {
+      window.parent = realParent;
+    } catch (e) {
+      // Assigning parent can fail. The port still works.
+    }
+  }
+
   function attach(next) {
     if (port || !next || !next.addEventListener) return;
     port = next;
     port.addEventListener("message", onPortMessage);
     if (port.start) port.start();
+    restoreParent();
   }
 
   function capture(message, transfer) {
@@ -88,13 +99,7 @@
       capture(message, ports);
       // Shadow only long enough to see the ready transfer. A lasting proxy is not
       // window.parent, so event.source === window.parent would fail afterwards.
-      if (port) {
-        try {
-          window.parent = realParent;
-        } catch (e) {
-          // The page can still call aoePageBridge.attach.
-        }
-      }
+      if (port) restoreParent();
       if (ports) return realParent.postMessage(message, origin, ports);
       return realParent.postMessage(message, origin);
     };
@@ -115,10 +120,8 @@
   window.aoeGesture = {
     claim: function (event) {
       if (event && claimed) claimed.add(event);
-      // A mouse or pointer claim must not swallow the next touch. Arm only a touch,
-      // or a bare claim() that names no event.
-      var type = event && event.type;
-      if (!event || String(type || "").indexOf("touch") === 0) arm = true;
+      // Only a mouse pointer leaves the next touch alone. A touch pointerdown arms.
+      if (!event || event.pointerType !== "mouse") arm = true;
     },
   };
 
@@ -308,29 +311,58 @@
       var typing = typingTarget(path);
       var match = matchedKey(e, typing);
       if (!match) return;
-      // The page's own handler runs first. A bare key it already claimed stays there.
+      // Registered first. A bare key is forwarded after the page's listeners.
+      // A chord is cancelled now; preventDefault after dispatch does not stick.
       if (match.bare && e.defaultPrevented) return;
-      if (match.prevent) e.preventDefault();
-      post("input.key", {
-        key: e.key,
-        code: e.code || "",
-        meta: !!e.metaKey,
-        ctrl: !!e.ctrlKey,
-        alt: !!e.altKey,
-        shift: !!e.shiftKey,
-        repeat: !!e.repeat,
-        typing: typing,
+      if (!match.bare && match.prevent) e.preventDefault();
+      queueMicrotask(function () {
+        if (match.bare && e.defaultPrevented) return;
+        post("input.key", {
+          key: e.key,
+          code: e.code || "",
+          meta: !!e.metaKey,
+          ctrl: !!e.ctrlKey,
+          alt: !!e.altKey,
+          shift: !!e.shiftKey,
+          repeat: !!e.repeat,
+          typing: typing,
+        });
       });
     },
     false,
   );
 
-  document.addEventListener("focusin", function (e) {
-    post("input.focus", { keyboard: raisesKeyboard(pathOf(e)) });
-  });
+  // A move inside one shadow root does not fire focusin on document.
+  function watchRoot(root) {
+    if (!root || !root.addEventListener || (watched && watched.has(root))) return;
+    if (watched) watched.add(root);
+    root.addEventListener("focusin", onFocusIn);
+  }
+
+  function deepest(node) {
+    var guard = 0;
+    while (node && node.shadowRoot && node.shadowRoot.activeElement && guard < 8) {
+      watchRoot(node.shadowRoot);
+      node = node.shadowRoot.activeElement;
+      guard += 1;
+    }
+    return node;
+  }
+
+  function onFocusIn(e) {
+    var path = pathOf(e);
+    for (var i = 0; i < path.length; i++) {
+      var host = elementOf(path[i]);
+      if (host && host.shadowRoot) watchRoot(host.shadowRoot);
+    }
+    var node = deepest(elementOf(path[0]) || document.activeElement);
+    post("input.focus", { keyboard: !!node && raisesKeyboard([node]) });
+  }
+
+  document.addEventListener("focusin", onFocusIn);
 
   document.addEventListener("focusout", function (e) {
-    // relatedTarget is the node receiving focus. A retargeted host is corrected by the focusin that follows.
-    post("input.focus", { keyboard: e.relatedTarget ? raisesKeyboard([e.relatedTarget]) : false });
+    var next = e.relatedTarget ? deepest(elementOf(e.relatedTarget)) : null;
+    post("input.focus", { keyboard: !!next && raisesKeyboard([next]) });
   });
 })();
