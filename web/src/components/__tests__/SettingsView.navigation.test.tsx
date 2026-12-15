@@ -564,7 +564,7 @@ describe("SettingsView navigation", () => {
         vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
       );
       renderView("suggestions");
-      sidebarButton(outside ? "Suggestions" : "Sandbox")!.focus();
+      sidebarButton("Suggestions")!.focus();
       const elsewhere = document.body.appendChild(document.createElement("input"));
       if (outside) elsewhere.focus();
       else (document.activeElement as HTMLElement).blur();

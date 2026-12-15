@@ -1007,6 +1007,10 @@ export function SettingsView({
     <div
       className="flex-1 flex flex-col overflow-hidden bg-surface-900 md:bg-transparent"
       onFocus={(e) => (lastFocused.current = e.target)}
+      // A window losing focus keeps document.activeElement, so only a move to nothing forgets the control.
+      onBlur={(e) => {
+        if (!e.relatedTarget && document.activeElement !== e.target) lastFocused.current = null;
+      }}
     >
       <SettingsHeader
         onClose={onClose}
