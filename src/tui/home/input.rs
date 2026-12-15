@@ -986,6 +986,11 @@ impl HomeView {
     /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
     /// offer it.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
+        if !self.has_non_live_send_overlay()
+            && (self.retained_reader_focused() || self.suggestions_focused)
+        {
+            return true;
+        }
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
             || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
