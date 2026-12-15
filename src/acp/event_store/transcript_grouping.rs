@@ -2,21 +2,34 @@
 //! page of rows seeds its fold with one indexed lookup.
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::EventStore;
-use crate::acp::transcript::TranscriptGrouping;
+use crate::acp::state::Event;
+use crate::acp::transcript::{TranscriptGrouping, TranscriptModel, TRANSCRIPT_FOLD_VERSION};
 use crate::events;
 
-#[cfg(test)]
 pub(super) const WRITER_LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
      WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
 
-#[cfg(test)]
 pub(super) const READER_LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
      WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
+
+#[derive(Serialize)]
+struct StoredRef<'a> {
+    v: u32,
+    g: Option<&'a TranscriptGrouping>,
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    v: u32,
+    g: Option<serde_json::Value>,
+}
 
 pub(super) fn ensure_schema(conn: &Connection, schema: &events::Schema) -> Result<()> {
     let table = schema.events_table();
@@ -44,13 +57,231 @@ pub(super) fn ensure_schema(conn: &Connection, schema: &events::Schema) -> Resul
     Ok(())
 }
 
+pub(super) fn clear(conn: &Connection, schema: &events::Schema) -> Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE {} SET transcript_grouping = NULL WHERE transcript_grouping IS NOT NULL",
+            schema.events_table()
+        ),
+        [],
+    )
+    .context("clear transcript grouping")?;
+    Ok(())
+}
+
+/// `None` encodes the unknown state.
+fn encode(grouping: Option<&TranscriptGrouping>) -> String {
+    serde_json::to_string(&StoredRef {
+        v: TRANSCRIPT_FOLD_VERSION,
+        g: grouping,
+    })
+    .expect("a grouping serializes")
+}
+
+fn decode(raw: &str) -> Option<TranscriptGrouping> {
+    let stored = serde_json::from_str::<Stored>(raw).and_then(|stored| {
+        match stored.g.filter(|_| stored.v == TRANSCRIPT_FOLD_VERSION) {
+            Some(value) => serde_json::from_value(value).map(Some),
+            None => Ok(None),
+        }
+    });
+    stored.unwrap_or_else(|e| {
+        warn!(target: "acp.event_store", "transcript grouping does not decode: {e}");
+        None
+    })
+}
+
+fn newest_before(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+    before: u64,
+) -> rusqlite::Result<Option<TranscriptGrouping>> {
+    let raw: Option<String> = conn
+        .query_row(
+            sql,
+            params![session_id, i64::try_from(before).unwrap_or(i64::MAX)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.as_deref().and_then(decode))
+}
+
+fn is_prompt(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. }
+    )
+}
+
+/// Stores the state `event` leaves at `seq` where it changes, or on a prompt.
+/// Never fails the event.
+pub(super) fn record(conn: &Connection, session_id: &str, seq: u64, event: &Event) {
+    if let Err(e) = write(conn, session_id, seq, event) {
+        warn!(target: "acp.event_store", session = %session_id, seq, "write transcript grouping: {e}");
+    }
+}
+
+fn write(conn: &Connection, session_id: &str, seq: u64, event: &Event) -> Result<()> {
+    let previous = newest_before(conn, WRITER_LOOKUP_SQL, session_id, seq)?;
+    let mut model = match &previous {
+        Some(previous) => TranscriptModel::from_grouping(previous.clone(), seq - 1),
+        None if is_prompt(event) || seq == 1 => TranscriptModel::new(),
+        None => return Ok(()),
+    };
+    model.observe_prior(seq, event);
+    let grouping = model.grouping();
+    if previous.as_ref() == Some(&grouping) && !is_prompt(event) {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE acp_events SET transcript_grouping = ?1 WHERE session_id = ?2 AND seq = ?3",
+        params![encode(Some(&grouping)), session_id, seq as i64],
+    )?;
+    Ok(())
+}
+
+/// The progress rows `replace_run_progress` is about to delete that carry a
+/// stored state, lowest first, with that state.
+pub(super) fn stored_states_to_delete(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    run_id: &str,
+) -> Vec<(u64, String)> {
+    let table = schema.events_table();
+    let read = || -> rusqlite::Result<Vec<(u64, String)>> {
+        conn.prepare(&format!(
+            "SELECT seq, transcript_grouping FROM {table} WHERE session_id = ?1
+               AND transcript_grouping IS NOT NULL
+               AND discriminant = 'WorkflowRunProgress'
+               AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2
+               AND seq < (SELECT MAX(seq) FROM {table} WHERE session_id = ?1
+                 AND discriminant = 'WorkflowRunProgress'
+                 AND json_extract(event_json, '$.WorkflowRunProgress.run_id') = ?2)
+             ORDER BY seq"
+        ))?
+        .query_map(params![session_id, run_id], |row| {
+            Ok((row.get::<_, i64>(0)? as u64, row.get(1)?))
+        })?
+        .collect()
+    };
+    read().unwrap_or_else(|e| {
+        warn!(target: "acp.event_store", session = %session_id, "read transcript grouping of replaced progress: {e}");
+        Vec::new()
+    })
+}
+
+/// Repairs the stored states after the rows in `deleted` are gone.
+pub(super) fn carry_over_deleted(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    deleted: &[(u64, String)],
+) {
+    for (seq, state) in deleted {
+        if let Err(e) = carry_over(conn, schema, session_id, *seq, state) {
+            warn!(target: "acp.event_store", session = %session_id, seq, "carry over transcript grouping: {e}");
+        }
+    }
+}
+
+struct Neighbour {
+    seq: i64,
+    discriminant: String,
+    state: Option<String>,
+}
+
+fn neighbour(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    seq: u64,
+    above: bool,
+) -> rusqlite::Result<Option<Neighbour>> {
+    let (cmp, order) = if above { (">", "ASC") } else { ("<", "DESC") };
+    conn.query_row(
+        &format!(
+            "SELECT seq, discriminant, transcript_grouping FROM {} WHERE session_id = ?1
+               AND seq {cmp} ?2 ORDER BY seq {order} LIMIT 1",
+            schema.events_table()
+        ),
+        params![session_id, seq as i64],
+        |row| {
+            Ok(Neighbour {
+                seq: row.get(0)?,
+                discriminant: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                state: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn carry_over(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    deleted: u64,
+    state: &str,
+) -> rusqlite::Result<()> {
+    let table = schema.events_table();
+    let Some(above) = neighbour(conn, schema, session_id, deleted, true)? else {
+        return Ok(());
+    };
+    let below = neighbour(conn, schema, session_id, deleted, false)?;
+    let same_kind_chunks = below.is_some_and(|below| {
+        below.discriminant == above.discriminant
+            && matches!(
+                above.discriminant.as_str(),
+                "AgentMessageChunk" | "AgentThoughtChunk"
+            )
+    });
+    if same_kind_chunks {
+        let next_prompt: Option<i64> = conn.query_row(
+            &format!(
+                "SELECT MIN(seq) FROM {table} WHERE session_id = ?1 AND seq > ?2
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')"
+            ),
+            params![session_id, deleted as i64],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET transcript_grouping = CASE WHEN seq = ?2 THEN ?3 END
+                 WHERE session_id = ?1 AND (seq = ?2 OR seq IN (
+                   SELECT seq FROM {table} WHERE session_id = ?1
+                     AND transcript_grouping IS NOT NULL AND seq > ?2 AND seq < ?4))"
+            ),
+            params![
+                session_id,
+                above.seq,
+                encode(None),
+                next_prompt.unwrap_or(i64::MAX)
+            ],
+        )?;
+    } else if above.state.as_deref().is_none_or(|raw| raw == encode(None)) {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET transcript_grouping = ?3 WHERE session_id = ?1 AND seq = ?2"
+            ),
+            params![session_id, above.seq, state],
+        )?;
+    }
+    Ok(())
+}
+
 impl EventStore {
+    /// The grouping state after the newest event below `lowest` that stored one.
     pub fn transcript_grouping_before(
         &self,
-        _session_id: &str,
-        _lowest: u64,
+        session_id: &str,
+        lowest: u64,
     ) -> Option<TranscriptGrouping> {
-        None
+        newest_before(&self.reader(), READER_LOOKUP_SQL, session_id, lowest).unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "read transcript grouping: {e}");
+            None
+        })
     }
 }
 

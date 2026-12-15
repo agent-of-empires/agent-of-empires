@@ -330,11 +330,57 @@ impl TranscriptModel {
     }
 
     pub fn grouping(&self) -> TranscriptGrouping {
-        TranscriptGrouping::default()
+        let Self {
+            rows: _,
+            row_ids: _,
+            row_seq: _,
+            tool_start_seq: _,
+            tools: _,
+            retained_orphans: _,
+            elicitation_tool_ids: _,
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            last_seq: _,
+            turn_active: _,
+            turn_has_output: _,
+            steering: _,
+            prior_rows_unseen: _,
+        } = self;
+        TranscriptGrouping {
+            open_message_group: open_message_group.clone(),
+            last_message_id: last_message_id.clone(),
+            turn_has_message_text: *turn_has_message_text,
+            open_thought_group: open_thought_group.clone(),
+            last_thought_id: last_thought_id.clone(),
+            thought_start_pending: *thought_start_pending,
+        }
     }
 
-    pub fn from_grouping(_grouping: TranscriptGrouping, _last_seq: u64) -> Self {
-        Self::new()
+    /// A model that holds only `grouping`, so it names groups as one that
+    /// observed everything up to `last_seq` would.
+    pub fn from_grouping(grouping: TranscriptGrouping, last_seq: u64) -> Self {
+        let TranscriptGrouping {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+        } = grouping;
+        Self {
+            open_message_group,
+            last_message_id,
+            turn_has_message_text,
+            open_thought_group,
+            last_thought_id,
+            thought_start_pending,
+            last_seq,
+            ..Self::default()
+        }
     }
 
     /// The model that observed the prefix `prefix` was taken from.
