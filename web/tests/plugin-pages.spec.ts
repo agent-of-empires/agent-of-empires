@@ -297,6 +297,67 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
   });
 
+  test("a wide deep link shows neither Back nor the page id while ui-state is pending or has failed", async ({
+    page,
+  }) => {
+    const SIDEBAR_PAGE = {
+      ...PAGE,
+      id: "stats",
+      title: "Stats",
+      icon: "chart-line",
+      url: "/api/plugins/acme.kit/pages/stats",
+      placement: "sidebar" as const,
+    };
+    await mockApis(page, [SIDEBAR_PAGE]);
+    await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${SIDEBAR_PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
+    );
+    type Answer = { status: number; json?: unknown };
+    const queued: Answer[] = [];
+    const waiters: Array<(answer: Answer) => void> = [];
+    let fallback: Answer | null = null;
+    await page.route("**/api/plugins/ui-state", async (route) => {
+      const answer = queued.shift() ?? fallback ?? (await new Promise<Answer>((resolve) => waiters.push(resolve)));
+      if (answer.status === 200) await route.fulfill({ json: answer.json });
+      else await route.fulfill({ status: answer.status, body: "" });
+    });
+    const answer = (next: Answer, stick = false) => {
+      if (stick) fallback = next;
+      const waiter = waiters.shift();
+      if (waiter) waiter(next);
+      else queued.push(next);
+    };
+
+    const first = page.waitForRequest("**/api/plugins/ui-state");
+    await page.goto("/plugins/acme.kit/stats");
+    await first;
+    const banner = page.getByRole("banner");
+    const neutral = async () => {
+      await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+      await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+      await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
+      await expect(banner.getByText("Stats", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+      await expect(page.getByText("Page not found")).toHaveCount(0);
+    };
+    // The first poll has not answered.
+    await neutral();
+
+    const failed = page.waitForResponse("**/api/plugins/ui-state");
+    answer({ status: 500 });
+    await failed;
+    await neutral();
+
+    const retry = page.waitForRequest("**/api/plugins/ui-state");
+    await retry;
+    answer({ status: 200, json: { entries: [], notifications: [], pages: [SIDEBAR_PAGE] } }, true);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
+  });
+
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await searchPalette(page, "board");

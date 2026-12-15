@@ -88,7 +88,7 @@ it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and
   window.history.pushState({}, "", "/");
 });
 
-it("hands focus from a sidebar row to the page's header button only after the navigation happened", () => {
+it("hands focus from a sidebar row to the page's header button only after the navigation happened", async () => {
   h.pages = [page("stats", "Stats", "sidebar")];
   const header = () =>
     render(
@@ -112,17 +112,15 @@ it("hands focus from a sidebar row to the page's header button only after the na
   expect(document.activeElement).toBe(document.body);
   view.unmount();
 
-  // Refused (unsaved edits): the row stays put, and a header button does not take focus.
-  window.history.pushState({}, "", "/");
-  h.navigate.mockImplementationOnce(() => {});
-  const stayed = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
-  const stayedRow = screen.getByRole("button", { name: "Stats" });
-  stayedRow.focus();
-  fireEvent.click(stayedRow);
+  // An unclaimed handoff expires, so a header button mounted later does not take focus.
+  window.history.pushState({}, "", "/plugins/acme.kit/stats");
+  const leaving = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  screen.getByRole("button", { name: "Stats" }).focus();
+  leaving.unmount();
+  await Promise.resolve();
   view = header();
-  expect(document.activeElement).toBe(stayedRow);
+  expect(document.activeElement).toBe(document.body);
   view.unmount();
-  stayed.unmount();
 
   // Something the user focused keeps focus.
   openFromRow(true);

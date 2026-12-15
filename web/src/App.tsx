@@ -713,7 +713,8 @@ function AppContent({
         (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
       )
     : undefined;
-  // Until ui-state arrives, a plugin route keeps a neutral header: no Back button and no raw page id.
+  // Until the first ui-state snapshot, a plugin route keeps a neutral header on a wide screen and a phone.
+  // A failed or stalled poll leaves pages null, so there is still no Back, no raw id, and no sidebar.
   const pluginPagesPending = pluginPageMatch !== null && pluginPages == null;
   // Absent placement is a header page once the list has loaded.
   const sidebarPluginPage = openPluginPage?.placement === "sidebar";
