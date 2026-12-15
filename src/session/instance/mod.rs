@@ -43,7 +43,7 @@ pub(crate) use container::{
     DestinationContainerDeferred, Releasing,
 };
 mod execution;
-pub(crate) use capture_slot::{Handoff, Held, Unserved};
+pub(crate) use capture_slot::{Held, Unserved};
 pub(crate) use execution::{
     ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
 };
@@ -95,14 +95,16 @@ pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservati
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;
+pub(crate) use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
-pub use resume::ManagedResumeCause;
 pub(crate) use resume::{
-    LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy, ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
+    ResumeLaunchOptions,
 };
+pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub(crate) use sid_persist::{
     persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
     SidWrite,
@@ -375,6 +377,22 @@ pub(crate) struct TerminalHandoffLaunch {
     pub(crate) capture_started_at: Option<SystemTime>,
     pub(crate) omp_capture_metadata: Option<OmpCaptureMetadata>,
     pub(crate) confirm_desired_conversation: bool,
+    pub(crate) receipt: Option<std::sync::Arc<LegacyToolObservation>>,
+    /// Negative evidence only; never substitutes for the launch's birth receipt.
+    #[serde(default)]
+    pub(crate) birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NativeBirthCheckpoint {
+    generation: u64,
+    session_name: String,
+    receipt: std::sync::Arc<LegacyToolObservation>,
+    prior: ConversationState,
+    launched: ConversationState,
+    capture_started_at: Option<SystemTime>,
+    launch_executable: Option<std::path::PathBuf>,
+    omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +601,10 @@ pub struct Instance {
         skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
     )]
     pub mcp_access: aoe_daemon_client::McpAccess,
+    /// Sessions the user linked to this one, so `tree` reach covers them without a shared
+    /// parent. Both sides hold the link; either side dropping it ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1161,6 +1183,13 @@ pub struct Instance {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capture_started_at: Option<std::time::SystemTime>,
+
+    /// A pane launch was dispatched but its birth has not been proved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unproven_native_birth_generation: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 
     /// Set when this pane's launch line carried the Pi session-id extension.
     /// After reload, the recorded Pi capture context admits its scoped publisher.

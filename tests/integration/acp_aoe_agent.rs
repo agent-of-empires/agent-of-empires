@@ -6,7 +6,7 @@
 //! dependencies are not installed; `AOE_REQUIRE_TOOLS=1` fails instead, and the
 //! core-rest CI leg installs the deps so the skip cannot hide a regression.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_of_empires::acp::acp_client::{AcpClient, SpawnConfig};
@@ -18,15 +18,10 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::common::shim_node;
 
 const STUB_TEXT: &str = "stub-reply-7c1f";
-/// Outside the spawned session's `cwd`, so the daemon refuses the `Read`
-/// and the `Write`.
-const OUTSIDE_PATH: &str = "/etc/hosts";
-/// `FsError::OutsideRoots` text, which the adapter used to drop.
-const OUTSIDE_REASON: &str = "path is outside session roots";
+/// Sentinel content that the refused Write must leave untouched.
+const OUTSIDE_CONTENT: &str = "keep these bytes";
 /// Not on the PATH, so `terminal/create` fails to spawn it.
 const MISSING_PROGRAM: &str = "aoe-no-such-program-7c1f";
-/// `TerminalError::Io` text, which the adapter used to drop.
-const MISSING_PROGRAM_REASON: &str = "io error: No such file or directory";
 
 fn agent_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("acp-worker/aoe-agent")
@@ -113,7 +108,7 @@ fn tool_use_block(
 /// First turn: the model asks for one of each tool, and the daemon refuses
 /// all three. Each tool's `execute()` issues its own ACP method, so one
 /// refused call per method proves every call site reports its reason.
-fn sse_tool_use_body() -> String {
+fn sse_tool_use_body(outside_path: &Path) -> String {
     let start = serde_json::json!({
         "type": "message_start",
         "message": {
@@ -123,17 +118,18 @@ fn sse_tool_use_body() -> String {
             "usage": { "input_tokens": 1, "output_tokens": 0 },
         },
     });
+    let outside = outside_path.to_string_lossy().into_owned();
     let read = tool_use_block(
         0,
         "toolu_read",
         "Read",
-        serde_json::json!({ "path": OUTSIDE_PATH }),
+        serde_json::json!({ "path": outside }),
     );
     let write = tool_use_block(
         1,
         "toolu_write",
         "Write",
-        serde_json::json!({ "path": OUTSIDE_PATH, "content": "clobbered" }),
+        serde_json::json!({ "path": outside, "content": "clobbered" }),
     );
     // `args` makes `command` the program rather than a shell line, so
     // `terminal/create` itself fails to spawn it.
@@ -215,6 +211,7 @@ async fn serve_scripted(
     mut stream: TcpStream,
     turn: usize,
     bodies: tokio::sync::mpsc::UnboundedSender<String>,
+    outside_path: PathBuf,
 ) {
     let Some(body) = read_request(&mut stream).await else {
         return;
@@ -223,16 +220,15 @@ async fn serve_scripted(
         .send(String::from_utf8_lossy(&body).into_owned())
         .ok();
     let reply = if turn == 0 {
-        sse_tool_use_body()
+        sse_tool_use_body(&outside_path)
     } else {
         sse_body()
     };
     write_sse(&mut stream, &reply).await;
 }
 
-async fn spawn_agent(port: u16) -> AcpClient {
+async fn spawn_agent(port: u16, cwd: PathBuf) -> AcpClient {
     let entry = agent_dir().join("src/index.ts");
-    let cwd = std::env::temp_dir();
     let config = SpawnConfig {
         launch_lease: None,
         provider_routing: Vec::new(),
@@ -325,6 +321,25 @@ fn assert_stopped_with_reply(events: &[Event]) {
     );
 }
 
+/// Find the `tool_result` block for one tool call in a follow-up request body.
+fn tool_result<'a>(body: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    fn find<'a>(value: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("type").and_then(|v| v.as_str()) == Some("tool_result")
+                    && map.get("tool_use_id").and_then(|v| v.as_str()) == Some(id)
+                {
+                    return Some(value);
+                }
+                map.values().find_map(|child| find(child, id))
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(|child| find(child, id)),
+            _ => None,
+        }
+    }
+    find(body, id).unwrap_or_else(|| panic!("no tool_result for {id} in {body}"))
+}
+
 #[tokio::test]
 #[serial_test::parallel]
 async fn aoe_agent_streams_stub_reply_and_stops() {
@@ -344,7 +359,8 @@ async fn aoe_agent_streams_stub_reply_and_stops() {
         }
     });
 
-    let mut client = spawn_agent(port).await;
+    let session = tempfile::tempdir().expect("session dir");
+    let mut client = spawn_agent(port, session.path().to_path_buf()).await;
     client.send_prompt("hello", &[]).await.expect("send_prompt");
     let events = collect_until_stopped(&mut client).await;
 
@@ -364,21 +380,32 @@ async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
         return;
     }
 
+    let session = tempfile::tempdir().expect("session dir");
+    let outside_dir = tempfile::tempdir().expect("outside dir");
+    let outside_path = outside_dir.path().join("secret.txt");
+    std::fs::write(&outside_path, OUTSIDE_CONTENT).expect("seed outside file");
+
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
     let port = listener.local_addr().unwrap().port();
     let (body_tx, mut body_rx) = tokio::sync::mpsc::unbounded_channel();
+    let outside_for_stub = outside_path.clone();
     let stub = tokio::spawn(async move {
         let mut turn = 0usize;
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
-            tokio::spawn(serve_scripted(stream, turn, body_tx.clone()));
+            tokio::spawn(serve_scripted(
+                stream,
+                turn,
+                body_tx.clone(),
+                outside_for_stub.clone(),
+            ));
             turn += 1;
         }
     });
 
-    let mut client = spawn_agent(port).await;
+    let mut client = spawn_agent(port, session.path().to_path_buf()).await;
     client
         .send_prompt("use all three tools", &[])
         .await
@@ -387,6 +414,12 @@ async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
 
     let _ = client.shutdown().await;
     stub.abort();
+
+    assert_eq!(
+        std::fs::read_to_string(&outside_path).expect("read outside file"),
+        OUTSIDE_CONTENT,
+        "a refused Write must leave the outside file untouched"
+    );
 
     let mut bodies = Vec::new();
     while let Ok(body) = body_rx.try_recv() {
@@ -398,15 +431,36 @@ async fn aoe_agent_tells_the_model_why_a_tool_call_failed() {
         bodies.len() >= 2,
         "expected a follow-up request after the tool result; got {bodies:?}"
     );
-    let follow_up = &bodies[1];
-    for reason in [OUTSIDE_REASON, MISSING_PROGRAM_REASON] {
+    let follow_up: serde_json::Value = serde_json::from_str(&bodies[1])
+        .unwrap_or_else(|err| panic!("follow-up request is not JSON: {err}"));
+    let results = [
+        (
+            "toolu_read",
+            "fs/read_text_file failed: path is outside session roots",
+        ),
+        (
+            "toolu_write",
+            "fs/write_text_file failed: path is outside session roots",
+        ),
+        (
+            "toolu_bash",
+            "terminal/create failed: io error: No such file or directory",
+        ),
+    ];
+    for (id, reason) in results {
+        let result = tool_result(&follow_up, id);
+        assert_eq!(
+            result["is_error"], true,
+            "expected {id} result to be an error; got {result}"
+        );
+        let text = result.to_string();
         assert!(
-            follow_up.contains(reason),
-            "expected a tool result to carry \"{reason}\"; got {follow_up}"
+            text.contains(reason),
+            "expected {id} result to carry \"{reason}\"; got {result}"
+        );
+        assert!(
+            !text.contains("Internal error"),
+            "the model should not see the bare JSON-RPC message for {id}; got {result}"
         );
     }
-    assert!(
-        !follow_up.contains("Internal error"),
-        "the model should not see the bare JSON-RPC message; got {follow_up}"
-    );
 }

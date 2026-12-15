@@ -506,6 +506,8 @@ pub(crate) enum SendTurnError {
     /// Pre-publish: `no_revive` was set and delivering this turn would have
     /// required resuming a worker that is not currently running.
     RevivalRefused,
+    /// Pre-publish: the sandbox container is gone, or whether it is can't be read.
+    ContainerMissing,
     /// Post-publish: the forward found the resumed worker gone.
     WorkerLostAfterPublish,
     /// Pre-publish: resuming the worker needs the sandbox login first.
@@ -589,6 +591,7 @@ impl std::fmt::Display for SendTurnError {
             Self::WorkerNotReady | Self::WorkerLostAfterPublish => write!(f, "worker not ready"),
             Self::AgentChanged => write!(f, "the ready worker runs another agent"),
             Self::RevivalRefused => write!(f, "no_revive: reviving a stopped worker is required"),
+            Self::ContainerMissing => write!(f, "the session waits for its sandbox container"),
             Self::LoginRequired(blocked) => write!(f, "{blocked}"),
             Self::HookFailed(message) => write!(f, "{message}"),
             Self::PromptReceipt { published: false } => {
@@ -1349,6 +1352,9 @@ impl SessionService {
         let needs_resume = woke_idle_dormant || !self.acp_supervisor.is_running(id).await;
         if no_revive && needs_resume {
             return Err(SendTurnError::RevivalRefused);
+        }
+        if needs_resume && self.waits_on_missing_container(id).await != Some(false) {
+            return Err(SendTurnError::ContainerMissing);
         }
         if needs_resume {
             let origin = match caller {
@@ -3484,6 +3490,33 @@ impl SessionService {
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// The session's container is gone, so it waits for an explicit start or for the container
+    /// to exist again (#6971). `None` when the log can't be read.
+    pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        let container = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| crate::acp::supervisor::enabled_container(i.sandbox_info.as_ref()));
+        let Some(container) = container else {
+            return Some(false);
+        };
+        let logged = crate::server::acp_reconciler::query_flushed(
+            &self.acp_supervisor,
+            &self.acp_event_store,
+            id,
+            "missing container",
+            |store, id| store.logged_missing_container(id),
+        )
+        .await??;
+        if !logged {
+            return Some(false);
+        }
+        Some(crate::acp::supervisor::container_remains(&container).await != Some(true))
     }
 
     /// See [`crate::acp::dispatch::WorkerLiveness::rate_limit_parked`].
@@ -7346,6 +7379,8 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let inst = terminal_turn_instance("sess-pane", "term-pane", "unused");
         let pane = start_terminal_pane(&inst, READY_AGENT_SCRIPT, false);
+        let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+        crate::tmux::test_helpers::wait_for_pane_command(&target, "cat");
         let tmux = crate::tmux::Session::from_name(pane.name());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pane_id = loop {
@@ -7591,6 +7626,27 @@ mod tests {
             let inst = terminal_turn_instance(&id, &format!("term-{case}"), "must-not-be-typed");
             let pane =
                 (!script.is_empty()).then(|| start_terminal_pane(&inst, script, remain_on_exit));
+            if let Some(pane) = &pane {
+                let target = crate::tmux::test_helpers::only_pane_id(pane.name());
+                if remain_on_exit {
+                    crate::tmux::test_helpers::wait_for_pane_dead(&target);
+                } else {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !pane_text(pane).contains("login banner, nothing is running here")
+                            || !crate::tmux::utils::is_shell_command(
+                                &crate::tmux::test_helpers::pane_field(
+                                    &target,
+                                    "#{pane_current_command}",
+                                ),
+                            )
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("the login shell is observable");
+                }
+            }
             let service = crate::server::test_support::build_test_app_state(vec![inst.clone()])
                 .session_service
                 .clone();

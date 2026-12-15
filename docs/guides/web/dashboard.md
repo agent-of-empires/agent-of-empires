@@ -187,9 +187,9 @@ The profile picker, shown beside the title of tabs that hold profile-overridable
 
 ## Profiles
 
-The **Profiles** tab in Settings (`/settings/profiles`, the first entry in the Settings sidebar) manages configuration profiles: a left rail lists every profile with a **default** badge; the detail panel lets you create, rename, delete, set the default, and edit a description. **Edit configuration** buttons deep-link into the matching Settings tab scoped to that profile (`/settings/<tab>?profile=<name>`). The old `/profiles` URL redirects here.
+The **Profiles** page (Settings > Sessions > Profiles, `/settings/profiles`) manages Profiles. With two or more, a list marks the one that **Opens by default**; pick one to rename it, make it the default, delete it after confirming on the page, or give it a description, which saves as you type. With only one Profile the page shows its name and **New Profile**. On a phone the list opens each Profile in its place. **Edit configuration** buttons deep-link into the matching Settings page scoped to that Profile (`/settings/<tab>?profile=<name>`). The old `/profiles` URL redirects here.
 
-Lifecycle hooks are shown **read-only** here, each labeled with its source (profile override, an override disabling inherited commands, inherited global commands, or none). Hooks run arbitrary shell commands, so they are never writable from the web; edit them in your config file or the TUI. The same applies to the agent-command and environment fields. In read-only mode the create / rename / delete / set-default / description controls are hidden.
+Lifecycle hooks are shown **read-only** here, each labeled with its source (profile override, an override disabling inherited commands, inherited global commands, or none). Hooks run arbitrary shell commands, so they are never writable from the web; edit them in your config file or the TUI. The same applies to the agent-command and environment fields. In read-only mode the page shows no controls that change a Profile.
 
 ## On mobile
 
