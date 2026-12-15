@@ -233,6 +233,7 @@ test.describe("Plugin pages (#4460)", () => {
       icon: "chart-line",
       url: "/api/plugins/acme.kit/pages/stats",
       placement: "sidebar",
+      split_view: true,
     };
     await mockApis(page, [{ ...PAGE, placement: "header" }, SIDEBAR_PAGE]);
     await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
@@ -246,29 +247,115 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
 
-    // The open page hides the sidebar, so the header lists it as the current page, and keyboard focus moves there
-    // from the row that unmounted.
+    // Opening keeps the sidebar. Focus stays on the row, and the header keeps the sidebar toggle.
     await sidebarRow.focus();
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL("/plugins/acme.kit/stats");
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
-    await expect(headerStats).toHaveAttribute("aria-current", "page");
-    await expect(headerStats).toBeFocused();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(sidebarRow).toHaveAttribute("aria-current", "page");
+    await expect(sidebarRow).toBeFocused();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Split view" })).toBeVisible();
 
-    // Back brings the row back and removes the focused header button, so focus returns to the row.
+    // A header page beside it still takes the full width, with Back.
+    await banner.getByRole("button", { name: "Board", exact: true }).click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toBeVisible();
     await page.goBack();
+    await expect(page).toHaveURL("/plugins/acme.kit/stats");
+    await expect(sidebarRow).toBeVisible();
+
+    // The shortcut hides the sidebar without moving focus onto the toggle, so the row hands focus to its header button.
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
+    await expect(headerStats).toBeVisible();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
     await expect(sidebarRow).toBeVisible();
     await expect(sidebarRow).toBeFocused();
+    await expect(headerStats).toHaveCount(0);
+
+    // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(sidebarRow).toBeHidden();
-    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toBeVisible();
-
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("button", { name: "Show sessions" })).toBeVisible();
+    await expect(page.getByRole("banner")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: "Stats" })).toBeVisible();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await page.getByTestId("topbar-menu").click();
     const drawer = page.getByRole("navigation", { name: "Plugin pages" });
     await expect(drawer.getByRole("button")).toHaveText(["Board", "Stats"]);
+    await expect(drawer.getByRole("button", { name: "Stats" })).toHaveAttribute("aria-current", "page");
     await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
+  });
+
+  test("a wide deep link shows neither Back nor the page id while ui-state is pending or has failed", async ({
+    page,
+  }) => {
+    const SIDEBAR_PAGE = {
+      ...PAGE,
+      id: "stats",
+      title: "Stats",
+      icon: "chart-line",
+      url: "/api/plugins/acme.kit/pages/stats",
+      placement: "sidebar" as const,
+    };
+    await mockApis(page, [SIDEBAR_PAGE]);
+    await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${SIDEBAR_PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
+    );
+    type Answer = { status: number; json?: unknown };
+    const queued: Answer[] = [];
+    const waiters: Array<(answer: Answer) => void> = [];
+    let fallback: Answer | null = null;
+    await page.route("**/api/plugins/ui-state", async (route) => {
+      const answer = queued.shift() ?? fallback ?? (await new Promise<Answer>((resolve) => waiters.push(resolve)));
+      if (answer.status === 200) await route.fulfill({ json: answer.json });
+      else await route.fulfill({ status: answer.status, body: "" });
+    });
+    const answer = (next: Answer, stick = false) => {
+      if (stick) fallback = next;
+      const waiter = waiters.shift();
+      if (waiter) waiter(next);
+      else queued.push(next);
+    };
+
+    const first = page.waitForRequest("**/api/plugins/ui-state");
+    await page.goto("/plugins/acme.kit/stats");
+    await first;
+    const banner = page.getByRole("banner");
+    const neutral = async () => {
+      await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+      await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+      await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
+      await expect(banner.getByText("Stats", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+      await expect(page.getByText("Page not found")).toHaveCount(0);
+    };
+    // The first poll has not answered.
+    await neutral();
+
+    const failed = page.waitForResponse("**/api/plugins/ui-state");
+    answer({ status: 500 });
+    await failed;
+    await neutral();
+
+    const retry = page.waitForRequest("**/api/plugins/ui-state");
+    await retry;
+    answer({ status: 200, json: { entries: [], notifications: [], pages: [SIDEBAR_PAGE] } }, true);
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByText("stats", { exact: true })).toHaveCount(0);
   });
 
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {

@@ -145,8 +145,13 @@ impl ProjectsDialog {
     }
 
     pub fn with_tools(mut self, tools: &crate::tmux::AvailableTools) -> Self {
-        self.tools = tools.available_list().to_vec();
+        self.tools = tools.for_profile(&self.profile).into_list();
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_agents(&self) -> &[String] {
+        &self.tools
     }
 
     fn reload(&mut self) {
@@ -1522,6 +1527,31 @@ mod tests {
 
             assert_eq!(saved_default_tool(name).as_deref(), expected, "{name}");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn add_form_default_agent_offers_a_custom_agent_declared_only_in_the_profile() {
+        let temp = tempdir().unwrap();
+        let _home = isolate_home(temp.path());
+        crate::session::test_support::declare_profile_agents("test", &["profile-agent"], None);
+        let repo = temp.path().join("profile-agent-project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let tools = crate::tmux::AvailableTools::with_tools(&["claude"]);
+
+        let mut dialog = ProjectsDialog::new("test").with_tools(&tools);
+        dialog.handle_key(key(KeyCode::Char('a')), None);
+        dialog.add_input = Input::new(repo.to_string_lossy().to_string());
+        focus_open(&mut dialog, AddField::DefaultAgent);
+        for _ in 0..2 {
+            dialog.handle_key(key(KeyCode::Right), None);
+        }
+        dialog.handle_key(key(KeyCode::Enter), None);
+
+        assert_eq!(
+            saved_default_tool("profile-agent-project").as_deref(),
+            Some("profile-agent")
+        );
     }
 
     #[test]
