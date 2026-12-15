@@ -2225,6 +2225,7 @@ contains = "working"
 "#,
         )]));
 
+        assert!(crate::tmux::has_pane_detector("pane-rules-test", "helper"));
         let plan = crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
             .expect("a declaration with pane rules gives its agent a detector");
         for (screen, expected) in [
