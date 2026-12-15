@@ -3830,6 +3830,7 @@ pub(crate) fn agent_availability_snapshot(
 #[derive(Debug, Clone)]
 pub struct AvailableTools {
     available: Vec<String>,
+    global_custom: Vec<String>,
 }
 
 impl AvailableTools {
@@ -3893,26 +3894,14 @@ impl AvailableTools {
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let mut custom: Vec<_> = custom_agents
-            .iter()
-            .filter(|(name, command)| {
-                !name.is_empty()
-                    && !command.trim().is_empty()
-                    && !available.iter().any(|available| available == *name)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        custom.sort();
-        available.extend(custom);
+        let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
         let plugin_agents = crate::plugin::agent_integration::catalog(
             &registry,
             crate::agents::builtin_tool_names(),
-            custom_agents
-                .iter()
-                .filter(|(_, command)| !command.trim().is_empty())
-                .map(|(name, _)| name.as_str()),
+            [],
         );
         let found_plugins = if login_shell {
             plugin_agents_available(&plugin_agents, true, cancel, force)
@@ -3926,36 +3915,102 @@ impl AvailableTools {
         available.extend(
             plugin_agents
                 .iter()
-                .filter(|agent| found_plugins.contains(agent.tool))
+                .filter(|agent| {
+                    found_plugins.contains(agent.tool)
+                        && !global_custom.iter().any(|name| name == agent.tool)
+                })
                 .map(|agent| agent.tool.to_string()),
         );
-        Self { available }
+        global_custom.retain(|name| !found_plugins.contains(name));
+        Self {
+            available,
+            global_custom,
+        }
     }
 
     pub fn any_available(&self) -> bool {
         !self.available.is_empty()
     }
 
-    /// This set plus `tool`, for a surface that has another way to start a
-    /// session besides a terminal command.
-    pub(crate) fn with_tool(&self, tool: &str) -> Self {
-        let mut available = self.available.clone();
-        if !available.iter().any(|name| name == tool) {
-            available.push(tool.to_string());
+    pub(crate) fn for_session(&self, session: &crate::session::config::SessionConfig) -> Self {
+        let has_command = |name: &String| {
+            session
+                .custom_agents
+                .get(name)
+                .is_some_and(|command| !command.trim().is_empty())
+        };
+        let mut available: Vec<String> = self
+            .available
+            .iter()
+            .filter(|name| !self.global_custom.contains(name) || has_command(name))
+            .cloned()
+            .collect();
+        available.extend(unlisted_custom_names(&session.custom_agents, &available));
+        Self {
+            available,
+            global_custom: self.global_custom.clone(),
         }
-        Self { available }
+    }
+
+    pub(crate) fn for_profile(&self, profile: &str) -> Self {
+        self.for_session(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
+        )
+    }
+
+    pub(crate) fn any_in_profiles(&self) -> bool {
+        self.any_available()
+            || crate::session::list_profiles().is_ok_and(|profiles| {
+                profiles
+                    .iter()
+                    .any(|profile| self.for_profile(profile).any_available())
+            })
+    }
+
+    /// This set plus `tool`, for a surface that has another way to start a
+    /// session besides a terminal command. `tool` stays listed in a profile
+    /// that blanks its custom command.
+    pub(crate) fn with_tool(&self, tool: &str) -> Self {
+        let mut tools = self.clone();
+        if !tools.available.iter().any(|name| name == tool) {
+            tools.available.push(tool.to_string());
+        }
+        tools.global_custom.retain(|name| name != tool);
+        tools
     }
 
     #[cfg(test)]
     pub fn with_tools(tools: &[&str]) -> Self {
         Self {
             available: tools.iter().map(|s| s.to_string()).collect(),
+            global_custom: Vec::new(),
         }
     }
 
     pub fn available_list(&self) -> &[String] {
         &self.available
     }
+
+    pub(crate) fn into_list(self) -> Vec<String> {
+        self.available
+    }
+}
+
+fn unlisted_custom_names(
+    custom_agents: &std::collections::HashMap<String, String>,
+    available: &[String],
+) -> Vec<String> {
+    let mut names: Vec<_> = custom_agents
+        .iter()
+        .filter(|(name, command)| {
+            !name.is_empty()
+                && !command.trim().is_empty()
+                && !available.iter().any(|available| available == *name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load the effective session config once and surface its misconfiguration
@@ -4628,6 +4683,204 @@ pub(crate) mod tests {
             captured.contains("has an empty command"),
             "misconfigured custom agent must be surfaced once: {captured}"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn for_session_merges_profile_custom_agents_onto_the_cached_list() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        let found = HashSet::from(["claude".to_owned(), "codex".to_owned()]);
+        let global = crate::session::config::SessionConfig {
+            custom_agents: [
+                ("alpha-global", "alpha-cmd"),
+                ("zeta-global", "zeta-cmd"),
+                ("claude", "claude-wrapper"),
+            ]
+            .into_iter()
+            .map(|(name, command)| (name.to_owned(), command.to_owned()))
+            .collect(),
+            ..Default::default()
+        };
+        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
+            .with_tool("plugin-agent");
+        assert_eq!(
+            cached.available_list(),
+            [
+                "claude",
+                "codex",
+                "alpha-global",
+                "zeta-global",
+                "plugin-agent"
+            ]
+        );
+
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let cases: [Case; 7] = [
+            (
+                "profile-only agents go last, sorted",
+                &[("new-b", "b-cmd"), ("aaa-new", "a-cmd")],
+                &[],
+                &["aaa-new", "new-b"],
+            ),
+            (
+                "global agents blanked by the profile are dropped",
+                &[("alpha-global", ""), ("zeta-global", "   ")],
+                &["alpha-global", "zeta-global"],
+                &[],
+            ),
+            (
+                "built-in name is listed once",
+                &[("codex", "my-codex"), ("claude", "my-claude")],
+                &[],
+                &[],
+            ),
+            (
+                "global custom name is listed once",
+                &[("alpha-global", "other-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "plugin name is listed once",
+                &[("plugin-agent", "plugin-cmd")],
+                &[],
+                &[],
+            ),
+            (
+                "entries with an empty name or a blank command are ignored",
+                &[("", "cmd"), ("blank-cmd", ""), ("spaces-cmd", "  ")],
+                &[],
+                &[],
+            ),
+            (
+                "built-in found on PATH stays listed when the profile blanks its name",
+                &[("claude", ""), ("codex", "  ")],
+                &[],
+                &[],
+            ),
+        ];
+        let mut mismatches = Vec::new();
+        for (case, overrides, dropped, added) in cases {
+            let mut profile = global.clone();
+            profile.custom_agents.extend(
+                overrides
+                    .iter()
+                    .map(|(name, command)| ((*name).to_owned(), (*command).to_owned())),
+            );
+            let expected: Vec<&str> = cached
+                .available_list()
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !dropped.contains(name))
+                .chain(added.iter().copied())
+                .collect();
+            let listed = cached.for_session(&profile);
+            if listed.available_list() != expected {
+                mismatches.push(format!(
+                    "{case}: expected {expected:?}, got {:?}",
+                    listed.available_list()
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        let removed_since_the_probe = crate::session::config::SessionConfig::default();
+        assert_eq!(
+            cached
+                .for_session(&removed_since_the_probe)
+                .available_list(),
+            ["claude", "codex", "plugin-agent"]
+        );
+
+        let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+        let custom = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: [bundle, "other"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let cached =
+            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+        let blanked = custom("");
+        assert!(!cached.for_session(&blanked).any_available());
+        assert_eq!(
+            cached
+                .with_tool(bundle)
+                .for_session(&blanked)
+                .available_list(),
+            [bundle]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn blanking_a_custom_agent_lists_the_plugin_it_shadowed_only_when_it_runs() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_host_only_agent_plugin();
+        let session = |command: &str| crate::session::config::SessionConfig {
+            custom_agents: ["hostplug", "zz-custom-only"]
+                .map(|name| (name.to_owned(), command.to_owned()))
+                .into(),
+            ..Default::default()
+        };
+        let executable = home.path().join("bin/hostplug");
+        for (on_path, blanked) in [(false, &[][..]), (true, &["hostplug"][..])] {
+            if on_path {
+                std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let cached = AvailableTools::from_detected(
+                HashSet::new(),
+                false,
+                None,
+                false,
+                Some(&session("wrapper")),
+            );
+            assert_eq!(
+                cached.available_list(),
+                ["hostplug", "zz-custom-only"],
+                "plugin on PATH: {on_path}"
+            );
+            assert_eq!(
+                cached.for_session(&session("")).available_list(),
+                blanked,
+                "plugin on PATH: {on_path}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn any_in_profiles_needs_one_profile_that_declares_an_agent() {
+        use crate::session::test_support::declare_profile_agents;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        declare_profile_agents("alpha", &[], None);
+        declare_profile_agents("beta", &[], None);
+        let cached = AvailableTools::with_tools(&[]);
+        assert!(!cached.any_in_profiles());
+
+        declare_profile_agents("beta", &["beta-agent"], None);
+        assert!(cached.any_in_profiles());
+
+        let _fail = crate::session::FailNextListProfilesGuard::new();
+        assert!(!cached.any_in_profiles());
     }
 
     // Session names embed `SESSION_PREFIX`, which differs between release
