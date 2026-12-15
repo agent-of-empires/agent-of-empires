@@ -61,6 +61,9 @@ pub(crate) struct PaneApprovals {
 struct Settled {
     nonce: String,
     choice: IntegrationApprovalChoice,
+    /// True once the pane accepted the wake keys, so the prompt leaves the row.
+    #[serde(default)]
+    woken: bool,
     /// When the answer was accepted, so the file keeps its newest entries.
     #[serde(default)]
     at_ms: u64,
@@ -90,9 +93,9 @@ impl PaneApprovals {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The decision already accepted under `nonce`. The nonce is the prompt's
-    /// identity, so a later prompt never matches an earlier answer.
-    fn settled(&self, session: &str, nonce: &str) -> Option<IntegrationApprovalChoice> {
+    /// The accepted decision under `nonce`, if this broker holds it. The nonce is the
+    /// prompt's identity, so a later prompt never matches an earlier answer.
+    fn entry(&self, session: &str, nonce: &str) -> Option<Settled> {
         let settled = self
             .settled
             .lock()
@@ -100,13 +103,18 @@ impl PaneApprovals {
         settled
             .get(session)
             .filter(|settled| settled.nonce == nonce)
-            .map(|settled| settled.choice)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    fn settled(&self, session: &str, nonce: &str) -> Option<IntegrationApprovalChoice> {
+        self.entry(session, nonce).map(|entry| entry.choice)
     }
 
     /// Record the decision an answer published. The reply file is written before
     /// the pane is woken, so recording here is what preserves the decision when
     /// the wake fails.
-    fn record(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
+    pub(crate) fn record(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
         let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
         let mut settled = self
             .settled
@@ -117,20 +125,69 @@ impl PaneApprovals {
             Settled {
                 nonce: nonce.to_string(),
                 choice,
+                woken: false,
                 at_ms,
             },
         );
-        if let Some(path) = &self.store {
-            // Best effort: the reply file already carries the decision, and a restart that
-            // loses this record is the state this map had before it was durable.
-            if let Err(error) = save_settled(path, &settled) {
-                tracing::warn!(
-                    target: "http.api.acp",
-                    path = %path.display(),
-                    %error,
-                    "could not persist an accepted pane approval"
-                );
-            }
+        self.save(&settled);
+    }
+
+    /// Recover the decision a durable reply file carries when the record written with
+    /// it was lost. The reply is already durable, so only memory needs the entry.
+    fn recover(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) -> Settled {
+        let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
+        let mut settled = self
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = settled
+            .get(session)
+            .filter(|settled| settled.nonce == nonce)
+        {
+            return existing.clone();
+        }
+        let entry = Settled {
+            nonce: nonce.to_string(),
+            choice,
+            woken: false,
+            at_ms,
+        };
+        settled.insert(session.to_string(), entry.clone());
+        entry
+    }
+
+    /// Mark the accepted decision's wake as delivered, so its prompt leaves the row.
+    fn mark_woken(&self, session: &str, nonce: &str) {
+        let mut settled = self
+            .settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = settled
+            .get_mut(session)
+            .filter(|entry| entry.nonce == nonce)
+        else {
+            return;
+        };
+        if entry.woken {
+            return;
+        }
+        entry.woken = true;
+        self.save(&settled);
+    }
+
+    fn save(&self, settled: &HashMap<String, Settled>) {
+        let Some(path) = &self.store else {
+            return;
+        };
+        // Best effort: the reply file already carries the decision, and a restart
+        // recovers from it when this record is lost.
+        if let Err(error) = save_settled(path, settled) {
+            tracing::warn!(
+                target: "http.api.acp",
+                path = %path.display(),
+                %error,
+                "could not persist an accepted pane approval"
+            );
         }
     }
 }
@@ -161,16 +218,20 @@ fn load_settled(path: &PathBuf) -> HashMap<String, Settled> {
     settled
 }
 
-fn save_settled(path: &PathBuf, settled: &HashMap<String, Settled>) -> std::io::Result<()> {
+fn save_settled(path: &PathBuf, settled: &HashMap<String, Settled>) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_vec(settled)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    // Written beside the file and renamed, so a crash mid-write cannot truncate it.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, json)?;
-    std::fs::rename(&temporary, path)
+    let json = serde_json::to_vec(settled)?;
+    crate::session::atomic_write(path, &json)
+}
+
+fn decision_value(choice: IntegrationApprovalChoice) -> &'static str {
+    match choice {
+        IntegrationApprovalChoice::Allow => "Allow",
+        IntegrationApprovalChoice::AllowAlways => "AllowAlways",
+        IntegrationApprovalChoice::Deny => "Deny",
+    }
 }
 
 fn choice_label(choice: IntegrationApprovalChoice) -> &'static str {
@@ -199,9 +260,15 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         return None;
     };
     let nonce = agent_integration::prompt_nonce(&snapshot, &prompt);
-    if approvals.settled(&instance.id, &nonce).is_some() {
-        return None;
-    }
+    let settled = approvals.entry(&instance.id, &nonce).or_else(|| {
+        let choice = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
+        Some(approvals.recover(&instance.id, &nonce, choice))
+    });
+    let (accepted_decision, retry) = match settled {
+        Some(settled) if settled.woken => return None,
+        Some(settled) => (Some(decision_value(settled.choice).to_string()), true),
+        None => (None, false),
+    };
     Some(PendingApproval {
         nonce,
         tool_name: title.clone(),
@@ -209,6 +276,8 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         destructive: false,
         // The plugin's keys are allow and deny, not a list of answers to render.
         choice: false,
+        accepted_decision,
+        retry,
     })
 }
 
@@ -257,11 +326,15 @@ pub(crate) fn resolve(
     // One answer at a time: two Clients must not both find this prompt unsettled and
     // then each write its reply.
     let answering = approvals.answering();
-    if let Some(answered) = approvals.settled(&instance.id, nonce) {
-        if answered != choice {
+    let settled = approvals.entry(&instance.id, nonce).or_else(|| {
+        let accepted = agent_integration::published_reply_choice(instance, &snapshot, &prompt)?;
+        Some(approvals.recover(&instance.id, nonce, accepted))
+    });
+    if let Some(settled) = settled {
+        if settled.choice != choice {
             return PaneAnswer::Refused(format!(
                 "this approval was already answered {}",
-                choice_label(answered)
+                choice_label(settled.choice)
             ));
         }
         // The same decision again, which can only be a retry: the reply file already
@@ -269,7 +342,10 @@ pub(crate) fn resolve(
         // waiting on the key press must not be left waiting by a refusal.
         drop(answering);
         return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
-            Ok(()) => PaneAnswer::Answered,
+            Ok(()) => {
+                approvals.mark_woken(&instance.id, nonce);
+                PaneAnswer::Answered
+            }
             Err(error) => PaneAnswer::WakeFailed(error.to_string()),
         };
     }
@@ -291,6 +367,7 @@ pub(crate) fn resolve(
         // that is still waiting, and only this answer may be retried.
         return PaneAnswer::WakeFailed(error.to_string());
     }
+    approvals.mark_woken(&instance.id, nonce);
     PaneAnswer::Answered
 }
 
@@ -381,19 +458,16 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_prompt_is_not_published_after_a_restart() {
+    fn a_wake_that_succeeded_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("pane_approvals.json");
-        PaneApprovals::with_store(path.clone()).record(
-            "s-1",
-            "pane-aaa",
-            IntegrationApprovalChoice::Allow,
-        );
+        let first = PaneApprovals::with_store(path.clone());
+        first.record("s-1", "pane-aaa", IntegrationApprovalChoice::Allow);
+        first.mark_woken("s-1", "pane-aaa");
         let revived = PaneApprovals::with_store(path);
-        assert_eq!(
-            revived.settled("s-1", "pane-aaa"),
-            Some(IntegrationApprovalChoice::Allow)
-        );
+        let entry = revived.entry("s-1", "pane-aaa").unwrap();
+        assert_eq!(entry.choice, IntegrationApprovalChoice::Allow);
+        assert!(entry.woken);
     }
 
     #[test]

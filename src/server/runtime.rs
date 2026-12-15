@@ -488,21 +488,33 @@ impl NativeRuntime {
     /// Read before projecting, so a change during the projection is seen by the next tick.
     /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
     async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
-        let instances = state.instances.read().await;
-        let mut pane_prompts = HashMap::new();
-        for inst in instances.iter() {
-            if inst.is_structured() || inst.is_archived() || inst.is_trashed() {
-                continue;
-            }
-            let identity = crate::plugin::agent_integration::snapshot(inst).and_then(|snapshot| {
-                snapshot
-                    .prompt
-                    .as_ref()
-                    .map(|prompt| crate::plugin::agent_integration::prompt_nonce(&snapshot, prompt))
-            });
-            pane_prompts.insert(inst.id.clone(), identity);
-        }
-        drop(instances);
+        let instances: Vec<crate::session::Instance> = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .filter(|inst| !inst.is_structured() && !inst.is_archived() && !inst.is_trashed())
+                .cloned()
+                .collect()
+        };
+        let pane_prompts = tokio::task::spawn_blocking(move || {
+            instances
+                .into_iter()
+                .map(|inst| {
+                    let identity =
+                        crate::plugin::agent_integration::snapshot(&inst).and_then(|snapshot| {
+                            snapshot.prompt.as_ref().map(|prompt| {
+                                crate::plugin::agent_integration::prompt_nonce(&snapshot, prompt)
+                            })
+                        });
+                    (inst.id, identity)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "server.runtime", %error, "pane prompt projection input failed");
+            HashMap::new()
+        });
         ProjectionInputs {
             generation: self.projection_generation.load(Ordering::SeqCst),
             mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),

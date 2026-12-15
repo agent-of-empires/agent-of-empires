@@ -1786,6 +1786,17 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
+    /// The decision a pane approval already took when the pane could not be woken
+    /// to read it (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_decision: Option<String>,
+    /// True when only `accepted_decision` may be retried to wake the pane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

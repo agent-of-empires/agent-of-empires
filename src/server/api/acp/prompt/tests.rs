@@ -4604,6 +4604,17 @@ replies = true
         serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
     }
 
+    async fn instance(&self) -> crate::session::Instance {
+        self.state
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|instance| instance.id == self.id)
+            .expect("the fixture's instance")
+            .clone()
+    }
+
     /// The row the Daemon publishes for this Session.
     async fn row(&self) -> crate::daemon::SessionResponse {
         let snapshot = self.state.runtime.publish(&self.state).await.unwrap();
@@ -4695,4 +4706,136 @@ async fn resolve_approval_pane_answers_once_and_refuses_the_competing_answer() {
         fixture.row().await.pending_approvals.is_empty(),
         "an answered approval leaves the row"
     );
+}
+
+/// A wake that fails after the reply is written is a typed 503, not a settled answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let first = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(first.status(), StatusCode::NO_CONTENT);
+    fixture.pane.as_ref().unwrap().0.kill().unwrap();
+
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        retry
+            .headers()
+            .get("aoe-error-code")
+            .and_then(|value| value.to_str().ok()),
+        Some("approval_wake_failed")
+    );
+}
+
+/// A prompt whose answer could not wake the pane stays on the row with the accepted
+/// choice, refuses another choice, and leaves once a same-choice retry wakes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_keeps_accepted_choice_published_until_woken() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    fixture.state.pane_approvals.record(
+        &instance.id,
+        &fixture.nonce,
+        aoe_plugin_api::agent_integration::IntegrationApprovalChoice::Deny,
+    );
+
+    let row = fixture.row().await;
+    assert_eq!(row.pending_approvals.len(), 1);
+    assert_eq!(
+        row.pending_approvals[0].accepted_decision.as_deref(),
+        Some("Deny")
+    );
+    assert!(
+        row.pending_approvals[0].retry,
+        "the row offers only a retry of the accepted choice"
+    );
+
+    let allow = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
+        .await;
+    assert_eq!(allow.status(), StatusCode::CONFLICT);
+    let retry = fixture
+        .answer(crate::acp::protocol::ApprovalDecisionWire::Deny)
+        .await;
+    assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    assert!(
+        fixture.row().await.pending_approvals.is_empty(),
+        "the row drops the prompt once its wake succeeds"
+    );
+}
+
+/// A record that failed to persist cannot admit another answer after a restart: the
+/// broker recovers the accepted choice from the durable reply file instead.
+#[tokio::test]
+#[serial_test::serial]
+async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("pane_approvals.json");
+    // A directory at the record path makes the atomic rename fail after the reply
+    // file is already durable.
+    std::fs::create_dir(&store).unwrap();
+    let first = super::super::PaneApprovals::with_store(store.clone());
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &first,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert!(fixture.reply_path.exists());
+
+    let revived = super::super::PaneApprovals::with_store(store);
+    let published = super::super::pane_published_approval(&instance, &revived)
+        .expect("the accepted choice is recovered from the durable reply");
+    assert_eq!(published.accepted_decision.as_deref(), Some("Deny"));
+    assert!(published.retry);
+    match super::super::pane_answer(
+        &instance,
+        &revived,
+        &fixture.nonce,
+        crate::acp::protocol::ApprovalDecisionWire::Allow,
+        None,
+    ) {
+        super::super::PaneAnswer::Refused(message) => {
+            assert!(message.contains("already answered deny"), "{message}");
+        }
+        _ => panic!("a competing answer was not refused after the restart"),
+    }
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &revived,
+            &fixture.nonce,
+            crate::acp::protocol::ApprovalDecisionWire::Deny,
+            None,
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert!(super::super::pane_published_approval(&instance, &revived).is_none());
 }
