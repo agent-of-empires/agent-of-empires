@@ -135,6 +135,57 @@ for (const viewport of [
   });
 }
 
+test("a focused Recreate container that a late update answer moves under Details leaves focus on Details", async ({
+  page,
+}) => {
+  const mock = await mockAcpSession(page, {
+    title: "story-adapter-newer-sandboxed",
+    sessionFields: { is_sandboxed: true },
+    initialEvents: [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
+    ],
+  });
+  let answerUpdate = () => {};
+  const updateAsked = new Promise<void>((resolve) => (answerUpdate = resolve));
+  await page.route("**/api/system/update-status", async (r) => {
+    await updateAsked;
+    await r.fulfill({ json: { update_command: "aoe update" } });
+  });
+  await page.route("**/api/sessions/*/acp/install-info", (r) =>
+    r.fulfill({
+      json: {
+        agent: "claude",
+        display_name: "Claude",
+        install_command: "npm install -g @agentclientprotocol/claude-agent-acp@latest",
+        npm_installable: true,
+        install_allowed: false,
+        install_blocked: "setting_off",
+        sandboxed: true,
+        container_install_command: IN_CONTAINER,
+      },
+    }),
+  );
+  await openStructuredSession(page, mock);
+  const screen = page.getByTestId("acp-viewport").getByTestId("startup-error-screen");
+  // Until the update status answers, Recreate container is one of the row's actions.
+  const recreate = screen.getByTestId("startup-error-recreate-container");
+  await recreate.focus();
+  await expect(recreate).toBeFocused();
+  answerUpdate();
+  await expect(screen.getByTestId("startup-error-copy-command")).toBeVisible();
+  await expect(recreate).toHaveCount(0);
+  await expect(screen.getByTestId("startup-error-details")).toBeFocused();
+});
+
 test("turning the setting on unlocks Update when the page regains focus", async ({ page }) => {
   const { screen, settings } = await openRefusedSession(page);
   const update = screen.getByRole("button", { name: "Update & restart" });
