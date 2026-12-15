@@ -568,7 +568,7 @@ export function AdapterCard({
                         </>
                       ) : managed ? (
                         <Step n={1} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
-                          <p data-testid="startup-error-managed">
+                          <div data-testid="startup-error-managed">
                             {managedBy === "prebuilt" ? (
                               <>
                                 AoE runs {agent}'s adapter from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there, or
@@ -588,7 +588,7 @@ export function AdapterCard({
                                 nothing to install by hand.
                               </>
                             )}
-                          </p>
+                          </div>
                         </Step>
                       ) : manualWaitsOnContainer ? (
                         <>

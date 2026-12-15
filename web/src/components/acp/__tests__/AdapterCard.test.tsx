@@ -291,6 +291,7 @@ describe("AdapterCard", () => {
       expect(queryByTestId("startup-error-doctor-command")?.textContent ?? null).toEqual(
         doctor && expect.stringContaining(doctor),
       );
+      expect(queryByTestId("startup-error-doctor-command")?.closest("p") ?? null).toBeNull();
       expect(container.textContent).not.toContain(CLAUDE_NPM);
       expect(queryByTestId("startup-error-install-command")).toBeNull();
       expect(
