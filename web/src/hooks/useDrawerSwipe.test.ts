@@ -3,7 +3,14 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { drawerSwipeAction, useDrawerSwipe, type DrawerSwipeState, type SwipeDirection } from "./useDrawerSwipe";
+import {
+  drawerSwipeAction,
+  feedDrawerSwipe,
+  subscribeDrawerEngage,
+  useDrawerSwipe,
+  type DrawerSwipeState,
+  type SwipeDirection,
+} from "./useDrawerSwipe";
 
 const ORIGINAL_WIDTH = window.innerWidth;
 
@@ -216,5 +223,37 @@ describe("useDrawerSwipe", () => {
     swipe([100, 100], [250, 100]);
     expect(blurSpy).toHaveBeenCalledTimes(1);
     input.remove();
+  });
+
+  it("a forwarded sample opens, follows, yields to scroll room, and dies in the edge strip", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    const engage = vi.fn();
+    const stop = subscribeDrawerEngage(engage);
+    const { unmount } = renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    const sample = (phase: "start" | "move" | "end", x: number, roomRight = false) =>
+      feedDrawerSwipe({ phase, x, y: 100, roomLeft: false, roomRight, selection: false });
+
+    sample("start", 8);
+    sample("move", 200);
+    expect(onAction).not.toHaveBeenCalled();
+
+    sample("start", 150, true);
+    sample("move", 300, true);
+    sample("end", 300, true);
+    expect(onAction).not.toHaveBeenCalled();
+
+    sample("start", 150);
+    sample("move", 210);
+    sample("move", 300);
+    sample("end", 300);
+    expect(onTrack).toHaveBeenCalled();
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+    expect(engage).toHaveBeenCalled();
+    stop();
+    unmount();
+    feedDrawerSwipe({ phase: "start", x: 150, y: 100, roomLeft: false, roomRight: false, selection: false });
+    feedDrawerSwipe({ phase: "move", x: 300, y: 100, roomLeft: false, roomRight: false, selection: false });
+    expect(onAction).toHaveBeenCalledOnce();
   });
 });

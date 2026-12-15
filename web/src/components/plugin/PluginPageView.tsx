@@ -26,7 +26,9 @@ import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
+import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { setPluginPageTextFocused } from "../../lib/editingFocus";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { setSplitPaneSession } from "../../lib/splitPaneSession";
@@ -78,7 +80,15 @@ function navigateToSession(id: string) {
 
 /** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
 function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
-  return bridgePush("context", { readOnly, cityhall, pluginId, pageId, bridgeVersion: BRIDGE_VERSION, link });
+  return bridgePush("context", {
+    readOnly,
+    cityhall,
+    pluginId,
+    pageId,
+    bridgeVersion: BRIDGE_VERSION,
+    link,
+    inputBridge: true,
+  });
 }
 
 /** Sends a `context` push on the open port unless the page already has these modes. */
@@ -97,6 +107,7 @@ function pushChangedModes(
 function closePort(port: { current: MessagePort | null }) {
   port.current?.close();
   port.current = null;
+  setPluginPageTextFocused(null);
 }
 
 function newNonce(): string {
@@ -141,6 +152,78 @@ async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Prom
       const { sessionId, x, y, items } = call;
       return host.openMenu({ sessionId, x, y, items });
     }
+    case "input.touch":
+    case "input.key":
+    case "input.focus":
+    case "input.tab":
+      return null;
+  }
+}
+
+const TABBABLE = "a[href], button, input, select, textarea, [tabindex]";
+
+function clampTo(n: number, max: number) {
+  return Math.min(Math.max(n, 0), Math.max(0, max));
+}
+
+function visibleTabbable(el: Element): el is HTMLElement {
+  if (!(el instanceof HTMLElement) || el.tabIndex < 0) return false;
+  if ("disabled" in el && (el as HTMLButtonElement).disabled) return false;
+  return el.getClientRects().length > 0;
+}
+
+/** Moves focus to the next dashboard control after the frame, or the previous one. */
+function focusPastFrame(frame: HTMLElement, shift: boolean) {
+  const before: HTMLElement[] = [];
+  const after: HTMLElement[] = [];
+  for (const el of document.querySelectorAll(TABBABLE)) {
+    if (!visibleTabbable(el) || el === frame) continue;
+    const pos = frame.compareDocumentPosition(el);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) after.push(el);
+    else if (pos & Node.DOCUMENT_POSITION_PRECEDING) before.push(el);
+  }
+  (shift ? before.at(-1) : after[0])?.focus();
+}
+
+function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
+  switch (call.method) {
+    case "input.touch": {
+      if (!frame) return;
+      const rect = frame.getBoundingClientRect();
+      feedDrawerSwipe({
+        phase: call.phase,
+        x: rect.left + clampTo(call.x, rect.width),
+        y: rect.top + clampTo(call.y, rect.height),
+        roomLeft: call.roomLeft,
+        roomRight: call.roomRight,
+        selection: call.selection,
+      });
+      return;
+    }
+    case "input.key":
+      window.dispatchEvent(
+        new CustomEvent("aoe-page-key", {
+          detail: {
+            key: call.key,
+            code: call.code,
+            metaKey: call.meta,
+            ctrlKey: call.ctrl,
+            altKey: call.alt,
+            shiftKey: call.shift,
+            repeat: call.repeat,
+            typing: call.typing,
+          },
+        }),
+      );
+      return;
+    case "input.focus":
+      setPluginPageTextFocused(call.keyboard);
+      return;
+    case "input.tab":
+      if (frame) focusPastFrame(frame, call.shift);
+      return;
+    default:
+      return;
   }
 }
 
@@ -261,6 +344,14 @@ export function PluginPageView({
     },
   }));
 
+  useEffect(
+    () =>
+      subscribeDrawerEngage(() => {
+        port.current?.postMessage(bridgePush("blur", {}));
+      }),
+    [],
+  );
+
   const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
     frameRef.current = frame;
     loads.current = 0;
@@ -297,6 +388,11 @@ export function PluginPageView({
       const resolved = resolveRequest(call, grants);
       if ("error" in resolved) {
         channel.postMessage(bridgeError(call.id, resolved.error, resolved.message));
+        return;
+      }
+      if (resolved.call.method.startsWith("input.")) {
+        applyInput(resolved.call, frameRef.current);
+        channel.postMessage(bridgeReply(call.id, null));
         return;
       }
       // A call that outlives its frame must not open a menu over the next one.
@@ -400,6 +496,7 @@ export function PluginPageView({
             // Invisible until loaded: WebKit paints a loading frame white over any background.
             // No pointer events mid-drag: the frame would swallow the divider's mousemoves.
             className={`flex-1 min-h-0 w-full border-0 bg-surface-900 ${loaded ? "" : "invisible"} ${dragging ? "pointer-events-none" : ""}`}
+            data-aoe-plugin-page=""
             data-testid="plugin-page-frame"
           />
         )}

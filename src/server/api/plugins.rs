@@ -199,23 +199,186 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
     script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; \
     connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
-fn plugin_page_response(bytes: Vec<u8>) -> Response {
-    (
+const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
+
+/// A single host or host:port. Anything else keeps the strict policy rather than
+/// widening `script-src`.
+fn page_host_ok(host: &str) -> bool {
+    let n = host.len();
+    (1..=255).contains(&n)
+        && host.bytes().any(|b| b.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
+fn page_csp(host: Option<&str>, https: bool) -> String {
+    let Some(host) = host.filter(|host| page_host_ok(host)) else {
+        return PLUGIN_PAGE_CSP.to_string();
+    };
+    let scheme = if https { "https" } else { "http" };
+    PLUGIN_PAGE_CSP.replacen(
+        "script-src 'unsafe-inline'",
+        &format!("script-src 'unsafe-inline' {scheme}://{host}{BRIDGE_SCRIPT_PATH}"),
+        1,
+    )
+}
+
+/// Chrome blocks an opaque frame from fetching the dashboard host, so a page that
+/// names the bridge script receives the script body instead of that tag.
+fn inline_page_bridge(html: &mut Vec<u8>, host: Option<&str>, https: bool) {
+    let Ok(text) = std::str::from_utf8(html) else {
+        return;
+    };
+    if !text.contains(BRIDGE_SCRIPT_PATH) {
+        return;
+    }
+    let Some(source) = bridge_script_source() else {
+        return;
+    };
+    let mut urls = vec![BRIDGE_SCRIPT_PATH.to_string()];
+    if let Some(host) = host.filter(|host| page_host_ok(host)) {
+        let scheme = if https { "https" } else { "http" };
+        urls.push(format!("{scheme}://{host}{BRIDGE_SCRIPT_PATH}"));
+    }
+    let mut next = text.to_string();
+    for url in &urls {
+        next = replace_bridge_script_tags(&next, url, &source);
+    }
+    *html = next.into_bytes();
+}
+
+fn bridge_script_source() -> Option<String> {
+    #[cfg(feature = "web")]
+    {
+        crate::server::assets::plugin_page_bridge_source()
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        None
+    }
+}
+
+fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while let Some(rel) = html[i..].find(src) {
+        let at = i + rel;
+        let quote = html.as_bytes().get(at.wrapping_sub(1)).copied();
+        let after = at + src.len();
+        let quoted = matches!(quote, Some(b'"' | b'\''))
+            && html.as_bytes().get(after) == quote.as_ref()
+            && at > 0;
+        let start = html[..at].rfind('<');
+        let open_ok = start.filter(|start| *start >= i).is_some_and(|start| {
+            script_src_open(&html[start..at]) && !in_html_comment(html, start)
+        });
+        if !quoted || !open_ok {
+            out.push_str(&html[i..after]);
+            i = after;
+            continue;
+        }
+        let start = start.unwrap();
+        let Some(gt) = html[after + 1..].find('>') else {
+            out.push_str(&html[i..]);
+            return out;
+        };
+        let content_at = after + 1 + gt + 1;
+        let rest = &html[content_at..];
+        let trimmed = rest.trim_start();
+        let ws = rest.len() - trimmed.len();
+        // `>` is matched on its own so `</script>` itself counts as the close tag.
+        let close = "</script";
+        if !trimmed.to_ascii_lowercase().starts_with(close) {
+            out.push_str(&html[i..content_at]);
+            i = content_at;
+            continue;
+        }
+        let after_name = &trimmed[close.len()..];
+        let Some(close_gt) = after_name.find('>') else {
+            out.push_str(&html[i..]);
+            return out;
+        };
+        if !after_name[..close_gt].trim().is_empty() {
+            out.push_str(&html[i..content_at]);
+            i = content_at;
+            continue;
+        }
+        out.push_str(&html[i..start]);
+        out.push_str("<script>");
+        out.push_str(body);
+        out.push_str("</script>");
+        i = content_at + ws + close.len() + close_gt + 1;
+    }
+    out.push_str(&html[i..]);
+    out
+}
+
+fn script_src_open(open: &str) -> bool {
+    let lower = open.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("<script") else {
+        return false;
+    };
+    if !(rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>')) {
+        return false;
+    }
+    let head = lower.trim_end();
+    let Some(eq) = head.rfind('=') else {
+        return false;
+    };
+    let name = head[..eq].trim_end();
+    name.ends_with("src")
+        && name[..name.len() - 3]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+}
+
+fn in_html_comment(html: &str, start: usize) -> bool {
+    let before = &html[..start];
+    before
+        .rfind("<!--")
+        .is_some_and(|open| !before[open..].contains("-->"))
+}
+
+fn page_ingress_peer(peer: crate::server::peer::ConnectionPeer) -> std::net::SocketAddr {
+    match peer {
+        crate::server::peer::ConnectionPeer::Tcp(addr) => addr,
+        // A Unix socket is loopback: https only when a trusted proxy said so.
+        crate::server::peer::ConnectionPeer::UnixOwner { .. } => {
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+        }
+    }
+}
+
+fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
+    let mut response = (
         StatusCode::OK,
         [
             (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (axum::http::header::CACHE_CONTROL, "private, no-store"),
-            (axum::http::header::CONTENT_SECURITY_POLICY, PLUGIN_PAGE_CSP),
             (axum::http::header::X_FRAME_OPTIONS, "SAMEORIGIN"),
         ],
         bytes,
     )
-        .into_response()
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(csp) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    }
+    response
+}
+
+fn plugin_page_response(bytes: Vec<u8>) -> Response {
+    plugin_page_response_with(bytes, PLUGIN_PAGE_CSP)
 }
 
 /// `GET /api/plugins/{id}/pages/{page_id}`: the declared `entry` HTML of an
 /// active plugin's page. Anything undeclared, missing or escaping 404s.
 pub async fn serve_plugin_page(
+    State(state): State<std::sync::Arc<AppState>>,
+    peer: crate::server::peer::ConnectionPeer,
     Path((id, page_id)): Path<(String, String)>,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
@@ -258,7 +421,16 @@ pub async fn serve_plugin_page(
         return StatusCode::NOT_FOUND.into_response();
     };
     match tokio::fs::read(&path).await {
-        Ok(bytes) => plugin_page_response(bytes),
+        Ok(mut bytes) => {
+            let https = state
+                .ingress(page_ingress_peer(peer), &headers)
+                .externally_secure;
+            let host = headers
+                .get(axum::http::header::HOST)
+                .and_then(|value| value.to_str().ok());
+            inline_page_bridge(&mut bytes, host, https);
+            plugin_page_response_with(bytes, &page_csp(host, https))
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -2514,6 +2686,82 @@ while not (p/'finish').exists():
         assert_eq!(header("cache-control"), "private, no-store");
     }
 
+    #[test]
+    fn page_csp_names_only_the_bridge_script_for_a_usable_host() {
+        let http = page_csp(Some("127.0.0.1"), false);
+        assert!(http.contains("script-src 'unsafe-inline' http://127.0.0.1/plugin-page-bridge.js"));
+        assert_eq!(http.matches("script-src").count(), 1);
+        assert!(page_csp(Some("localhost:8081"), false)
+            .contains("http://localhost:8081/plugin-page-bridge.js"));
+        assert!(
+            page_csp(Some("[::1]:8081"), true).contains("https://[::1]:8081/plugin-page-bridge.js")
+        );
+        for bad in [
+            None,
+            Some(""),
+            Some("evil.example/x"),
+            Some("bad host"),
+            Some("a;b"),
+            Some("'self'"),
+            Some("user@host"),
+            Some("[]"),
+        ] {
+            assert_eq!(page_csp(bad, true), PLUGIN_PAGE_CSP, "{bad:?}");
+        }
+        assert_eq!(
+            page_ingress_peer(crate::server::peer::ConnectionPeer::UnixOwner { uid: 1 }),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+        );
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn page_bridge_script_tag_is_inlined_and_other_srcs_stay() {
+        let cases = [
+            "<script src=\"/plugin-page-bridge.js\"></script>",
+            "<script src='/plugin-page-bridge.js'></script>",
+            "<SCRIPT src=\"/plugin-page-bridge.js\"></SCRIPT>",
+            "<script src=\"http://127.0.0.1/plugin-page-bridge.js\"></script>",
+        ];
+        for html in cases {
+            let mut bytes = html.as_bytes().to_vec();
+            inline_page_bridge(&mut bytes, Some("127.0.0.1"), false);
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains("aoePageBridge"),
+                "{html} -> {}",
+                text.chars().take(120).collect::<String>()
+            );
+            assert!(!text.contains("plugin-page-bridge.js"), "{html}");
+            assert!(text.starts_with("<script>"), "{html}");
+        }
+
+        let mut foreign =
+            b"<script src=\"https://evil.test/plugin-page-bridge.js\"></script><p>hi</p>".to_vec();
+        inline_page_bridge(&mut foreign, Some("127.0.0.1"), false);
+        let foreign = String::from_utf8(foreign).unwrap();
+        assert!(foreign.contains("https://evil.test/plugin-page-bridge.js"));
+        assert!(foreign.contains("<p>hi</p>"));
+        assert!(!foreign.contains("aoePageBridge"));
+
+        let mut noted =
+            b"<!-- <script src=\"/plugin-page-bridge.js\"></script> --><p>keep</p>".to_vec();
+        inline_page_bridge(&mut noted, Some("127.0.0.1"), false);
+        assert_eq!(
+            noted,
+            b"<!-- <script src=\"/plugin-page-bridge.js\"></script> --><p>keep</p>"
+        );
+    }
+
+    #[cfg(not(feature = "web"))]
+    #[test]
+    fn page_bridge_script_tag_stays_without_the_web_bundle() {
+        let mut bytes = b"<script src=\"/plugin-page-bridge.js\"></script>".to_vec();
+        let original = bytes.clone();
+        inline_page_bridge(&mut bytes, Some("127.0.0.1"), false);
+        assert_eq!(bytes, original);
+    }
+
     #[tokio::test]
     async fn plugin_page_refuses_query_strings_and_non_frame_loads() {
         use tower::ServiceExt;
@@ -3115,7 +3363,10 @@ id = "voice"
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(header("content-security-policy"), PLUGIN_PAGE_CSP);
+        assert_eq!(
+            header("content-security-policy"),
+            page_csp(Some("127.0.0.1"), false)
+        );
         assert_eq!(header("x-frame-options"), "SAMEORIGIN");
         assert_eq!(header("content-type"), "text/html; charset=utf-8");
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();

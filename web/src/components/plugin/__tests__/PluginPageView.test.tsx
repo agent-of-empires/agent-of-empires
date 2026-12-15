@@ -10,6 +10,8 @@ import { useState, type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { PluginPageView } from "../PluginPageView";
 import { TopBar } from "../../TopBar";
+import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
+import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
@@ -372,7 +374,15 @@ describe("PluginPageView", () => {
     expect(port.postMessage).toHaveBeenCalledWith({
       aoeBridge: 1,
       event: "context",
-      data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
+      data: {
+        readOnly: false,
+        cityhall: false,
+        pluginId: "acme.kit",
+        pageId: "board",
+        bridgeVersion: 1,
+        link: null,
+        inputBridge: true,
+      },
     });
     act(() => setResolvedTheme(darkTheme));
     expect(port.postMessage).toHaveBeenLastCalledWith({
@@ -722,5 +732,85 @@ describe("PluginPageView", () => {
     fireEvent.load(frame);
     await act(async () => listed({ sessions: [{ id: "s" }] }));
     expect(h.renderSessionMenu).not.toHaveBeenCalled();
+  });
+
+  it("shifts a page touch into the frame, reports focus, moves tab, and blurs when the drawer engages", async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    const { frame, request, port } = await readyFrame();
+    vi.spyOn(frame, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 200,
+      right: 310,
+      bottom: 220,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    const onAction = vi.fn();
+    const tracker = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, onAction),
+    );
+    await request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 50, roomLeft: false, roomRight: false, selection: false },
+    });
+    await request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 200, y: 50, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: null });
+    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, event: "blur", data: {} });
+
+    const seen: unknown[] = [];
+    const onKey = (event: Event) => seen.push((event as CustomEvent).detail);
+    window.addEventListener("aoe-page-key", onKey);
+    await request({
+      aoeBridge: 1,
+      id: 4,
+      method: "input.key",
+      params: {
+        key: "k",
+        code: "KeyK",
+        meta: false,
+        ctrl: true,
+        alt: false,
+        shift: false,
+        repeat: false,
+        typing: true,
+      },
+    });
+    expect(seen[0]).toMatchObject({ key: "k", ctrlKey: true, typing: true });
+    window.removeEventListener("aoe-page-key", onKey);
+
+    await request({ aoeBridge: 1, id: 5, method: "input.focus", params: { keyboard: false } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(false);
+    await request({ aoeBridge: 1, id: 6, method: "input.focus", params: { keyboard: true } });
+    expect(mayHaveSoftKeyboard(frame)).toBe(true);
+
+    const before = document.createElement("button");
+    const after = document.createElement("button");
+    const rects = () => [{ width: 1, height: 1 }] as unknown as DOMRectList;
+    before.getClientRects = rects;
+    after.getClientRects = rects;
+    document.body.prepend(before);
+    frame.after(after);
+    await request({ aoeBridge: 1, id: 7, method: "input.tab", params: { shift: false } });
+    expect(document.activeElement).toBe(after);
+    await request({ aoeBridge: 1, id: 8, method: "input.tab", params: { shift: true } });
+    expect(document.activeElement).toBe(before);
+
+    tracker.unmount();
+    before.remove();
+    after.remove();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    feedDrawerSwipe({ phase: "end", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
   });
 });

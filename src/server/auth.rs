@@ -158,6 +158,7 @@ fn is_login_session_exempt(path: &str) -> bool {
         || path == "/api/login/passkey/finish"
         || path == "/api/logout"
         || path == "/theme-bootstrap.js"
+        || path == "/plugin-page-bridge.js"
         || path.starts_with("/assets/")
         || path == "/manifest.json"
         || path == "/sw.js"
@@ -1593,6 +1594,7 @@ mod tests {
             "/api/logout",
             // Static assets: pre-load the SPA shell before any auth.
             "/theme-bootstrap.js",
+            "/plugin-page-bridge.js",
             "/assets/index.css",
             "/assets/index-abc123.js",
             "/manifest.json",
@@ -1634,6 +1636,66 @@ mod tests {
                 should_refresh_session_cookie(path),
                 "{path} slides the window"
             );
+        }
+    }
+
+    #[cfg(feature = "web")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plugin_page_bridge_script_loads_without_credentials() {
+        use crate::server::login::LoginManager;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        // Token auth with no token, then passphrase auth with no session. Neither may
+        // answer this cookieless script with 401 or a redirect to /login.
+        for passphrase in [false, true] {
+            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+                Vec::new(),
+                vec!["localhost".into()],
+                Vec::new(),
+                (!passphrase).then(|| "test-token".to_string()),
+                |state| {
+                    if passphrase {
+                        state.login_manager = Arc::new(LoginManager::new(Some("passphrase")));
+                    }
+                },
+            );
+            let app = crate::server::test_support::build_router_for_test(state);
+            let mut request = Request::builder()
+                .uri("/plugin-page-bridge.js")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 9))));
+            let response = app.oneshot(request).await.unwrap();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let cache = response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "passphrase={passphrase} location={location:?}"
+            );
+            assert_ne!(location.as_deref(), Some("/login"));
+            let body = axum::body::to_bytes(response.into_body(), 256 * 1024)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(text.contains("aoePageBridge"), "{text:.120}");
+            assert_eq!(cache.as_deref(), Some("no-cache"));
         }
     }
 

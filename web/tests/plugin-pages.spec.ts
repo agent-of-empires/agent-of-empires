@@ -430,7 +430,15 @@ test.describe("Plugin pages (#4460)", () => {
       {
         aoeBridge: 1,
         event: "context",
-        data: { readOnly: false, cityhall: false, pluginId: "acme.kit", pageId: "board", bridgeVersion: 1, link: null },
+        data: {
+          readOnly: false,
+          cityhall: false,
+          pluginId: "acme.kit",
+          pageId: "board",
+          bridgeVersion: 1,
+          link: null,
+          inputBridge: true,
+        },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
     ]);

@@ -46,6 +46,47 @@ function scrollRoom(path: EventTarget[]): Record<SwipeDirection, boolean> {
   return room;
 }
 
+export type DrawerPhase = "start" | "move" | "end" | "cancel";
+
+/** A touch sample in viewport CSS pixels. Native listeners and a plugin page share one tracker. */
+export interface DrawerSample {
+  phase: DrawerPhase;
+  x: number;
+  y: number;
+  roomLeft: boolean;
+  roomRight: boolean;
+  selection: boolean;
+}
+
+interface TrackedSample extends DrawerSample {
+  touches: number;
+  now: number;
+}
+
+type EngageListener = () => void;
+
+const engageListeners = new Set<EngageListener>();
+let activeFeed: ((sample: TrackedSample) => void) | null = null;
+
+/** Notified when a finger-drag starts or a threshold swipe fires, so a page can blur its field. */
+export function subscribeDrawerEngage(listener: EngageListener): () => void {
+  engageListeners.add(listener);
+  return () => engageListeners.delete(listener);
+}
+
+function notifyEngage() {
+  for (const listener of engageListeners) listener();
+}
+
+/** Feeds a sample from outside the window, in viewport coordinates. The host stamps the clock. */
+export function feedDrawerSwipe(sample: DrawerSample) {
+  activeFeed?.({
+    ...sample,
+    touches: 1,
+    now: performance.now(),
+  });
+}
+
 /**
  * Mobile horizontal swipes that open and close the side drawers. With `onTrack`, the sidebar drawer follows the
  * finger: `onTrack(dx, open)` on every move and `onTrack(null, open)` on release, and the action is decided then.
@@ -69,48 +110,43 @@ export function useDrawerSwipe(
     let dragging: { open: boolean; dx: number; at: number; velocity: number } | null = null;
     let room: Record<SwipeDirection, boolean> = { left: false, right: false };
 
-    const onTouchStart = (e: TouchEvent) => {
+    const dismissFocus = () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      notifyEngage();
+    };
+
+    const onStart = (sample: TrackedSample) => {
       tracking = false;
-      if (
-        window.innerWidth >= MOBILE_BREAKPOINT ||
-        e.touches.length !== 1 ||
-        document.getSelection()?.isCollapsed === false
-      )
-        return;
-      const t = e.touches[0];
-      if (!t) return;
-      if (t.clientX <= SYSTEM_EDGE_GUARD_PX || t.clientX >= window.innerWidth - SYSTEM_EDGE_GUARD_PX) return;
+      if (window.innerWidth >= MOBILE_BREAKPOINT || sample.touches !== 1 || sample.selection) return;
+      if (sample.x <= SYSTEM_EDGE_GUARD_PX || sample.x >= window.innerWidth - SYSTEM_EDGE_GUARD_PX) return;
       tracking = true;
       dragging = null;
-      room = scrollRoom(e.composedPath());
-      startX = t.clientX;
-      startY = t.clientY;
-      startTime = performance.now();
+      room = { left: sample.roomLeft, right: sample.roomRight };
+      startX = sample.x;
+      startY = sample.y;
+      startTime = sample.now;
       moved = false;
     };
 
-    const onTouchMove = (e: TouchEvent) => {
+    const onMove = (sample: TrackedSample) => {
       if (!tracking) return;
-      if (document.getSelection()?.isCollapsed === false) {
+      if (sample.selection) {
         tracking = false;
         return;
       }
-      const t = e.touches[0];
-      if (!t) return;
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
+      const dx = sample.x - startX;
+      const dy = sample.y - startY;
       if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) > HOLD_SLOP_PX) {
         moved = true;
-        if (performance.now() - startTime >= HOLD_MS) {
+        if (sample.now - startTime >= HOLD_MS) {
           tracking = false;
           return;
         }
       }
       if (dragging) {
-        const now = performance.now();
-        dragging.velocity = (dx - dragging.dx) / Math.max(1, now - dragging.at);
+        dragging.velocity = (dx - dragging.dx) / Math.max(1, sample.now - dragging.at);
         dragging.dx = dx;
-        dragging.at = now;
+        dragging.at = sample.now;
         latestOnTrack.current?.(dx, dragging.open);
         return;
       }
@@ -120,8 +156,8 @@ export function useDrawerSwipe(
         const dir = dx > 0 ? "right" : "left";
         const action = drawerSwipeAction(dir, s);
         if (!room[dir] && (action === "open-sidebar" || action === "close-sidebar")) {
-          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-          dragging = { open: s.sidebarOpen, dx, at: performance.now(), velocity: 0 };
+          dismissFocus();
+          dragging = { open: s.sidebarOpen, dx, at: sample.now, velocity: 0 };
           track(dx, dragging.open);
           return;
         }
@@ -133,14 +169,14 @@ export function useDrawerSwipe(
         const action = drawerSwipeAction(dir, latestState.current);
         if (!action) return;
         // Dismiss the on-screen keyboard so it does not cover the drawer.
-        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        dismissFocus();
         latestOnAction.current(action);
       } else if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > VERTICAL_CANCEL_PX) {
         tracking = false;
       }
     };
 
-    const onTouchEnd = () => {
+    const onEnd = () => {
       tracking = false;
       if (!dragging) return;
       const { open, dx, velocity } = dragging;
@@ -158,11 +194,48 @@ export function useDrawerSwipe(
       if (settledOpen !== open) latestOnAction.current(settledOpen ? "open-sidebar" : "close-sidebar");
     };
 
+    const accept = (sample: TrackedSample) => {
+      if (sample.phase === "start") onStart(sample);
+      else if (sample.phase === "move") onMove(sample);
+      else onEnd();
+    };
+
+    const sampleFrom = (phase: DrawerPhase, e: TouchEvent): TrackedSample => {
+      const t = e.touches[0];
+      const scrolled = scrollRoom(e.composedPath());
+      return {
+        phase,
+        x: t?.clientX ?? 0,
+        y: t?.clientY ?? 0,
+        roomLeft: scrolled.left,
+        roomRight: scrolled.right,
+        selection: document.getSelection()?.isCollapsed === false,
+        touches: e.touches.length,
+        now: performance.now(),
+      };
+    };
+
+    const onTouchStart = (e: TouchEvent) => accept(sampleFrom("start", e));
+    const onTouchMove = (e: TouchEvent) => accept(sampleFrom("move", e));
+    const onTouchEnd = () =>
+      accept({
+        phase: "end",
+        x: 0,
+        y: 0,
+        roomLeft: false,
+        roomRight: false,
+        selection: false,
+        touches: 0,
+        now: performance.now(),
+      });
+
+    activeFeed = accept;
     window.addEventListener("touchstart", onTouchStart, { passive: true });
     window.addEventListener("touchmove", onTouchMove, { passive: true });
     window.addEventListener("touchend", onTouchEnd, { passive: true });
     window.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
+      if (activeFeed === accept) activeFeed = null;
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("touchend", onTouchEnd);
