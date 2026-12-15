@@ -51,6 +51,7 @@ impl HomeView {
                 changed = true;
             }
         }
+        changed |= self.poll_companion_extension();
         changed |= self.tick_sandbox_login();
         if let Some(dialog) = &mut self.mcp_login_dialog {
             changed |= dialog.tick();
@@ -69,6 +70,83 @@ impl HomeView {
         }
 
         changed
+    }
+
+    /// Apply the Daemon's answer to a pending creation's extension offer, or a
+    /// sent answer to the user. True when anything changed.
+    fn poll_companion_extension(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(pending) = self.pending_extension_offer.as_ref() {
+            let received = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the offer request worker stopped".to_string()))
+                }
+            };
+            if let Some(result) = received {
+                let pending = self.pending_extension_offer.take().expect("offer pending");
+                changed = true;
+                match result {
+                    Ok(Some(offer)) => {
+                        self.extension_install_dialog = Some(ExtensionInstallDialog::new(&offer));
+                        self.pending_extension_install_data = Some(pending.data);
+                    }
+                    Ok(None) => self.continue_creation_after_extension(pending.data),
+                    Err(error) => {
+                        tracing::warn!(target: "tui.home", %error, "companion extension offer failed; creating the session without a prompt");
+                        self.continue_creation_after_extension(pending.data);
+                    }
+                }
+            }
+        }
+        if let Some(pending) = self.pending_extension_decision.as_ref() {
+            let received = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("the decision request worker stopped".to_string()))
+                }
+            };
+            if let Some(result) = received {
+                let pending = self
+                    .pending_extension_decision
+                    .take()
+                    .expect("decision pending");
+                changed = true;
+                match result {
+                    Ok(()) if pending.installed => self.flash_status(format!(
+                        "{} the {} companion extension",
+                        if pending.is_update {
+                            "Updated"
+                        } else {
+                            "Installed"
+                        },
+                        pending.display_name
+                    )),
+                    Ok(()) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "tui.home", %error, "companion extension decision failed");
+                        if pending.installed {
+                            self.info_dialog = Some(InfoDialog::sized_to_fit(
+                                "Companion extension not installed",
+                                &format!(
+                                    "{error}\n\nSome files may have changed already. Session creation continues."
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Carry on with a creation whose extension offer is settled.
+    fn continue_creation_after_extension(&mut self, data: NewSessionData) {
+        if let Some(action) = self.maybe_confirm_volume_ignores_globs(data) {
+            self.pending_dialog_click_action = Some(action);
+        }
     }
 
     /// Whether the user is currently looking at a surface where they're
@@ -122,6 +200,7 @@ impl HomeView {
             || self.context_menu.is_some()
             || self.repo_trust_dialog.is_some()
             || self.create_hook_failed.is_some()
+            || self.extension_install_dialog.is_some()
             || self.hooks_install_dialog.is_some()
             || self.volume_ignores_glob_dialog.is_some()
             || self.welcome_dialog.is_some()
