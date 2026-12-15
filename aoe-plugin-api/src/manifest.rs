@@ -2845,8 +2845,10 @@ impl PluginManifest {
                 check(
                     self.settings
                         .iter()
-                        .any(|s| &s.key == key && s.value_type == SettingType::Bool),
-                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares"),
+                        .filter(|s| &s.key == key)
+                        .map(|s| s.value_type)
+                        .eq([SettingType::Bool]),
+                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
                 );
             }
             // The id is a URL path segment of the page route.
@@ -3627,6 +3629,11 @@ mod tests {
                 "a setting of another type",
                 ui(44, "page", "size"),
                 "visible_when \"size\" must name a bool setting",
+            ),
+            (
+                "a setting declared twice",
+                ui(44, "page", "desk") + "\n[[settings]]\nkey = \"desk\"\ntype = \"string\"\n",
+                "visible_when \"desk\" must name a bool setting",
             ),
         ]);
     }
