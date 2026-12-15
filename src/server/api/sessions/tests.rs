@@ -9684,7 +9684,10 @@ async fn session_mutations_allocate_no_prompt_lock_for_an_unknown_id() {
             .remove_queued_prompt(&id, "q1".to_string())
             .await
             .unwrap());
-        service.clear_queued_prompts(&id).await.unwrap();
+        service
+            .clear_queued_prompts(&id, vec!["q1".into()])
+            .await
+            .unwrap();
     }
 
     assert_eq!(
@@ -13873,6 +13876,7 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             auto_start: None,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         },
     )
     .await;

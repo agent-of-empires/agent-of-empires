@@ -507,6 +507,8 @@ impl App {
             if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
                 self.home.ask_telemetry();
             }
+            self.home
+                .show_setting_notices(app_state.setting_notices.clone());
         }
         // The welcome is marked seen in the local state file once answered, so quitting
         // it brings it back next launch.
@@ -610,6 +612,15 @@ impl App {
         crossterm::execute!(terminal.backend_mut(), crossterm::terminal::SetTitle(title))?;
         super::host_title::note_emitted();
         Ok(())
+    }
+
+    fn handle_home_overlay_click(&mut self, col: u16, row: u16) -> bool {
+        self.home.handle_dialog_click(col, row)
+            || self.home.handle_sidebar_collapse_click(col, row)
+            || self.home.handle_diagnostics_click(col, row)
+            || self.home.handle_suggestions_pane_click(col, row)
+            || self.home.handle_telemetry_ask_click(col, row)
+            || self.home.handle_setting_notice_click(col, row)
     }
 
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
@@ -996,11 +1007,7 @@ impl App {
                                                     // terminal while draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
-                                                            || self.home.handle_dialog_click(mouse.column, mouse.row)
-                                                            || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                                            || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                                            || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
-                                                            || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
+                                                            || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
                                                         } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                                             || self.home.handle_web_link_click(mouse.column, mouse.row)
@@ -1212,13 +1219,9 @@ impl App {
                                 {
                                     self.draw(terminal)?;
                                     None
-                                } else if self.home.handle_dialog_click(mouse.column, mouse.row)
-                                    || self.home.handle_sidebar_collapse_click(mouse.column, mouse.row)
-                                    || self.home.handle_diagnostics_click(mouse.column, mouse.row)
-                                    || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
+                                } else if self.handle_home_overlay_click(mouse.column, mouse.row)
                                     || self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                     || self.home.handle_web_link_click(mouse.column, mouse.row)
-                                    || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
                                 {
                                     let _ = self.home.clear_preview_selection();
                                     self.draw(terminal)?;
@@ -5152,7 +5155,11 @@ mod tests {
 
     /// One frame, as the event loop draws before each key; returns the screen text.
     fn draw(app: &mut App) -> String {
-        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        draw_at(app, 100)
+    }
+
+    fn draw_at(app: &mut App, width: u16) -> String {
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(width, 30)).unwrap();
         screen.draw(|f| app.render(f)).unwrap();
         screen
             .backend()
@@ -7354,6 +7361,109 @@ mod tests {
             assert_eq!(app.home.changelog_dialog.is_some(), upgraded, "{case:?}");
             assert_eq!(app.home.has_dialog(), upgraded, "the ask is never a dialog");
         }
+    }
+
+    fn start_app_with_claude() -> App {
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        tx.send(DetectedTools {
+            tools: AvailableTools::with_tools(&["claude"]),
+            detection: Default::default(),
+        })
+        .unwrap();
+        assert!(app.poll_tool_detection());
+        app
+    }
+
+    fn draw_wide(app: &mut App) -> String {
+        draw_at(app, 200)
+    }
+
+    fn seed_pending_notice(last_seen_version: &str) -> crate::session::test_support::AppDirGuard {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| {
+            state.has_seen_welcome = true;
+            state.has_responded_to_telemetry = true;
+            state.last_seen_version = Some(last_seen_version.to_string());
+            state.setting_notices = vec![pending_attach_mode_notice()];
+        })
+        .unwrap();
+        home
+    }
+
+    fn pending_attach_mode_notice() -> crate::session::config::SettingNotice {
+        crate::session::config::SettingNotice {
+            key: "session.default_attach_mode".to_string(),
+            from: "tmux".to_string(),
+            to: "live_send".to_string(),
+            version: "1.28.0".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_shows_a_pending_setting_notice_beside_the_changelog_until_dismissed() {
+        let _home = seed_pending_notice("0.0.1");
+
+        let mut app = start_app_with_claude();
+        assert!(
+            app.home.changelog_dialog.is_some(),
+            "the changelog opens too"
+        );
+        let shown = draw_wide(&mut app);
+        assert!(shown.contains("Open a Session with"), "{shown}");
+        app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+        assert!(app.home.changelog_dialog.is_none());
+
+        app.home
+            .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
+        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
+
+        let mut relaunched = start_app_with_claude();
+        assert!(relaunched.home.changelog_dialog.is_none());
+        assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn clicking_dismiss_on_a_setting_notice_clears_it_from_the_screen_and_state() {
+        let _home = seed_pending_notice(env!("CARGO_PKG_VERSION"));
+
+        let mut app = start_app_with_claude();
+        assert!(draw_wide(&mut app).contains("Open a Session with"));
+        let dismiss = app.home.setting_notice_dismiss.expect("dismiss is drawn");
+
+        assert!(app.handle_home_overlay_click(dismiss.x, dismiss.y));
+        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn first_run_shows_no_setting_notice_and_keeps_it_pending_for_the_next_launch() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| state.setting_notices = vec![pending_attach_mode_notice()])
+            .unwrap();
+
+        let mut first = start_app_with_claude();
+        assert!(first.home.welcome_dialog.is_some(), "this is a first run");
+        assert!(!draw_wide(&mut first).contains("Open a Session with"));
+        assert_eq!(AppStateConfig::load().unwrap().setting_notices.len(), 1);
+
+        update_app_state(|state| state.has_seen_welcome = true).unwrap();
+        let mut next = start_app_with_claude();
+        assert!(draw_wide(&mut next).contains("Open a Session with"));
     }
 
     #[tokio::test]

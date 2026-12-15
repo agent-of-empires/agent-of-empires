@@ -362,7 +362,7 @@ impl Instance {
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
-    fn may_be_declared(&self) -> bool {
+    pub(crate) fn may_be_declared(&self) -> bool {
         crate::agents::get_agent(&self.tool).is_none()
             && crate::plugin::agent_integration::registry_declares(
                 &crate::plugin::registry(),

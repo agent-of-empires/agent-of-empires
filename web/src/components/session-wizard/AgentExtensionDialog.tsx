@@ -3,13 +3,15 @@ import { ConfirmCreateDialog } from "./ConfirmCreateDialog";
 
 interface Props {
   offer: AgentExtensionOffer;
-  onInstall: () => Promise<void> | void;
+  /** Shown when the last decision needs another step, such as confirming the passphrase. */
+  notice?: string | null;
+  onInstall: () => Promise<boolean | void> | boolean | void;
   /** Also the cancel path: dismissing the offer is the same answer as Skip. */
-  onSkip: () => Promise<void> | void;
+  onSkip: () => Promise<boolean | void> | boolean | void;
 }
 
 /** Offers the agent's companion extension, the same offer the TUI shows. */
-export function AgentExtensionDialog({ offer, onInstall, onSkip }: Props) {
+export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props) {
   return (
     <ConfirmCreateDialog
       id="agent-extension"
@@ -45,6 +47,11 @@ export function AgentExtensionDialog({ offer, onInstall, onSkip }: Props) {
         The extension runs inside the agent, so it can read what the agent sees, including prompts. Skipping it changes
         nothing else, and AoE does not ask again for this agent.
       </p>
+      {notice && (
+        <p role="alert" data-testid="agent-extension-notice" className="text-meta text-status-warning">
+          {notice}
+        </p>
+      )}
     </ConfirmCreateDialog>
   );
 }

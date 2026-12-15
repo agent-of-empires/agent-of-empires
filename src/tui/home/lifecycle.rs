@@ -209,6 +209,8 @@ impl HomeView {
             update_confirm_dialog: None,
             telemetry_ask: false,
             telemetry_ask_targets: Vec::new(),
+            setting_notices: Vec::new(),
+            setting_notice_dismiss: None,
             tips_dialog: None,
             tips_unseen,
             pending_tip_pop: None,
