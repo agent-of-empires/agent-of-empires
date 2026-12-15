@@ -29,6 +29,14 @@
       "projects_more_options": "boolean",
       "sessions_created": "number",
       "sessions_created_seeded": "boolean",
+      "setting_notices": [
+        {
+          "from": "string",
+          "key": "string",
+          "to": "string",
+          "version": "string"
+        }
+      ],
       "setup_deferred": "boolean",
       "setup_finished": "boolean",
       "setup_project_path": "string",

@@ -983,11 +983,12 @@ impl HomeView {
         hit
     }
 
-    /// Whether a bare `c` runs something on Home first, so the usage-counts line can't
-    /// offer it as an answer.
+    /// Whether a bare `c` runs something on Home in some state, so a one-line prompt can't
+    /// offer it.
     pub(super) fn home_takes_char(&self, c: char) -> bool {
         let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         self.match_tool_hotkey(&key).is_some()
+            || bindings::binds_chord_in_any_context(&key, self.strict_hotkeys)
             || bindings::resolve_action(&key, self.strict_hotkeys, &self.bindings_ctx(false))
                 .is_some()
     }
@@ -1001,6 +1002,20 @@ impl HomeView {
             return false;
         };
         self.answer_telemetry_ask(opt_in);
+        true
+    }
+
+    pub fn handle_setting_notice_click(&mut self, col: u16, row: u16) -> bool {
+        if self.has_non_live_send_overlay() {
+            return false;
+        }
+        let Some(dismiss) = self.setting_notice_dismiss else {
+            return false;
+        };
+        if !crate::tui::dialogs::contains(dismiss, col, row) {
+            return false;
+        }
+        self.dismiss_setting_notice();
         true
     }
 
@@ -3535,11 +3550,23 @@ impl HomeView {
             KeyCode::Char(c @ ('+' | '-'))
                 if self.telemetry_ask
                     && !self.telemetry_ask_targets.is_empty()
+                    && !self.home_takes_char(c)
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.answer_telemetry_ask(c == '+');
+            }
+            // After the registry, so a user binding on `.` still wins. Only a line on
+            // screen takes the key.
+            KeyCode::Char('.')
+                if self.setting_notice_dismiss.is_some()
+                    && !self.home_takes_char('.')
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.dismiss_setting_notice();
             }
             // Strict-mode typing guard: a bare lowercase letter bound to nothing opens
             // the compose dialog pre-filled with that character (the
