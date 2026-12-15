@@ -123,6 +123,16 @@ fn extract_ws_protocols(request: &Request) -> Vec<String> {
     protocols
 }
 
+/// The web client offers `aoe-auth` and `aoe-device.` sub-protocols with or without a token.
+fn presented_token_or_ws_credential(request: &Request) -> bool {
+    extract_tokens(request)
+        .iter()
+        .any(|(value, _)| !value.is_empty())
+        || extract_ws_protocols(request)
+            .iter()
+            .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
+}
+
 /// Strip a possible trailing slash from a path so suffix matches are not bypassed by
 /// `/api/sessions/123/acp/prompt/` (axum routes both forms to the same handler).
 fn normalize_path(path: &str) -> &str {
@@ -1078,16 +1088,20 @@ pub async fn auth_middleware(
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
-        let locked = state
-            .rate_limiter
-            .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
-            .await;
-        let reason =
-            if extract_tokens(&request).is_empty() && extract_ws_protocols(&request).is_empty() {
-                "missing"
-            } else {
-                "invalid"
-            };
+        let presented_token = presented_token_or_ws_credential(&request);
+        let locked = if presented_token || presented_session_id.is_some() {
+            state
+                .rate_limiter
+                .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
+                .await
+        } else {
+            false
+        };
+        let reason = if presented_token {
+            "invalid"
+        } else {
+            "missing"
+        };
         tracing::warn!(
             target: "auth.middleware",
             ip = %client_ip,
@@ -1096,7 +1110,7 @@ pub async fn auth_middleware(
             reason = %reason,
             "auth rejected"
         );
-        return (
+        let mut response = (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "unauthorized",
@@ -1104,6 +1118,18 @@ pub async fn auth_middleware(
             })),
         )
             .into_response();
+        if extract_tokens(&request)
+            .iter()
+            .any(|(_, source)| matches!(source, TokenSource::Cookie))
+        {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                build_cookie("", state.behind_tunnel, 0)
+                    .parse()
+                    .expect("cookie format must be valid"),
+            );
+        }
+        return response;
     };
 
     let derived_credential = derived_caller.is_some() || scoped_caller;
