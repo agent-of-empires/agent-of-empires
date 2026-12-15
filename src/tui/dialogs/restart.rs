@@ -178,7 +178,10 @@ impl RestartDialog {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
-        let previous = self.selected_tool().map(str::to_string);
+        let previous = self
+            .selected_tool()
+            .unwrap_or(&self.current_tool)
+            .to_string();
         let config = resolve_config_or_warn(&profile);
         let mut tools = self.cached_tools.for_session(&config.session);
         let on_own_profile = profile == self.current_profile;
@@ -191,7 +194,7 @@ impl RestartDialog {
             .then(|| position(&self.current_tool))
             .flatten()
             .or_else(|| config.session.default_tool.as_deref().and_then(position))
-            .or_else(|| previous.as_deref().and_then(position))
+            .or_else(|| position(&previous))
             .unwrap_or(0);
         self.reload_tool_config();
     }
@@ -576,8 +579,10 @@ mod tests {
         assert_eq!((d.profile_index, d.tool_index, d.focused_field), (1, 1, 0));
 
         // A profile that is no longer listed falls back to the first.
-        let d = RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools());
-        assert_eq!((d.profile_index, d.tool_index), (0, 0));
+        for (tool, index) in [("ghost-tool", 0), ("pi", 2)] {
+            let d = RestartDialog::new("S", "ghost", tool, "", "", profiles(), tools());
+            assert_eq!((d.profile_index, d.tool_index), (0, index), "{tool}");
+        }
 
         let d = configured();
         assert_eq!(d.command_override.value(), "claude-wrapper");
