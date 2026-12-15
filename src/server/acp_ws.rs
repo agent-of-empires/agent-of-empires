@@ -999,8 +999,7 @@ fn reduced_state_payload(
             return None;
         }
     };
-    state["prompt_failed"] =
-        (reduced.sidebar_phase == crate::acp::state::SidebarPhase::PromptFailed).into();
+    state["prompt_failed"] = reduced.prompt_failed().into();
     let unchanged = cold.strip_unchanged(&mut state);
     let frame = serde_json::json!({
         "kind": "reduced_state",
@@ -2252,10 +2251,13 @@ mod tests {
                 },
             )
             .unwrap();
+        store
+            .record("s-1", 2, &Event::startup_error("runner lost connection"))
+            .unwrap();
         let state = state_with_store(store);
         let (mut socket, server) = connect_test_socket(state.clone()).await;
         let reduced = receive_kind(&mut socket, "reduced_state").await;
-        assert_eq!(reduced["seq"], 1);
+        assert_eq!(reduced["seq"], 2);
         assert_eq!(reduced["state"]["prompt_failed"], true);
         assert_eq!(reduced["state"]["turn_active"], false);
         assert!(reduced["state"]["operation_error"].is_null());
@@ -3695,8 +3697,7 @@ mod tests {
             let _ = reduced.apply_event(seq, event);
         }
         let mut wire = serde_json::to_value(&reduced).unwrap();
-        wire["prompt_failed"] =
-            (reduced.sidebar_phase == crate::acp::state::SidebarPhase::PromptFailed).into();
+        wire["prompt_failed"] = reduced.prompt_failed().into();
         (
             masked(wire),
             masked(serde_json::to_value(transcript.rows()).unwrap()),

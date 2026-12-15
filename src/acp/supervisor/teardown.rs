@@ -49,6 +49,7 @@ struct RetiringClient {
 /// Original connections and their publisher stay owned across request cancellation.
 pub(crate) struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
+    pub(super) detaching: std::sync::atomic::AtomicBool,
     pub(super) detach: tokio_util::sync::CancellationToken,
     pub(super) drain_event: tokio::sync::Mutex<()>,
     pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
@@ -61,6 +62,7 @@ impl Default for RetirementResources {
     fn default() -> Self {
         Self {
             gate: tokio::sync::Mutex::new(()),
+            detaching: std::sync::atomic::AtomicBool::new(false),
             detach: tokio_util::sync::CancellationToken::new(),
             drain_event: tokio::sync::Mutex::new(()),
             assigned_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1161,9 +1163,12 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let lease = handle.lease.clone();
                     let client = Arc::clone(&handle.client);
                     let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
-                    // Ownership only: no begin_stop, completion debt, signal, or scope release.
+                    // Suppress EOF recovery now; stop receiving only after this client closes.
+                    lease
+                        .retirement()
+                        .detaching
+                        .store(true, std::sync::atomic::Ordering::Release);
                     retain_worker(&lease, handle, identity);
-                    lease.retirement().detach.cancel();
                     (id, lease, client)
                 })
                 .collect()
@@ -1174,6 +1179,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             debug!(target: "acp.supervisor", session = %id, "detaching");
             let _driver = lease.retirement().gate.lock().await;
             let _ = client.shutdown().await;
+            lease.retirement().detach.cancel();
             let clients = lock_recover(&lease.retirement().clients).clone();
             if let Some(owned) = clients
                 .iter()
@@ -1950,6 +1956,61 @@ mod tests {
     use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
     use crate::acp::state::AcpSessionId;
     use std::sync::Arc;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn detach_keeps_workers_publishing_until_their_clients_close() {
+        let (_home, _temp) = isolate_home();
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink);
+        let mut sources = Vec::new();
+        for id in ["s-detach-first", "s-detach-second"] {
+            let lease = supervisor.test_install_stdio(id).await;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None);
+            supervisor
+                .workers
+                .lock()
+                .await
+                .get_mut(id)
+                .unwrap()
+                .drain_task = task;
+            sources.push((id, lease, tx));
+        }
+        let mut closing = Vec::new();
+        for (_, lease, _) in &sources {
+            closing.push(lease.retirement().gate.lock().await);
+        }
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(supervisor.workers.lock().await.is_empty());
+
+        for (id, _, tx) in &sources {
+            tx.try_send(Event::AgentMessageChunk {
+                text: (*id).into(),
+                message_id: None,
+            })
+            .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("a worker still waiting for shutdown must publish")
+                .unwrap();
+            assert_eq!(frame.session_id, *id);
+            assert!(matches!(
+                store.replay_from(id, 0).as_slice(),
+                [(1, Event::AgentMessageChunk { text, .. })] if text == *id
+            ));
+        }
+        drop(closing);
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn retained_drain_custody_ends_when_the_join_slot_is_quiesced() {

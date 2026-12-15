@@ -904,15 +904,23 @@ mod tests {
         let id = "s-1";
         store.record(id, 1, &prompt("first")).unwrap();
         store.record(id, 2, &stopped("prompt_rejected")).unwrap();
+        let startup_error = Event::startup_error("runner lost connection");
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "native-id".into(),
+        };
+        store.record(id, 3, &startup_error).unwrap();
+        store.record(id, 4, &assigned).unwrap();
         let mut legacy = seed();
         legacy.apply_event(1, prompt("first")).unwrap();
         legacy.apply_event(2, stopped("end_turn")).unwrap();
-        store.write_checkpoint(id, 2, Status::Idle, &legacy.to_checkpoint().unwrap());
+        legacy.apply_event(3, startup_error).unwrap();
+        legacy.apply_event(4, assigned).unwrap();
+        store.write_checkpoint(id, 4, Status::Idle, &legacy.to_checkpoint().unwrap());
         store
             .hold_writer()
-            .execute_batch("UPDATE acp_control_checkpoint SET fold_version = 2")
+            .execute_batch("UPDATE acp_control_checkpoint SET fold_version = 3")
             .unwrap();
-        store.record(id, 3, &Event::ThinkingStarted).unwrap();
+        store.record(id, 5, &Event::ThinkingStarted).unwrap();
         let (fold, _) = hydrate(
             &store,
             id,

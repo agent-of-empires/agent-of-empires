@@ -1531,7 +1531,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     if (event.Stopped.reason !== "rate_limited" && event.Stopped.reason !== "rate_limit_exhausted_retries") {
       next.rateLimit = null;
     }
-    next.promptFailed = event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
+    next.promptFailed ||= event.Stopped.reason === "prompt_failed" || event.Stopped.reason === "prompt_rejected";
     // A restart stops the old Worker as `user_stopped`; any other stop ends the restart.
     if (event.Stopped.reason !== "user_stopped") endRestart(next);
     if (event.Stopped.reason === "user_stopped") {

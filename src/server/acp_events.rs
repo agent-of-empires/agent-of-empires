@@ -845,8 +845,9 @@ pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &
         return;
     };
     let fold = state.session_service.fold_control_state(id).await;
+    let projected = fold.sidebar_status();
     if fold.last_seq < seq
-        || fold.sidebar_status() != Status::Idle
+        || (projected != Status::Idle && !fold.prompt_failed())
         || state
             .session_service
             .reports_status_after(id, seq, fold.last_seq)
@@ -861,7 +862,7 @@ pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &
             acp_session_id: acp_session_id.clone(),
         }),
         worker_generation: Some(lease.epoch()),
-        sidebar_status: Some(Status::Idle),
+        sidebar_status: Some(projected),
     };
     persist_assigned_observation(state, &frame, acp_session_id, true).await;
 }
@@ -873,27 +874,32 @@ fn assignment_follows_startup_error(
 ) -> bool {
     use crate::acp::state::Event;
 
+    let mut stopped = false;
     loop {
         let page = store.replay_page_before(id, before, Some(128));
-        if let Some((_, event)) = page.events.iter().rev().find(|(_, event)| {
-            matches!(
-                event,
+        for (_, event) in page.events.iter().rev() {
+            match event {
+                // Stops leave integration loss latched until assignment.
+                Event::IntegrationLost { .. } => return true,
+                Event::AgentStartupError { .. } | Event::IncompatibleAgent { .. } => {
+                    return !stopped
+                }
+                Event::Stopped { reason, .. }
+                    if matches!(
+                        reason.as_str(),
+                        "prompt_failed" | "prompt_rejected" | "session_reset_failed"
+                    ) =>
+                {
+                    return false;
+                }
+                Event::Stopped { .. } => stopped = true,
                 Event::AcpSessionAssigned { .. }
-                    | Event::AgentStartupError { .. }
-                    | Event::IncompatibleAgent { .. }
-                    | Event::IntegrationLost { .. }
-                    | Event::PromptRuntimeError { .. }
-                    | Event::Stopped { .. }
-                    | Event::UserPromptSent { .. }
-                    | Event::UserDiffCommentsPrompt { .. }
-            )
-        }) {
-            return matches!(
-                event,
-                Event::AgentStartupError { .. }
-                    | Event::IncompatibleAgent { .. }
-                    | Event::IntegrationLost { .. }
-            );
+                | Event::RateLimitAutoResumed { .. }
+                | Event::PromptRuntimeError { .. }
+                | Event::UserPromptSent { .. }
+                | Event::UserDiffCommentsPrompt { .. } => return false,
+                _ => {}
+            }
         }
         let Some(oldest) = page
             .last_scanned_seq
@@ -947,7 +953,7 @@ async fn persist_assigned_observation(
         .acp_supervisor
         .native_handoff_store(&frame.session_id, &assigned_id)
         .await;
-    let projected = if cached_status == Status::Error {
+    let projected = if matches!(cached_status, Status::Error | Status::Starting) {
         match frame.sidebar_status {
             Some(projected) => Some(projected),
             None => {
@@ -1048,7 +1054,11 @@ async fn persist_assigned_observation(
                     && !row.is_idle_dormant()
                     && (cached_status == Status::Starting || startup_recovered)
                 {
-                    repair_status = Some(Status::Idle);
+                    repair_status = Some(if projected == Some(Status::Error) {
+                        Status::Error
+                    } else {
+                        Status::Idle
+                    });
                 }
                 apply_acp_session_change(row, &id, Some(&change), correlated, true);
                 if correlated {
@@ -2424,6 +2434,7 @@ pub(crate) fn status_policy(event: &crate::acp::Event) -> Option<StatusPolicy> {
     use crate::acp::Event;
     match event {
         Event::UserPromptSent { .. }
+        | Event::UserDiffCommentsPrompt { .. }
         | Event::ApprovalRequested { .. }
         | Event::ApprovalResolved { .. }
         | Event::ElicitationRequested { .. }
@@ -6313,6 +6324,9 @@ mod tests {
         enum Delivery {
             Live,
             StartupRecovery,
+            IntegrationRecovery,
+            FailedPromptRecovery,
+            LaggedFailedPromptRecovery,
             Lagged,
             Reconciled,
         }
@@ -6327,12 +6341,46 @@ mod tests {
             (true, Status::Error, false, true, false, Live),
             (true, Status::Error, false, true, true, Live),
             (true, Status::Error, false, false, false, StartupRecovery),
+            (
+                true,
+                Status::Error,
+                false,
+                false,
+                false,
+                IntegrationRecovery,
+            ),
+            (
+                true,
+                Status::Error,
+                false,
+                false,
+                false,
+                FailedPromptRecovery,
+            ),
+            (
+                true,
+                Status::Starting,
+                false,
+                false,
+                false,
+                FailedPromptRecovery,
+            ),
+            (
+                true,
+                Status::Starting,
+                false,
+                false,
+                false,
+                LaggedFailedPromptRecovery,
+            ),
             (true, Status::Starting, false, false, false, Lagged),
             (true, Status::Starting, true, false, false, Lagged),
             (true, Status::Starting, false, false, false, Reconciled),
         ] {
             let case = (tagged, cached_status, stale, pinned, renamed, delivery);
-            let replayed = matches!(delivery, Lagged | Reconciled);
+            let replayed = matches!(delivery, Lagged | LaggedFailedPromptRecovery | Reconciled);
+            let failed_prompt =
+                matches!(delivery, FailedPromptRecovery | LaggedFailedPromptRecovery);
             let temp = tempfile::tempdir().expect("tempdir");
             let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
             let store = temp.path().join(".claude");
@@ -6380,7 +6428,8 @@ mod tests {
             let id = inst.id.clone();
             seed_profile_store(profile, vec![inst.clone()]);
             inst.status = cached_status;
-            if delivery != StartupRecovery {
+            let connection_recovery = matches!(delivery, StartupRecovery | IntegrationRecovery);
+            if !connection_recovery {
                 inst.last_error.set("earlier operation diagnostic");
             }
             let state = test_support::build_test_app_state(vec![inst]);
@@ -6414,31 +6463,47 @@ mod tests {
                 let replacement = state.acp_supervisor.test_respawn_worker(&id).await;
                 assert_ne!(replacement, epoch);
             }
+            use crate::acp::state::test_support::{prompt, stopped};
+            use crate::acp::state::{Event, IntegrationLostReason};
+            let startup_error = || Event::startup_error("runner lost connection");
+            let prior = match delivery {
+                StartupRecovery => vec![startup_error()],
+                IntegrationRecovery => vec![
+                    Event::IntegrationLost {
+                        reason: IntegrationLostReason::ProxyExited,
+                    },
+                    stopped("runner_control_lost"),
+                ],
+                FailedPromptRecovery | LaggedFailedPromptRecovery => vec![
+                    prompt("first"),
+                    Event::PromptRuntimeError {
+                        message: "first failed".into(),
+                        evidence: None,
+                    },
+                    stopped("prompt_failed"),
+                    startup_error(),
+                ],
+                _ => Vec::new(),
+            };
+            let seq = prior.len() as u64 + 1;
             if cached_status == Status::Starting {
                 state.retry_starting.lock().unwrap().insert(
                     id.clone(),
                     RetryAttempt {
                         attempt: 1,
-                        watermark: 0,
+                        watermark: seq - 1,
                         epoch: Some(epoch),
                         origin: RetryOrigin::Error,
                         rolled_back: false,
                     },
                 );
             }
-            let seq = if delivery == StartupRecovery {
+            for (index, event) in prior.into_iter().enumerate() {
                 state
                     .acp_event_store
-                    .record(
-                        &id,
-                        1,
-                        &crate::acp::Event::startup_error("runner lost connection"),
-                    )
+                    .record(&id, index as u64 + 1, &event)
                     .unwrap();
-                2
-            } else {
-                1
-            };
+            }
             let event = crate::acp::Event::AcpSessionAssigned {
                 acp_session_id: if stale {
                     "stale-producer-id"
@@ -6447,7 +6512,7 @@ mod tests {
                 }
                 .into(),
             };
-            if replayed || delivery == StartupRecovery {
+            if replayed || seq > 1 {
                 state.acp_event_store.record(&id, seq, &event).unwrap();
             }
             if replayed {
@@ -6460,7 +6525,7 @@ mod tests {
                         .assigned_seq
                         .store(seq, std::sync::atomic::Ordering::Release);
                 }
-                if delivery == Lagged {
+                if matches!(delivery, Lagged | LaggedFailedPromptRecovery) {
                     recover_after_lag(&state, 1).await;
                 } else {
                     crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
@@ -6547,10 +6612,12 @@ mod tests {
             );
             assert_eq!(
                 row.status,
-                if tagged
+                if failed_prompt {
+                    Status::Error
+                } else if tagged
                     && !stale
                     && (matches!(cached_status, Status::Stopped | Status::Starting)
-                        || delivery == StartupRecovery)
+                        || connection_recovery)
                 {
                     Status::Idle
                 } else {
@@ -6564,11 +6631,11 @@ mod tests {
             );
             assert_eq!(
                 row.last_error.as_deref(),
-                (delivery != StartupRecovery).then_some("earlier operation diagnostic"),
+                (!connection_recovery).then_some("earlier operation diagnostic"),
                 "{case:?}"
             );
             let durable = load_profile_row(profile, &id).expect("row");
-            if cached_status == Status::Starting && !stale {
+            if cached_status == Status::Starting && !stale && !failed_prompt {
                 assert!(
                     row.last_idle_at.is_some(),
                     "{case:?}: a ready Retry updates Last activity"

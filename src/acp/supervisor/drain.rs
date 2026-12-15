@@ -156,7 +156,12 @@ impl<S: BroadcastSink> Drain<S> {
     async fn run(mut self, mut lease: Lease, mut inbound: mpsc::Receiver<Event>) {
         loop {
             let (end, rate_limit_write) = self.pump(&mut inbound, &lease).await;
-            if end.superseded {
+            if end.superseded
+                || lease
+                    .retirement()
+                    .detaching
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return;
             }
             warn!(

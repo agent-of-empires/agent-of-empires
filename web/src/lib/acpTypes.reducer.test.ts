@@ -1095,11 +1095,14 @@ describe("operation failure evidence", () => {
     state = ev(state, 2, { PromptRuntimeError: { message: "request failed" } });
     state = ev(state, 3, { Stopped: { reason: "prompt_failed" } });
     state = reducer(state, { kind: "clear_error" });
-    state = ev(state, 4, "ThinkingStarted");
-    state = ev(state, 5, { AgentThoughtChunk: { text: "late output" } });
+    state = ev(state, 4, { IntegrationLost: { reason: { kind: "proxy_exited" } } });
+    state = ev(state, 5, { Stopped: { reason: "runner_control_lost" } });
+    state = ev(state, 6, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
+    state = ev(state, 7, "ThinkingStarted");
+    state = ev(state, 8, { AgentThoughtChunk: { text: "late output" } });
     expect(state.serverTurnActive).toBe(false);
     expect(state.turnActive).toBe(false);
-    state = ev(state, 6, { UserPromptSent: { text: "second" } });
+    state = ev(state, 9, { UserPromptSent: { text: "second" } });
     expect(state.turnActive).toBe(true);
   });
 });
