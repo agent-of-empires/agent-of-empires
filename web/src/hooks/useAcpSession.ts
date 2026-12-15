@@ -67,6 +67,12 @@ type PromptSendResult =
   | { kind: "retryable_failure" }
   | { kind: "non_retryable_failure" };
 
+/** Where a send left its text: kept (the transcript, the queue, or the Daemon's Rejected strip), or nowhere but
+ *  `rowId`'s transcript row, which looks sent until the caller rolls it back or marks it Not sent. */
+export type PromptSendOutcome =
+  | { kind: "kept" }
+  | { kind: "unsent"; text: string; attachments?: PromptAttachmentInput[]; rowId: string | null };
+
 /** `/acp/prompt` 202 body (Rust `PromptDispatchResponse`). */
 interface PromptDispatchBody {
   disposition?: "sent" | "steered" | "queued" | "replayed";
@@ -837,13 +843,14 @@ export function useAcpSession(
   );
 
   const sendPrompt = useCallback(
-    async (text: string, attachments?: PromptAttachmentInput[]) => {
-      if (!sessionId) return;
+    async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
+      if (!sessionId) return { kind: "kept" };
       // An archived session never starts on a prompt; the daemon refuses it too.
       if (archivedAtRef.current) {
         dispatch({ kind: "error", message: "session is archived; unarchive it first" });
-        return;
+        return { kind: "unsent", text, attachments, rowId: null };
       }
+      let outcome: PromptSendOutcome = { kind: "kept" };
       await orderPromptSend(sessionId, text, attachments, async (promptId, sent, afterEarlier) => {
         // The reconciler skips snoozed sessions, so wake them before sending.
         if (snoozedUntilRef.current && !(await setSessionSnooze(sessionId, null))) {
@@ -851,9 +858,13 @@ export function useAcpSession(
             kind: "error",
             message: "Could not wake this session. Please retry, or unsnooze from the sidebar.",
           });
+          outcome = { kind: "unsent", text: sent, attachments, rowId: null };
           return;
         }
         const result = await dispatchPromptNow(promptId, sent, attachments, undefined, afterEarlier);
+        if (result.kind === "retryable_failure" || result.kind === "non_retryable_failure") {
+          outcome = { kind: "unsent", text: sent, attachments, rowId: promptId };
+        }
         if (result.kind === "queued") {
           showServerQueued(sessionId, result.queuedId, sent, attachments, result.submissionId);
           reportAcpInteraction("prompt_queued");
@@ -864,6 +875,7 @@ export function useAcpSession(
           if (queued === "edit_failed") refreshQueue();
         }
       });
+      return outcome;
     },
     [sessionId, archivedAtRef, snoozedUntilRef, dispatchPromptNow],
   );
@@ -1147,6 +1159,19 @@ export function useAcpSession(
     [],
   );
 
+  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it.
+  const unsentRows = useMemo(
+    () => ({
+      forgetUnsentPrompt: (id: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id });
+      },
+      markPromptNotSent: (id: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "mark_prompt_not_sent", id });
+      },
+    }),
+    [sessionId],
+  );
+
   return {
     state: visibleState,
     queueClearState,
@@ -1160,6 +1185,7 @@ export function useAcpSession(
     cancelSubagent: cancelSubagentById,
     forceEndTurn,
     ...dismissers,
+    ...unsentRows,
     removeQueuedPrompt,
     editQueuedPrompt,
     clearQueue,

@@ -12,6 +12,7 @@ import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import { clearDraft } from "../../lib/acpDrafts";
+import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
@@ -103,12 +104,14 @@ interface Props {
   /** Mid-turn the textarea stays editable and sends go through the queue. */
   turnActive: boolean;
   /** Queue path used by the custom send buttons and mid-turn Enter, which the primitive blocks. */
-  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<void>;
+  enqueuePrompt: (text: string, attachments?: PromptAttachmentInput[]) => void | Promise<unknown>;
   queueClearState: AcpContext["queueClearState"];
   resumeAfterClear: () => void;
   promptCapabilities: PromptCapabilities | null;
   /** Owned by AcpRuntime so the idle Enter path can read them on submit. */
   pendingAttachments: PromptAttachmentInput[];
+  /** Set while mounted, so an unsent send can refill this field (AcpRuntime). */
+  composerFieldRef?: React.RefObject<ComposerField | null>;
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
   /** Replaces the text and focuses; a fresh `id` re-applies the same text. */
   primerPrefill?: { id: string; text: string } | null;
@@ -218,6 +221,15 @@ export function Composer(props: Props) {
   }, [props.active, props.blockedReason, props.queueClearState]);
 
   usePluginDraftOperations(sessionId, client, taRef);
+  const { composerFieldRef } = props;
+  useEffect(() => {
+    if (!composerFieldRef) return;
+    const field = { text: () => client.getState().text, load: (text: string) => loadText(text, false) };
+    composerFieldRef.current = field;
+    return () => {
+      if (composerFieldRef.current === field) composerFieldRef.current = null;
+    };
+  }, [composerFieldRef, client, loadText]);
   usePrimerPrefill(props.primerPrefill, loadText);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,

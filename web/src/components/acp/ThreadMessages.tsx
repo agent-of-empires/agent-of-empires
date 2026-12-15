@@ -30,6 +30,7 @@ export function UserMessage() {
   const originSession = useAuiState(
     (s) => (s.message.metadata?.custom as { originSession?: unknown } | undefined)?.originSession,
   );
+  const notSent = useAuiState((s) => (s.message.metadata?.custom as { notSent?: unknown } | undefined)?.notSent);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -46,6 +47,11 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+      {notSent === true && (
+        <div data-testid="user-message-not-sent" className="text-meta text-status-error-text">
+          Not sent
+        </div>
+      )}
       {typeof originPlugin === "string" ? (
         <div data-testid="user-message-origin" className="text-meta text-text-secondary">
           Sent by plugin {originPlugin}

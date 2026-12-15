@@ -1001,6 +1001,8 @@ export interface ActivityRow {
   originPlugin?: string;
   /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
   originSession?: string;
+  /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
+  notSent?: true;
   /** Other queued rows folded into this `user_prompt` row; their optimistic rows are retired with it. */
   mergedPromptIds?: string[];
   output?: ToolOutputBlock[];

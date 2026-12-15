@@ -14,12 +14,13 @@ const session = vi.hoisted(() => ({
 }));
 const sendPrompt = vi.hoisted(() =>
   vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        session.releaseSend = resolve;
+    (): Promise<unknown> =>
+      new Promise<unknown>((resolve) => {
+        session.releaseSend = () => resolve({ kind: "kept" });
       }),
   ),
 );
+const unsentRows = vi.hoisted(() => ({ forgetUnsentPrompt: vi.fn(), markPromptNotSent: vi.fn() }));
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
 const store = vi.hoisted(() => ({
@@ -54,12 +55,14 @@ vi.mock("../../../hooks/useAcpSession", () => ({
   useAcpSession: () => ({
     state: { ...emptyAcpState(), activity: session.activity },
     sendPrompt,
+    ...unsentRows,
     cancelPrompt: async () => {},
     forceEndTurn: async () => {},
   }),
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
+import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
   id,
@@ -109,9 +112,15 @@ describe("AcpRuntime", () => {
   type Ctx = {
     pendingAttachments: PromptAttachmentInput[];
     setPendingAttachments: (u: (p: PromptAttachmentInput[]) => PromptAttachmentInput[]) => void;
+    composerFieldRef: { current: ComposerField | null };
   };
-  function Panel({ ctx }: { ctx: Ctx }) {
+  function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
+    useEffect(() => {
+      if (!field) return;
+      ctx.composerFieldRef.current = field;
+      return () => void (ctx.composerFieldRef.current = null);
+    }, [ctx.composerFieldRef, field]);
     return (
       <>
         <span data-testid="names">{ctx.pendingAttachments.map((a) => a.name).join(",")}</span>
@@ -127,7 +136,8 @@ describe("AcpRuntime", () => {
       </>
     );
   }
-  const mount = (id: string) => render(<AcpRuntime sessionId={id}>{(ctx) => <Panel ctx={ctx} />}</AcpRuntime>);
+  const mount = (id: string, field?: ComposerField) =>
+    render(<AcpRuntime sessionId={id}>{(ctx) => <Panel ctx={ctx} field={field} />}</AcpRuntime>);
   const names = (view: ReturnType<typeof mount>) => view.getByTestId("names").textContent;
   const click = (view: ReturnType<typeof mount>, label: string) => act(async () => view.getByText(label).click());
   // The next microtasks and the macrotask after them: no IndexedDB or React work can still be pending.
@@ -262,5 +272,109 @@ describe("AcpRuntime", () => {
     expect(errors).toEqual([expect.stringMatching(/could not load saved attachments/i)]);
     store.fail = false;
     expect((await getDraftAttachments("sess-readfail"))?.map((a) => a.name)).toEqual(["stored.png"]);
+  });
+
+  describe("a send nothing kept", () => {
+    const unsent = (rowId: string | null, attachments?: PromptAttachmentInput[]) => ({
+      kind: "unsent" as const,
+      text: "go",
+      attachments,
+      rowId,
+    });
+    const answer = (outcome: unknown) => {
+      let release: () => void = () => {};
+      sendPrompt.mockImplementationOnce(() => new Promise((resolve) => (release = () => resolve(outcome))));
+      return () => act(async () => release());
+    };
+    const typed = (text: string) => ({ text: () => text, load: vi.fn() });
+    afterEach(() => {
+      unsentRows.forgetUnsentPrompt.mockClear();
+      unsentRows.markPromptNotSent.mockClear();
+    });
+
+    it("goes back in an empty field with its attachments, and its row is dropped", async () => {
+      session.activity = [];
+      const release = answer(unsent("row-1", [staged]));
+      const view = mount("sess-unsent");
+      await flush();
+      await click(view, "append");
+      await release();
+      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem("acp:draft:sess-unsent")).toBe("go");
+      expect(names(view)).toBe("staged.png");
+    });
+
+    it("goes back through the mounted composer, so it shows at once", async () => {
+      session.activity = [];
+      const field = typed("");
+      const release = answer(unsent("row-1"));
+      const view = mount("sess-unsent-field", field);
+      await flush();
+      await click(view, "append");
+      await release();
+      expect(field.load).toHaveBeenCalledWith("go");
+      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-1");
+    });
+
+    it.each([
+      ["text typed", "newer", false],
+      ["a file staged", "", true],
+    ])("stays in the transcript labelled Not sent over %s meanwhile", async (_label, text, stage) => {
+      session.activity = [];
+      const field = typed(text);
+      const release = answer(unsent("row-1"));
+      const view = mount("sess-unsent-typed", field);
+      await flush();
+      await click(view, "append");
+      if (stage) await click(view, "stage");
+      await release();
+      expect(unsentRows.markPromptNotSent).toHaveBeenCalledWith("row-1");
+      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(field.load).not.toHaveBeenCalled();
+    });
+
+    it("refills only its own Session's draft once the user has switched to another", async () => {
+      session.activity = [];
+      const release = answer(unsent("row-x"));
+      const x = mount("sess-x");
+      await flush();
+      await click(x, "append");
+      x.unmount();
+      const other = typed("");
+      mount("sess-y", other);
+      await flush();
+      await release();
+      expect(other.load).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem("acp:draft:sess-y")).toBeNull();
+      expect(window.localStorage.getItem("acp:draft:sess-x")).toBe("go");
+      expect(unsentRows.forgetUnsentPrompt).toHaveBeenCalledWith("row-x");
+    });
+
+    it("with no row (archived, or a failed wake) only goes back into an empty field", async () => {
+      session.activity = [];
+      const field = typed("newer");
+      const release = answer(unsent(null));
+      const view = mount("sess-unsent-norow", field);
+      await flush();
+      await click(view, "append");
+      await release();
+      expect(field.load).not.toHaveBeenCalled();
+      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+    });
+
+    it("leaves a kept send alone", async () => {
+      session.activity = [];
+      const field = typed("");
+      const release = answer({ kind: "kept" });
+      const view = mount("sess-kept", field);
+      await flush();
+      await click(view, "append");
+      await release();
+      expect(field.load).not.toHaveBeenCalled();
+      expect(unsentRows.forgetUnsentPrompt).not.toHaveBeenCalled();
+      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+    });
   });
 });

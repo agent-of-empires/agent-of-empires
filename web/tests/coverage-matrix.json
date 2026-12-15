@@ -5134,6 +5134,23 @@
       "notes": "#4475: notice_timeout_secs is capped at 2147483 so its millisecond delay fits a browser setTimeout, and PromptStrips clamps the delay for older configs above the cap. SessionNoticesStrip.test.tsx covers the boundary: a timeout past the timer limit does not dismiss at once and fires only after the clamped delay."
     },
     {
+      "id": "acp.unsent-prompt-kept",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-unsent-prompt.spec.ts",
+        "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/composerField.ts",
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/hooks/useAcpSession.ts"
+      ],
+      "notes": "A send nothing kept (a refused or failed POST, a network error, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. With the composer still empty, the text and attachments go back in it and the transcript row goes; over newer text or a staged file, the row stays labelled Not sent. Either way the error line shows as before. A dispatched, queued or Daemon-rejected send is untouched."
+    },
+    {
       "id": "acp.lost-queued-response",
       "kind": "mocked-playwright",
       "risk": "medium",

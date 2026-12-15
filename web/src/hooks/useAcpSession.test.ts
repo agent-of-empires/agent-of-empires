@@ -36,7 +36,13 @@ import {
   type Route,
 } from "./__tests__/acpHarness";
 import { useQueuedCounts } from "./useAcpQueueCount";
-import { clearAcpCache, pendingRowIds, pendingRowsChanged, useAcpSession } from "./useAcpSession";
+import {
+  clearAcpCache,
+  pendingRowIds,
+  pendingRowsChanged,
+  type PromptSendOutcome,
+  useAcpSession,
+} from "./useAcpSession";
 
 vi.mock("../lib/api", async (importActual) => {
   const actual = await importActual<typeof import("../lib/api")>();
@@ -1509,6 +1515,59 @@ describe("sendPrompt outcomes", () => {
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
   });
 
+  // Only a send nothing kept names its row, so the caller can drop it or label it.
+  it.each([
+    ["dispatched", "kept", () => json({ disposition: "sent" }, 202)],
+    ["queued", "kept", () => json({ disposition: "queued", queued_id: "srv-q" }, 202)],
+    ["refused with a 400", "unsent", () => new Response("no", { status: 400 })],
+    ["a 500", "unsent", () => new Response("boom", { status: 500 })],
+    [
+      "a network exception",
+      "unsent",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+  ])("reports a prompt that was %s as %s", async (_label, kind, respond) => {
+    calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
+    const { result, unmount } = await openSession("s-1");
+    let outcome: PromptSendOutcome | undefined;
+    await act(async () => {
+      outcome = await result.current.sendPrompt("hello");
+    });
+    expect(outcome?.kind).toBe(kind);
+    if (outcome?.kind === "unsent") {
+      const rowId = JSON.parse(posts("/acp/prompt")[0]!.body!).prompt_id;
+      expect(outcome).toEqual({ kind: "unsent", text: "hello", attachments: undefined, rowId });
+      expect(result.current.state.optimisticRows.map((r) => r.id)).toContain(rowId);
+    }
+    unmount();
+  });
+
+  it("drops an unsent prompt's row, or keeps it labelled Not sent", async () => {
+    calls = installAcpFakes(({ url }) =>
+      url.includes("/acp/prompt") ? new Response("boom", { status: 500 }) : undefined,
+    );
+    const { result, unmount } = await openSession("s-1");
+    const unsentRow = async (text: string) => {
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt(text);
+      });
+      return outcome?.kind === "unsent" ? outcome.rowId! : "";
+    };
+    const dropped = await unsentRow("one");
+    act(() => result.current.forgetUnsentPrompt(dropped));
+    expect(result.current.state.optimisticRows.map((r) => r.id)).not.toContain(dropped);
+    const labelled = await unsentRow("two");
+    act(() => result.current.markPromptNotSent(labelled));
+    expect(result.current.state.optimisticRows.find((r) => r.id === labelled)).toMatchObject({
+      text: "two",
+      notSent: true,
+    });
+    unmount();
+  });
+
   it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
     const reply = Promise.withResolvers<Response>();
     const rows: ServerQueuedPrompt[] = [];
@@ -1658,7 +1717,11 @@ describe("sendPrompt outcomes", () => {
       calls = installAcpFakes(queuedPrompt);
       const { result } = render("sess-archived", "absent", "2026-01-01T00:00:00Z", snoozed);
       await flushAsync();
-      await act(() => result.current.sendPrompt("wake me up"));
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt("wake me up");
+      });
+      expect(outcome).toEqual({ kind: "unsent", text: "wake me up", attachments: undefined, rowId: null });
       await flushAsync();
       expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
       expect(posts("/acp/prompt")).toHaveLength(0);
@@ -1679,7 +1742,11 @@ describe("sendPrompt outcomes", () => {
       calls = installAcpFakes(failingWake("/snooze"));
       const { result } = render("sess-wake-fail", "absent", null, "2099-01-01T00:00:00Z");
       await flushAsync();
-      await act(() => result.current.sendPrompt("wake me up"));
+      let outcome: PromptSendOutcome | undefined;
+      await act(async () => {
+        outcome = await result.current.sendPrompt("wake me up");
+      });
+      expect(outcome).toEqual({ kind: "unsent", text: "wake me up", attachments: undefined, rowId: null });
       await flushAsync();
       expect(posts("/acp/prompt")).toHaveLength(0);
       expect(result.current.state.queuedPrompts).toHaveLength(0);

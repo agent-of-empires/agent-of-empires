@@ -122,8 +122,8 @@ export function activityToThreadMessages(
       ];
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession
-            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession } }
+          row.originPlugin || row.originSession || row.notSent
+            ? { custom: { originPlugin: row.originPlugin, originSession: row.originSession, notSent: row.notSent } }
             : undefined,
       });
       continue;

@@ -7,9 +7,18 @@ import {
   type ExternalStoreAdapter,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 
-import { useAcpSession } from "../../hooks/useAcpSession";
+import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearDraft,
@@ -19,6 +28,7 @@ import {
   setDraftAttachments,
 } from "../../lib/acpDrafts";
 import { MAX_ATTACHMENTS } from "./composerInput";
+import { type ComposerField, composerFieldText, restoreComposerText } from "./composerField";
 import { isVisiblyBusy } from "../../lib/acpTypes";
 import type {
   AcpState,
@@ -63,7 +73,9 @@ export interface AcpContext {
   manualReconnect: () => void;
   resolveApproval: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
-  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<void>;
+  sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
+  /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
+  composerFieldRef: RefObject<ComposerField | null>;
   queueClearState: Session["queueClearState"];
   resumeAfterClear: () => void;
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
@@ -201,6 +213,26 @@ export function AcpRuntime({
     return pending.length > 0 ? windowedActivity.concat(pending) : windowedActivity;
   }, [windowedActivity, acp.state.optimisticRows, acp.state.activity]);
 
+  // A send nothing kept goes back in an empty field, its row dropped so the text shows once. Over newer text it stays
+  // in the transcript, labelled Not sent.
+  const { sendPrompt: send, forgetUnsentPrompt, markPromptNotSent } = acp;
+  const composerFieldRef = useRef<ComposerField | null>(null);
+  const sendPrompt = useCallback(
+    async (text: string, attachments?: PromptAttachmentInput[]) => {
+      const outcome = await send(text, attachments);
+      if (outcome.kind !== "unsent") return outcome;
+      if (composerFieldText(composerFieldRef, sessionId).trim() !== "" || pendingAttachmentsRef.current.length > 0) {
+        if (outcome.rowId) markPromptNotSent(outcome.rowId);
+        return outcome;
+      }
+      if (outcome.rowId) forgetUnsentPrompt(outcome.rowId);
+      restoreComposerText(composerFieldRef, sessionId, outcome.text);
+      if (outcome.attachments?.length) setPendingAttachments(outcome.attachments);
+      return outcome;
+    },
+    [send, forgetUnsentPrompt, markPromptNotSent, sessionId, pendingAttachmentsRef, setPendingAttachments],
+  );
+
   const visiblyBusy = isVisiblyBusy(acp.state);
   const messages = useMemo(
     () => activityToThreadMessages(displayActivity, visiblyBusy, showClearedTurns, agentProfile.todos, agentProfile),
@@ -232,7 +264,7 @@ export function AcpRuntime({
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearDraft(sessionId);
       setPendingAttachments([]);
-      await acp.sendPrompt(text, attachments);
+      await sendPrompt(text, attachments);
     },
     onCancel,
   };
@@ -251,7 +283,8 @@ export function AcpRuntime({
         manualReconnect: acp.manualReconnect,
         resolveApproval: acp.resolveApproval,
         resolveElicitation: acp.resolveElicitation,
-        sendPrompt: acp.sendPrompt,
+        sendPrompt,
+        composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,
         retryRejectedPrompt: acp.retryRejectedPrompt,

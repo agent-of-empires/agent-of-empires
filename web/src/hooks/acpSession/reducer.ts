@@ -60,6 +60,7 @@ export type Action =
   | { kind: "prompt_send_rejected"; id: string }
   | { kind: "settle_inflight_prompt"; id: string }
   | { kind: "rollback_optimistic_prompt"; id: string }
+  | { kind: "mark_prompt_not_sent"; id: string }
   | { kind: "error"; message: string }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
@@ -367,6 +368,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return settleInflightPrompt(state, action.id);
     case "rollback_optimistic_prompt":
       return rollbackOptimisticPrompt(state, action.id);
+    case "mark_prompt_not_sent":
+      return settleInflightPrompt(
+        {
+          ...state,
+          optimisticRows: state.optimisticRows.map((r) => (r.id === action.id ? { ...r, notSent: true } : r)),
+        },
+        action.id,
+      );
     case "enqueue_prompt": {
       const alreadyQueued = state.queuedPrompts.some((q) => q.id === action.id);
       if (action.submissionId !== undefined) {
