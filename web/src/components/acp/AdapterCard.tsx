@@ -180,8 +180,9 @@ export function AdapterCard({
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
   // aoe runs its own copy, so a saved detail's global npm command no longer applies.
-  const blocked = info?.install_blocked;
-  const managed = blocked === "managed" || blocked === "auto_install_off" || blocked === "prebuilt";
+  // Read separately from install_blocked, which a Read Only or CityHall dashboard fills instead.
+  const managedBy = info?.managed_by ?? null;
+  const managed = managedBy !== null;
   const hostCommand = managed ? null : (("install_command" in detail ? detail.install_command : null) ?? null);
   const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
@@ -538,14 +539,14 @@ export function AdapterCard({
                           )}
                         </>
                       ) : managed ? (
-                        <Step n={1} title="Click Check again">
+                        <Step n={1} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
                           <p data-testid="startup-error-managed">
-                            {blocked === "prebuilt" ? (
+                            {managedBy === "prebuilt" ? (
                               <>
                                 AoE runs {agent}'s adapter from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there, or
                                 unset the variable, first.
                               </>
-                            ) : blocked === "auto_install_off" ? (
+                            ) : managedBy === "auto_install_off" ? (
                               <>
                                 AoE runs its own copy of {agent}'s adapter, and <Code>acp.auto_install_adapters</Code>{" "}
                                 is off. Run this first:

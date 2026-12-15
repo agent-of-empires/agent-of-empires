@@ -166,6 +166,9 @@ pub struct AgentInstallInfo {
     pub sandboxed: bool,
     /// The in-container install for a sandboxed session's npm adapter.
     pub container_install_command: Option<String>,
+    /// How aoe supplies this Session's pinned adapter (`managed`, `auto_install_off` or
+    /// `prebuilt`), whatever this dashboard may do; `None` for any other adapter.
+    pub managed_by: Option<InstallBlock>,
     /// How to install aoe's copy of a pinned adapter while automatic installs are off.
     pub doctor_command: Option<String>,
 }
@@ -186,6 +189,7 @@ pub async fn agent_install_info(
             .is_ok_and(crate::acp::adapters::is_bundled);
     let binary = binary.ok();
     let pinned = binary.clone().filter(|_| managed);
+    let managed_by = managed.then(managed_block);
     let binary = binary.filter(|_| !managed);
     let package = binary
         .as_deref()
@@ -194,7 +198,7 @@ pub async fn agent_install_info(
     // start it even when installs are off. Only dashboards that can't respawn come first.
     let install_blocked = match install_block(&state) {
         block @ Some(InstallBlock::ReadOnly | InstallBlock::Cityhall) => block,
-        _ if managed => Some(managed_block()),
+        _ if managed => managed_by,
         _ if instance.is_sandboxed() && !container_running(&id).await => {
             Some(InstallBlock::ContainerNotRunning)
         }
@@ -215,8 +219,9 @@ pub async fn agent_install_info(
             .filter(|_| instance.is_sandboxed())
             .map(|package| container_install_argv(&id, &package).join(" ")),
         doctor_command: pinned
-            .filter(|_| install_blocked == Some(InstallBlock::AutoInstallOff))
+            .filter(|_| managed_by == Some(InstallBlock::AutoInstallOff))
             .map(|adapter| doctor_command(&adapter)),
+        managed_by,
         agent,
     })
     .into_response()
@@ -508,6 +513,7 @@ mod tests {
                     },
                     "sandboxed": sandboxed,
                     "container_install_command": container,
+                    "managed_by": (!sandboxed && matches!(agent, "claude" | "codex")).then_some("managed"),
                     "doctor_command": null,
                 }),
                 "{id}"
@@ -606,6 +612,16 @@ mod tests {
                 assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{label}");
             }
         }
+
+        // An observer dashboard still learns that aoe owns a pinned adapter (installs are
+        // still off from above).
+        let observer = crate::server::test_support::build_test_app_state_configured(
+            vec![session("claude", "claude", None, false)],
+            |state| state.read_only = true,
+        );
+        let body = fetch(observer, "claude").await.1;
+        assert_eq!(body["install_blocked"], "read_only");
+        assert_eq!(body["managed_by"], "auto_install_off");
 
         // The loop leaves the setting on. A host Session never gets a global copy of a
         // pinned adapter, and a stopped container still refuses.
