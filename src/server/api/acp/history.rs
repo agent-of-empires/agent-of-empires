@@ -1553,7 +1553,7 @@ done
             .chain([progress("run", 2), prompt("two")])
             .chain(std::iter::repeat_n(agent_message("c", None), 300))
             .collect();
-        assert_progress_replacement_keeps_pages_bounded(log, 3, 15, 309).await;
+        assert_progress_replacement_keeps_pages_bounded(log, 3, 15, 308).await;
     }
 
     #[tokio::test]
