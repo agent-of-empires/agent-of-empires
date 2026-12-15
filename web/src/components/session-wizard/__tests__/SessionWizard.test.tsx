@@ -20,6 +20,8 @@ import {
   fetchSandboxImageStatus,
   fetchSettings,
   fetchVolumeIgnoresPreview,
+  fetchAgentExtensionOffer,
+  decideAgentExtension,
   type SettingsResponse,
 } from "../../../lib/api";
 import { agent } from "./fixtures";
@@ -61,6 +63,8 @@ vi.mock("../../../lib/api", () => ({
   fetchSandboxImageStatus: vi.fn().mockResolvedValue(null),
   fetchProfiles: vi.fn().mockResolvedValue([]),
   fetchVolumeIgnoresPreview: vi.fn().mockResolvedValue([]),
+  fetchAgentExtensionOffer: vi.fn().mockResolvedValue({ ok: true, offer: null }),
+  decideAgentExtension: vi.fn().mockResolvedValue({ ok: true }),
   markVolumeIgnoresGlobsAcknowledged: vi.fn().mockResolvedValue(undefined),
   fetchSessions: vi.fn().mockResolvedValue({ sessions: [] }),
   // One recent keeps ProjectStep on the Recent tab instead of the directory browser.
@@ -173,6 +177,54 @@ const sessionOpens = async () => {
     timeout: 3000,
   });
 };
+
+describe("SessionWizard companion extension offer", () => {
+  const offer = {
+    plugin_id: "acme.omp",
+    plugin_version: "1.0.0",
+    tool: "claude",
+    display_name: "Claude",
+    targets: ["/home/user/.claude/extensions/aoe-status.js"],
+    is_update: false,
+  };
+
+  it("installs the offered extension through the Daemon before it creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByText("/home/user/.claude/extensions/aoe-status.js")).toBeTruthy();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(fetchAgentExtensionOffer).toHaveBeenCalledWith({
+      tool: "claude",
+      profile: expect.any(String),
+      path: "/tmp/proj",
+      sandbox: false,
+    });
+    fireEvent.click(screen.getByTestId("agent-extension-proceed"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(
+      expect.objectContaining({ plugin_id: "acme.omp", tool: "claude", path: "/tmp/proj", action: "install" }),
+    );
+  });
+
+  it("sends a skip answer and still creates the session", async () => {
+    vi.mocked(fetchAgentExtensionOffer).mockResolvedValueOnce({ ok: true, offer: { ...offer, is_update: true } });
+    vi.mocked(decideAgentExtension).mockResolvedValueOnce({ ok: true });
+    renderWizard();
+
+    await launch();
+
+    expect(await screen.findByText("Claude companion extension")).toBeTruthy();
+    expect(screen.getByTestId("agent-extension-proceed").textContent).toContain("Update");
+    fireEvent.click(screen.getByText("Skip"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    expect(decideAgentExtension).toHaveBeenCalledWith(expect.objectContaining({ action: "skip" }));
+  });
+});
 
 describe("SessionWizard dialog semantics", () => {
   it("is a modal dialog named by its heading", async () => {
@@ -1192,6 +1244,7 @@ describe("SessionWizard create progress", () => {
     createSession.mockReturnValueOnce(pending.promise);
     const { onCreated, onCreatedInBackground } = renderWizard();
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     const key = payload().idempotency_key;
     await waitFor(() => expect(fetchCreateProgress).toHaveBeenCalledWith(key, true));
     expect(onOpenCreating).not.toHaveBeenCalled();
@@ -1674,6 +1727,7 @@ describe("SessionWizard served-profile authority", () => {
     await act(async () => seed.resolve(settings("Alpha")));
     expect(screen.getByRole("switch", { name: "Yolo mode" }).getAttribute("aria-checked")).toBe("true");
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: true });
     cleanup();
     createSession.mockClear();
@@ -1688,6 +1742,7 @@ describe("SessionWizard served-profile authority", () => {
       "Alpha",
     );
     await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ profile: "Beta", yolo_mode: false, worktree_enabled: false });
   });
 
