@@ -11,6 +11,7 @@ pub(crate) mod read_stats;
 mod replay;
 mod search;
 mod transcript_checkpoint;
+mod transcript_grouping;
 mod turns;
 mod wakeups;
 
@@ -172,6 +173,7 @@ impl EventStore {
         )
         .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
+        transcript_grouping::ensure_schema(&conn, &schema)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
