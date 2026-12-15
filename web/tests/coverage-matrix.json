@@ -9,8 +9,22 @@
         "src/components/acp/PaneApprovals.test.tsx",
         "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx"
       ],
-      "components": ["web/src/components/acp/PaneApprovals.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "components": [
+        "web/src/components/acp/PaneApprovals.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
       "notes": "A pane Session has no control stream, so the Daemon publishes its plugin approval on the row and answers POST /api/sessions/{id}/acp/approvals/{nonce} through the plugin. The card posts Allow or Deny with the row's nonce, drops the answered card before the next poll closes it, keeps the other pending card, shows a refusal and re-enables, draws no card for a choice approval whose options are answers, and draws only on the pane's own fed surface: a worker row carries the same list, choices included, and its cards come from the control stream instead. A settled prompt (`pending_target_gone`) drops the card instead of offering a retry, a refusal shows the API's `message` rather than its JSON body, an unconfirmed answer re-enables the controls, and focus moves to the next card, or to this Session's own transcript when none survives rather than to a kept-but-hidden view of another Session, while a user who moved on elsewhere keeps their place. What it does not establish is a rendered round trip against a live pane or a real 20 s timeout: the fixtures answer fetch, not a plugin, and the timeout is only observed through a rejected fetch."
+    },
+    {
+      "id": "acp.pane-approval-focus",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/pane-approval-focus.spec.ts"],
+      "components": [
+        "web/src/components/acp/PaneApprovals.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "Browser focus recovery for a pane Session's card: answering the first of two cards moves focus to the next card, answering the last card falls back to this Session's transcript, and focus the user moved elsewhere stays there when a held answer lands."
     },
     {
       "id": "agent.per-device-surface",
@@ -38,7 +52,10 @@
         "src/components/diff/__tests__/TextFileEditor.test.tsx",
         "src/components/diff/__tests__/FileContentViewer.test.tsx"
       ],
-      "components": ["web/src/components/diff/TextFileEditor.tsx", "web/src/components/diff/FileContentViewer.tsx"],
+      "components": [
+        "web/src/components/diff/TextFileEditor.tsx",
+        "web/src/components/diff/FileContentViewer.tsx"
+      ],
       "notes": "Sandbox and unsupported-filesystem restrictions disable button and keyboard saves without latching a conflict; eligibility recovery preserves the draft. The viewer explains why atomic replacement is unavailable. Disabling editing hides the editor and restores the same draft and opened version when re-enabled. Pending saves and their results survive remounts without duplicate requests. Session-removal checks include parked drafts. Downloads and new-tab links keep a dirty editor without asking; page links ask."
     },
     {
@@ -100,7 +117,10 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/session-trash.spec.ts"],
-      "components": ["web/src/App.tsx", "web/src/components/sidebar/TrashMenu.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx"
+      ],
       "notes": "An unfinished Trash member remains reachable beside a live workspace sibling. Retry targets only the pending member and preserves the active live session route."
     },
     {
@@ -122,7 +142,11 @@
       "id": "trash.restore-receipt-ordering",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/useSessions.test.ts", "src/lib/__tests__/trashActions.test.ts", "src/lib/api.test.ts"],
+      "specs": [
+        "src/hooks/useSessions.test.ts",
+        "src/lib/__tests__/trashActions.test.ts",
+        "src/lib/api.test.ts"
+      ],
       "components": ["web/src/App.tsx"],
       "notes": "Restore consumes its native receipt and wins over a late older Retry without fencing unrelated rows. Mixed-workspace restore excludes live members."
     },
@@ -270,15 +294,24 @@
       "id": "settings.mcp-servers.handlers",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/McpServers.test.tsx", "src/lib/api.test.ts"],
-      "components": ["web/src/components/McpServers.tsx", "web/src/components/McpServerForm.tsx"]
+      "specs": [
+        "src/components/__tests__/McpServers.test.tsx",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/McpServers.tsx",
+        "web/src/components/McpServerForm.tsx"
+      ]
     },
     {
       "id": "settings.mcp-login",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/mcp-login.spec.ts"],
-      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "components": [
+        "web/src/components/McpLogin.tsx",
+        "web/src/components/McpServers.tsx"
+      ],
       "notes": "A global http MCP server logs in against a loopback OAuth server whose consent page is another site, in token and passphrase mode: the browser's cookie-less cross-site redirect reaches the Daemon callback and the dialog finishes without a paste, shows as logged in, leaves no token or code in storage or the page, and logs out. The login button comes from the Daemon's probe of the server: a server that answers without a 401 shows no action, an unreachable one shows Check login with its reason."
     },
     {
@@ -286,14 +319,20 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/__tests__/McpLogin.test.tsx"],
-      "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
+      "components": [
+        "web/src/components/McpLogin.tsx",
+        "web/src/components/McpServers.tsx"
+      ],
       "notes": "Start and complete payloads, polling that continues while pasting, a cancel during start that withdraws the late attempt, CityHall refusing the server and login lists, Login required only for a login that needs one, no actions in CityHall mode, the action the Daemon names per server (Log in, Log in again, Check login with a refresh probe, none), a never-checked server offering Check login because the list sends no probe, disabled servers with the same actions, polling while a probe is pending, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, and secret hygiene after close."
     },
     {
       "id": "settings.mcp-login.browser",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/mcp-login-dialog.spec.ts", "tests/cityhall-mode.spec.ts"],
+      "specs": [
+        "tests/mcp-login-dialog.spec.ts",
+        "tests/cityhall-mode.spec.ts"
+      ],
       "components": ["web/src/components/McpLogin.tsx"],
       "notes": "Focus and Escape, the real passphrase prompt above the dialog, the read-only CityHall tab showing Login required without actions, and Check login re-probing a server whose login need is unknown."
     },
@@ -365,7 +404,10 @@
       "id": "settings.skills-management.handlers",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/SkillsManager.test.tsx", "src/lib/api.test.ts"],
+      "specs": [
+        "src/components/__tests__/SkillsManager.test.tsx",
+        "src/lib/api.test.ts"
+      ],
       "components": ["web/src/components/SkillsManager.tsx"]
     },
     {
@@ -391,14 +433,23 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/backspace-autorepeat.spec.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/components/LiveTerminalView.tsx"]
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ]
     },
     {
       "id": "terminal.live-scroll-anchor",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/live-terminal-scroll-anchor.spec.ts", "src/components/live-terminal/pacing.test.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/components/live-terminal/pacing.ts"]
+      "specs": [
+        "tests/live-terminal-scroll-anchor.spec.ts",
+        "src/components/live-terminal/pacing.test.ts"
+      ],
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/live-terminal/pacing.ts"
+      ]
     },
     {
       "id": "terminal.mobile-ime-syllable-rewrite",
@@ -427,7 +478,11 @@
         "src/hooks/useLiveTerminal.test.ts",
         "src/hooks/useCycleModeTap.test.ts"
       ],
-      "components": ["web/src/lib/cycleMode.ts", "web/src/lib/terminalKeys.ts", "web/src/hooks/useCycleModeTap.ts"]
+      "components": [
+        "web/src/lib/cycleMode.ts",
+        "web/src/lib/terminalKeys.ts",
+        "web/src/hooks/useCycleModeTap.ts"
+      ]
     },
     {
       "id": "dashboard.summary-excludes-trash",
@@ -440,7 +495,10 @@
       "id": "dashboard.home-panes-first",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/DashboardHomeOrder.test.tsx", "src/lib/appMenu.test.ts"],
+      "specs": [
+        "src/components/__tests__/DashboardHomeOrder.test.tsx",
+        "src/lib/appMenu.test.ts"
+      ],
       "components": [
         "web/src/components/Dashboard.tsx",
         "web/src/components/DashboardSuggestions.tsx",
@@ -560,14 +618,20 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/live-terminal.spec.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"]
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/hooks/useLiveTerminal.ts"
+      ]
     },
     {
       "id": "terminal.live-row-patches",
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/hooks/useLiveTerminal.test.ts"],
-      "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/live-terminal/TermRow.tsx"]
+      "components": [
+        "web/src/hooks/useLiveTerminal.ts",
+        "web/src/components/live-terminal/TermRow.tsx"
+      ]
     },
     {
       "id": "terminal.cell-rendering",
@@ -590,7 +654,10 @@
       "id": "terminal.live-pipe-contention-notice",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useLiveTerminal.test.ts", "src/components/__tests__/LiveTerminalView.recover.test.tsx"],
+      "specs": [
+        "src/hooks/useLiveTerminal.test.ts",
+        "src/components/__tests__/LiveTerminalView.recover.test.tsx"
+      ],
       "components": [
         "web/src/hooks/useLiveTerminal.ts",
         "web/src/components/LiveTerminalView.tsx",
@@ -604,7 +671,9 @@
       "id": "terminal.live-alt-screen-scroll",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.altScreen.test.tsx"],
+      "specs": [
+        "src/components/__tests__/MobileLiveTerminal.altScreen.test.tsx"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -645,7 +714,10 @@
       "id": "terminal.live-cursor-wide-chars",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.cjkCursor.test.tsx", "src/lib/liveTermLines.test.ts"],
+      "specs": [
+        "src/components/__tests__/MobileLiveTerminal.cjkCursor.test.tsx",
+        "src/lib/liveTermLines.test.ts"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -668,7 +740,10 @@
       "id": "terminal.live-glyph-cell-width",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/live-terminal-input.spec.ts", "src/lib/liveTermLines.test.ts"],
+      "specs": [
+        "tests/live-terminal-input.spec.ts",
+        "src/lib/liveTermLines.test.ts"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -769,7 +844,10 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/live-terminal-compose.spec.ts"],
-      "components": ["web/src/components/ArrowJoystick.tsx", "web/src/components/TerminalTypingBar.tsx"],
+      "components": [
+        "web/src/components/ArrowJoystick.tsx",
+        "web/src/components/TerminalTypingBar.tsx"
+      ],
       "notes": "On a touch phone viewport the 48px pad sits at the end of the bottom row, after Compose, on the row's centre line and inside the viewport. A touch drag that starts on it sends Arrow up while still on the pad, then Arrow left once it moves 90px left, off the pad. The arrow buttons take no space until Tab from Compose focuses Up; then they show as a cluster above the pad, each a 44px target and the topmost element at its centre even with Back to live showing in that corner, and Enter on Up sends one Arrow up."
     },
     {
@@ -817,7 +895,9 @@
       "id": "terminal.mobile-ime-word-commit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.composition.test.tsx"],
+      "specs": [
+        "src/components/__tests__/MobileLiveTerminal.composition.test.tsx"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -825,13 +905,18 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/scrollback-exit.spec.ts"],
-      "components": ["web/src/hooks/useLiveTerminal.ts", "web/src/components/MobileLiveTerminal.tsx"]
+      "components": [
+        "web/src/hooks/useLiveTerminal.ts",
+        "web/src/components/MobileLiveTerminal.tsx"
+      ]
     },
     {
       "id": "terminal.live-edge-pin",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.scrollPin.test.tsx"],
+      "specs": [
+        "src/components/__tests__/MobileLiveTerminal.scrollPin.test.tsx"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -839,7 +924,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/live-terminal.spec.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"],
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/hooks/useLiveTerminal.ts"
+      ],
       "reason": "Covers the server-backed capture fallback when the requested browser history exceeds the VT cache."
     },
     {
@@ -892,8 +980,14 @@
       "id": "terminal.live-frame-compression",
       "kind": "live-playwright",
       "risk": "high",
-      "specs": ["tests/live/live-terminal.spec.ts", "src/lib/frameStream.test.ts"],
-      "components": ["web/src/lib/frameStream.ts", "web/src/hooks/useLiveTerminal.ts"]
+      "specs": [
+        "tests/live/live-terminal.spec.ts",
+        "src/lib/frameStream.test.ts"
+      ],
+      "components": [
+        "web/src/lib/frameStream.ts",
+        "web/src/hooks/useLiveTerminal.ts"
+      ]
     },
     {
       "id": "terminal.mobile-live-click-forward",
@@ -920,13 +1014,18 @@
         "src/components/__tests__/MobileLiveTerminal.align.test.tsx",
         "src/components/__tests__/MobileLiveTerminal.rowIdentity.test.tsx"
       ],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/components/LiveTerminalView.tsx"]
+      "components": [
+        "web/src/components/MobileLiveTerminal.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ]
     },
     {
       "id": "terminal.mobile-tap-to-focus",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/MobileLiveTerminal.tapFocus.test.tsx"],
+      "specs": [
+        "src/components/__tests__/MobileLiveTerminal.tapFocus.test.tsx"
+      ],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -982,7 +1081,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/auth.spec.ts", "src/lib/token.test.ts"],
-      "components": ["web/src/components/TokenEntryPage.tsx", "web/src/lib/token.ts"]
+      "components": [
+        "web/src/components/TokenEntryPage.tsx",
+        "web/src/lib/token.ts"
+      ]
     },
     {
       "id": "auth.token-stale-401",
@@ -1004,7 +1106,11 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/api.test.ts", "src/hooks/useApprovalSound.test.ts"],
-      "components": ["web/src/lib/api.ts", "web/src/lib/settingsEvents.ts", "web/src/hooks/useApprovalSound.ts"]
+      "components": [
+        "web/src/lib/api.ts",
+        "web/src/lib/settingsEvents.ts",
+        "web/src/hooks/useApprovalSound.ts"
+      ]
     },
     {
       "id": "settings.save-coordination",
@@ -1040,7 +1146,9 @@
       "id": "settings.plugin-settings",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/PluginSettingsSections.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/PluginSettingsSections.test.tsx"
+      ],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/PluginSettingsSections.tsx",
@@ -1112,21 +1220,33 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/startup-recovery.spec.ts"],
-      "components": ["src/server/api/sessions/lifecycle.rs", "src/server/startup_recovery.rs"],
+      "components": [
+        "src/server/api/sessions/lifecycle.rs",
+        "src/server/startup_recovery.rs"
+      ],
       "notes": "Missing Idle/Waiting/Running panes resume at Daemon startup, in any profile, and a failed resume leaves no pane. For terminal sessions, neither recovery nor an API or CLI restart types anything into the agent; Structured restarts are not covered here. Uses private fake agents."
     },
     {
       "id": "settings.list-field",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/settings-list-field.spec.ts", "src/components/settings/__tests__/StructuredWidgets.test.tsx"],
-      "components": ["web/src/components/settings/FormFields.tsx", "web/src/components/settings/SchemaSection.tsx"]
+      "specs": [
+        "tests/settings-list-field.spec.ts",
+        "src/components/settings/__tests__/StructuredWidgets.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/FormFields.tsx",
+        "web/src/components/settings/SchemaSection.tsx"
+      ]
     },
     {
       "id": "settings.mobile-header",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/mobile-panes.spec.ts", "src/components/__tests__/SettingsView.navigation.test.tsx"],
+      "specs": [
+        "tests/mobile-panes.spec.ts",
+        "src/components/__tests__/SettingsView.navigation.test.tsx"
+      ],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SettingsHeader.tsx",
@@ -1180,7 +1300,10 @@
         "src/components/settings/__tests__/LogsSettings.test.tsx",
         "src/components/__tests__/SettingsView.test.tsx"
       ],
-      "components": ["web/src/components/settings/LogsSettings.tsx", "web/src/components/SettingsView.tsx"]
+      "components": [
+        "web/src/components/settings/LogsSettings.tsx",
+        "web/src/components/SettingsView.tsx"
+      ]
     },
     {
       "id": "settings.logs-endpoint-access",
@@ -1207,7 +1330,10 @@
       "id": "telemetry.form-factor",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "src/lib/__tests__/formFactor.test.ts"],
+      "specs": [
+        "tests/live/onboarding.spec.ts",
+        "src/lib/__tests__/formFactor.test.ts"
+      ],
       "components": ["web/src/lib/formFactor.ts", "web/src/lib/api.ts"]
     },
     {
@@ -1222,7 +1348,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/hooks/useAcpSession.ts", "web/src/hooks/acpSession/reducer.ts"]
+      "components": [
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/hooks/acpSession/reducer.ts"
+      ]
     },
     {
       "id": "acp.rejected-prompt-retry",
@@ -1253,7 +1382,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-state-persist-flush.spec.ts"],
-      "components": ["web/src/hooks/acpSession/stateCache.ts", "web/src/hooks/useAcpSession.ts"],
+      "components": [
+        "web/src/hooks/acpSession/stateCache.ts",
+        "web/src/hooks/useAcpSession.ts"
+      ],
       "notes": "Structured view state is written to localStorage on a 2 s trailing throttle; hiding or unloading the page before it expires still persists the latest state."
     },
     {
@@ -1271,7 +1403,11 @@
       "id": "telemetry.feature-usage-signals",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "tests/diff-comments.spec.ts", "src/hooks/useDiffFiles.test.ts"],
+      "specs": [
+        "tests/live/onboarding.spec.ts",
+        "tests/diff-comments.spec.ts",
+        "src/hooks/useDiffFiles.test.ts"
+      ],
       "components": [
         "web/src/hooks/useDiffFiles.ts",
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
@@ -1282,7 +1418,10 @@
       "id": "telemetry.feature-use",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/telemetry-feature-use.spec.ts", "src/lib/featureUse.test.ts"],
+      "specs": [
+        "tests/telemetry-feature-use.spec.ts",
+        "src/lib/featureUse.test.ts"
+      ],
       "components": [
         "web/src/lib/featureUse.ts",
         "web/src/App.tsx",
@@ -1353,14 +1492,19 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/settings-persistence.spec.ts"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/SchemaSection.tsx"],
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/SchemaSection.tsx"
+      ],
       "notes": "The Terminal UI fold's Shortcut bar and Show Structured view badge switches default on, save off, and stay off after reload and restart. Shortcut bar is global-only: it saves machine-wide and a profile override is refused. Show Structured view badge is profile-overridable: the switch writes a profile override while the machine layer keeps the default."
     },
     {
       "id": "settings.tmux-persistence",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": []
     },
     {
@@ -1368,7 +1512,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/settings-persistence.spec.ts"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/SchemaSection.tsx"]
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/SchemaSection.tsx"
+      ]
     },
     {
       "id": "settings.acp-persistence",
@@ -1463,7 +1610,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SidebarSuggestions.test.tsx"],
-      "components": ["web/src/components/sidebar/SidebarSuggestions.tsx", "web/src/components/WorkspaceSidebar.tsx"],
+      "components": [
+        "web/src/components/sidebar/SidebarSuggestions.tsx",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ],
       "notes": "The Suggested Group shows only while prefs.sidebar is on, and appears without a remount when the pref changes in Settings. A visible view re-reads the snapshot every minute (every 2 s while a provider refreshes), and a Refresh from any view notifies every mounted one."
     },
     {
@@ -1474,7 +1624,11 @@
         "src/components/__tests__/DashboardSetupHint.test.tsx",
         "src/components/__tests__/SuggestionsView.test.tsx"
       ],
-      "components": ["web/src/lib/clientCapabilities.ts", "web/src/components/Dashboard.tsx", "web/src/App.tsx"],
+      "components": [
+        "web/src/lib/clientCapabilities.ts",
+        "web/src/components/Dashboard.tsx",
+        "web/src/App.tsx"
+      ],
       "notes": "CityHall refuses suggestion mutations, so canManageSuggestions renders the Suggestions page, Home section and sidebar Group read-only."
     },
     {
@@ -1509,7 +1663,10 @@
       "id": "settings.suggestions",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/settings-suggestions.spec.ts", "src/components/settings/__tests__/SuggestionsSettings.test.tsx"],
+      "specs": [
+        "tests/settings-suggestions.spec.ts",
+        "src/components/settings/__tests__/SuggestionsSettings.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/SuggestionsSettings.tsx",
         "web/src/components/settings/PluginSettingsSections.tsx",
@@ -1577,34 +1734,50 @@
         "src/components/settings/__tests__/SchemaFieldPatches.test.tsx",
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/hooks/useSettingsCommands.ts"]
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/hooks/useSettingsCommands.ts"
+      ]
     },
     {
       "id": "settings.mcp-enabled",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/settings/__tests__/McpEnabledSetting.test.tsx"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/FormFields.tsx"]
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "settings.shared-credential",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SharedCredentialSetting.test.tsx"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/FormFields.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/SharedCredentialSetting.test.tsx"
+      ],
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "settings.session-auto-stop-idle",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SettingsView.session.test.tsx"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/FormFields.tsx"]
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "settings.narrow-breakpoint",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/settings/FormFields.tsx",
@@ -1681,8 +1854,14 @@
       "id": "notifications.push-subscription",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/usePushSubscription.test.ts", "src/lib/pushHealth.test.ts"],
-      "components": ["web/src/hooks/usePushSubscription.ts", "web/src/lib/pushHealth.ts"],
+      "specs": [
+        "src/hooks/usePushSubscription.test.ts",
+        "src/lib/pushHealth.test.ts"
+      ],
+      "components": [
+        "web/src/hooks/usePushSubscription.ts",
+        "web/src/lib/pushHealth.ts"
+      ],
       "notes": "Deferred-operation tests cover an enable that settles after every consumer unmounted and remounted, and refresh registration POSTs (one or two overlapping) that must not land after disable."
     },
     {
@@ -1797,7 +1976,10 @@
         "src/lib/__tests__/shortcuts.test.ts",
         "src/hooks/__tests__/useAttentionJump.test.tsx"
       ],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/RowBadges.tsx"
+      ],
       "notes": "Header counts, the Needs you filter and jump-to-next count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen."
     },
     {
@@ -1878,15 +2060,27 @@
       "id": "app-shell.topbar-header-start",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/TopBar.test.tsx", "src/components/plugin/__tests__/PluginSlots.test.tsx"],
-      "components": ["web/src/components/TopBar.tsx", "web/src/components/plugin/PluginSlots.tsx"]
+      "specs": [
+        "src/components/__tests__/TopBar.test.tsx",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
+      "components": [
+        "web/src/components/TopBar.tsx",
+        "web/src/components/plugin/PluginSlots.tsx"
+      ]
     },
     {
       "id": "app-shell.activity-bar",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/PanelControl.test.tsx", "src/components/__tests__/PaneIcon.test.tsx"],
-      "components": ["web/src/components/PanelControl.tsx", "web/src/components/PaneIcon.tsx"]
+      "specs": [
+        "src/components/__tests__/PanelControl.test.tsx",
+        "src/components/__tests__/PaneIcon.test.tsx"
+      ],
+      "components": [
+        "web/src/components/PanelControl.tsx",
+        "web/src/components/PaneIcon.tsx"
+      ]
     },
     {
       "id": "app-shell.tips-badge",
@@ -1925,8 +2119,15 @@
       "id": "tips.persistence",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/onboarding.spec.ts", "src/hooks/__tests__/useTips.test.ts"],
-      "components": ["web/src/components/TipsModal.tsx", "web/src/hooks/useTips.ts", "web/src/lib/api.ts"],
+      "specs": [
+        "tests/live/onboarding.spec.ts",
+        "src/hooks/__tests__/useTips.test.ts"
+      ],
+      "components": [
+        "web/src/components/TipsModal.tsx",
+        "web/src/hooks/useTips.ts",
+        "web/src/lib/api.ts"
+      ],
       "notes": "Tips auto-pop once per load on a settled dashboard, only once /api/tips reports five Sessions ever created, so a new user's first visits get none (useTips.test.ts)."
     },
     {
@@ -1954,7 +2155,10 @@
       "id": "profiles.lifecycle",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/profile-lifecycle.spec.ts", "src/components/settings/__tests__/ProfileSelector.test.tsx"],
+      "specs": [
+        "tests/profile-lifecycle.spec.ts",
+        "src/components/settings/__tests__/ProfileSelector.test.tsx"
+      ],
       "components": ["web/src/components/settings/ProfileSelector.tsx"],
       "notes": "Enter is ignored while an IME composes. At 390px with a non-default Profile picked, the picker row wraps, so + New, Rename and Delete stay on screen and the Settings content does not pan sideways."
     },
@@ -2015,7 +2219,10 @@
       "id": "profiles.hooks-readonly",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/profiles/__tests__/HooksReadOnlyPanel.test.tsx", "src/lib/profileHooks.test.ts"],
+      "specs": [
+        "src/components/profiles/__tests__/HooksReadOnlyPanel.test.tsx",
+        "src/lib/profileHooks.test.ts"
+      ],
       "components": ["web/src/components/profiles/HooksReadOnlyPanel.tsx"]
     },
     {
@@ -2033,7 +2240,10 @@
       "id": "profiles.write-guard",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/api.test.ts", "src/components/profiles/__tests__/ProfilesSection.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx"
+      ],
       "components": ["web/src/components/profiles/ProfilesSection.tsx"]
     },
     {
@@ -2077,7 +2287,9 @@
       "id": "wizard.companion-extension-offer",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx"
+      ],
       "components": [
         "web/src/components/session-wizard/AgentExtensionDialog.tsx",
         "web/src/components/session-wizard/ConfirmCreateDialog.tsx",
@@ -2219,8 +2431,13 @@
       "id": "wizard.attach-existing-worktree",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/session-wizard/__tests__/WorktreePanel.test.tsx", "src/lib/api.test.ts"],
-      "components": ["web/src/components/session-wizard/steps/WorktreePanel.tsx"],
+      "specs": [
+        "src/components/session-wizard/__tests__/WorktreePanel.test.tsx",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/session-wizard/steps/WorktreePanel.tsx"
+      ],
       "notes": "Attach mode lists the repo's existing worktrees via GET /api/git/worktrees; picking one fills the branch name. Empty and failed listings show distinct messages, and create mode does not fetch."
     },
     {
@@ -2326,7 +2543,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/__tests__/ProjectFormModal.test.tsx"],
-      "components": ["web/src/components/ProjectFormModal.tsx", "web/src/lib/types.ts"]
+      "components": [
+        "web/src/components/ProjectFormModal.tsx",
+        "web/src/lib/types.ts"
+      ]
     },
     {
       "id": "sessions.mcp-access",
@@ -2429,14 +2649,18 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/session-wizard/__tests__/AgentPanel.test.tsx"],
-      "components": ["web/src/components/session-wizard/steps/AgentPickerEssentials.tsx"]
+      "components": [
+        "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx"
+      ]
     },
     {
       "id": "wizard.plugin-agents",
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/session-wizard/__tests__/AgentPanel.test.tsx"],
-      "components": ["web/src/components/session-wizard/steps/AgentPickerEssentials.tsx"]
+      "components": [
+        "web/src/components/session-wizard/steps/AgentPickerEssentials.tsx"
+      ]
     },
     {
       "id": "wizard.recent-projects",
@@ -2487,7 +2711,10 @@
       "id": "wizard.volume-ignores-globs.unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/session-wizard/__tests__/ConfirmCreateDialogs.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/session-wizard/__tests__/ConfirmCreateDialogs.test.tsx"
+      ],
       "components": [
         "web/src/components/session-wizard/VolumeIgnoresGlobDialog.tsx",
         "web/src/components/session-wizard/ConfirmCreateDialog.tsx"
@@ -2540,7 +2767,9 @@
       "id": "wizard.profile-agent-defaults",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx"
+      ],
       "components": ["web/src/components/session-wizard/profileDefaults.ts"]
     },
     {
@@ -2569,7 +2798,9 @@
       "id": "wizard.resolved-launch-command",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "specs": [
+        "src/components/session-wizard/__tests__/SessionWizard.test.tsx"
+      ],
       "components": [
         "web/src/components/session-wizard/steps/AgentStep.tsx",
         "web/src/components/session-wizard/steps/AgentPanel.tsx"
@@ -2580,7 +2811,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-worker-api.spec.ts"],
-      "components": ["src/server/api/sessions/lifecycle.rs", "src/server/acp_reconciler/mod.rs"],
+      "components": [
+        "src/server/api/sessions/lifecycle.rs",
+        "src/server/acp_reconciler/mod.rs"
+      ],
       "notes": "Explicit start after a daemon restart resumes a deliberately stopped structured worker without a queued prompt."
     },
     {
@@ -2667,7 +2901,9 @@
         "src/components/session-wizard/__tests__/WorktreePanel.test.tsx",
         "src/components/session-wizard/wizardReducer.test.ts"
       ],
-      "components": ["web/src/components/session-wizard/steps/WorktreePanel.tsx"]
+      "components": [
+        "web/src/components/session-wizard/steps/WorktreePanel.tsx"
+      ]
     },
     {
       "id": "wizard.scratch-launch",
@@ -2781,7 +3017,9 @@
       "id": "wizard.scratch-header-plus",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx"],
+      "specs": [
+        "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx"
+      ],
       "components": ["web/src/components/sidebar/GroupLists.tsx"],
       "notes": "The + on the Scratch repository header calls onNew with scratch: true, and a session group that happens to be named __scratch__ keeps its group prefill. Sidebar callback coverage only; the App prefill hand-off to the wizard is the same one the new-scratch shortcut uses (wizard.scratch-shortcut)."
     },
@@ -2789,7 +3027,10 @@
       "id": "palette.new-scratch-session",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/session-create.spec.ts", "src/hooks/__tests__/useCommandActions.test.tsx"],
+      "specs": [
+        "tests/live/session-create.spec.ts",
+        "src/hooks/__tests__/useCommandActions.test.tsx"
+      ],
       "components": [
         "web/src/App.tsx",
         "web/src/components/command-palette/CommandPalette.tsx",
@@ -2807,7 +3048,10 @@
         "src/hooks/__tests__/useCommandActions.test.tsx",
         "src/lib/api.test.ts"
       ],
-      "components": ["web/src/App.tsx", "web/src/components/command-palette/CommandPalette.tsx"]
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/command-palette/CommandPalette.tsx"
+      ]
     },
     {
       "id": "palette.plugin-commands",
@@ -2823,7 +3067,9 @@
       "id": "palette.category-tabs",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
+      "specs": [
+        "src/components/command-palette/__tests__/CommandPalette.test.tsx"
+      ],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/components/command-palette/groups.ts"
@@ -2841,7 +3087,10 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/wizard-project.spec.ts"],
-      "components": ["web/src/hooks/useRepoGroups.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "components": [
+        "web/src/hooks/useRepoGroups.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "directory-browser",
@@ -2854,7 +3103,10 @@
       "id": "sidebar.groups",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-grouping.spec.ts", "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx"],
+      "specs": [
+        "tests/sidebar-grouping.spec.ts",
+        "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
@@ -2892,7 +3144,10 @@
       "id": "sidebar.drawer-swipe",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useDrawerSwipe.test.ts", "tests/mobile-panes.spec.ts"],
+      "specs": [
+        "src/hooks/useDrawerSwipe.test.ts",
+        "tests/mobile-panes.spec.ts"
+      ],
       "components": ["web/src/hooks/useDrawerSwipe.ts"],
       "notes": "Active chat text selection blocks both drawer swipe directions, including selection beginning mid-gesture. Cancellation lasts through touchend; a fresh swipe works after selection clears. Browser coverage preserves a DOM selection in the mobile chat while both drawers stay closed."
     },
@@ -2900,7 +3155,10 @@
       "id": "sidebar.context-resume",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-context-menu.spec.ts", "src/components/sidebar/contextResume.test.ts"],
+      "specs": [
+        "tests/sidebar-context-menu.spec.ts",
+        "src/components/sidebar/contextResume.test.ts"
+      ],
       "components": [
         "web/src/lib/types.ts",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -2987,7 +3245,10 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/lib/session.test.ts"],
-      "components": ["web/src/lib/session.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "components": [
+        "web/src/lib/session.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sessions.fork.round-trip",
@@ -3000,7 +3261,10 @@
       "id": "sidebar.shared-worktree-actions",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["src/components/__tests__/SessionRowSiblingTargets.test.tsx", "tests/sidebar-multi-session.spec.ts"],
+      "specs": [
+        "src/components/__tests__/SessionRowSiblingTargets.test.tsx",
+        "tests/sidebar-multi-session.spec.ts"
+      ],
       "components": [
         "web/src/components/sidebar/sessionActionTargets.ts",
         "web/src/components/sidebar/SessionRowMenu.tsx",
@@ -3056,21 +3320,33 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/sidebar-reorder.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/hooks/useRepoGroups.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/hooks/useRepoGroups.ts"
+      ]
     },
     {
       "id": "sidebar.project-row",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SessionRow.tsx"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/SessionRow.tsx"
+      ]
     },
     {
       "id": "sidebar.project-row-header",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SidebarGroupHeader.test.tsx", "src/lib/__tests__/githubAvatar.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/OwnerAvatar.tsx"]
+      "specs": [
+        "src/components/__tests__/SidebarGroupHeader.test.tsx",
+        "src/lib/__tests__/githubAvatar.test.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/OwnerAvatar.tsx"
+      ]
     },
     {
       "id": "sidebar.empty-state",
@@ -3083,8 +3359,14 @@
       "id": "sidebar.trash-control",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/WorkspaceSidebarTrash.test.tsx", "tests/session-trash.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/TrashMenu.tsx"],
+      "specs": [
+        "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
+        "tests/session-trash.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx"
+      ],
       "notes": "The footer Trash control is an icon button beside Settings, shown only while something is trashed. Its count is a badge on the icon (99+ above 99) and its accessible name and tooltip read \"Trash, N sessions\". On the compact rail Trash stacks above Settings, so both stay inside the rail and the badge clear of Settings with a 24px root font."
     },
     {
@@ -3156,21 +3438,36 @@
       "id": "sidebar.trash-order",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/lib/__tests__/sidebarTrash.test.ts", "src/components/__tests__/WorkspaceSidebarTrash.test.tsx"],
-      "components": ["web/src/lib/sidebarSort.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "specs": [
+        "src/lib/__tests__/sidebarTrash.test.ts",
+        "src/components/__tests__/WorkspaceSidebarTrash.test.tsx"
+      ],
+      "components": [
+        "web/src/lib/sidebarSort.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sidebar.group-slice-row-actions",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["src/components/__tests__/WorkspaceSidebarTrash.test.tsx", "tests/session-trash.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SessionRow.tsx"]
+      "specs": [
+        "src/components/__tests__/WorkspaceSidebarTrash.test.tsx",
+        "tests/session-trash.spec.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/SessionRow.tsx"
+      ]
     },
     {
       "id": "session.degraded-move-warning-shown",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/__tests__/trashActions.test.ts", "src/lib/api.test.ts"],
+      "specs": [
+        "src/lib/__tests__/trashActions.test.ts",
+        "src/lib/api.test.ts"
+      ],
       "components": [
         "web/src/lib/api.ts",
         "web/src/lib/trashActions.ts",
@@ -3182,22 +3479,35 @@
       "id": "session.delete-shared-worktree-kept",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/session-trash.spec.ts", "src/components/__tests__/DeleteSessionDialog.test.tsx"],
-      "components": ["web/src/App.tsx", "web/src/components/DeleteSessionDialog.tsx", "web/src/lib/trashActions.ts"]
+      "specs": [
+        "tests/session-trash.spec.ts",
+        "src/components/__tests__/DeleteSessionDialog.test.tsx"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/DeleteSessionDialog.tsx",
+        "web/src/lib/trashActions.ts"
+      ]
     },
     {
       "id": "sidebar.new-session-tooltips",
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/sidebar-chrome.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SidebarNav.tsx"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/SidebarNav.tsx"
+      ]
     },
     {
       "id": "sidebar.reorder-stationary-click",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/sidebar-reorder.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/Sortable.tsx"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/Sortable.tsx"
+      ]
     },
     {
       "id": "sidebar.reorder-tiny-drag-noop",
@@ -3210,7 +3520,10 @@
       "id": "sidebar.reorder-click-after-drag-suppressed",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/sidebar-reorder.spec.ts", "src/components/sidebar/dnd.test.ts"],
+      "specs": [
+        "tests/sidebar-reorder.spec.ts",
+        "src/components/sidebar/dnd.test.ts"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
@@ -3223,8 +3536,14 @@
       "id": "sidebar.reorder-cross-group-noop",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-reorder.spec.ts", "src/components/sidebar/dnd.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/dnd.ts"]
+      "specs": [
+        "tests/sidebar-reorder.spec.ts",
+        "src/components/sidebar/dnd.test.ts"
+      ],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/dnd.ts"
+      ]
     },
     {
       "id": "sidebar.reorder-read-only",
@@ -3303,7 +3622,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/lib/__tests__/longPress.test.ts"],
-      "components": ["web/src/lib/longPress.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "components": [
+        "web/src/lib/longPress.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sidebar.unread-indicator",
@@ -3434,7 +3756,10 @@
       "id": "sidebar.shared-view-live",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-view.spec.ts", "src/hooks/__tests__/useSidebarModel.test.tsx"],
+      "specs": [
+        "tests/sidebar-view.spec.ts",
+        "src/hooks/__tests__/useSidebarModel.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/hooks/useSessions.ts",
@@ -3489,7 +3814,11 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/plugin-lazy-pane.spec.ts"],
-      "components": ["web/src/components/plugin/PluginPane.tsx", "web/src/hooks/useLazyPane.ts", "web/src/lib/api.ts"],
+      "components": [
+        "web/src/components/plugin/PluginPane.tsx",
+        "web/src/hooks/useLazyPane.ts",
+        "web/src/lib/api.ts"
+      ],
       "notes": "The fetch on open, the rendered content and the failed state are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx."
     },
     {
@@ -3522,7 +3851,10 @@
       "id": "sidebar.plugin-row-slots",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/plugin-row-slots-mobile.spec.ts", "src/components/plugin/__tests__/PluginSlots.test.tsx"],
+      "specs": [
+        "tests/plugin-row-slots-mobile.spec.ts",
+        "src/components/plugin/__tests__/PluginSlots.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/plugin/PluginSlots.tsx",
@@ -3552,7 +3884,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/plugin/__tests__/PluginSlots.test.tsx"],
-      "components": ["web/src/components/plugin/PluginSlots.tsx", "web/src/components/plugin/SlotChrome.tsx"]
+      "components": [
+        "web/src/components/plugin/PluginSlots.tsx",
+        "web/src/components/plugin/SlotChrome.tsx"
+      ]
     },
     {
       "id": "sidebar.group-axis-pure",
@@ -3577,7 +3912,10 @@
       "id": "sidebar.nested-axis-pure",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/__tests__/sidebarGroups.test.ts", "src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "specs": [
+        "src/lib/__tests__/sidebarGroups.test.ts",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx"
+      ],
       "components": [
         "web/src/lib/sidebarGroups.ts",
         "web/src/components/sidebar/GroupLists.tsx",
@@ -3656,20 +3994,32 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/__tests__/SessionBanners.test.tsx"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ]
     },
     {
       "id": "acp.worker-stopping",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/workerStoppedBanner.test.ts", "src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/WorkspaceSidebar.tsx"]
+      "specs": [
+        "src/components/acp/workerStoppedBanner.test.ts",
+        "src/components/__tests__/SessionRowTriage.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "session.workspace-delete",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/__tests__/trashActions.test.ts", "src/lib/api.test.ts"],
+      "specs": [
+        "src/lib/__tests__/trashActions.test.ts",
+        "src/lib/api.test.ts"
+      ],
       "components": ["web/src/lib/trashActions.ts", "web/src/lib/api.ts"]
     },
     {
@@ -3722,7 +4072,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/ThreadMessages.test.tsx"],
-      "components": ["web/src/components/acp/activityMessages.ts", "web/src/components/acp/ThreadMessages.tsx"],
+      "components": [
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/components/acp/ThreadMessages.tsx"
+      ],
       "notes": "The summary an agent retains on /compact renders as a collapsed card under the compaction divider; replacement and clearing are server-side row patches covered by Rust tests."
     },
     {
@@ -3746,15 +4099,24 @@
       "id": "acp.agent-message-boundaries",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/activityMessages.test.ts", "tests/live/acp-transcript.spec.ts"],
-      "components": ["web/src/components/acp/activityMessages.ts", "web/src/lib/acpTypes.ts"],
+      "specs": [
+        "src/components/acp/activityMessages.test.ts",
+        "tests/live/acp-transcript.spec.ts"
+      ],
+      "components": [
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/lib/acpTypes.ts"
+      ],
       "notes": "Back-to-back agent messages render as separate paragraphs: the server marks the row that opens a new ACP message (message_start), and only that mark breaks the text, so one streamed message never splits mid-word."
     },
     {
       "id": "acp.thinking-row",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
+      "specs": [
+        "src/components/acp/activityMessages.test.ts",
+        "src/components/acp/ThreadMessages.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/activityMessages.ts",
         "web/src/components/acp/ThreadMessages.tsx",
@@ -3829,15 +4191,24 @@
       "id": "acp.tool-group-folding",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/activityMessages.test.ts", "src/components/acp/ThreadMessages.test.tsx"],
-      "components": ["web/src/components/acp/activityMessages.ts", "web/src/components/acp/ThreadMessages.tsx"],
+      "specs": [
+        "src/components/acp/activityMessages.test.ts",
+        "src/components/acp/ThreadMessages.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/components/acp/ThreadMessages.tsx"
+      ],
       "notes": "Consecutive tool calls and thinking fold into one uncapped group whose id anchors on its first call (#3477, #2802); thinking keeps its position before, between and after the calls, and a todo-only stretch splits at each thought; a group card re-render does not re-parse an unchanged payload."
     },
     {
       "id": "acp.tool-group-thinking",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-tool-group-thinking.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "specs": [
+        "tests/acp-tool-group-thinking.spec.ts",
+        "tests/acp-structured-view.spec.ts"
+      ],
       "components": ["web/src/components/acp/GroupToolCards.tsx"],
       "notes": "A long stretch of calls with leading, middle and trailing thoughts renders one actions card holding every Thinking block in order, and an opened card keeps its place when a long run folds."
     },
@@ -3886,7 +4257,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/right-panel.spec.ts"],
-      "components": ["web/src/components/diff/FileContextMenu.tsx", "web/src/lib/openInNewTab.ts"],
+      "components": [
+        "web/src/components/diff/FileContextMenu.tsx",
+        "web/src/lib/openInNewTab.ts"
+      ],
       "reason": "Opens worktree text and a decodable PNG with positive intrinsic width; saves active HTML and refuses deleted files."
     },
     {
@@ -3921,7 +4295,10 @@
         "src/components/diff/__tests__/MarkdownFileView.test.tsx",
         "src/components/diff/__tests__/DiffFileViewer.layout.test.tsx"
       ],
-      "components": ["web/src/components/diff/MarkdownFileView.tsx", "web/src/components/diff/DiffFileViewer.tsx"]
+      "components": [
+        "web/src/components/diff/MarkdownFileView.tsx",
+        "web/src/components/diff/DiffFileViewer.tsx"
+      ]
     },
     {
       "id": "right-panel.files-viewer",
@@ -3945,7 +4322,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/right-panel.spec.ts"],
-      "components": ["web/src/components/FilesPane.tsx", "web/src/components/diff/FileContextMenu.tsx"],
+      "components": [
+        "web/src/components/FilesPane.tsx",
+        "web/src/components/diff/FileContextMenu.tsx"
+      ],
       "reason": "Opens unchanged text and a decodable PNG with positive intrinsic width from the Files pane."
     },
     {
@@ -3966,7 +4346,10 @@
       "id": "diff-comments.send-flow",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/diff-comments.spec.ts", "src/components/diff/comments/__tests__/SendCommentsDialog.test.tsx"],
+      "specs": [
+        "tests/diff-comments.spec.ts",
+        "src/components/diff/comments/__tests__/SendCommentsDialog.test.tsx"
+      ],
       "components": [
         "web/src/components/diff/comments/SendCommentsDialog.tsx",
         "web/src/components/diff/comments/CloseOnEscape.tsx",
@@ -4055,8 +4438,14 @@
       "id": "acp.cursor-recovery",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/acpSession/replay.test.ts", "src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/hooks/acpSession/replay.ts", "web/src/hooks/acpSession/useAcpConnection.ts"],
+      "specs": [
+        "src/hooks/acpSession/replay.test.ts",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/hooks/acpSession/replay.ts",
+        "web/src/hooks/acpSession/useAcpConnection.ts"
+      ],
       "notes": "A replay cursor outside the daemon's retained history, reported by REST lost or the cursor_outside_retained_history socket frame, resets state, reloads the tail once and adopts the daemon head. An overlap start below the window retries from the real cursor first."
     },
     {
@@ -4070,7 +4459,10 @@
       "id": "diff-comments.storage-cleanup",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/diff/comments/storage.test.ts", "src/hooks/useDiffComments.test.tsx"],
+      "specs": [
+        "src/components/diff/comments/storage.test.ts",
+        "src/hooks/useDiffComments.test.tsx"
+      ],
       "components": ["web/src/components/diff/comments/storage.ts"]
     },
     {
@@ -4168,7 +4560,10 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/settings/__tests__/preferencePanels.test.tsx"],
-      "components": ["web/src/components/settings/DiffSettings.tsx", "web/src/components/SettingsView.tsx"]
+      "components": [
+        "web/src/components/settings/DiffSettings.tsx",
+        "web/src/components/SettingsView.tsx"
+      ]
     },
     {
       "id": "settings.structured-view-font-size",
@@ -4222,7 +4617,10 @@
       "id": "settings.panels-section",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/lib/__tests__/paneLayout.test.ts", "src/components/settings/__tests__/preferencePanels.test.tsx"],
+      "specs": [
+        "src/lib/__tests__/paneLayout.test.ts",
+        "src/components/settings/__tests__/preferencePanels.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/PanelsSettings.tsx",
         "web/src/components/SettingsView.tsx",
@@ -4238,7 +4636,11 @@
         "src/lib/__tests__/paneLayout.test.ts",
         "src/lib/__tests__/panelDefaults.test.ts"
       ],
-      "components": ["web/src/App.tsx", "web/src/components/PanelControl.tsx", "web/src/components/TopBar.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/PanelControl.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
       "notes": "Diff and terminal follow the Daemon's web.auto_open_* settings until the user changes a Session's tabs; nothing is saved on view, so a changed default reaches Sessions already viewed. A closed Diff shows its changed-file count."
     },
     {
@@ -4253,7 +4655,10 @@
       "id": "connectivity.update-banner-how-to-update",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/update-banner.spec.ts", "src/components/__tests__/UpdateBanner.test.tsx"],
+      "specs": [
+        "tests/update-banner.spec.ts",
+        "src/components/__tests__/UpdateBanner.test.tsx"
+      ],
       "components": ["web/src/components/UpdateBanner.tsx"],
       "notes": "The dismiss test asserts text-subtle, not text-muted or text-secondary, on the dismiss control. #5514: each install method's lines are pinned in UpdateBanner.test.tsx (an unknown install reads \"Run aoe update on the machine running AoE.\"; a release install has no second line). The mocked spec checks the layout: at 1280px the dot and lines form one centered block, line two starts under line one, and the dot and × share line one's center, × pinned right; at 375px the lines stack left-aligned with × at the top right and nothing scrolls sideways."
     },
@@ -4337,7 +4742,10 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/live-updates-status.spec.ts", "tests/top-bar.spec.ts"],
-      "components": ["web/src/components/LiveUpdatesStatus.tsx", "web/src/components/TopBar.tsx"],
+      "components": [
+        "web/src/components/LiveUpdatesStatus.tsx",
+        "web/src/components/TopBar.tsx"
+      ],
       "notes": "A 320px phone keeps the popover inside the viewport, a tap on its text doesn't dismiss it, Escape from a focused action returns focus to the dot, and a keyboard Dismiss leaves focus in the header."
     },
     {
@@ -4409,7 +4817,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/acpTypes.test.ts", "src/lib/acpTypes.reducer.test.ts"],
-      "components": ["web/src/lib/acpTypes.ts", "web/src/components/acp/AcpRuntime.tsx"]
+      "components": [
+        "web/src/lib/acpTypes.ts",
+        "web/src/components/acp/AcpRuntime.tsx"
+      ]
     },
     {
       "id": "acp.background-agent-composer",
@@ -4484,7 +4895,10 @@
       "id": "acp.approval-resolve-clear",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/acpSession/reducer.test.ts", "src/hooks/useAcpSession.test.ts"],
+      "specs": [
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/useAcpSession.test.ts"
+      ],
       "components": ["web/src/hooks/useAcpSession.ts"],
       "notes": "A failed approval POST records the error and rejects so the card can retry; a 404 for an approval already resolved counts as resolved."
     },
@@ -4492,7 +4906,10 @@
       "id": "acp.attention-chime",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/__tests__/AttentionChime.test.tsx", "src/hooks/useApprovalSound.test.ts"],
+      "specs": [
+        "src/components/acp/__tests__/AttentionChime.test.tsx",
+        "src/hooks/useApprovalSound.test.ts"
+      ],
       "components": [
         "web/src/components/acp/AttentionChime.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -4556,7 +4973,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/acp/__tests__/useCancelEscalation.test.tsx"],
-      "components": ["web/src/components/acp/AcpRuntime.tsx", "web/src/components/acp/useCancelEscalation.ts"]
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/useCancelEscalation.ts"
+      ]
     },
     {
       "id": "acp.spinner-tool-precedence",
@@ -4567,7 +4987,10 @@
         "src/lib/acpTypes.test.ts",
         "src/lib/acpRattle.test.ts"
       ],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/WorkingSpinner.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/WorkingSpinner.tsx"
+      ]
     },
     {
       "id": "acp.compaction-in-progress",
@@ -4580,7 +5003,10 @@
         "src/lib/acpTypes.test.ts",
         "src/hooks/useAcpSession.test.ts"
       ],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/WorkingSpinner.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/WorkingSpinner.tsx"
+      ]
     },
     {
       "id": "acp.escape-no-cancel",
@@ -4642,7 +5068,10 @@
       "id": "acp.composer-slash-skill-provenance",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/skillProvenance.test.ts", "src/components/acp/Composer.test.tsx"],
+      "specs": [
+        "src/lib/skillProvenance.test.ts",
+        "src/components/acp/Composer.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/lib/skillProvenance.ts",
@@ -4655,7 +5084,10 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/acp/Composer.test.tsx"],
-      "components": ["web/src/components/acp/useComposerHooks.ts", "web/src/lib/acpTypes.ts"]
+      "components": [
+        "web/src/components/acp/useComposerHooks.ts",
+        "web/src/lib/acpTypes.ts"
+      ]
     },
     {
       "id": "acp.composer-usage-tooltip",
@@ -4796,7 +5228,10 @@
       "id": "acp.switch-agent-manual",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/SwitchAgentModal.test.tsx", "src/lib/api.test.ts"],
+      "specs": [
+        "src/components/acp/SwitchAgentModal.test.tsx",
+        "src/lib/api.test.ts"
+      ],
       "components": [
         "web/src/components/acp/SwitchAgentModal.tsx",
         "web/src/components/acp/Composer.tsx",
@@ -4841,7 +5276,10 @@
       "id": "acp.switch-view-ui",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-context-menu.spec.ts", "src/components/__tests__/SwitchViewDialog.test.tsx"],
+      "specs": [
+        "tests/sidebar-context-menu.spec.ts",
+        "src/components/__tests__/SwitchViewDialog.test.tsx"
+      ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/SwitchViewDialog.tsx",
@@ -4868,7 +5306,10 @@
       "id": "acp.silent-orphan-watchdog",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/acpTypes.test.ts", "src/components/acp/__tests__/SessionBanners.test.tsx"],
+      "specs": [
+        "src/lib/acpTypes.test.ts",
+        "src/components/acp/__tests__/SessionBanners.test.tsx"
+      ],
       "components": ["web/src/components/acp/SessionBanners.tsx"]
     },
     {
@@ -4882,7 +5323,10 @@
       "id": "acp.reduced-state-channel",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/lib/acpTypes.reducer.test.ts", "src/hooks/useAcpSession.test.ts"],
+      "specs": [
+        "src/lib/acpTypes.reducer.test.ts",
+        "src/hooks/useAcpSession.test.ts"
+      ],
       "components": [
         "web/src/lib/acpTypes.ts",
         "web/src/hooks/useAcpSession.ts",
@@ -4955,7 +5399,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/lib/acpTypes.test.ts", "src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/lib/acpTypes.ts", "web/src/hooks/useAcpSession.ts"]
+      "components": [
+        "web/src/lib/acpTypes.ts",
+        "web/src/hooks/useAcpSession.ts"
+      ]
     },
     {
       "id": "acp.files-index",
@@ -4975,7 +5422,10 @@
       "id": "acp.cancel-force-stop",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/WorkingSpinner.test.tsx", "src/lib/acpTypes.test.ts"],
+      "specs": [
+        "src/components/acp/__tests__/WorkingSpinner.test.tsx",
+        "src/lib/acpTypes.test.ts"
+      ],
       "components": [
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/AcpRuntime.tsx",
@@ -5011,7 +5461,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/acp/ApprovalCard.test.tsx"],
-      "components": ["web/src/components/acp/ApprovalCard.tsx", "web/src/components/acp/PlanModal.tsx"],
+      "components": [
+        "web/src/components/acp/ApprovalCard.tsx",
+        "web/src/components/acp/PlanModal.tsx"
+      ],
       "notes": "Destructive holds run by mouse, touch, or Space/Enter held 800ms; release, button blur, window blur, and page hiding cancel. Offline buttons are disabled and dimmed. A rejected submit re-enables every decision. Card and modal order decisions Allow, Always, Deny."
     },
     {
@@ -5043,15 +5496,24 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/acp-plan-modal.spec.ts"],
-      "components": ["web/src/components/acp/PlanModal.tsx", "web/src/components/Dialog.tsx"],
+      "components": [
+        "web/src/components/acp/PlanModal.tsx",
+        "web/src/components/Dialog.tsx"
+      ],
       "notes": "On a short 390px screen an answer list wraps inside a bounded, scrollable footer; every action stays inside the panel and Dismiss is reachable by scrolling."
     },
     {
       "id": "acp.markdown",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/Markdown.test.tsx", "src/components/acp/__tests__/artifactMedia.test.tsx"],
-      "components": ["web/src/components/acp/Markdown.tsx", "web/src/components/acp/artifactMedia.tsx"]
+      "specs": [
+        "src/components/acp/Markdown.test.tsx",
+        "src/components/acp/__tests__/artifactMedia.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/Markdown.tsx",
+        "web/src/components/acp/artifactMedia.tsx"
+      ]
     },
     {
       "id": "acp.file-links",
@@ -5072,7 +5534,10 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-structured-view.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/Markdown.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Markdown.tsx"
+      ]
     },
     {
       "id": "acp.tool-cards",
@@ -5095,7 +5560,10 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/acp/activityMessages.test.ts"],
-      "components": ["web/src/components/acp/AcpRuntime.tsx", "web/src/lib/acpTypes.ts"]
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/lib/acpTypes.ts"
+      ]
     },
     {
       "id": "acp.tool-density",
@@ -5108,7 +5576,10 @@
       "id": "acp.tool-output-wrap",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["src/components/acp/WrapToggle.test.tsx", "tests/acp-tool-output-wrap.spec.ts"],
+      "specs": [
+        "src/components/acp/WrapToggle.test.tsx",
+        "tests/acp-tool-output-wrap.spec.ts"
+      ],
       "components": ["web/src/components/acp/WrapToggle.tsx"]
     },
     {
@@ -5147,13 +5618,19 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/PromptStrips.tsx"
+      ]
     },
     {
       "id": "acp.session-notices",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/SessionNoticesStrip.test.tsx", "src/lib/acpTypes.test.ts"],
+      "specs": [
+        "src/components/acp/SessionNoticesStrip.test.tsx",
+        "src/lib/acpTypes.test.ts"
+      ],
       "components": [
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -5191,15 +5668,24 @@
       "id": "acp.queued-strip-tooltip",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/acp-queued-tooltip.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
-      "components": ["web/src/components/acp/PromptStrips.tsx", "web/src/components/acp/StructuredView.tsx"],
+      "specs": [
+        "tests/acp-queued-tooltip.spec.ts",
+        "src/components/acp/QueuedPromptsStrip.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/PromptStrips.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
       "reason": "The queued-messages header is a keyboard-reachable Tooltip trigger, not a title, and says the Daemon holds the queue; a strip with an unconfirmed row says it isn't sent yet."
     },
     {
       "id": "acp.queue-send-now",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx", "src/components/acp/Composer.test.tsx"],
+      "specs": [
+        "src/components/acp/QueuedPromptsStrip.test.tsx",
+        "src/components/acp/Composer.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/Composer.tsx",
@@ -5232,21 +5718,33 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/acp-typing-keeps-pin.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/composerInput.ts"]
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/composerInput.ts"
+      ]
     },
     {
       "id": "acp.mobile-jump-to-bottom",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-mobile-jump-to-bottom.spec.ts", "src/components/acp/useTranscriptScroll.test.tsx"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/useTranscriptScroll.ts"],
+      "specs": [
+        "tests/acp-mobile-jump-to-bottom.spec.ts",
+        "src/components/acp/useTranscriptScroll.test.tsx"
+      ],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/useTranscriptScroll.ts"
+      ],
       "notes": "The existing five mobile stories preserve reader escape, streaming follow, reload and collapse behavior. Composer growth waits for its real final textarea and grid heights, observes the pin beyond the chrome-follow window and captures the grown pinned surface. Hook consumers distinguish a coarse viewport resize from an actual reader gesture while retaining the unchanged coarse fold-movement contract."
     },
     {
       "id": "acp.tool-stopped-sweep",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/ToolCards.render.test.tsx", "src/components/acp/activityMessages.test.ts"],
+      "specs": [
+        "src/components/acp/ToolCards.render.test.tsx",
+        "src/components/acp/activityMessages.test.ts"
+      ],
       "components": [
         "web/src/components/acp/AcpRuntime.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -5265,13 +5763,19 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/composer-controls.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/ToolCards.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/ToolCards.tsx"
+      ]
     },
     {
       "id": "acp.todo-group-fold",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/ToolCards.render.test.tsx", "src/components/acp/activityMessages.test.ts"],
+      "specs": [
+        "src/components/acp/ToolCards.render.test.tsx",
+        "src/components/acp/activityMessages.test.ts"
+      ],
       "components": [
         "web/src/components/acp/AcpRuntime.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -5521,7 +6025,10 @@
       "id": "acp.container-gone-read-only",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/container-gone.spec.ts", "src/components/acp/__tests__/ContainerGoneCard.test.tsx"],
+      "specs": [
+        "tests/container-gone.spec.ts",
+        "src/components/acp/__tests__/ContainerGoneCard.test.tsx"
+      ],
       "components": ["web/src/components/acp/ContainerGoneCard.tsx"],
       "notes": "Where the server refuses a restart (read-only and CityHall), the card keeps the heading and says \"This Session's sandbox container is gone. Ask the owner to recreate the container.\" whatever the Session's state, offers no actions, and the composer's placeholder says the same; Details still shows the server's message."
     },
@@ -5548,7 +6055,10 @@
       "id": "acp.startup-error-banner-actions",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-startup-error-banner.spec.ts", "src/components/acp/__tests__/StartupErrorBanner.test.tsx"],
+      "specs": [
+        "tests/acp-startup-error-banner.spec.ts",
+        "src/components/acp/__tests__/StartupErrorBanner.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/StartupErrorBanner.tsx",
         "web/src/components/acp/RecoveryActionRow.tsx",
@@ -5605,7 +6115,10 @@
       "id": "acp.empty-state-not-running",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/acp-startup-error-banner.spec.ts", "tests/acp-structured-view.spec.ts"],
+      "specs": [
+        "tests/acp-startup-error-banner.spec.ts",
+        "tests/acp-structured-view.spec.ts"
+      ],
       "components": ["web/src/components/acp/StructuredView.tsx"],
       "notes": "An empty transcript under a startup error says <Agent> isn't running. and, during a Retry, <Agent> isn't running yet., with no starter prompts either way; the hint and starter prompts come back once the Agent starts. Archived and trashed Sessions show neither."
     },
@@ -5633,15 +6146,25 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/sandbox-login-dialog.spec.ts"],
-      "components": ["web/src/components/SandboxLoginDialog.tsx", "web/src/components/ElevationPrompt.tsx"],
+      "components": [
+        "web/src/components/SandboxLoginDialog.tsx",
+        "web/src/components/ElevationPrompt.tsx"
+      ],
       "notes": "Initial focus, Tab order, focus and the typed value after a rejected code, Escape cancelling the login, and the real passphrase prompt a code raises sitting above the dialog and taking pointer clicks."
     },
     {
       "id": "acp.startup-error-banner-live",
       "kind": "live-playwright",
       "risk": "high",
-      "specs": ["tests/live/acp-worker-api.spec.ts", "tests/live/acp-stories/agent-status.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "src/server/api/acp.rs", "src/acp/acp_client/"]
+      "specs": [
+        "tests/live/acp-worker-api.spec.ts",
+        "tests/live/acp-stories/agent-status.spec.ts"
+      ],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "src/server/api/acp.rs",
+        "src/acp/acp_client/"
+      ]
     },
     {
       "id": "read-only.mode",
@@ -5702,7 +6225,10 @@
       "id": "projects-form-modal",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/ProjectFormModal.test.tsx", "src/lib/projectMoreOptions.test.ts"],
+      "specs": [
+        "src/components/__tests__/ProjectFormModal.test.tsx",
+        "src/lib/projectMoreOptions.test.ts"
+      ],
       "components": [
         "web/src/components/ProjectFormModal.tsx",
         "web/src/components/ProjectPluginSettings.tsx",
@@ -5721,37 +6247,60 @@
       "id": "projects-section-unit",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/ProjectsSection.test.tsx", "src/lib/__tests__/registeredProjects.test.ts"],
-      "components": ["web/src/components/ProjectsSection.tsx", "web/src/lib/registeredProjects.ts"],
+      "specs": [
+        "src/components/__tests__/ProjectsSection.test.tsx",
+        "src/lib/__tests__/registeredProjects.test.ts"
+      ],
+      "components": [
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/lib/registeredProjects.ts"
+      ],
       "notes": "Under Repository the section is \"Projects, no sessions\" and lists unpinned Projects without a live group; Groups draws no repository headers, so it is \"Projects\" and lists every registered Project once, pinned or with live sessions included, a pinned row marked ◆ (#5065). Compact is \"Projects\" under either grouping. A Project row names its Shift+F10 menu shortcut through aria-keyshortcuts and announces no menu (aria-haspopup); a read-only row carries neither (#6555)."
     },
     {
       "id": "story.settings-paired-terminal-sizing",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ],
       "notes": "Terminal UI sizing controls, labelled Paired terminal share of the split (%), Split only when at least this wide and Split only when at least this tall, expose bounds and global scope and save sparse numeric patches."
     },
     {
       "id": "story.settings-tmux-select",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "story.settings-new-session-mode",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/NewSessionModePatch.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/NewSessionModePatch.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "story.settings-tmux-mouse",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
@@ -5759,14 +6308,20 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/settings-theme.spec.ts"],
-      "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/ProfileSelector.tsx"]
+      "components": [
+        "web/src/components/SettingsView.tsx",
+        "web/src/components/settings/ProfileSelector.tsx"
+      ]
     },
     {
       "id": "story.shortcut-palette",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/command-palette.spec.ts"],
-      "components": ["web/src/components/command-palette/CommandPalette.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "settings.palette-entries",
@@ -5790,14 +6345,20 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/shortcuts.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "story.shortcut-help-key",
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/components/HelpOverlay.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/HelpOverlay.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "story.shortcut-settings-key",
@@ -5811,7 +6372,10 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/components/session-wizard/SessionWizard.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "story.shortcut-toggle-diff",
@@ -5830,7 +6394,10 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/command-palette.spec.ts"],
-      "components": ["web/src/components/command-palette/CommandPalette.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "story.sidebar-filter",
@@ -5858,14 +6425,20 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/shortcuts.spec.ts"],
-      "components": ["web/src/components/ContentSplit.tsx", "web/src/hooks/useKeyboardShortcuts.ts"]
+      "components": [
+        "web/src/components/ContentSplit.tsx",
+        "web/src/hooks/useKeyboardShortcuts.ts"
+      ]
     },
     {
       "id": "story.palette-session-switch",
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-stories/navigation.spec.ts"],
-      "components": ["web/src/components/command-palette/CommandPalette.tsx", "web/src/hooks/useCommandActions.ts"]
+      "components": [
+        "web/src/components/command-palette/CommandPalette.tsx",
+        "web/src/hooks/useCommandActions.ts"
+      ]
     },
     {
       "id": "story.sidebar-resize-persist",
@@ -5932,7 +6505,10 @@
       "id": "sidebar.queued-count-hook",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/__tests__/useAcpQueueCount.test.tsx", "src/hooks/useAcpSession.test.ts"],
+      "specs": [
+        "src/hooks/__tests__/useAcpQueueCount.test.tsx",
+        "src/hooks/useAcpSession.test.ts"
+      ],
       "components": ["web/src/components/WorkspaceSidebar.tsx"],
       "notes": "The count is the open session's live queue while it holds one, else the server's queued_count; a stored count or a failed queue list never wins, and a changed polled count re-lists."
     },
@@ -5960,21 +6536,30 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/agent-status.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/hooks/useRespawnSession.ts"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useRespawnSession.ts"
+      ]
     },
     {
       "id": "story.rate-limit-reset-across-turns",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/agent-status.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/lib/acpTypes.ts"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/lib/acpTypes.ts"
+      ]
     },
     {
       "id": "sidebar.rate-limit-summary",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/lib/rateLimitSummary.test.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/rateLimitSummary.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/lib/rateLimitSummary.ts"
+      ]
     },
     {
       "id": "story.sidebar-select-focuses-input",
@@ -6025,21 +6610,30 @@
       "kind": "mocked-playwright",
       "risk": "low",
       "specs": ["tests/dashboard.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/ProjectsSection.tsx"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/ProjectsSection.tsx"
+      ]
     },
     {
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-stories/projects.spec.ts"],
-      "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
+      "components": [
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/components/ProjectFormModal.tsx"
+      ]
     },
     {
       "id": "story.projects-edit",
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-stories/projects.spec.ts"],
-      "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
+      "components": [
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/components/ProjectFormModal.tsx"
+      ]
     },
     {
       "id": "story.projects-remove",
@@ -6067,7 +6661,10 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-stories/settings-theme.spec.ts"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/lib/theme.ts"]
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/lib/theme.ts"
+      ]
     },
     {
       "id": "story.settings-theme-custom-malformed",
@@ -6081,7 +6678,10 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/__tests__/SettingsView.themeSave.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/hooks/useResolvedTheme.ts"]
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/hooks/useResolvedTheme.ts"
+      ]
     },
     {
       "id": "story.settings-theme-failure-revert",
@@ -6099,44 +6699,64 @@
       "id": "settings.theme-cross-window-sync",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/theme-switch.spec.ts", "src/hooks/useResolvedTheme.test.tsx"],
-      "components": ["web/src/hooks/useResolvedTheme.ts", "web/src/hooks/useShikiTheme.ts", "web/src/lib/theme.ts"],
+      "specs": [
+        "tests/theme-switch.spec.ts",
+        "src/hooks/useResolvedTheme.test.tsx"
+      ],
+      "components": [
+        "web/src/hooks/useResolvedTheme.ts",
+        "web/src/hooks/useShikiTheme.ts",
+        "web/src/lib/theme.ts"
+      ],
       "notes": "A theme picked in one window repaints every other open window of the browser at once, including already-mounted syntax highlighting; a window refetches the theme when it becomes visible."
     },
     {
       "id": "story.settings-logging-level",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
       "id": "story.settings-snooze-duration",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
       "id": "story.settings-sound-toggle",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": ["web/src/components/settings/SchemaSection.tsx"]
     },
     {
       "id": "story.settings-sound-controls",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
       "components": ["web/src/components/settings/customWidgets.tsx"]
     },
     {
       "id": "story.settings-session-id-poller-threads",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"]
+      "specs": [
+        "src/components/settings/__tests__/SchemaFieldPatches.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/FormFields.tsx"
+      ]
     },
     {
       "id": "story.modal-about-copy-session-id",
@@ -6170,7 +6790,10 @@
       "id": "acp.story.approval-deny",
       "kind": "live-playwright",
       "risk": "high",
-      "specs": ["tests/live/acp-prompt-lifecycle.spec.ts", "src/components/acp/ApprovalCard.test.tsx"],
+      "specs": [
+        "tests/live/acp-prompt-lifecycle.spec.ts",
+        "src/components/acp/ApprovalCard.test.tsx"
+      ],
       "components": ["web/src/components/acp/ApprovalCard.tsx"]
     },
     {
@@ -6195,7 +6818,9 @@
       "id": "wizard.per-repo-base-branch",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/session-wizard/__tests__/ExtraReposPicker.test.tsx"],
+      "specs": [
+        "src/components/session-wizard/__tests__/ExtraReposPicker.test.tsx"
+      ],
       "components": [
         "web/src/components/session-wizard/steps/ExtraReposPicker.tsx",
         "web/src/components/session-wizard/steps/ProjectStep.tsx",
@@ -6223,7 +6848,10 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/session-trash.spec.ts"],
-      "components": ["web/src/components/DeleteSessionDialog.tsx", "web/src/components/WorkspaceSidebar.tsx"]
+      "components": [
+        "web/src/components/DeleteSessionDialog.tsx",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "story.mobile-toolbar-keys",
@@ -6251,7 +6879,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/agent-status.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PlanStrip.tsx"],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/PlanStrip.tsx"
+      ],
       "notes": "Legacy plan and plan_update checklists render; a matching plan_removed or a /clear hides the strip."
     },
     {
@@ -6266,7 +6897,10 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-structured-view.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/Composer.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Composer.tsx"
+      ]
     },
     {
       "id": "acp.story.composer-ios-dictation",
@@ -6287,14 +6921,20 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-structured-view.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/Markdown.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Markdown.tsx"
+      ]
     },
     {
       "id": "acp.story.chat-bubble-overflow",
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/acp-structured-view.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/Markdown.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Markdown.tsx"
+      ]
     },
     {
       "id": "acp.story.composer-mobile-usage",
@@ -6308,14 +6948,20 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-structured-view.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/SessionConfigControls.tsx"]
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx"
+      ]
     },
     {
       "id": "acp.story.composer-stop",
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/composer-controls.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ToolCards.tsx"]
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ToolCards.tsx"
+      ]
     },
     {
       "id": "acp.story.composer-queue-follow-up",
@@ -6350,7 +6996,10 @@
       "id": "acp.story.composer-draft-cleared-on-send",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/Composer.test.tsx", "src/components/acp/__tests__/AcpRuntime.test.tsx"],
+      "specs": [
+        "src/components/acp/Composer.test.tsx",
+        "src/components/acp/__tests__/AcpRuntime.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/AcpRuntime.tsx",
@@ -6363,7 +7012,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
-      "components": ["web/src/components/acp/AcpQueueDrainer.tsx", "web/src/App.tsx"]
+      "components": [
+        "web/src/components/acp/AcpQueueDrainer.tsx",
+        "web/src/App.tsx"
+      ]
     },
     {
       "id": "acp.story.queue-edit-message",
@@ -6392,7 +7044,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
-      "components": ["web/src/hooks/useAcpSession.ts", "web/src/components/acp/StructuredView.tsx"],
+      "components": [
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
       "notes": "A follow-up submitted while Clear all is pending stays in the Daemon queue and appears when the session is reopened (#6602)."
     },
     {
@@ -6416,14 +7071,20 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/acp-queue-clear.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/useComposerHooks.ts"],
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/useComposerHooks.ts"
+      ],
       "notes": "Clear works without Promise.withResolvers. Drafts and files survive the wait and reload. Resume leaves the draft for a manual send. Restoring a recalled draft leaves the command palette focused."
     },
     {
       "id": "acp.story.queue-recall-arrow",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/recallNav.test.ts", "src/components/acp/Composer.test.tsx"],
+      "specs": [
+        "src/components/acp/recallNav.test.ts",
+        "src/components/acp/Composer.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -6436,7 +7097,10 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/acp/Composer.test.tsx"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ComposerControls.tsx"]
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx"
+      ]
     },
     {
       "id": "acp.story.composer-slash-pick-no-arg",
@@ -6457,8 +7121,14 @@
       "id": "acp.story.queue-fold-unfold",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/acp/QueuedPromptsStrip.test.tsx", "src/components/acp/queuedPromptsLayout.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/PromptStrips.tsx"]
+      "specs": [
+        "src/components/acp/QueuedPromptsStrip.test.tsx",
+        "src/components/acp/queuedPromptsLayout.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/PromptStrips.tsx"
+      ]
     },
     {
       "id": "acp.story.fold-failed-tool-card",
@@ -6484,15 +7154,24 @@
         "src/components/acp/ThreadMessages.test.tsx",
         "tests/acp-tool-output-media.spec.ts"
       ],
-      "components": ["web/src/components/acp/ThreadMessages.tsx", "web/src/components/acp/ToolOutputMedia.tsx"],
+      "components": [
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/acp/ToolOutputMedia.tsx"
+      ],
       "notes": "A tool result's image, audio, link and resource blocks reach the card through the thread's tool part, so they render under it."
     },
     {
       "id": "acp.story.edit-card-diff-scroll",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/acp-structured-view.spec.ts", "src/components/diff/__tests__/StringDiff.test.tsx"],
-      "components": ["web/src/components/diff/StringDiff.tsx", "web/src/components/acp/ToolCards.tsx"]
+      "specs": [
+        "tests/acp-structured-view.spec.ts",
+        "src/components/diff/__tests__/StringDiff.test.tsx"
+      ],
+      "components": [
+        "web/src/components/diff/StringDiff.tsx",
+        "web/src/components/acp/ToolCards.tsx"
+      ]
     },
     {
       "id": "acp.edit-card-diff",
@@ -6518,7 +7197,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/queue.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useAcpSession.ts"]
+      "components": [
+        "web/src/components/acp/Composer.tsx",
+        "web/src/hooks/useAcpSession.ts"
+      ]
     },
     {
       "id": "acp.wide-screen-column",
@@ -6542,13 +7224,20 @@
         "src/lib/acpTypes.reducer.test.ts",
         "src/hooks/useAcpSession.test.ts"
       ],
-      "components": ["web/src/hooks/useAcpSession.ts", "web/src/lib/acpTypes.ts", "web/src/components/acp/Composer.tsx"]
+      "components": [
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/lib/acpTypes.ts",
+        "web/src/components/acp/Composer.tsx"
+      ]
     },
     {
       "id": "acp.auth-status",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/__tests__/AuthStatusHint.test.tsx", "src/lib/acpTypes.test.ts"],
+      "specs": [
+        "src/components/acp/__tests__/AuthStatusHint.test.tsx",
+        "src/lib/acpTypes.test.ts"
+      ],
       "components": [
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/SignInPopover.tsx",
@@ -6648,7 +7337,9 @@
       "kind": "mocked-playwright",
       "risk": "medium",
       "specs": ["tests/wizard.spec.ts"],
-      "components": ["web/src/components/session-wizard/steps/WorktreePanel.tsx"]
+      "components": [
+        "web/src/components/session-wizard/steps/WorktreePanel.tsx"
+      ]
     },
     {
       "id": "story.wizard-worktree-toggle",
@@ -6658,14 +7349,21 @@
         "src/components/session-wizard/__tests__/WorktreePanel.test.tsx",
         "src/components/session-wizard/__tests__/SessionWizard.projectWorktreeOverride.test.tsx"
       ],
-      "components": ["web/src/components/session-wizard/steps/WorktreePanel.tsx"]
+      "components": [
+        "web/src/components/session-wizard/steps/WorktreePanel.tsx"
+      ]
     },
     {
       "id": "story.wizard-group-field",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/wizard.spec.ts", "src/components/session-wizard/__tests__/GroupCombobox.test.tsx"],
-      "components": ["web/src/components/session-wizard/steps/GroupCombobox.tsx"],
+      "specs": [
+        "tests/wizard.spec.ts",
+        "src/components/session-wizard/__tests__/GroupCombobox.test.tsx"
+      ],
+      "components": [
+        "web/src/components/session-wizard/steps/GroupCombobox.tsx"
+      ],
       "notes": "The Group field reads the selected canonical daemon profile and counts only non-archived, non-trashed sessions. Selecting a create row commits its displayed trimmed path; Esc and blur keep typed text. The popup opens upward inside the sheet when needed."
     },
     {
@@ -6717,7 +7415,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/triage.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/sidebarSort.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/lib/sidebarSort.ts"
+      ]
     },
     {
       "id": "sidebar.project-pin",
@@ -6809,14 +7510,23 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SnoozeModal.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/SnoozeModal.tsx"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/SnoozeModal.tsx"
+      ]
     },
     {
       "id": "triage.empty-group-hide",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/__tests__/sidebarSort.test.ts", "tests/live/triage.spec.ts"],
-      "components": ["web/src/lib/sidebarSort.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "specs": [
+        "src/lib/__tests__/sidebarSort.test.ts",
+        "tests/live/triage.spec.ts"
+      ],
+      "components": [
+        "web/src/lib/sidebarSort.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sidebar.edit-workdir-name",
@@ -6833,8 +7543,14 @@
       "id": "sidebar.rename-success-warning",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/__tests__/WorkdirNameEdit.test.tsx"],
-      "components": ["web/src/lib/api.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/WorkdirNameEdit.test.tsx"
+      ],
+      "components": [
+        "web/src/lib/api.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sidebar.add-project",
@@ -6854,7 +7570,10 @@
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/native-session-receipts.spec.ts"],
-      "components": ["web/src/App.tsx", "web/src/components/sidebar/SessionActionProvider.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/sidebar/SessionActionProvider.tsx"
+      ],
       "description": "Actual canonical Multi-repo regrouping preserves the attach result, moved path, warning and failed restart until Done."
     },
     {
@@ -6862,7 +7581,10 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/workspaces.spec.ts"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/lib/api.ts"]
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/lib/api.ts"
+      ]
     },
     {
       "id": "sidebar.session-menu-tiers",
@@ -6885,7 +7607,10 @@
       "id": "sidebar.context-menu-clamp",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/__tests__/menuPosition.test.ts", "tests/sidebar-context-menu.spec.ts"],
+      "specs": [
+        "src/lib/__tests__/menuPosition.test.ts",
+        "tests/sidebar-context-menu.spec.ts"
+      ],
       "components": [
         "web/src/lib/menuPosition.ts",
         "web/src/components/WorkspaceSidebar.tsx",
@@ -6898,7 +7623,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx", "web/src/components/sidebar/RowBadges.tsx"],
+      "components": [
+        "web/src/components/WorkspaceSidebar.tsx",
+        "web/src/components/sidebar/RowBadges.tsx"
+      ],
       "notes": "A Structured view row whose worker is coming up reads Starting on its first start (acp_worker_start.kind first_start) and Resuming otherwise."
     },
     {
@@ -6976,7 +7704,10 @@
         "tests/sidebar-multi-session.spec.ts",
         "tests/sidebar-grouping.spec.ts"
       ],
-      "components": ["web/src/lib/sessionRowChrome.ts", "web/src/components/WorkspaceSidebar.tsx"]
+      "components": [
+        "web/src/lib/sessionRowChrome.ts",
+        "web/src/components/WorkspaceSidebar.tsx"
+      ]
     },
     {
       "id": "sidebar.bulk-triage-live",
@@ -6989,7 +7720,10 @@
       "id": "sidebar.archive-group",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-multi-session.spec.ts", "src/lib/__tests__/sidebarGroups.test.ts"],
+      "specs": [
+        "tests/sidebar-multi-session.spec.ts",
+        "src/lib/__tests__/sidebarGroups.test.ts"
+      ],
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
@@ -6997,7 +7731,10 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/acp/__tests__/SessionBanners.test.tsx"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ]
     },
     {
       "id": "onboarding.settings-tab-intros",
@@ -7048,7 +7785,10 @@
       "id": "shortcuts.single-source",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/__tests__/shortcuts.test.ts", "src/hooks/useKeyboardShortcuts.test.ts"],
+      "specs": [
+        "src/lib/__tests__/shortcuts.test.ts",
+        "src/hooks/useKeyboardShortcuts.test.ts"
+      ],
       "components": [
         "web/src/components/HelpOverlay.tsx",
         "web/src/lib/shortcuts.ts",
@@ -7071,14 +7811,20 @@
         "src/components/__tests__/SessionErrorPanel.test.tsx",
         "src/components/__tests__/LiveTerminalView.errorHold.test.tsx"
       ],
-      "components": ["web/src/components/SessionErrorPanel.tsx", "web/src/components/LiveTerminalView.tsx"],
+      "components": [
+        "web/src/components/SessionErrorPanel.tsx",
+        "web/src/components/LiveTerminalView.tsx"
+      ],
       "notes": "Opening a Terminal view Error Session shows <Session> reported an error with AoE's last_error verbatim, Copy error and Restart, instead of ensuring it, which would restart it and clear the error (#5055). Tapping the row reaches it on a phone. Restart starts the terminal once the Session leaves Error; read-only shows no Restart."
     },
     {
       "id": "sessions.error-none-recorded",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/session-error.spec.ts", "src/components/__tests__/SessionErrorPanel.test.tsx"],
+      "specs": [
+        "tests/session-error.spec.ts",
+        "src/components/__tests__/SessionErrorPanel.test.tsx"
+      ],
       "components": ["web/src/components/SessionErrorPanel.tsx"],
       "notes": "An Error Session without a last_error (or a whitespace-only one) says No details were recorded. Restart to try again. and offers no Copy."
     },
@@ -7091,7 +7837,10 @@
         "src/components/__tests__/LiveTerminalView.errorHold.test.tsx",
         "src/components/__tests__/SessionRowTriage.test.tsx"
       ],
-      "components": ["web/src/components/SessionErrorPanel.tsx", "web/src/components/sidebar/SessionRow.tsx"],
+      "components": [
+        "web/src/components/SessionErrorPanel.tsx",
+        "web/src/components/sidebar/SessionRow.tsx"
+      ],
       "notes": "An Error Session deleted from its panel keeps the panel without Restart. A Deleting row's glyph tooltip reads Deleting…."
     },
     {
@@ -7203,7 +7952,10 @@
       "id": "plugins.composer-actions",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/plugin/__tests__/PluginSlots.test.tsx", "src/components/acp/Composer.test.tsx"],
+      "specs": [
+        "src/components/plugin/__tests__/PluginSlots.test.tsx",
+        "src/components/acp/Composer.test.tsx"
+      ],
       "components": [
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/components/acp/Composer.tsx",
@@ -7215,14 +7967,20 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/hooks/__tests__/useProjects.test.tsx"],
-      "components": ["web/src/hooks/useProjects.ts", "web/src/hooks/app/useProjectActions.ts"]
+      "components": [
+        "web/src/hooks/useProjects.ts",
+        "web/src/hooks/app/useProjectActions.ts"
+      ]
     },
     {
       "id": "projects.served-profile-registry",
       "kind": "mocked-playwright",
       "risk": "high",
       "specs": ["tests/served-profile-browser.spec.ts"],
-      "components": ["web/src/hooks/useProjects.ts", "web/src/hooks/app/useProjectActions.ts"],
+      "components": [
+        "web/src/hooks/useProjects.ts",
+        "web/src/hooks/app/useProjectActions.ts"
+      ],
       "notes": "Focus refresh retains acknowledged registry on failure. Both same-tab rename origins refresh served-profile authority before implicit wizard registry reads."
     },
     {
@@ -7360,7 +8118,10 @@
       "id": "settings-restart-web-only-flags",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/settingRow.test.ts", "src/components/settings/__tests__/SettingRow.test.tsx"],
+      "specs": [
+        "src/lib/settingRow.test.ts",
+        "src/components/settings/__tests__/SettingRow.test.tsx"
+      ],
       "components": [
         "web/src/lib/settingRow.ts",
         "web/src/components/settings/SettingRow.tsx",
@@ -7382,7 +8143,11 @@
       "kind": "live-playwright",
       "risk": "medium",
       "specs": ["tests/live/acp-session-history.spec.ts"],
-      "components": ["web/src/lib/api.ts", "web/src/App.tsx", "web/src/components/SwitchViewDialog.tsx"]
+      "components": [
+        "web/src/lib/api.ts",
+        "web/src/App.tsx",
+        "web/src/components/SwitchViewDialog.tsx"
+      ]
     },
     {
       "id": "terminal-switch-command-selector-owed-ending",
@@ -7454,7 +8219,10 @@
         "src/lib/editingFocus.test.ts",
         "src/lib/staleIosInstall.test.ts"
       ],
-      "components": ["web/src/lib/editingFocus.ts", "web/src/lib/staleIosInstall.ts"],
+      "components": [
+        "web/src/lib/editingFocus.ts",
+        "web/src/lib/staleIosInstall.ts"
+      ],
       "notes": "The installed iOS app fills its window, whatever 100lvh or 100dvh report there, so the key row stays on screen with no band under it, also while iOS keeps the input focused after dropping the keyboard, and sits on the keyboard when it is up. A window short of the screen by the status bar, as iOS gives an iPhone app added while the page asked for a translucent bar, keeps the key row inside it, and the app tells the user to re-add it from Safari, since iOS reads the status bar style only when an app is added. Chromium's viewport units equal the window, so the spec reports an installed iOS app, lets the app mark itself, and rewrites its 100lvh/100dvh to iOS's readings; a device is the real check."
     },
     {
@@ -7504,14 +8272,20 @@
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/lib/__tests__/sessionRowChrome.test.ts"
       ],
-      "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/lib/sessionRowChrome.ts"],
+      "components": [
+        "web/src/components/sidebar/SessionRow.tsx",
+        "web/src/lib/sessionRowChrome.ts"
+      ],
       "notes": "A desktop Session row has a ⋯ ('Actions for <title>'), shown on hover, on focus and always on the open row, that opens the row's right-click menu; Right-clicking the ⋯ opens the same menu, not the browser's. Shift+F10 or the ContextMenu key on a focused row or ⋯ opens it too, and closing returns focus to whichever opened it. The row stays lit while the pointer is on its ⋯. #6425."
     },
     {
       "id": "acp.queued-strip-edit-hint",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/acp-queued-strip-controls.spec.ts", "src/components/acp/QueuedPromptsStrip.test.tsx"],
+      "specs": [
+        "tests/acp-queued-strip-controls.spec.ts",
+        "src/components/acp/QueuedPromptsStrip.test.tsx"
+      ],
       "components": ["web/src/components/acp/PromptStrips.tsx"],
       "notes": "Under the queued rows the strip says how to edit one (click it, or ↑ in an empty composer; Enter saves, Esc cancels), since touch shows no tooltip; a touch-only device gets the tap wording instead (tap a row, tap ✓ to save), in Vitest and in the spec's touch-emulated block; the row text keeps its Click to edit tooltip. An inline editor closes after a successful save and keeps the draft if the row becomes held. Every queued-row control shares one 32px minimum box around an unchanged icon or label. The spec measures the rendered box of the icon Send now, Drop, the long-prompt toggle and the editor's Save at 1280px and 375px, where the hint is visible and wraps without horizontal scroll. Vitest pins the box class on Stop and send, Start and send, the unavailable forms and a blocked row (which renders the unavailable control). #6403."
     },

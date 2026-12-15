@@ -548,7 +548,6 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/{id}/uninstall"),
     ("POST", "/api/plugins/{id}/update/apply"),
     ("POST", "/api/plugins/{id}/update/dismiss"),
-    ("POST", "/api/plugins/agent-extensions/decision"),
     ("POST", "/api/plugins/commands/{fqid}/invoke"),
     // Plugin suggestions.
     ("POST", "/api/suggestions/refresh"),
@@ -2249,12 +2248,6 @@ mod tests {
         ("POST", "/api/passkeys/register/finish", Elevation::Elevated, "{}"),
         ("POST", "/api/passkeys/register/start", Elevation::Elevated, "{}"),
         ("DELETE", "/api/passkeys/{id}", Elevation::Elevated, "{}"),
-        (
-            "POST",
-            "/api/plugins/agent-extensions/decision",
-            Elevation::Elevated,
-            "{\"plugin_id\":\"p\",\"plugin_version\":\"1\",\"tool\":\"claude\",\"profile\":\"default\",\"action\":\"skip\"}",
-        ),
         ("POST", "/api/plugins/commands/{fqid}/invoke", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/install", Elevation::Elevated, "{\"source\":\"s\",\"expected_fingerprint\":\"f\"}"),
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
