@@ -1932,13 +1932,22 @@
       "id": "profiles.page",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/profiles-page.spec.ts"],
+      "specs": [
+        "tests/profiles-page.spec.ts",
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/__tests__/SettingsView.schema-load.test.tsx"
+      ],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/profiles/refusedDrafts.ts",
+        "web/src/components/settings/SettingsHeader.tsx",
+        "web/src/components/settings/settingsSubPage.ts",
         "web/src/components/SettingsView.tsx",
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
-      ]
+      ],
+      "notes": "With two or more Profiles: a list tagging the one that opens by default, New Profile, and the picked Profile's name with Rename, Make default and Delete (neither on the default), Delete confirming in the page and Cancel sending nothing, with focus back on Delete when the confirm closes without deleting; the Description saves once typing pauses (more typing restarts the wait), says Saved only while the field holds the saved text, or that it couldn't save with Try again (which keeps focus in the field); a rename or delete first sends unsaved text or waits for the newest save in flight (never resending older refused text), leaving the Profile shown (another Profile's row, New Profile, a rename or an Edit configuration page) stops while the description didn't save, a delete goes on regardless, and the Description takes no edits until every one that is waiting has finished; text not yet saved when Back, Forward or a resize shows another Profile is kept, saved, and on refusal reported in a banner naming its Profile, whose page shows it again with Try again, even after the Profile shown leaves the list or a delete leaves one Profile; a refusal that lands after the page unmounts (leaving for another Settings page) comes back with the banner, and its text with Try again, when the page does, until a later save commits or the Profile is deleted (in memory, so a reload drops it); a deleted Profile's refused text leaves no banner for a later Profile of that name; an Edit configuration page also waits on those kept fields and stays while any didn't save. A rename form names the Profile it opened on and closes once another is shown. Try again after a failed first load selects the default Profile. With one Profile: the explainer, its name and New Profile, plus its Description with Try again only while that holds text that didn't save. On a phone the list, then the picked Profile in its place as its own history entry, titled in the header with its name (no explainer and no second name, focus on that title, Rename in one group beside Make default and Delete, a rename retitles it): the Settings header's back and the browser's Back return to the list (focus back on its row), then to Settings. A Profile picked after widening is the one the phone's page shows on narrowing again, and the Profile a history entry names is the one shown and edited at any width, so a resize never switches it (Forward after a wide pick, a reload while wide, typing then widening), and a rename while wide retitles the phone's page for that Profile, while a delete while wide leaves it for the list. With one Profile, its Edit configuration links, hooks and MCP toggles show under its name, on a phone too. Widening while typing in a phone's Profile page keeps focus in Description. When the Settings schema fails to load, the configuration area shows the failure with Retry instead of hiding Edit configuration, and Profile management stays. Read-only shows no changes."
     },
     {
       "id": "web.primary-button-on-brand",
@@ -1962,9 +1971,15 @@
       "id": "profiles.edit-links",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"],
-      "notes": "A Profile's Edit configuration buttons each open their Settings page scoped to the Profile with ?profile=, Trash included, so the Profile's trash overrides stay reachable."
+      "specs": [
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts"
+      ],
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/settings/settingsRoutes.ts"
+      ],
+      "notes": "A Profile's Edit configuration buttons are the Settings pages that show the Profile picker, each page holding a field a Profile can override (Trash, Tmux, Updates and MCP servers included), and each opens its page scoped to the Profile with ?profile=. With no such page, there is no Edit configuration heading."
     },
     {
       "id": "profiles.hooks-readonly",
@@ -1995,8 +2010,17 @@
       "id": "profiles.description-edit-race",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"]
+      "specs": [
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/settings/__tests__/ProfileSelector.test.tsx"
+      ],
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/profiles/refusedDrafts.ts",
+        "web/src/components/settings/ProfileSelector.tsx"
+      ],
+      "notes": "Saves and Profile actions that finish late: a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",
