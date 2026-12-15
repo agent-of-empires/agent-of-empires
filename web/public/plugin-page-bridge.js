@@ -60,25 +60,28 @@
     port.addEventListener("message", onPortMessage);
     if (port.start) port.start();
     restoreParent();
+    // Discovery is over, so stop holding the page's channels.
+    channels = [];
+    if (Wrapped && window.MessageChannel === Wrapped) window.MessageChannel = RealChannel;
   }
 
   function capture(message, transfer) {
     if (port || !message || message.aoeBridge !== 1 || message.method !== "ready" || !transfer) return;
     var list = typeof transfer.length === "number" ? transfer : [];
     for (var i = channels.length - 1; i >= 0; i--) {
-      if (list.indexOf(channels[i].port2) !== -1) {
-        attach(channels[i].port1);
-        return;
-      }
+      var channel = channels[i];
+      if (list.indexOf(channel.port2) !== -1) return attach(channel.port1);
+      if (list.indexOf(channel.port1) !== -1) return attach(channel.port2);
     }
   }
 
   var RealChannel = window.MessageChannel;
+  var Wrapped = null;
   if (typeof RealChannel === "function") {
-    var Wrapped = function MessageChannel() {
+    Wrapped = function MessageChannel() {
       if (!new.target) throw new TypeError("Failed to construct 'MessageChannel'");
       var channel = new RealChannel();
-      channels.push(channel);
+      if (!port) channels.push(channel);
       return channel;
     };
     Wrapped.prototype = RealChannel.prototype;

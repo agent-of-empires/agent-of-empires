@@ -48,15 +48,15 @@ function listen(port: MessagePort) {
   return posts;
 }
 
-async function connect(win: PageWindow) {
+async function connect(win: PageWindow, transferred: "port1" | "port2" = "port2") {
   win.eval(`
     const channel = new MessageChannel();
     window.__port1 = channel.port1;
     window.__port2 = channel.port2;
-    parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: "n" } }, "*", [channel.port2]);
+    parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: "n" } }, "*", [channel.${transferred}]);
   `);
   await flush();
-  const port = win.__port2;
+  const port = win[`__${transferred}`];
   if (!port) throw new Error("ready did not open a port");
   return { port, posts: listen(port) };
 }
@@ -97,14 +97,21 @@ afterEach(() => {
 });
 
 describe("plugin-page-bridge.js", () => {
-  it("captures the ready port and preserves MessageChannel.prototype", async () => {
+  it.each(["port1", "port2"] as const)("captures a ready that transfers %s", async (transferred) => {
     const { win } = openPage();
     expect(win.eval("new MessageChannel() instanceof MessageChannel")).toBe(true);
-    const { posts } = await connect(win);
+    const { posts } = await connect(win, transferred);
     touch(win, "touchstart", win.document.body, 40, 20);
     await flush();
     expect(posts.at(-1)).toMatchObject({ method: "input.touch", params: { phase: "start", x: 40, y: 20 } });
     expect(posts.some((message) => message.method === "ready")).toBe(false);
+  });
+
+  it("gives the page its own MessageChannel back once connected, so later channels are not held", async () => {
+    const { win } = openPage();
+    expect(win.MessageChannel).not.toBe(window.MessageChannel);
+    await connect(win);
+    expect(win.MessageChannel).toBe(window.MessageChannel);
   });
 
   it("attach uses a port the page opened first", async () => {
