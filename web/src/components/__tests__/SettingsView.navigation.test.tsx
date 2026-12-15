@@ -534,11 +534,12 @@ describe("SettingsView navigation", () => {
     });
 
     it.each([
-      ["a wide screen's sidebar", true, "suggestions", null],
-      ["a phone's section list", false, null, "suggestions"],
+      ["a wide screen's sidebar", true, "suggestions", null, false],
+      ["a phone's section list", false, null, "suggestions", false],
+      ["a wide screen's sidebar after the window lost focus", true, "suggestions", null, true],
     ])(
       "moves focus to Theme in %s when an empty snapshot withdraws the focused Suggestions button",
-      async (_, wide, tab, stored) => {
+      async (_, wide, tab, stored, windowBlurred) => {
         vi.stubGlobal("matchMedia", () => ({ matches: wide, addEventListener() {}, removeEventListener() {} }));
         const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
           vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
@@ -547,6 +548,7 @@ describe("SettingsView navigation", () => {
         renderView(tab);
         const navButton = wide ? sidebarButton : listRow;
         navButton("Suggestions")!.focus();
+        if (windowBlurred) fireEvent.blur(navButton("Suggestions")!);
 
         (await asked)(NO_PROVIDERS);
 
@@ -556,7 +558,7 @@ describe("SettingsView navigation", () => {
     );
 
     it.each([
-      ["after focus left Settings for the body", (_: HTMLElement) => (document.activeElement as HTMLElement).blur()],
+      ["after focus left Settings for the body", () => (document.activeElement as HTMLElement).blur()],
       ["while focus sits outside Settings", (outside: HTMLElement) => outside.focus()],
       [
         "after focus left Settings for another control, then the body",
@@ -581,22 +583,6 @@ describe("SettingsView navigation", () => {
 
       await waitFor(() => expect(heading()).toBe("Theme"));
       expect(document.activeElement).toBe(focused);
-    });
-
-    it("moves focus to Theme when the window lost focus from the Suggestions button before an empty snapshot", async () => {
-      vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
-      const asked = new Promise<(s: SuggestionsSnapshot) => void>((started) =>
-        vi.mocked(api.fetchSuggestions).mockImplementation(() => new Promise((answer) => started(answer))),
-      );
-      renderView("suggestions");
-      const suggestions = sidebarButton("Suggestions")!;
-      suggestions.focus();
-      fireEvent.blur(suggestions);
-
-      (await asked)(NO_PROVIDERS);
-
-      await waitFor(() => expect(heading()).toBe("Theme"));
-      expect(document.activeElement).toBe(sidebarButton("Theme"));
     });
 
     it("leaves Suggestions out of the sidebar of another page while its snapshot loads", () => {
