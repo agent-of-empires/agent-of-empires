@@ -4,7 +4,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 
 const surfaces = vi.fn();
 vi.mock("../../lib/api", () => ({
-  fetchSessionSurfaces: (id: string, signal?: AbortSignal) => surfaces(id, signal),
+  fetchSessionSurfaces: (id: string, signal?: AbortSignal) =>
+    surfaces(id, signal),
 }));
 
 const { entries } = vi.hoisted(() => ({
@@ -63,21 +64,28 @@ describe("useDeviceSurface", () => {
 
   it("re-reads when the Session's agent changes", async () => {
     surfaces.mockResolvedValue(paneWithFeed);
-    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
-      initialProps: { session: pane },
-    });
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: pane },
+      },
+    );
     await waitFor(() => expect(result.current.canChoose).toBe(true));
     const firstReads = surfaces.mock.calls.length;
 
     rerender({ session: { ...pane, tool: "omp" } as SessionResponse });
-    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(firstReads));
+    await waitFor(() =>
+      expect(surfaces.mock.calls.length).toBeGreaterThan(firstReads),
+    );
   });
 
   it("waits for the document instead of pinning cards on a pane", async () => {
     // Until the read answers, the runtime's own surface is the one shown, and the pane is not
     // remembered as a card pane, so a failed read cannot strand it on a panel with no feed.
     let answer: (document: typeof paneWithFeed | null) => void = () => {};
-    surfaces.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+    surfaces.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
     const { result } = renderHook(() => useDeviceSurface(pane));
     await waitFor(() => expect(surfaces).toHaveBeenCalledTimes(1));
     expect(result.current.surface).toBe("terminal");
@@ -85,15 +93,20 @@ describe("useDeviceSurface", () => {
 
     answer(paneWithFeed);
     await waitFor(() => expect(result.current.surface).toBe("structured"));
-    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id]),
+    );
   });
 
   it("does not re-read when only the Session's polled facts change", async () => {
     // Every timed poll delivers a new row object; only its scalars may trigger a read.
     surfaces.mockResolvedValue(paneWithFeed);
-    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
-      initialProps: { session: pane },
-    });
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: pane },
+      },
+    );
     await waitFor(() => expect(result.current.surface).toBe("structured"));
 
     rerender({
@@ -120,13 +133,49 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(result.current.surface).toBe("structured"));
   });
 
+  it("drops a remembered pane when returning to it and its read fails", async () => {
+    // The pane was drawn as cards, another Session is open, and the read on return fails:
+    // the failed read resolves it to its terminal, so its id must leave the prediction set
+    // instead of suppressing the keyboard on the next mobile selection.
+    const other = {
+      id: "pane-2",
+      view: "terminal",
+      tool: "claude",
+    } as SessionResponse;
+    surfaces.mockResolvedValueOnce(paneWithFeed);
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: pane },
+      },
+    );
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id]),
+    );
+
+    surfaces.mockResolvedValueOnce(paneWithFeed);
+    rerender({ session: other });
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id, other.id]),
+    );
+
+    surfaces.mockResolvedValue(null);
+    rerender({ session: pane });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() =>
+      expect(result.current.cardSessions.has(pane.id)).toBe(false),
+    );
+  });
+
   it("drops the cards it drew once this device defaults the pane to its terminal", async () => {
     // A pane drawn as cards must not stay a card Session after the device picks the terminal,
     // or the stack keeps a feed that is no longer on screen and a phone tap skips the keyboard.
     surfaces.mockResolvedValue(paneWithFeed);
     const { result, rerender } = renderHook(() => useDeviceSurface(pane));
     await waitFor(() => expect(result.current.surface).toBe("structured"));
-    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id]),
+    );
 
     act(() => result.current.choose("terminal"));
     await waitFor(() => expect(result.current.surface).toBe("terminal"));
@@ -150,9 +199,12 @@ describe("useDeviceSurface", () => {
       view: "structured",
       tool: "claude",
     } as SessionResponse;
-    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
-      initialProps: { session: worker },
-    });
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: worker },
+      },
+    );
     await waitFor(() => expect(result.current.surface).toBe("structured"));
 
     surfaces.mockImplementation(() => new Promise(() => {}));
@@ -166,7 +218,10 @@ describe("useDeviceSurface", () => {
     // back is what can make the document readable again.
     surfaces.mockResolvedValue(null);
     const { result } = renderHook(() => useDeviceSurface(pane));
-    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 5000 });
+    await waitFor(
+      () => expect(surfaces.mock.calls.length).toBeGreaterThanOrEqual(3),
+      { timeout: 5000 },
+    );
     expect(result.current.canChoose).toBe(false);
     const reads = surfaces.mock.calls.length;
 
@@ -174,7 +229,9 @@ describe("useDeviceSurface", () => {
     act(() => {
       window.dispatchEvent(new Event("online"));
     });
-    await waitFor(() => expect(surfaces.mock.calls.length).toBeGreaterThan(reads));
+    await waitFor(() =>
+      expect(surfaces.mock.calls.length).toBeGreaterThan(reads),
+    );
     await waitFor(() => expect(result.current.surface).toBe("structured"));
   });
 
@@ -185,7 +242,9 @@ describe("useDeviceSurface", () => {
 
     act(() => {
       localStorage.setItem("aoe-web-surface-preference", "terminal");
-      window.dispatchEvent(new StorageEvent("storage", { key: "aoe-web-surface-preference" }));
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "aoe-web-surface-preference" }),
+      );
     });
     await waitFor(() => expect(result.current.surface).toBe("terminal"));
   });
@@ -200,10 +259,15 @@ describe("useDeviceSurface", () => {
       tool: "claude",
     } as SessionResponse;
     surfaces.mockResolvedValue(paneWithFeed);
-    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
-      initialProps: { session: pane },
-    });
-    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: pane },
+      },
+    );
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id]),
+    );
 
     rerender({ session: other });
     await waitFor(() => expect(result.current.surface).toBe("structured"));
@@ -242,10 +306,15 @@ describe("useDeviceSurface", () => {
     } as SessionResponse;
     const workerDoc = { ...paneWithFeed, runtime: "worker", terminal: null };
     surfaces.mockResolvedValue(paneWithFeed);
-    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
-      initialProps: { session: pane },
-    });
-    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+    const { result, rerender } = renderHook(
+      ({ session }) => useDeviceSurface(session),
+      {
+        initialProps: { session: pane },
+      },
+    );
+    await waitFor(() =>
+      expect([...result.current.cardSessions]).toEqual([pane.id]),
+    );
 
     rerender({ session: other });
     await waitFor(() => expect(result.current.surface).toBe("structured"));

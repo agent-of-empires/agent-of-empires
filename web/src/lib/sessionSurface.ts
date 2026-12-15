@@ -30,12 +30,17 @@ export function defaultSurface(view: "terminal" | "structured"): Surface {
 }
 
 /** A Session's runtime, as the two surfaces name it. */
-export function sessionRuntime(session: { view?: "terminal" | "structured" }): "terminal" | "structured" {
+export function sessionRuntime(session: {
+  view?: "terminal" | "structured";
+}): "terminal" | "structured" {
   return session.view === "structured" ? "structured" : "terminal";
 }
 
 /** The surface a device's preference names, `auto` following the runtime. */
-export function preferredSurface(preference: SurfacePreference, view: "terminal" | "structured"): Surface {
+export function preferredSurface(
+  preference: SurfacePreference,
+  view: "terminal" | "structured",
+): Surface {
   return preference === "auto" ? defaultSurface(view) : preference;
 }
 
@@ -50,7 +55,10 @@ export function unopenedSurface(
   session: { id: string; view?: "terminal" | "structured" },
   cardSessions: ReadonlySet<string>,
 ): Surface {
-  return sessionRuntime(session) === "structured" || cardSessions.has(session.id) ? "structured" : "terminal";
+  return sessionRuntime(session) === "structured" ||
+    cardSessions.has(session.id)
+    ? "structured"
+    : "terminal";
 }
 
 /**
@@ -59,7 +67,10 @@ export function unopenedSurface(
  * cards have neither, so keys buffered for one would only reach the agent once this device
  * opens the terminal.
  */
-export function selectionRaisesKeyboard(session: { view?: "terminal" | "structured" }, surface: Surface): boolean {
+export function selectionRaisesKeyboard(
+  session: { view?: "terminal" | "structured" },
+  surface: Surface,
+): boolean {
   return sessionRuntime(session) === "structured" || surface === "terminal";
 }
 
@@ -76,11 +87,13 @@ export function resolveSurface(
   read: SurfaceRead = surfaces ? "ready" : "pending",
   drawn: Surface | null = null,
 ): Surface {
-  if (!surfaces) return read === "pending" && drawn ? drawn : defaultSurface(view);
+  if (!surfaces)
+    return read === "pending" && drawn ? drawn : defaultSurface(view);
   const wanted = preferredSurface(preference, view);
   // A pane runtime whose plugin feeds no transcript has no cards to draw, and the terminal is
   // the surface it does serve. A worker's agent is a piped adapter, so it has no terminal.
-  if (wanted === "structured" && !hasStructuredSurface(surfaces)) return surfaces.terminal ? "terminal" : "structured";
+  if (wanted === "structured" && !hasStructuredSurface(surfaces))
+    return surfaces.terminal ? "terminal" : "structured";
   if (wanted === "terminal" && !surfaces.terminal) return "structured";
   return wanted;
 }
@@ -95,24 +108,28 @@ export function structuredCandidates(
   sessions: readonly SessionResponse[],
   cardSessions: ReadonlySet<string>,
 ): SessionResponse[] {
-  return sessions.filter((session) => session.view === "structured" || cardSessions.has(session.id));
+  return sessions.filter(
+    (session) => session.view === "structured" || cardSessions.has(session.id),
+  );
 }
 
 /**
  * The same set as ids, for the device state that remembers which panes drew cards. Only a
- * document that answered counts: a preference drawn while the read is in flight is a guess.
- * A document that resolves the pane back to its terminal drops the id, so the stack, the tap
- * prediction and the keyboard decision stop treating that pane as cards.
+ * settled read counts: a preference drawn while the read is in flight is a guess, while a
+ * failed read resolves to the runtime's own surface. A document or a failed read that
+ * resolves the pane back to its terminal drops the id, so the stack, the tap prediction and
+ * the keyboard decision stop treating that pane as cards.
  */
 export function cardSessionIds(
   previous: ReadonlySet<string>,
   session: SessionResponse | null,
   surface: Surface,
-  ready: boolean,
+  settled: boolean,
 ): ReadonlySet<string> {
-  if (!ready || !session || session.view === "structured") return previous;
+  if (!settled || !session || session.view === "structured") return previous;
   const had = previous.has(session.id);
-  if (surface === "structured") return had ? previous : new Set(previous).add(session.id);
+  if (surface === "structured")
+    return had ? previous : new Set(previous).add(session.id);
   if (!had) return previous;
   const next = new Set(previous);
   next.delete(session.id);
