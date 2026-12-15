@@ -340,7 +340,7 @@ import { useFirstSessionOpen, useSetupStatus } from "./hooks/useSetupStatus";
 import { shouldOpenFirstSession } from "./lib/setup";
 import type { WizardPrefill } from "./components/session-wizard/SessionWizard";
 import { DialogLoading } from "./components/DialogLoading";
-import type { NewSessionLike } from "./components/acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
