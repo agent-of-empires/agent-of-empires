@@ -71,9 +71,7 @@ fn filter_key_opens_a_dialog_with_status_and_agent_counts() {
         .find(|line| line.contains("Waiting"))
         .expect("the Waiting option is listed");
     assert!(
-        waiting
-            .trim_end_matches(|c: char| c == '│' || c == ' ')
-            .ends_with('1'),
+        waiting.trim_end_matches(['│', ' ']).ends_with('1'),
         "the option ends with its row count\n{waiting}"
     );
 
