@@ -400,6 +400,39 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/");
   });
 
+  test("focus on Back follows it across the breakpoint both ways, and stays put on anything else", async ({ page }) => {
+    await mockApis(page, [PAGE]);
+    await page.goto("/plugins/acme.kit/board");
+    const frame = page.getByTestId("plugin-page-frame");
+    await expect(frame).toBeVisible();
+    const wideBack = page.getByRole("banner").getByRole("button", { name: "Back", exact: true });
+    const phoneBack = page.getByTestId("plugin-page-header").getByRole("button", { name: "Back", exact: true });
+    const resize = async (width: number) => {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(width < 768 ? phoneBack : wideBack).toBeVisible();
+      await expect(width < 768 ? wideBack : phoneBack).toHaveCount(0);
+    };
+
+    await wideBack.focus();
+    for (const width of [767, 768, 375, 800]) {
+      await resize(width);
+      await expect(width < 768 ? phoneBack : wideBack, `at ${width}px`).toBeFocused();
+    }
+
+    await frame.focus();
+    for (const width of [767, 768]) {
+      await resize(width);
+      await expect(frame, `at ${width}px`).toBeFocused();
+    }
+
+    // Nothing focused stays that way.
+    await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+    for (const width of [767, 768]) {
+      await resize(width);
+      expect(await page.evaluate(() => document.activeElement === document.body), `at ${width}px`).toBe(true);
+    }
+  });
+
   test("the page round-trips every bridge method and follows theme changes without reloading", async ({ page }) => {
     await mockApis(page, [WRITE_PAGE]);
     await page.route(`**${PAGE.url}`, (r) =>
