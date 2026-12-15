@@ -10,6 +10,9 @@ describe("visibleToolbarKeys", () => {
     expect(visibleToolbarKeys(["esc", "paste"], true)).toEqual(["ctrl", "esc", "paste"]);
     expect(visibleToolbarKeys(["paste", "ctrl", "esc"], true)).toEqual(["paste", "ctrl", "esc"]);
     expect(visibleToolbarKeys(["paste", "ctrl", "esc"], false)).toEqual(["paste", "esc"]);
+    expect(visibleToolbarKeys(["paste", "ctrl", "esc"], false, true)).toEqual(["paste", "ctrl", "esc"]);
+    expect(visibleToolbarKeys(["ctrl"], false, true)).toEqual(["ctrl"]);
+    expect(visibleToolbarKeys(DEFAULT_TOOLBAR_KEYS, false, true)).toEqual(["esc", "tab", "paste"]);
     expect(visibleToolbarKeys([], true)).toEqual([]);
     expect(visibleToolbarKeys([], false)).toEqual([]);
     expect(fullWithoutCtrl).toHaveLength(MAX_TOOLBAR_KEYS);

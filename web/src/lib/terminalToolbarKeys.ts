@@ -87,11 +87,16 @@ export function toolbarKeySpec(id: ToolbarKeyId): ToolbarKeySpec {
 /**
  * Keys drawn for one keyboard state. While typing, Ctrl is present: a saved Ctrl keeps its place, and otherwise
  * it is inserted after Tab, or at the front when Tab is absent, dropping the last key when the row is already
- * full. While the keyboard is closed, Ctrl is omitted. An empty row stays empty.
+ * full. While the keyboard is closed, Ctrl is omitted, unless `keepSavedCtrl` leaves a saved Ctrl in place.
+ * An empty row stays empty.
  */
-export function visibleToolbarKeys(keys: readonly ToolbarKeyId[], keyboardUp: boolean): ToolbarKeyId[] {
+export function visibleToolbarKeys(
+  keys: readonly ToolbarKeyId[],
+  keyboardUp: boolean,
+  keepSavedCtrl = false,
+): ToolbarKeyId[] {
   if (keys.length === 0) return [];
-  if (!keyboardUp) return keys.filter((id) => id !== "ctrl");
+  if (!keyboardUp) return keepSavedCtrl ? [...keys] : keys.filter((id) => id !== "ctrl");
   if (keys.includes("ctrl")) return [...keys];
   const row = [...keys];
   if (row.length >= MAX_TOOLBAR_KEYS) row.pop();
