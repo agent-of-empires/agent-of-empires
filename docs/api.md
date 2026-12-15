@@ -156,6 +156,8 @@ tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
 `waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
+An omitted `sandbox` follows the project's own setting, then
+`sandbox.enabled_by_default`, when a container runtime is available.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
