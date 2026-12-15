@@ -587,7 +587,8 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         custom_instruction: None,
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
-        container_workdir: None,
+        // None makes attach ask the host container runtime (#7021).
+        container_workdir: Some("/workspace/aoe-test-sandbox".into()),
         workspace_root_identity: None,
     }
 }
