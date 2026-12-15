@@ -1209,6 +1209,7 @@ impl HomeView {
             None
         } else {
             self.current_setting_notice_text()
+                .map(|text| self.setting_notice_rows(&text, area.width))
         };
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
@@ -1217,8 +1218,8 @@ impl HomeView {
         if show_telemetry_ask {
             constraints.push(Constraint::Length(1));
         }
-        if setting_notice.is_some() {
-            constraints.push(Constraint::Length(1));
+        if let Some(rows) = &setting_notice {
+            constraints.push(Constraint::Length(rows.len() as u16));
         }
         if has_status_bar {
             constraints.push(Constraint::Length(1));
@@ -1355,8 +1356,8 @@ impl HomeView {
         if let Some(idx) = telemetry_ask_idx {
             self.render_telemetry_ask(frame, main_chunks[idx], theme);
         }
-        if let (Some(idx), Some(text)) = (setting_notice_idx, setting_notice.as_deref()) {
-            self.render_setting_notice(frame, main_chunks[idx], theme, text);
+        if let (Some(idx), Some(rows)) = (setting_notice_idx, setting_notice.as_deref()) {
+            self.render_setting_notice(frame, main_chunks[idx], theme, rows);
         }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
@@ -5186,14 +5187,55 @@ impl HomeView {
         frame.render_widget(bar, area);
     }
 
-    fn render_setting_notice(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, text: &str) {
+    fn setting_notice_dismiss_spans(&self, theme: &Theme) -> Vec<Span<'static>> {
         let key = Style::default().fg(theme.accent).bold();
-        let hint = Style::default().fg(theme.hint);
-        let dismiss = if self.home_takes_char('.') {
+        if self.home_takes_char('.') {
             vec![Span::styled("dismiss", key)]
         } else {
-            vec![Span::styled(".", key), Span::styled(" dismiss", hint)]
-        };
+            vec![
+                Span::styled(".", key),
+                Span::styled(" dismiss", Style::default().fg(theme.hint)),
+            ]
+        }
+    }
+
+    fn setting_notice_rows(&self, text: &str, width: u16) -> Vec<String> {
+        let dismiss_width = if self.home_takes_char('.') {
+            "dismiss"
+        } else {
+            ". dismiss"
+        }
+        .len();
+        let beside_dismiss = (width as usize).saturating_sub(dismiss_width + 3);
+        if beside_dismiss == 0 || rendered_width(text) <= beside_dismiss {
+            return vec![text.to_string()];
+        }
+        let head = prefix_within_width(text, (width as usize).saturating_sub(2));
+        match head.rfind(' ') {
+            Some(split) => vec![text[..split].to_string(), text[split + 1..].to_string()],
+            None => vec![text.to_string()],
+        }
+    }
+
+    fn render_setting_notice(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        rows: &[String],
+    ) {
+        let row_style = Style::default().bg(theme.selection);
+        let text_style = Style::default().fg(theme.text);
+        let (last, above) = rows.split_last().expect("a notice has a row");
+        for (i, row) in above.iter().enumerate() {
+            let row_area = Rect::new(area.x, area.y + i as u16, area.width, 1).intersection(area);
+            let line = Line::from(Span::styled(format!(" {row}"), text_style));
+            frame.render_widget(Paragraph::new(line).style(row_style), row_area);
+        }
+        let area =
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1).intersection(area);
+        let text = last.as_str();
+        let dismiss = self.setting_notice_dismiss_spans(theme);
         let dismiss_width = (dismiss.iter().map(Span::width).sum::<usize>() as u16).min(area.width);
         let dismiss_x = area.right().saturating_sub(dismiss_width + 1).max(area.x);
         let dismiss_rect = Rect::new(dismiss_x, area.y, dismiss_width, 1).intersection(area);
@@ -5205,21 +5247,12 @@ impl HomeView {
         let text = if lead == 0 {
             String::new()
         } else {
-            format!(
-                " {}",
-                crate::tui::components::text::truncate_to_width(text, lead.saturating_sub(2))
-            )
+            format!(" {}", truncate_to_width(text, lead.saturating_sub(2)))
         };
         let gap = lead.saturating_sub(Span::raw(text.as_str()).width());
-        let mut spans = vec![
-            Span::styled(text, Style::default().fg(theme.text)),
-            Span::raw(" ".repeat(gap)),
-        ];
+        let mut spans = vec![Span::styled(text, text_style), Span::raw(" ".repeat(gap))];
         spans.extend(dismiss);
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection)),
-            area,
-        );
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), area);
     }
 
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {

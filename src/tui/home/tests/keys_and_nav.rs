@@ -1999,13 +1999,22 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
 
 #[test]
 #[serial]
-fn setting_notice_dismiss_control_survives_80_columns_and_a_click_dismisses() {
+fn setting_notice_at_80_columns_wraps_onto_two_rows_and_a_click_on_dismiss_dismisses() {
     let mut env = create_test_env_with_sessions(2);
     assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
     show_pending_notices(&mut env, vec![attach_mode_notice()]);
 
     let shown = render_home_to_string(&mut env.view, 80, 24);
     let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    let rows: Vec<&str> = shown.lines().collect();
+    assert!(
+        rows[row as usize - 1].contains("Open a Session with"),
+        "{shown}"
+    );
+    assert!(
+        rows[row as usize].contains("Set it back in Settings, Interaction."),
+        "{shown}"
+    );
     assert!(!env.view.handle_setting_notice_click(col, row + 1));
     assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
 
