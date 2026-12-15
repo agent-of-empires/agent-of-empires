@@ -12,9 +12,7 @@ test.use({ ...devices["iPhone 13"] });
 const stateCard = (page: Page, state: string) =>
   page.getByTestId("acp-viewport").locator(`[data-testid="state-card"][data-state="${state}"]`);
 
-/** `tall`: the card is taller than the space between header and composer, so it ends at the composer and scrolling
- *  up brings its top clear of the header. */
-async function expectAtTranscriptEnd(page: Page, card: Locator, { tall = false } = {}) {
+async function expectAtTranscriptEnd(page: Page, card: Locator) {
   await expect(card).toBeVisible();
   expect(
     await card.evaluate((el) => el.closest("[data-phone-transcript]")?.lastElementChild?.contains(el) ?? false),
@@ -25,19 +23,7 @@ async function expectAtTranscriptEnd(page: Page, card: Locator, { tall = false }
   const composer = (await page.locator("[data-session-composer]").boundingBox())!;
   const headerEnd = header.y + header.height;
   expect(box.y + box.height, "above the composer").toBeLessThanOrEqual(composer.y);
-  if (!tall) {
-    expect(box.y, "clear of the floating header").toBeGreaterThanOrEqual(headerEnd);
-  } else {
-    expect(box.y, "taller than the space, so its top starts under the header").toBeLessThan(headerEnd);
-    await card.evaluate((el, by) => {
-      let scroller = el.parentElement;
-      while (scroller && scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement;
-      scroller?.scrollBy(0, by);
-    }, box.y - headerEnd);
-    await expect
-      .poll(async () => (await card.boundingBox())!.y, "clear of the floating header")
-      .toBeGreaterThanOrEqual(headerEnd - 1);
-  }
+  expect(box.y, "clear of the floating header").toBeGreaterThanOrEqual(headerEnd);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(
     0,
   );
@@ -88,7 +74,80 @@ test("a stopped Session's card starts it", async ({ page }) => {
   await expect.poll(() => spawns).toEqual(["POST"]);
 });
 
-test("an out-of-date adapter's card offers Use Terminal view, which asks before switching", async ({ page }) => {
+const ADAPTER_CASES = [
+  {
+    name: "an adapter the web dashboard may update",
+    detail: {
+      kind: "incompatible_agent_version",
+      package_name: "@agentclientprotocol/claude-agent-acp",
+      installed: "0.55.0",
+      required: "0.82.0",
+      install_command: "npm install -g @agentclientprotocol/claude-agent-acp@latest",
+      auto_install: true,
+    },
+    info: { install_allowed: true, install_blocked: null },
+    buttons: ["Update & restart", "Copy update command"],
+  },
+  {
+    name: "an adapter newer than this AoE",
+    detail: { kind: "unsupported_protocol_version", expected: "ProtocolVersion(1)", received: "ProtocolVersion(2)" },
+    info: {},
+    buttons: ["Use Terminal view", "Copy update command"],
+  },
+] as const;
+
+for (const c of ADAPTER_CASES) {
+  test(`${c.name}: its card shows its title and two actions on arrival, with the steps behind Details`, async ({
+    page,
+  }) => {
+    const mock = await mockAcpSession(page, {
+      title: "phone-adapter",
+      initialEvents: [{ IncompatibleAgent: { detail: c.detail } }],
+    });
+    await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
+      r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
+    );
+    await page.route("**/api/sessions/*/acp/install-info", (r) =>
+      r.fulfill({
+        json: {
+          agent: "claude",
+          display_name: "Claude",
+          install_command: "npm install -g @agentclientprotocol/claude-agent-acp@latest",
+          npm_installable: true,
+          sandboxed: false,
+          install_allowed: false,
+          install_blocked: "setting_off",
+          ...c.info,
+        },
+      }),
+    );
+    await page.route("**/api/system/update-status", (r) =>
+      r.fulfill({ json: { update_command: "aoe update", update_check_mode: "notify", current_version: "1.0.0" } }),
+    );
+    await openStructuredSession(page, mock);
+    const card = stateCard(page, "adapter");
+    const actions = c.buttons.map((name) => card.getByRole("button", { name }));
+    await expect(actions[1]).toBeVisible();
+    // Nothing scrolls first: the title and both actions sit between the header and the composer as the card arrives.
+    await expectAtTranscriptEnd(page, card);
+    const header = (await page.locator("header").first().boundingBox())!;
+    const composer = (await page.locator("[data-session-composer]").boundingBox())!;
+    for (const part of [card.getByRole("heading"), ...actions]) {
+      const box = (await part.boundingBox())!;
+      expect(box.y, "under the header").toBeGreaterThanOrEqual(header.y + header.height);
+      expect(box.y + box.height, "above the composer").toBeLessThanOrEqual(composer.y);
+    }
+    const [first, second] = await Promise.all(actions.map(async (a) => (await a.boundingBox())!));
+    expect(Math.abs(first.y - second.y), "both actions share one row").toBeLessThan(1);
+
+    await card.getByRole("button", { name: "Details" }).tap();
+    const lastStep = card.getByTestId("startup-error-step-2");
+    await lastStep.scrollIntoViewIfNeeded();
+    await expect(lastStep).toBeInViewport();
+  });
+}
+
+test("an adapter newer than this AoE: Use Terminal view asks before switching", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-adapter",
     initialEvents: [
@@ -111,7 +170,6 @@ test("an out-of-date adapter's card offers Use Terminal view, which asks before 
   );
   await openStructuredSession(page, mock);
   const card = stateCard(page, "adapter");
-  await expectAtTranscriptEnd(page, card, { tall: true });
   await card.getByRole("button", { name: "Use Terminal view" }).tap();
   await expect(page.getByTestId("switch-view-dialog")).toBeVisible();
 });

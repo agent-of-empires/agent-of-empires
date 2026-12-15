@@ -10,7 +10,8 @@ import {
 } from "../../lib/api";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { splitInstallHint, useAdapterInstall } from "./adapterRecovery";
-import { BUTTON_INLINE, CAPTION_INLINE } from "../../lib/surfaces";
+import { writeClipboard } from "../../lib/clipboard";
+import { BUTTON_INLINE, BUTTON_SECONDARY, CAPTION_INLINE } from "../../lib/surfaces";
 import { CommandBlock, InlineCode, RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
 import { StateCard } from "./StateCard";
 import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
@@ -126,8 +127,8 @@ const manualUpdates = (nightly: boolean) =>
     { method: "nix", label: "Nix", command: "nix profile upgrade agent-of-empires" },
   ] as const;
 
-/** Replaces the chat when the adapter compatibility check refuses the Session:
- *  the steps that fix it from here, or the command to run by hand. */
+/** Ends the transcript when the adapter compatibility check refuses the Session: what's wrong, the two actions that
+ *  fix it from here or carry on, and the steps behind Details. */
 export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateContainer, onSwitchToTerminal }: Props) {
   const info = useInstallInfo(sessionId, detail);
   const side = protocolSide(detail);
@@ -138,6 +139,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
   const name = info?.display_name ?? null;
   const stepOneId = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [recreating, setRecreating] = useState(false);
 
   const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
@@ -189,6 +191,8 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
   // A stopped container, even one reported after the failure, has its own screen; every other failed update gets this card.
   const updateFailed =
     webInstall && !containerDown && install.state === "failed" && install.errorCode !== "container_not_running";
+  // Update & restart is disabled until installs are allowed; its reason shows beside it, not behind Details.
+  const needsAllow = webInstall && !containerDown && info !== null && !allowed;
   const agent = name ?? "the Agent";
   const agentStart = name ?? "The Agent";
 
@@ -208,7 +212,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
     testId: "startup-error-update-restart",
     disabled: busy || !allowed,
     busy: updating,
-    describedBy: allowed ? undefined : stepOneId,
+    describedBy: needsAllow ? stepOneId : undefined,
   };
   const startContainer: RecoveryAction = {
     label: respawnState === "retrying" ? "Starting…" : "Start the container",
@@ -221,7 +225,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
   // AoE can't install this adapter itself, as opposed to a dashboard that may not.
   const notInstallable = !observer && "auto_install" in detail && !detail.auto_install;
   const allowStep = (
-    <Step n={1} id={stepOneId} title="Allow installs from the Web dashboard">
+    <Step n={1} title="Allow installs from the Web dashboard">
       Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
     </Step>
   );
@@ -262,10 +266,34 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
   const offersTerminal =
     !!onSwitchToTerminal &&
     (detail.kind === "unsupported_protocol_version" || detail.kind === "mismatched_agent_name" || notInstallable);
-  const actions = adapterNewer
-    ? [...(offersTerminal ? [terminal] : []), ...secondary]
-    : [primary, ...secondary, ...(offersTerminal ? [terminal] : [])];
+  // What a person runs by hand to fix it; none where update checks are off, since that needs a line per install method,
+  // or for a rejected proxy hello, whose fix is an update the steps can't name.
+  const handCommand = adapterNewer
+    ? aoeUpdate && !aoeUpdate.checksOff
+      ? aoeUpdate.command
+      : null
+    : detail.kind === "unsupported_protocol_version"
+      ? protocolCommand
+      : detail.kind === "invalid_proxy_hello"
+        ? null
+        : (manualCommand ?? containerHint);
+  const copy: RecoveryAction | null = handCommand
+    ? {
+        label: copied ? "Copied" : "Copy update command",
+        onClick: () => void writeClipboard(splitInstallHint(handCommand).command).then(setCopied),
+        testId: "startup-error-copy-command",
+      }
+    : null;
+  const fix = adapterNewer ? [] : [primary];
+  const offered = offersTerminal ? [terminal] : [];
+  // Two show: the fix from here then the command to run by hand, or, where the fix happens elsewhere, Terminal view
+  // then the command. The rest wait behind Details.
+  const actions = (
+    offersTerminal && !webInstall ? [terminal, copy, ...fix, ...secondary] : [...fix, copy, ...offered, ...secondary]
+  ).filter((a): a is RecoveryAction => a !== null);
   const [firstAction, ...moreActions] = actions;
+  const shownActions = moreActions.slice(0, 1);
+  const detailActions = moreActions.slice(1);
 
   return (
     // The alert wraps the whole card, so it is announced as the screen it replaced was.
@@ -298,171 +326,30 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
               {updateFailed ? failureLine(install.result, install.error) : versionLineFor(detail)}
             </p>
 
-            {updateFailed ? (
-              <>
-                {/* Installs turned off since the failure: Try again is disabled until the setting is back on. */}
-                {!allowed && (
-                  <ol className="mt-4 text-sm" data-testid="startup-error-steps">
-                    {allowStep}
-                  </ol>
-                )}
-                {fallback}
-              </>
-            ) : (
-              <>
-                {failsAgain && (
-                  <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
-                    {adapterNewer
-                      ? "The update finished, but the new adapter is newer than this AoE, so AoE needs updating instead. Follow the steps below."
-                      : "The update finished, but the adapter still fails the check, so the install didn't change the version it reports. Run the command below by hand, then Check again."}
-                  </p>
-                )}
-                {containerDown && (
-                  <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
-                    This Session's container isn't running, so the update has nowhere to run. Start the container, then
-                    update the adapter.
-                  </p>
-                )}
-
-                <ol className="mt-4 space-y-3 text-sm" data-testid="startup-error-steps">
-                  {detail.kind === "invalid_proxy_hello" ? (
-                    <>
-                      <Step n={1} title="Update the agent plugin or aoe">
-                        The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
-                      </Step>
-                      {!observer && <Step n={2} title="Click Check again" />}
-                    </>
-                  ) : adapterNewer && detail.kind === "unsupported_protocol_version" ? (
-                    <>
-                      <Step n={1} title="Update AoE on the Daemon's machine">
-                        This AoE speaks ACP protocol {protocolLabel(detail.expected)}, and the adapter speaks{" "}
-                        {protocolLabel(detail.received)}.
-                        {aoeUpdate?.checksOff ? (
-                          <div className="mt-2 space-y-2" data-testid="startup-error-aoe-update-manual">
-                            <p>
-                              Update checks are off on the Daemon's machine, so <Code>aoe update</Code> finds nothing to
-                              do. Run the line for how AoE was installed:
-                            </p>
-                            {manualUpdates(aoeUpdate.nightly).map(({ method, label, command }) => (
-                              <div key={method}>
-                                {label}
-                                <CommandBlock command={command} testId={`startup-error-aoe-update-${method}`} />
-                              </div>
-                            ))}
-                          </div>
-                        ) : (
-                          aoeUpdate && (
-                            <div className="mt-2">
-                              <CommandBlock
-                                {...splitInstallHint(aoeUpdate.command)}
-                                testId="startup-error-aoe-update-command"
-                              />
-                            </div>
-                          )
-                        )}
-                      </Step>
-                      <Step n={2} title="Then restart the Daemon">
-                        Run this, or restart it through your service manager. The adapter is checked again when the
-                        Daemon starts it.
-                        <div className="mt-2">
-                          <CommandBlock command={DAEMON_RESTART_COMMAND} testId="startup-error-restart-command" />
-                        </div>
-                      </Step>
-                    </>
-                  ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
-                    <>
-                      {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
-                      <Step
-                        n={protocolWaitsOnContainer ? 2 : 1}
-                        title={
-                          sandboxed
-                            ? "Update the adapter inside this Session's container"
-                            : "Update the adapter on the Daemon's machine"
-                        }
-                      >
-                        {protocolWaitsOnContainer && !protocolCommand ? "Once it's running, install" : "Install"} a
-                        version that speaks ACP protocol {protocolLabel(detail.expected)}; this one speaks{" "}
-                        {protocolLabel(detail.received)}.{protocolCommandBlock}
-                      </Step>
-                      {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
-                    </>
-                  ) : detail.kind === "unsupported_protocol_version" ? (
-                    <>
-                      {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
-                      <Step
-                        n={protocolWaitsOnContainer ? 2 : 1}
-                        title={`Install an adapter that speaks ACP protocol ${protocolLabel(detail.expected)}`}
-                      >
-                        This AoE speaks protocol {protocolLabel(detail.expected)}; the adapter speaks{" "}
-                        {protocolLabel(detail.received)}. Install an adapter version for protocol{" "}
-                        {protocolLabel(detail.expected)}, or update AoE.
-                        {protocolCommandBlock}
-                      </Step>
-                      {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
-                    </>
-                  ) : containerDown ? (
-                    <>
-                      <Step n={1} title="Click Start the container" />
-                      <Step n={2} title="Then update the adapter">
-                        The update comes back here once the container is running.
-                      </Step>
-                    </>
-                  ) : webInstall ? (
-                    <>
-                      {allowed ? (
-                        <Step n={1} id={stepOneId} done title="Installs from the Web dashboard are allowed" />
-                      ) : (
-                        allowStep
-                      )}
-                      {updating ? (
-                        <Step n={2} title={sandboxed ? "Updating inside the container" : `Updating ${agent}`}>
-                          {agentStart} restarts when it's done.
-                        </Step>
-                      ) : (
-                        <Step n={2} title={`Update ${agent}${sandboxed ? " in this sandbox" : ""}`}>
-                          AoE installs it {sandboxed ? "in this Session's container" : "where the Daemon runs"}, then
-                          restarts the Agent.
-                          {fallback}
-                        </Step>
-                      )}
-                    </>
-                  ) : manualWaitsOnContainer ? (
-                    <>
-                      <Step n={1} title="Click Check again to start the container" />
-                      <Step n={2} title={manualTitle}>
-                        {notInstallable && "AoE can't update this adapter for you. "}
-                        Once it's running, run this, then Check again:
-                        <div className="mt-2">{manualStep}</div>
-                      </Step>
-                    </>
-                  ) : (
-                    <>
-                      <Step n={1} title={manualTitle}>
-                        {notInstallable && (
-                          <p data-testid="startup-error-manual-why">
-                            AoE can't update this adapter for you. Run this{" "}
-                            {containerHint ? "inside this Session's container" : "on the Daemon's machine"}, then Check
-                            again.
-                          </p>
-                        )}
-                        {manualStep}
-                      </Step>
-                      <Step n={2} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
-                        {observer &&
-                          (info?.install_blocked === "cityhall"
-                            ? "A CityHall dashboard can't restart the agent."
-                            : "This dashboard is read-only, so it can't restart the agent.")}
-                      </Step>
-                    </>
-                  )}
-                </ol>
-              </>
+            {!updateFailed && failsAgain && (
+              <p data-testid="startup-error-fails-again" className="mt-3 text-sm text-status-error-text">
+                {adapterNewer
+                  ? "The update finished, but the new adapter is newer than this AoE, so AoE needs updating instead. Details has the steps."
+                  : "The update finished, but the adapter still fails the check, so the install didn't change the version it reports. Run the update command by hand, then Check again."}
+              </p>
+            )}
+            {!updateFailed && containerDown && (
+              <p data-testid="startup-error-container-down" className="mt-3 text-sm text-status-error-text">
+                This Session's container isn't running, so the update has nowhere to run. Start the container, then
+                update the adapter.
+              </p>
+            )}
+            {needsAllow && (
+              <p id={stepOneId} data-testid="startup-error-allow-hint" className="mt-3 text-sm text-text-secondary">
+                Allow installs from the Web dashboard first. Details says where.
+              </p>
             )}
 
             {!observer && firstAction && (
               <RecoveryActionRow
+                pair
                 primary={firstAction}
-                secondary={moreActions}
+                secondary={shownActions}
                 install={{
                   // The failed card and the stopped-container steps say this themselves.
                   error:
@@ -497,6 +384,167 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
               </button>
               {detailsOpen && (
                 <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-meta text-text-secondary">
+                  {updateFailed ? (
+                    <>
+                      {/* Installs turned off since the failure: Try again is disabled until the setting is back on. */}
+                      {!allowed && (
+                        <ol className="mt-4 text-sm" data-testid="startup-error-steps">
+                          {allowStep}
+                        </ol>
+                      )}
+                      {fallback}
+                    </>
+                  ) : (
+                    <ol className="mt-2 space-y-3 text-sm" data-testid="startup-error-steps">
+                      {detail.kind === "invalid_proxy_hello" ? (
+                        <>
+                          <Step n={1} title="Update the agent plugin or aoe">
+                            The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
+                          </Step>
+                          {!observer && <Step n={2} title="Click Check again" />}
+                        </>
+                      ) : adapterNewer && detail.kind === "unsupported_protocol_version" ? (
+                        <>
+                          <Step n={1} title="Update AoE on the Daemon's machine">
+                            This AoE speaks ACP protocol {protocolLabel(detail.expected)}, and the adapter speaks{" "}
+                            {protocolLabel(detail.received)}.
+                            {aoeUpdate?.checksOff ? (
+                              <div className="mt-2 space-y-2" data-testid="startup-error-aoe-update-manual">
+                                <p>
+                                  Update checks are off on the Daemon's machine, so <Code>aoe update</Code> finds
+                                  nothing to do. Run the line for how AoE was installed:
+                                </p>
+                                {manualUpdates(aoeUpdate.nightly).map(({ method, label, command }) => (
+                                  <div key={method}>
+                                    {label}
+                                    <CommandBlock command={command} testId={`startup-error-aoe-update-${method}`} />
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              aoeUpdate && (
+                                <div className="mt-2">
+                                  <CommandBlock
+                                    {...splitInstallHint(aoeUpdate.command)}
+                                    testId="startup-error-aoe-update-command"
+                                  />
+                                </div>
+                              )
+                            )}
+                          </Step>
+                          <Step n={2} title="Then restart the Daemon">
+                            Run this, or restart it through your service manager. The adapter is checked again when the
+                            Daemon starts it.
+                            <div className="mt-2">
+                              <CommandBlock command={DAEMON_RESTART_COMMAND} testId="startup-error-restart-command" />
+                            </div>
+                          </Step>
+                        </>
+                      ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
+                        <>
+                          {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
+                          <Step
+                            n={protocolWaitsOnContainer ? 2 : 1}
+                            title={
+                              sandboxed
+                                ? "Update the adapter inside this Session's container"
+                                : "Update the adapter on the Daemon's machine"
+                            }
+                          >
+                            {protocolWaitsOnContainer && !protocolCommand ? "Once it's running, install" : "Install"} a
+                            version that speaks ACP protocol {protocolLabel(detail.expected)}; this one speaks{" "}
+                            {protocolLabel(detail.received)}.{protocolCommandBlock}
+                          </Step>
+                          {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
+                        </>
+                      ) : detail.kind === "unsupported_protocol_version" ? (
+                        <>
+                          {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
+                          <Step
+                            n={protocolWaitsOnContainer ? 2 : 1}
+                            title={`Install an adapter that speaks ACP protocol ${protocolLabel(detail.expected)}`}
+                          >
+                            This AoE speaks protocol {protocolLabel(detail.expected)}; the adapter speaks{" "}
+                            {protocolLabel(detail.received)}. Install an adapter version for protocol{" "}
+                            {protocolLabel(detail.expected)}, or update AoE.
+                            {protocolCommandBlock}
+                          </Step>
+                          {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
+                        </>
+                      ) : containerDown ? (
+                        <>
+                          <Step n={1} title="Click Start the container" />
+                          <Step n={2} title="Then update the adapter">
+                            The update comes back here once the container is running.
+                          </Step>
+                        </>
+                      ) : webInstall ? (
+                        <>
+                          {allowed ? (
+                            <Step n={1} done title="Installs from the Web dashboard are allowed" />
+                          ) : (
+                            allowStep
+                          )}
+                          {updating ? (
+                            <Step n={2} title={sandboxed ? "Updating inside the container" : `Updating ${agent}`}>
+                              {agentStart} restarts when it's done.
+                            </Step>
+                          ) : (
+                            <Step n={2} title={`Update ${agent}${sandboxed ? " in this sandbox" : ""}`}>
+                              AoE installs it {sandboxed ? "in this Session's container" : "where the Daemon runs"},
+                              then restarts the Agent.
+                              {fallback}
+                            </Step>
+                          )}
+                        </>
+                      ) : manualWaitsOnContainer ? (
+                        <>
+                          <Step n={1} title="Click Check again to start the container" />
+                          <Step n={2} title={manualTitle}>
+                            {notInstallable && "AoE can't update this adapter for you. "}
+                            Once it's running, run this, then Check again:
+                            <div className="mt-2">{manualStep}</div>
+                          </Step>
+                        </>
+                      ) : (
+                        <>
+                          <Step n={1} title={manualTitle}>
+                            {notInstallable && (
+                              <p data-testid="startup-error-manual-why">
+                                AoE can't update this adapter for you. Run this{" "}
+                                {containerHint ? "inside this Session's container" : "on the Daemon's machine"}, then
+                                Check again.
+                              </p>
+                            )}
+                            {manualStep}
+                          </Step>
+                          <Step n={2} title={observer ? "Restart the agent from the TUI" : "Click Check again"}>
+                            {observer &&
+                              (info?.install_blocked === "cityhall"
+                                ? "A CityHall dashboard can't restart the agent."
+                                : "This dashboard is read-only, so it can't restart the agent.")}
+                          </Step>
+                        </>
+                      )}
+                    </ol>
+                  )}
+                  {!observer && detailActions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2" data-testid="startup-error-more-actions">
+                      {detailActions.map((action) => (
+                        <button
+                          key={action.testId}
+                          type="button"
+                          data-testid={action.testId}
+                          onClick={action.onClick}
+                          disabled={action.disabled}
+                          aria-busy={action.busy || undefined}
+                          className={BUTTON_SECONDARY}
+                        >
+                          {action.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   {updateFailed && install.output && (
                     <pre
                       data-testid="startup-error-install-output"
