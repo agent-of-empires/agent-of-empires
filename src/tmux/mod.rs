@@ -4578,36 +4578,46 @@ mod tests {
     #[test]
     #[cfg(unix)]
     #[serial_test::serial]
-    fn blanking_a_custom_agent_keeps_the_installed_plugin_it_shadowed() {
+    fn blanking_a_custom_agent_lists_the_plugin_it_shadowed_only_when_it_runs() {
         if run_probe_test_in_subprocess() {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let _env = probe_environment(home.path());
-        let executable = home.path().join("bin/hostplug");
-        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _registry = crate::plugin::ReloadRegistryOnDrop;
         crate::session::test_support::install_host_only_agent_plugin();
         let session = |command: &str| crate::session::config::SessionConfig {
-            custom_agents: ["hostplug", "custom-only"]
+            custom_agents: ["hostplug", "zz-custom-only"]
                 .map(|name| (name.to_owned(), command.to_owned()))
                 .into(),
             ..Default::default()
         };
-        let cached = AvailableTools::from_detected(
-            HashSet::new(),
-            false,
-            None,
-            false,
-            Some(&session("wrapper")),
-        );
-        assert_eq!(cached.available_list(), ["custom-only", "hostplug"]);
-        assert_eq!(
-            cached.for_session(&session("")).available_list(),
-            ["hostplug"]
-        );
+        let executable = home.path().join("bin/hostplug");
+        for (on_path, blanked) in [(false, &[][..]), (true, &["hostplug"][..])] {
+            if on_path {
+                std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let cached = AvailableTools::from_detected(
+                HashSet::new(),
+                false,
+                None,
+                false,
+                Some(&session("wrapper")),
+            );
+            assert_eq!(
+                cached.available_list(),
+                ["hostplug", "zz-custom-only"],
+                "plugin on PATH: {on_path}"
+            );
+            assert_eq!(
+                cached.for_session(&session("")).available_list(),
+                blanked,
+                "plugin on PATH: {on_path}"
+            );
+        }
     }
 
     #[test]
