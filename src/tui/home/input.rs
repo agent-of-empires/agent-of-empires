@@ -57,11 +57,11 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog offers. A runnable bundled adapter is
+    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
     /// offered alongside the terminal agents, so a machine with none still gets
     /// a dialog rather than the no-agents pointer, and the wizard's choice stays
     /// selectable where native tools exist.
-    fn dialog_tools(&self) -> crate::tmux::AvailableTools {
+    pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
         self.dialog_tools_with_bundle(self.bundle_ready())
     }
 
@@ -3830,7 +3830,7 @@ impl HomeView {
             ActionId::Projects => {
                 let profile = self.config_profile();
                 self.projects_dialog =
-                    Some(ProjectsDialog::new(&profile).with_tools(&self.available_tools));
+                    Some(ProjectsDialog::new(&profile).with_tools(&self.dialog_tools()));
             }
             ActionId::Plugins => {
                 self.plugin_manager_dialog = Some(crate::tui::dialogs::PluginManagerDialog::new());
