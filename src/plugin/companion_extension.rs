@@ -645,6 +645,8 @@ fn verify_installed_instance(extension: &Extension) -> Result<()> {
 /// Declining an update keeps the files AoE installed, the directory it wrote
 /// them in, and its ownership of them; only the answered version moves.
 pub fn skip(extension: &Extension) -> Result<()> {
+    // Serialize the record read and write with plugin install, update and removal.
+    let _operation = crate::plugin::install::begin_operation()?;
     if let Some(mut record) = load_record(&extension.plugin_id, &extension.tool)?
         .filter(|record| record.choice == Choice::Installed && !record.files.is_empty())
     {
