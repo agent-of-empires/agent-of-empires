@@ -124,13 +124,10 @@ fn extract_ws_protocols(request: &Request) -> Vec<String> {
 }
 
 /// The web client offers `aoe-auth` and `aoe-device.` sub-protocols with or without a token.
-fn presented_token_or_ws_credential(request: &Request) -> bool {
-    extract_tokens(request)
+fn presents_ws_token(request: &Request) -> bool {
+    extract_ws_protocols(request)
         .iter()
-        .any(|(value, _)| !value.is_empty())
-        || extract_ws_protocols(request)
-            .iter()
-            .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
+        .any(|proto| proto != "aoe-auth" && strip_ws_prefix(proto, "aoe-device").is_none())
 }
 
 /// Strip a possible trailing slash from a path so suffix matches are not bypassed by
@@ -1088,15 +1085,14 @@ pub async fn auth_middleware(
         if !is_machine_endpoint(path) {
             return next.run(request).await;
         }
-        let presented_token = presented_token_or_ws_credential(&request);
-        let locked = if presented_token || presented_session_id.is_some() {
-            state
+        let tokens = extract_tokens(&request);
+        let presented_token =
+            tokens.iter().any(|(value, _)| !value.is_empty()) || presents_ws_token(&request);
+        let locked = (presented_token || presented_session_id.is_some())
+            && state
                 .rate_limiter
                 .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
-                .await
-        } else {
-            false
-        };
+                .await;
         let reason = if presented_token {
             "invalid"
         } else {
@@ -1118,7 +1114,7 @@ pub async fn auth_middleware(
             })),
         )
             .into_response();
-        if extract_tokens(&request)
+        if tokens
             .iter()
             .any(|(_, source)| matches!(source, TokenSource::Cookie))
         {
@@ -1862,6 +1858,7 @@ mod tests {
             passphrase: bool,
             behind_tunnel: bool,
             failures: u32,
+            reason: &'static str,
             token_cookie: Option<&'static str>,
         }
 
@@ -1889,11 +1886,20 @@ mod tests {
             passphrase: false,
             behind_tunnel: false,
             failures,
+            reason: if failures == 0 { "missing" } else { "invalid" },
             token_cookie,
         };
 
         let rows = vec![
             row("no credential", API, vec![], 0, None),
+            row("no credential on mcp", "/mcp", vec![], 0, None),
+            row(
+                "whitespace bearer",
+                API,
+                vec![("authorization", "Bearer   ".to_string())],
+                0,
+                None,
+            ),
             row(
                 "empty token query",
                 "/api/login/status?token=",
@@ -1943,8 +1949,18 @@ mod tests {
                 1,
                 None,
             ),
+            row(
+                "wrong ws aoe-token protocol",
+                WS,
+                upgrade(&format!(
+                    "aoe-auth, aoe-token.wrong-token, {device_protocol}"
+                )),
+                1,
+                None,
+            ),
             Row {
                 passphrase: true,
+                reason: "missing",
                 ..row(
                     "bogus login session",
                     API,
@@ -1987,10 +2003,13 @@ mod tests {
             let peer = "203.0.113.7:5555".parse::<SocketAddr>().unwrap();
             request.extensions_mut().insert(ConnectInfo(peer));
 
+            let (logs_guard, logs) = crate::server::test_helpers::capture_logs();
             let response = crate::server::test_support::build_router_for_test(state.clone())
                 .oneshot(request)
                 .await
                 .unwrap();
+            drop(logs_guard);
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
             let status = response.status();
             let token_cookies: Vec<String> = response
                 .headers()
@@ -2019,6 +2038,12 @@ mod tests {
                 mismatches.push(format!(
                     "{}: expected {} token failures, got {failures}",
                     row.label, row.failures
+                ));
+            }
+            if !logs.contains(&format!("reason={}", row.reason)) {
+                mismatches.push(format!(
+                    "{}: expected log reason={}, got {logs:?}",
+                    row.label, row.reason
                 ));
             }
             let expected_cookies: Vec<String> =

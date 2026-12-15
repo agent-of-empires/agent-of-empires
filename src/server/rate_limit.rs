@@ -20,7 +20,7 @@ const COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(50
 /// Successful authentication clears only its own credential's failure budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthBudget {
-    /// Rejected or missing token / login session.
+    /// Rejected token or login session.
     Token,
     /// Rejected passphrase on login or step-up elevation.
     Passphrase,
