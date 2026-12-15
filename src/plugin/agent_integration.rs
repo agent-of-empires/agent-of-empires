@@ -3917,6 +3917,91 @@ oneshot_flag = "-p"
         }
     }
 
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
+        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
+        use crate::session::Status;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let tool = |name: &str, event: &str, field: &str| {
+            format!(
+                r#"
+[[agent_integrations]]
+tool = "{name}"
+command = "{name}"
+
+[agent_integrations.hooks]
+settings_rel_path = ".{name}/hooks/aoe.json"
+format = "json_settings"
+
+[[agent_integrations.hooks.events]]
+event = "{event}"
+{field}
+"#
+            )
+        };
+        let manifest = format!(
+            r#"id = "acme.hooks-only"
+name = "Hooks only"
+version = "0.1.0"
+api_version = 36
+{}{}{}{}"#,
+            tool("hook-status", "Stop", "status = \"idle\""),
+            tool(
+                "hook-identity",
+                "SessionStart",
+                "identity_field = \"session_id\""
+            ),
+            tool("hook-custom", "Stop", "status = \"idle\""),
+            tool("hook-override", "Stop", "status = \"idle\""),
+        );
+        install_test_manifest("acme.hooks-only", &manifest);
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("hook-custom".into(), "hook-custom".into());
+            config
+                .session
+                .agent_command_override
+                .insert("hook-override".into(), "hook-override".into());
+        })
+        .unwrap();
+        super::super::reload_registry();
+
+        let shown = |tool: &str, status: Status| {
+            let mut inst = Instance::new("hooks-shown-status", "/tmp");
+            inst.tool = tool.into();
+            inst.command = tool.into();
+            inst.status = status;
+            (
+                inst.shown_status(),
+                SessionRead::from_instance(&inst).status,
+            )
+        };
+        let cases = [
+            ("hook-status", Status::Idle, Status::Idle),
+            ("hook-status", Status::Unknown, Status::Unknown),
+            ("hook-identity", Status::Idle, Status::Running),
+            ("hook-custom", Status::Idle, Status::Running),
+            ("hook-override", Status::Idle, Status::Running),
+        ];
+        for (tool, status, want) in cases {
+            let (shown_status, wire) = shown(tool, status);
+            assert_eq!(shown_status, want, "{tool} {status:?}");
+            assert_eq!(wire, WireStatus::from(want), "{tool} {status:?} wire");
+        }
+
+        std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
+        let (shown_status, wire) = shown("hook-status", Status::Idle);
+        assert_eq!(shown_status, Status::Running, "unreadable config");
+        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
+    }
+
     /// An own-name claim with an unreadable config is owned but unavailable, so Clients keep
     /// seeing Unknown rather than the detector-less Running fallback.
     #[test]
