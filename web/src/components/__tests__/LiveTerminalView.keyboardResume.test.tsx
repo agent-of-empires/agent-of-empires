@@ -779,7 +779,7 @@ describe("LiveTerminalView key bar setting", () => {
 });
 
 describe("LiveTerminalView Ctrl while typing", () => {
-  it("shows Ctrl after Type in terminal, hides it when the keyboard closes, and keeps a latch", async () => {
+  it("shows Ctrl after Type in terminal, and Hide keyboard clears a latch", async () => {
     localStorage.removeItem("aoe-web-settings");
     render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
     await screen.findByRole("button", { name: TYPE });
@@ -796,7 +796,77 @@ describe("LiveTerminalView Ctrl while typing", () => {
     expect(screen.queryByRole("button", { name: "Ctrl" }), "hidden again").toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: TYPE }));
-    expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("clears a latched Ctrl when the OS dismisses the soft keyboard or the terminal blurs", async () => {
+    const vv = stubViewport();
+    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+    await screen.findByRole("button", { name: TYPE });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "requestAnimationFrame", "cancelAnimationFrame"] });
+    try {
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
+      raiseKeyboard(vv, input);
+      fireEvent.click(screen.getByRole("button", { name: "Ctrl" }));
+      expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("true");
+
+      act(() => {
+        vv.height = FULL_HEIGHT;
+        vv.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(1000);
+      });
+      expect(document.activeElement, "OS dismiss keeps focus").toBe(input);
+      expect(screen.queryByRole("button", { name: "Ctrl" }), "OS dismiss").toBeNull();
+      act(() => {
+        vv.height = KEYBOARD_UP_HEIGHT;
+        vv.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed"), "after OS dismiss").toBe(
+        "false",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Ctrl" }));
+      act(() => input.blur());
+      expect(screen.queryByRole("button", { name: "Ctrl" }), "blur").toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: TYPE }));
+      expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed"), "after blur").toBe("false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a latched Ctrl while the toggle stays visible", async () => {
+    const vv = stubViewport();
+    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: TYPE }));
+    const ctrl = screen.getByRole("button", { name: "Ctrl" });
+    fireEvent.click(ctrl);
+    act(() => {
+      vv.height = FULL_HEIGHT;
+      vv.dispatchEvent(new Event("resize"));
+    });
+    expect(ctrl.isConnected, "hardware keyboard").toBe(true);
+    expect(ctrl.getAttribute("aria-pressed"), "hardware keyboard").toBe("true");
+    cleanup();
+
+    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "ctrl", "paste"] }));
+    try {
+      render(
+        <MobileKeyBarContext.Provider value="always">
+          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
+        </MobileKeyBarContext.Provider>,
+      );
+      const saved = await screen.findByRole("button", { name: "Ctrl" });
+      fireEvent.click(saved);
+      fireEvent.click(screen.getByRole("button", { name: TYPE }));
+      fireEvent.click(screen.getByRole("button", { name: "Hide keyboard" }));
+      const still = screen.getByRole("button", { name: "Ctrl" });
+      expect(still.isConnected, "saved Ctrl in Always mode").toBe(true);
+      expect(still.getAttribute("aria-pressed"), "saved Ctrl in Always mode").toBe("true");
+    } finally {
+      localStorage.removeItem("aoe-web-settings");
+    }
   });
 
   it("sends Tab and Shift+Tab from the terminal input and leaves focus there", async () => {

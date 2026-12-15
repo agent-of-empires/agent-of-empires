@@ -183,6 +183,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
   const toolbarHasCompose = toolbarKeys.includes("compose");
   const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
+  // A hidden toggle is never armed. Hide, OS dismiss, and blur all drop the latch when Ctrl unmounts.
+  const ctrlShown = keyRowShown && toolbarKeys.includes("ctrl");
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -238,6 +240,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const [ctrlActive, setCtrlActive] = useState(false);
   const ctrlActiveRef = useRef(false);
   const clearCtrl = useCallback(() => setCtrlActive(false), []);
+  if (!ctrlShown && ctrlActive) setCtrlActive(false);
   useEffect(() => {
     ctrlActiveRef.current = ctrlActive;
   }, [ctrlActive]);
