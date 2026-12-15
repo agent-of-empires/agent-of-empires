@@ -28,12 +28,14 @@ import { diffPair } from "../../lib/diffPair";
 import { humanizeServer, humanizeVerb } from "../../lib/mcpClassify";
 import { cleanRecalledMemory, parseMemoryFrontmatter, type MemoryHit } from "../../lib/memoryClassify";
 import { badgeLabel, badgeTone, resolveSkillSource } from "../../lib/skillProvenance";
+import { AOE_MCP_SERVER, aoeSessionIds } from "../../lib/aoeTools";
 import { StringDiff } from "../diff/StringDiff";
+import { SessionLink } from "../SessionLink";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   isActiveAgent,
   useBackgroundAgentsFor,
-  useBackgroundTaskIds,
+  useBackgroundTasksContext,
   useOpenBackgroundAgentsPane,
   useWorkflowRun,
   workflowPhases,
@@ -56,7 +58,7 @@ import { ToolErrorBody } from "./ToolErrorBody";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 const ICON = "h-3.5 w-3.5";
-const TABULAR_META = "hidden md:inline text-[11px] text-text-dim tabular-nums";
+const TABULAR_META = "hidden md:inline text-[11px] md:text-meta text-text-dim tabular-nums";
 
 const hasUserArgs = (args: Record<string, unknown> | null) =>
   Boolean(args && Object.keys(args).filter((k) => !isAcpBookkeepingKey(k)).length > 0);
@@ -69,12 +71,14 @@ function ArgsCard({
   label,
   primary,
   meta,
+  subBody,
   outputMaxLines,
 }: ToolCardProps & {
   icon: React.ReactNode;
   label: string;
   primary: React.ReactNode;
   meta?: React.ReactNode;
+  subBody?: React.ReactNode;
   outputMaxLines: number;
 }) {
   const status = statusFor(result);
@@ -92,6 +96,7 @@ function ArgsCard({
       label={label}
       primary={primary}
       meta={meta}
+      subBody={subBody}
       expanded={open}
       onToggle={status === "err" || hasBody ? () => setOpen((v) => !v) : undefined}
       body={
@@ -116,6 +121,10 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
     }
     return null;
   }, [args]);
+  const sessionIds = useMemo(
+    () => (server === AOE_MCP_SERVER ? aoeSessionIds(args, result?.text) : []),
+    [server, args, result?.text],
+  );
   return (
     <ArgsCard
       tool={tool}
@@ -127,6 +136,19 @@ export function McpToolCard({ tool, result, server, verb }: ToolCardProps & { se
           {humanizeVerb(verb)}
           {argPreview && <span className="ml-2 text-text-dim">· {argPreview}</span>}
         </>
+      }
+      subBody={
+        sessionIds.length > 0 && (
+          <div className="px-3 pb-1.5 text-meta text-text-secondary" data-testid="aoe-tool-session-links">
+            {"→ "}
+            {sessionIds.map((id, i) => (
+              <span key={id}>
+                {i > 0 && ", "}
+                <SessionLink sessionId={id} />
+              </span>
+            ))}
+          </div>
+        )
       }
       outputMaxLines={24}
     />
@@ -192,7 +214,7 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
   const openPane = useOpenBackgroundAgentsPane();
   const args = useToolArgs(tool);
   const script = pickStr(args, "script");
-  const live = workflowRunning(run, useBackgroundTaskIds(), agents);
+  const live = workflowRunning(run, useBackgroundTasksContext(), agents);
   const running = agents.filter(isActiveAgent).length;
   const status = callStatus === "ok" && live ? "running" : callStatus;
   const [open, setOpen] = useToolCardExpansion(status);
@@ -216,10 +238,12 @@ export function WorkflowToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={callStatus} errorText={result?.text}>
           {run?.summary && (
-            <p className="border-t border-surface-800 px-3 py-2 text-xs text-text-secondary">{run.summary}</p>
+            <p className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta text-text-secondary">
+              {run.summary}
+            </p>
           )}
           {agents.length > 0 && (
-            <div className="border-t border-surface-800 px-3 py-2 text-xs">
+            <div className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta">
               {workflowPhases(agents).map(({ phase, agents: phaseAgents }) => {
                 const active = phaseAgents.filter(isActiveAgent).length;
                 return (
@@ -287,11 +311,11 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
       }
       meta={
         showDiff && status !== "err" ? (
-          <span className="hidden md:inline text-[11px]">
+          <span className="hidden md:inline text-[11px] md:text-meta">
             <span className="text-emerald-400">+{adds}</span> <span className="text-rose-400">−{dels}</span>
           </span>
         ) : (
-          parsed?.type && <span className="hidden md:inline text-[11px] text-text-dim">{parsed.type}</span>
+          parsed?.type && <span className="hidden md:inline md:text-meta text-text-secondary">{parsed.type}</span>
         )
       }
       expanded={open}
@@ -305,7 +329,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
           ) : hasBody && parsed && status !== "err" ? (
             <div className="border-t border-surface-800 bg-surface-950">
               {(parsed.name || parsed.description || parsed.type) && (
-                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px]">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 px-3 py-2 text-[11px] md:text-meta">
                   {FRONTMATTER_FIELDS.map(
                     (field) => parsed[field] && <FrontmatterRow key={field} field={field} value={parsed[field]} />,
                   )}
@@ -323,7 +347,7 @@ export function MemoryCard({ tool, result, hit }: ToolCardProps & { hit: MemoryH
 function FrontmatterRow({ field, value }: { field: string; value: string }) {
   return (
     <>
-      <dt className="text-text-dim">{field}</dt>
+      <dt className="text-text-secondary">{field}</dt>
       <dd className="text-text-secondary">{value}</dd>
     </>
   );
@@ -369,14 +393,17 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
               {isSynthesize ? (
                 <div
                   data-testid="memory-recall-synthesized"
-                  className="acp-markdown break-words text-[11px] text-text-secondary"
+                  className="acp-markdown break-words text-[11px] md:text-meta text-text-secondary"
                 >
                   <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
                     {synthesized}
                   </ReactMarkdown>
                 </div>
               ) : (
-                <ul data-testid="memory-recall-paths" className="space-y-0.5 text-[11px] text-text-secondary">
+                <ul
+                  data-testid="memory-recall-paths"
+                  className="space-y-0.5 text-[11px] md:text-meta text-text-secondary"
+                >
                   {paths.map((p) => (
                     <li key={p} className="break-all font-mono">
                       {p}

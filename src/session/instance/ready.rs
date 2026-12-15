@@ -390,9 +390,7 @@ mod tests {
     #[serial_test::serial]
     fn cached_presence_never_makes_an_unknown_probe_ready() {
         if std::env::var_os("AOE_TEST_READY_UNKNOWN_CHILD").is_none() {
-            if !crate::tmux::test_helpers::tmux_available() {
-                return;
-            }
+            crate::tmux::test_helpers::require_tmux!();
             let root = tempfile::tempdir().unwrap();
             let not_directory = root.path().join("not-directory");
             std::fs::write(&not_directory, b"not a socket directory").unwrap();
@@ -504,6 +502,16 @@ mod tests {
             EnsureReadyOutcome::Indeterminate { .. }
         ));
         assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane);
+        for command in ["sh", "custom-wrapper"] {
+            instance.command = command.into();
+            assert_eq!(
+                instance.ensure_pane_ready().unwrap(),
+                EnsureReadyOutcome::AlreadyAlive,
+                "a live shell is usable when the configured command is {command}"
+            );
+            assert_eq!(crate::tmux::test_helpers::only_pane_id(&name), pane);
+        }
+        instance.command = "claude".into();
         assert!(crate::tmux::tmux_command()
             .args(["respawn-pane", "-k", "-t", &pane, "exec sleep 60",])
             .status()
@@ -525,7 +533,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();

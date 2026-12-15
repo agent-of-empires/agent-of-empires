@@ -9,6 +9,7 @@ import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import { toastBus, type ToastApi } from "../../lib/toastBus";
 
 const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.hoisted(() => ({
   ensureSession: vi.fn<(...args: unknown[]) => Promise<{ ok: boolean; message?: string | null }>>(async () => ({
@@ -32,6 +33,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
     ensureSession,
     ensureTerminal,
     pasteImage: pasteImage.mockImplementation(actual.pasteImage),
+    PasteImageError: actual.PasteImageError,
     isStartRefusal: () => false,
     reportTelemetrySeen,
   };
@@ -84,6 +86,7 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", FakeWS);
 });
 afterEach(() => {
+  window.localStorage.clear();
   cleanup();
   resize.clear();
   delete (window as { isSecureContext?: boolean }).isSecureContext;
@@ -152,8 +155,10 @@ describe("read-only live consumers with the real socket and terminal", () => {
       socket.deliver(frame(`passive-${surface}`));
       expect(await screen.findByText(`passive-${surface}`)).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Compose" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Compose/ })).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to row title" }),
+      ).toBeNull();
       const input = screen.getByLabelText<HTMLTextAreaElement>("Live terminal input");
       expect(input.readOnly).toBe(true);
       fireEvent.keyDown(input, { key: "Enter" });
@@ -180,18 +185,23 @@ describe("read-only live consumers with the real socket and terminal", () => {
     socket.open();
     socket.deliver({ type: "size_owner", is_owner: true });
     socket.deliver(frame("before-policy"));
-    expect(await screen.findByRole("button", { name: "Message row title" })).toBeTruthy();
+    expect(
+      await screen.findByRole("button", {
+        name: "Type in terminal. Opens the keyboard; keys go straight to row title",
+      }),
+    ).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Compose" }));
     fireEvent.input(screen.getByLabelText("Message"), { target: { value: "keep this draft" } });
     const sent = socket.sent.length;
     view.rerender(<TerminalView session={session} readOnly />);
-    expect(screen.queryByRole("button", { name: "Message row title" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to row title" }),
+    ).toBeNull();
     socket.deliver({ type: "size_owner", is_owner: false });
     socket.deliver(frame("after-policy", 2));
     expect(await screen.findByText("after-policy")).toBeTruthy();
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Insert" }).disabled).toBe(true);
     fireEvent.keyDown(screen.getByLabelText("Message"), { key: "Enter", ctrlKey: true });
     expect(socket.sent).toHaveLength(sent);
     expect(screen.queryByRole("button", { name: "Take control" })).toBeNull();
@@ -201,18 +211,18 @@ describe("read-only live consumers with the real socket and terminal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Minimize. Your draft is kept" }));
     fireEvent.click(screen.getByRole("button", { name: "Take control" }));
     // jsdom reports no size, so the view sends no new grid and the claim waits for its deadline.
     await waitFor(() => expect(socket.controls().at(-1)).toEqual({ type: "claim" }), { timeout: 2000 });
     socket.deliver({ type: "size_owner", is_owner: true });
-    fireEvent.click(screen.getByRole("button", { name: "Compose" }));
+    fireEvent.click(screen.getByRole("button", { name: "Compose, draft saved. Tap to continue" }));
     expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("keep this draft");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([
       { type: "paste", text: "keep this draft", submit: true },
     ]);
-    expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
   });
 
   it("refuses proxy edits during revocation instead of buffering them for writable restoration", async () => {
@@ -388,6 +398,34 @@ describe("read-only live consumers with the real socket and terminal", () => {
     );
   });
 
+  it.each([
+    [413, "too_large", "shot.png not attached: images over 5 MiB are refused."],
+    [400, "not_an_image", "shot.png not attached: only PNG, JPEG, GIF and WebP images are accepted."],
+    [500, "write_failed", "shot.png not attached: the upload failed."],
+  ])("reports a dropped image the Daemon answers with %i %s and pastes nothing", async (status, code, message) => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: code }), { status })),
+    );
+    try {
+      const view = render(<TerminalView session={makeSession({ id: `failed-image-${status}` })} readOnly={false} />);
+      await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+      const socket = FakeWS.sockets[0]!;
+      socket.open();
+      socket.deliver({ type: "size_owner", is_owner: true });
+      const file = new File(["hi"], "shot.png", { type: "image/png" });
+      fireEvent.drop(view.container.querySelector("[data-live-terminal]")!, {
+        dataTransfer: { types: ["Files"], files: [file] },
+      });
+      await waitFor(() => expect(error).toHaveBeenCalledWith(message));
+      expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    } finally {
+      toastBus.handler = null;
+    }
+  });
+
   it.each(["revoked clipboard", ""])(
     "drops delayed clipboard result %j across a read-only round trip",
     async (oldText) => {
@@ -418,7 +456,7 @@ describe("read-only live consumers with the real socket and terminal", () => {
         finish(oldText);
       });
       expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
-      expect(screen.queryByRole("dialog", { name: "Compose" })).toBeNull();
+      expect(screen.queryByRole("dialog", { name: /^Compose a message/ })).toBeNull();
       expect(FakeWS.sockets).toHaveLength(1);
       readText.mockResolvedValueOnce("fresh clipboard");
       fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));

@@ -58,6 +58,7 @@ pub(crate) async fn project_sessions(
         .collect();
     let mut resume_configs: std::collections::HashMap<String, crate::session::ResumeProfileConfig> =
         std::collections::HashMap::new();
+    let acp_registry = crate::acp::AgentRegistry::with_defaults();
     let mut sessions: Vec<SessionResponse> = scoped_instances
         .iter()
         .copied()
@@ -93,15 +94,16 @@ pub(crate) async fn project_sessions(
                 .cloned()
                 .unwrap_or((crate::daemon::AcpWorkerState::Absent, None));
             let mut session = session_response_from_instance_with_plan(
+                &acp_registry,
                 inst,
                 &probes,
                 plan_summary,
                 acp_worker_state,
-                next_wakeup_at,
-                next_wakeup_reason,
+                (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
             );
             session.acp_worker_start = acp_worker_start;
+            session.access_request = state.access_requests.get(&inst.id).map(Box::new);
             // Archived and trashed rows render stopped; skip the resume check.
             if !inst.is_archived() && !inst.is_trashed() {
                 session.context_resume = Some(context_resume_with(inst, || {
@@ -142,7 +144,6 @@ pub(crate) async fn project_sessions(
     let mut session_cfg_cache =
         SessionCfgCache::new(&mut session_cfg_store, &state.list_sessions_resolver_misses);
     let mut project_override_cache = ProjectRegistryCache::new();
-    let acp_registry = crate::acp::AgentRegistry::with_defaults();
     let worker_agent_keys = state
         .acp_supervisor
         .worker_agent_keys(
@@ -172,7 +173,7 @@ pub(crate) async fn project_sessions(
                 &inst.repo_config_path().to_string_lossy(),
             );
             if !resp.acp_capable {
-                resp.acp_capable = custom_agent_acp_capable(cfg, agent_key);
+                resp.acp_capable = custom_agent_acp_capable(&acp_registry, cfg, agent_key);
                 resp.acp_can_fork = inst.is_structured()
                     && crate::session::fork::custom_structured_fork_capable(agent_key, None, cfg);
             }
@@ -533,6 +534,9 @@ pub(crate) struct SessionFilter {
     pub scope: Option<crate::session::SessionScope>,
     pub group: Option<String>,
     pub children_of: Option<String>,
+    /// `(profile, id)` pairs a row must match, so a session that moved profile since they were
+    /// read does not pass on its id alone.
+    pub ids: Option<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl SessionFilter {
@@ -551,17 +555,50 @@ impl SessionFilter {
             .children_of
             .as_deref()
             .is_none_or(|parent| row.parent_session_id.as_deref() == Some(parent))
+            && self
+                .ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&(row.profile.clone(), row.id.clone())))
     }
 }
 
 struct ScopedSessions<'a> {
     rows: &'a [SessionResponse],
     filter: &'a SessionFilter,
+    /// The confined caller: other rows hide their pending request and links.
+    owner: Option<&'a str>,
 }
 
 impl serde::Serialize for ScopedSessions<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.rows.iter().filter(|row| self.filter.matches(row)))
+        serializer.collect_seq(
+            self.rows
+                .iter()
+                .filter(|row| self.filter.matches(row))
+                .map(|row| ScopedRow {
+                    row,
+                    owner: self.owner,
+                }),
+        )
+    }
+}
+
+struct ScopedRow<'a> {
+    row: &'a SessionResponse,
+    owner: Option<&'a str>,
+}
+
+impl serde::Serialize for ScopedRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let foreign = self.owner.is_some_and(|owner| owner != self.row.id);
+        if foreign && (self.row.access_request.is_some() || !self.row.mcp_links.is_empty()) {
+            let mut row = self.row.clone();
+            row.access_request = None;
+            row.mcp_links.clear();
+            row.serialize(serializer)
+        } else {
+            self.row.serialize(serializer)
+        }
     }
 }
 
@@ -587,13 +624,17 @@ pub(crate) struct SessionsView {
     snapshot: Arc<crate::server::runtime::PublishedSnapshot>,
     filter: SessionFilter,
     confined: bool,
+    owner: Option<String>,
 }
 
 impl SessionsView {
     /// Drops everything in the envelope that describes sessions beyond the filtered rows: the
-    /// workspace, repository and group orders and the trashed count cover every session.
-    pub(crate) fn confined(mut self) -> Self {
+    /// workspace, repository and group orders and the trashed count cover every session. Rows
+    /// other than `caller`'s own hide their pending request and links, which name sessions and
+    /// search keywords the caller may not see.
+    pub(crate) fn confined(mut self, caller: String) -> Self {
         self.confined = true;
+        self.owner = Some(caller);
         self
     }
 }
@@ -625,6 +666,7 @@ impl serde::Serialize for SessionsView {
             sessions: ScopedSessions {
                 rows,
                 filter: &self.filter,
+                owner: self.owner.as_deref(),
             },
             workspace_ordering,
             repository_order,
@@ -658,6 +700,7 @@ pub(crate) async fn list_sessions_envelope(
         snapshot: state.runtime.snapshot(state).await?,
         filter,
         confined: false,
+        owner: None,
     })
 }
 
@@ -1561,6 +1604,7 @@ mod workspace_ordering_tests {
             created_at: "2025-01-01T00:00:00Z".to_string(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             last_error: None,
             last_error_evidence: None,
             branch: branch.map(str::to_string),
@@ -1570,6 +1614,9 @@ mod workspace_ordering_tests {
             diff_base_generation: 0,
             worktree_created_at: None,
             is_sandboxed: false,
+            mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
+            access_request: None,
             sandbox_container_name: None,
             outside_repository: false,
             scratch: false,

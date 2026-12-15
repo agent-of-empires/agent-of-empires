@@ -10,6 +10,24 @@ export function displayAgentText(value: string): string {
   return out;
 }
 
+/**
+ * A declared environment value as the consent prompt shows it: escaped like `displayAgentText`,
+ * then quoted, with the quote and backslash escaped too. Unquoted, one entry whose value holds
+ * `, KEY=` renders exactly as two entries would, and this prompt is the only place the user sees
+ * what they are approving.
+ */
+function displayEnvValue(value: string): string {
+  let out = '"';
+  for (const character of value) {
+    out += character === '"' || character === "\\" ? `\\${character}` : displayAgentText(character);
+  }
+  return `${out}"`;
+}
+
+/** Single-quotes an argv element unless it is plain ASCII, so `["a b"]` and `["a", "b"]` differ. */
+const displayArg = (arg: string): string =>
+  /^[A-Za-z0-9\-_./:=@+,%]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+
 const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["supports_exit_plan_mode", "exit plan mode"],
   ["supports_wakeup_tools", "wakeup tools"],
@@ -41,6 +59,12 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   if (profile.memory_path_regex) {
     details.push(`profile memory path regex (runs in the browser): ${profile.memory_path_regex}`);
   }
+  if (profile.free_text_options) {
+    const { selected, labels } = profile.free_text_options;
+    // Quoted, so a label holding ", " cannot read as two.
+    const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
+    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
+  }
   return details;
 }
 
@@ -70,6 +94,11 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     }
     const env = Object.entries(launch.container_env ?? {});
     if (env.length > 0) details.push(`sandbox environment: ${env.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+    const launchEnv = Object.entries(launch.env ?? {});
+    if (launchEnv.length > 0)
+      details.push(
+        `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
+      );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
     if (launch.resume) {
       const resume =
@@ -89,6 +118,14 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.install_hint) details.push(`install: ${launch.install_hint}`);
   }
   if (agent.detection) details.push(`detection: ${agent.detection.mode}`);
+  // A rule can pin a status, so approval lists every rule and not a count.
+  for (const rule of agent.detection?.pane ?? []) {
+    const matcher =
+      rule.contains !== undefined
+        ? `contains ${JSON.stringify(displayAgentText(rule.contains))}`
+        : `regex ${displayAgentText(rule.regex ?? "")}`;
+    details.push(`pane rule: ${rule.status} when it matches ${matcher}`);
+  }
   // A host-only declaration has no sandbox to report from.
   if (sandboxReportDir && !launch?.host_only) details.push(`sandbox reports: ${sandboxReportDir}/<session id>`);
   if (agent.provider_versions?.length) details.push(`provider versions: ${agent.provider_versions.join(", ")}`);
@@ -104,6 +141,46 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
       `reply fallback: allow [${agent.reply_fallback.allow.map(label).join(", ")}], deny [${agent.reply_fallback.deny
         .map(label)
         .join(", ")}]${always}`,
+    );
+  }
+  const acp = agent.acp;
+  if (acp) {
+    details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
+    if (acp.aliases?.length) details.push(`ACP aliases: ${acp.aliases.join(", ")}`);
+    if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
+    if (acp.adapter) {
+      details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
+      details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);
+      const binary = acp.adapter.binary;
+      if (binary) {
+        const assets = Object.entries(binary.assets).map(([target, asset]) => `${target} = ${asset}`);
+        const digests = binary.digests === "sha256_asset" ? "sha256 asset" : "release API";
+        details.push(`ACP adapter binaries: ${assets.join(", ")}; digests from ${digests}`);
+      }
+    }
+    const hostOnly = acp.env?.host_only ?? [];
+    if (acp.env?.allowlist?.length) {
+      const keys = acp.env.allowlist.map((key) => (hostOnly.includes(key) ? `${key} (host only)` : key));
+      details.push(`ACP env forwarded: ${keys.join(", ")}`);
+    }
+    const defaults = Object.entries(acp.env?.defaults ?? {});
+    if (defaults.length > 0) {
+      details.push(`ACP env defaults: ${defaults.map(([key, value]) => `${key}=${value}`).join(", ")}`);
+    }
+    if (acp.compat) {
+      const parts: string[] = [];
+      if (acp.compat.expected_agent_name) parts.push(`name ${acp.compat.expected_agent_name}`);
+      if (acp.compat.min_version) parts.push(`min version ${acp.compat.min_version}`);
+      for (const [name, min] of Object.entries(acp.compat.capability_min_versions ?? {})) {
+        parts.push(`${name} from ${min}`);
+      }
+      details.push(`ACP compat: ${parts.join("; ")}`);
+    }
+    if (acp.profile?.modes?.length) {
+      details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
+    }
+    details.push(
+      `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );
   }
   return details.map(displayAgentText);

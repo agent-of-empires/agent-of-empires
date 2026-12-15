@@ -111,6 +111,7 @@ fn degraded_snapshot_closes_live_send_without_disconnecting_sidebar() {
 fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     use crate::tui::home::live_send::{LiveSendWorker, LiveTakeover, TakenLive};
     let mut env = create_test_env_with_sessions(2);
+    pin_tmux_attach();
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     let id = install_live_for_first_session(&mut env);
     let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
@@ -450,6 +451,7 @@ fn tab_enters_live_send_only_for_a_selected_session() {
     drop(empty);
 
     let mut env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     env.view.cursor = 0;
     env.view.update_selected();
     let id = env

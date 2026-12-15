@@ -5,6 +5,10 @@ use super::*;
 #[error("Owned pane was removed, but runtime cleanup failed")]
 pub(super) struct RuntimeRemovedCleanupFailed;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The captured pane changed state before removal was attempted")]
+pub(crate) struct RevivalStateChangedBeforeRemoval;
+
 pub(crate) struct PiSidecarUpdate {
     session_id: Option<String>,
     path: Option<String>,
@@ -209,13 +213,13 @@ impl Instance {
         let (processes, removed_pane) = match removed {
             Ok(removed) => removed,
             Err(error) => {
-                let cause = error
-                    .downcast_ref::<LaunchIndeterminateCause>()
-                    .copied()
-                    .unwrap_or(LaunchIndeterminateCause::OwnershipUnproven);
                 tracing::warn!(target: "session.store", session = %self.id, %error,
                     "revival ownership, state or exclusivity unproven; runtime retained");
-                return Err(cause.into());
+                return Err(if error.is::<LaunchIndeterminateCause>() {
+                    error
+                } else {
+                    LaunchIndeterminateCause::OwnershipUnproven.into()
+                });
             }
         };
         self.finish_removed_runtime_cleanup(processes, removed_pane)?;
@@ -242,9 +246,19 @@ impl Instance {
         )?
         .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
         anyhow::ensure!(
-            observation.exclusive
-                && state.is_none_or(|state| state == observation.state)
-                && matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
+            observation.exclusive,
+            LaunchIndeterminateCause::NonExclusivePane
+        );
+        if let Some(state) = state {
+            if state != observation.state {
+                return Err(
+                    anyhow::Error::from(LaunchIndeterminateCause::OwnershipUnproven)
+                        .context(RevivalStateChangedBeforeRemoval),
+                );
+            }
+        }
+        anyhow::ensure!(
+            matches!(observation.state, PaneProbe::Alive | PaneProbe::Dead),
             LaunchIndeterminateCause::OwnershipUnproven
         );
         let processes = if observation.state == PaneProbe::Alive {
@@ -579,10 +593,27 @@ impl Instance {
         }
     }
 
-    pub(crate) fn stop_resources_locked(&self) -> Result<()> {
+    pub(crate) fn stop_resources_locked(
+        &self,
+        publication_store: Option<&dyn crate::session::SessionStore>,
+    ) -> Result<()> {
+        self.capture_poller.stop();
+        let flushed =
+            publication_store.and_then(|storage| self.flush_published_conversation(storage));
+        let publication_failed = matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped));
+        anyhow::ensure!(
+            !publication_failed || self.prime_runtime().is_none(),
+            "could not persist final conversation publication; native evidence retained"
+        );
+
         self.kill_locked()?;
         self.release_scope()?;
-        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())
+        crate::session::worktree_edit::stop_sandbox_container(&self.id, self.is_sandboxed())?;
+        anyhow::ensure!(
+            !publication_failed,
+            "could not persist final conversation publication; hook evidence retained"
+        );
+        Ok(())
     }
 
     /// Stops the session's scope, sweeping processes that escaped the pane.
@@ -630,32 +661,7 @@ impl Instance {
                 current.lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation),
                 "Session changed during stop; resources retained"
             );
-            let flushed = current.flush_published_conversation(&storage);
-            if current.prime_runtime().is_some()
-                && matches!(flushed, Some(SidWrite::Failed | SidWrite::Skipped))
-            {
-                anyhow::bail!(
-                    "could not persist final conversation publication; native evidence retained"
-                );
-            }
-            current.kill_locked()?;
-            current.release_scope()?;
-            let container_result = crate::session::worktree_edit::stop_sandbox_container(
-                &current.id,
-                current.is_sandboxed(),
-            );
-            match flushed {
-                Some(SidWrite::PinnedForeign) | Some(SidWrite::OwnershipConflict) => {
-                    container_result
-                }
-                Some(SidWrite::Applied) | None => container_result,
-                Some(SidWrite::Failed) | Some(SidWrite::Skipped) => {
-                    container_result?;
-                    anyhow::bail!(
-                        "could not persist final conversation publication; hook evidence retained"
-                    )
-                }
-            }
+            current.stop_resources_locked(Some(&storage))
         })();
         match teardown {
             Ok(()) => {
@@ -782,10 +788,12 @@ mod tests {
             .capture_revival_target()
             .unwrap()
             .expect("linked-window fixture must expose its actual original pane");
-        let result = instance.kill_for_revival_locked(Some(&captured));
-        assert!(
-            result.is_err(),
-            "revival must not kill the process shared by another session: {result:?}"
+        let error = instance
+            .kill_for_revival_locked(Some(&captured))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LaunchIndeterminateCause>(),
+            Some(&LaunchIndeterminateCause::NonExclusivePane)
         );
         assert!(owner_session.exists_live());
         assert!(alias_session.exists_live());
@@ -1029,7 +1037,7 @@ mod tests {
             .unwrap();
         crate::session::config::update_config(|config| {
             config.systemd.enabled = false;
-            config.session.agent_status_hooks = false;
+            config.session.agent_hooks = false;
             config.session.smart_rename = false;
         })
         .unwrap();

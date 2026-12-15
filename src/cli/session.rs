@@ -856,11 +856,23 @@ fn apply_import_mode(
     }
 }
 
+fn structured_import_refusal(registry: &crate::acp::AgentRegistry) -> Option<&'static str> {
+    (!crate::session::claude_import::disk_import_allowed(registry, "claude")).then_some(
+        "the Claude adapter is provided by a plugin, so Claude's bundled conversation store \
+         does not apply to structured sessions; import without --structured to resume in a terminal",
+    )
+}
+
 async fn import_sessions(profile: &str, args: ImportArgs) -> Result<()> {
     use crate::session::claude_import::{scan_sessions, sessions_under_paths};
     use crate::session::import::{worktree_dir_markers, Owned, MAX_SESSIONS};
 
     let structured = args.structured;
+    if structured {
+        if let Some(msg) = structured_import_refusal(&crate::acp::AgentRegistry::with_defaults()) {
+            bail!(msg);
+        }
+    }
 
     let provisioned = Owned::new(&[], worktree_dir_markers());
     let mut discovered = scan_sessions();
@@ -1025,44 +1037,80 @@ fn launch_imported(profile: &str, ids: &[String]) -> Result<()> {
 }
 
 async fn stop_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+    use crate::acp::client::{daemon_manager::require_config_daemon, HttpClient};
+    use crate::daemon::{StopTerminalBody, StopTerminalOutcome};
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "stop")?;
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-    let session_id = inst.id.clone();
-    let title = inst.title.clone();
-    let tmux_session = crate::tmux::Session::new(&inst.id, &inst.title)?;
-    let was_running = tmux_session.exists();
-    let had_container = inst.is_sandboxed()
-        && match crate::containers::DockerContainer::from_session_id(&inst.id).probe_running() {
-            crate::containers::Probe::Running | crate::containers::Probe::Unknown(_) => true,
-            crate::containers::Probe::NotRunning => false,
-        };
-
-    if !was_running && !had_container {
-        println!("Session is not running: {}", title);
-        return Ok(());
-    }
-
-    working.stop()?;
-
-    let landed = storage.load()?.iter().any(|stored| stored.id == session_id);
-    if !landed {
-        bail!(
-            "Session {} was removed by another process before stop could land",
-            title
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = require_config_daemon().await?;
+    let local = endpoint.unix_path().is_some();
+    let client = HttpClient::new(endpoint)?;
+    let (daemon, info, row) = row_from_snapshot(
+        client.daemon_client().await?,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
+    anyhow::ensure!(
+        row.view == crate::daemon::View::Terminal,
+        "`aoe session stop` only stops Terminal sessions; use `aoe acp stop` for Structured sessions"
+    );
+    anyhow::ensure!(
+        info.cli_terminal_stop,
+        "Daemon does not support CLI Terminal stop; upgrade the Daemon"
+    );
+    if local {
+        let socket = info
+            .tmux_socket
+            .as_deref()
+            .context("The Daemon's tmux socket is unknown")?;
+        let expected = std::path::Path::new(socket);
+        let matches = crate::tmux::native_socket_locator().is_some_and(|local| {
+            local == expected
+                || local.canonicalize().is_ok_and(|local| {
+                    expected
+                        .canonicalize()
+                        .is_ok_and(|expected| local == expected)
+                })
+        });
+        anyhow::ensure!(
+            matches,
+            "The CLI and Daemon use different tmux sockets or the CLI socket could not be verified; nothing was stopped"
         );
     }
-
-    if had_container {
-        println!("✓ Stopped session and container: {}", title);
-    } else {
-        println!("✓ Stopped session: {}", title);
+    let result = daemon
+        .stop_terminal_session(
+            &row.id,
+            &StopTerminalBody {
+                expected_profile: row.profile,
+            },
+            &info.epoch,
+        )
+        .await;
+    let receipt = match result {
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        }) => {
+            bail!("The selected Terminal session changed; nothing was stopped. Refresh and retry.")
+        }
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::OutcomeUnconfirmed),
+            ..
+        }) => bail!("Stop outcome unconfirmed. Check canonical state before retrying."),
+        result => result?,
+    };
+    match receipt.outcome {
+        StopTerminalOutcome::AlreadyStopped => {
+            println!("Session already marked stopped: {}", row.title)
+        }
+        StopTerminalOutcome::Stopped => println!("✓ Stopped session: {}", row.title),
     }
-
     Ok(())
 }
 
@@ -1410,14 +1458,17 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let mut working = inst.clone();
     working.source_profile = profile.to_string();
 
-    let outcome = working.restart_with_resume_policy(
+    let resume_result = match working.restart_with_retry_notice(
         crate::terminal::get_size(),
         false,
         crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
-    )?;
-    if let StartOutcome::Indeterminate { cause } = outcome {
-        bail!("{}", cause.message());
-    }
+        || eprintln!("Restart finalization is pending. Retrying…"),
+    )? {
+        StartOutcome::Indeterminate { cause } => bail!("{}", cause.message()),
+        StartOutcome::ResumeFailed { sid } => Err(sid),
+        StartOutcome::FreshAfterFailedResume { sid } => Ok(Some(sid)),
+        StartOutcome::Resumed | StartOutcome::Fresh => Ok(None),
+    };
     let title = working.title.clone();
     let session_id = working.id.clone();
 
@@ -1452,20 +1503,13 @@ async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         );
     }
 
-    match outcome {
-        StartOutcome::ResumeFailed { sid } => {
-            bail!("Resume failed for sid {sid}; preserved for explicit retry");
-        }
-        StartOutcome::Indeterminate { cause } => bail!("{}", cause.message()),
-        StartOutcome::FreshAfterFailedResume { sid } => {
-            println!(
-                "Restarted session: {} (started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history)",
-                title, sid
-            );
-        }
-        StartOutcome::Resumed | StartOutcome::Fresh => {
-            println!("✓ Restarted session: {}", title);
-        }
+    match resume_result {
+        Err(sid) => bail!("Resume failed for sid {sid}; preserved for explicit retry"),
+        Ok(Some(sid)) => println!(
+            "Restarted session: {} (started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history)",
+            title, sid
+        ),
+        Ok(None) => println!("✓ Restarted session: {}", title),
     }
     Ok(())
 }
@@ -2622,60 +2666,99 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
     let lifecycle_lock = storage
         .acquire_instance_lifecycle_lock(&target_id)
         .context("failed to acquire instance resume-target lock")?;
-    let title = storage.update(|instances, _groups| {
-        super::patch_instance(instances, &target_id, |inst| {
-            let pending_recovery = inst.terminal_handoff.as_ref().map(|intent| (intent.id, intent.stage));
-            if let Some((_, stage)) = pending_recovery {
-                anyhow::ensure!(matches!(stage,
-                    crate::session::TerminalHandoffStage::TerminalCommitOwed
-                        | crate::session::TerminalHandoffStage::TerminalLaunchOwed
-                        | crate::session::TerminalHandoffStage::ProjectionCleanupOwed),
-                    "terminal handoff must finish original retirement before its native target can change");
-                let pending = inst.terminal_handoff.as_ref().expect("pending recovery");
-                anyhow::ensure!(pending.final_event_seq.is_some(),
-                    "original retirement completion has not been durably captured");
-                anyhow::ensure!(pending.profile == storage.profile()
-                    && pending.profile_identity == storage.bound_profile_identity()?
-                    && pending.generation == inst.lifecycle_generation,
-                    crate::session::LifecycleReservationError::Superseded);
-                pending.ensure_original_stopped(&inst.id)?;
-                // The target launch may own newer units than the retired Native Original.
-                // Observe those exact obligations without stopping or adopting a new peer.
-                let target_scopes = crate::process::systemd::resolve_unknown_scopes(
-                    &inst.id, inst.terminal_scopes.as_deref(),
-                ).context("terminal target scope ownership remains unresolved")?;
-                for scope in &target_scopes {
-                    anyhow::ensure!(crate::process::systemd::scope_stopped(&inst.id, scope)?,
+    let inst = storage
+        .load()?
+        .into_iter()
+        .find(|instance| instance.id == target_id)
+        .context("session no longer exists")?;
+    let pending_recovery = inst
+        .terminal_handoff
+        .as_ref()
+        .map(|intent| (intent.id, intent.stage));
+    if let Some((_, stage)) = pending_recovery {
+        anyhow::ensure!(
+            matches!(
+                stage,
+                crate::session::TerminalHandoffStage::TerminalCommitOwed
+                    | crate::session::TerminalHandoffStage::TerminalLaunchOwed
+                    | crate::session::TerminalHandoffStage::ProjectionCleanupOwed
+            ),
+            "terminal handoff must finish original retirement before its native target can change"
+        );
+        let pending = inst.terminal_handoff.as_ref().expect("pending recovery");
+        anyhow::ensure!(
+            pending.final_event_seq.is_some(),
+            "original retirement completion has not been durably captured"
+        );
+        anyhow::ensure!(
+            pending.profile == storage.profile()
+                && pending.profile_identity == storage.bound_profile_identity()?
+                && pending.generation == inst.lifecycle_generation,
+            crate::session::LifecycleReservationError::Superseded
+        );
+        pending.ensure_original_stopped(&inst.id)?;
+        // The target launch may own newer units than the retired Native Original.
+        // Observe those exact obligations without stopping or adopting a new peer.
+        let target_scopes = crate::process::systemd::resolve_unknown_scopes(
+            &inst.id,
+            inst.terminal_scopes.as_deref(),
+        )
+        .context("terminal target scope ownership remains unresolved")?;
+        for scope in &target_scopes {
+            anyhow::ensure!(crate::process::systemd::scope_stopped(&inst.id, scope)?,
                         "terminal target scope remains live; complete its explicit shutdown before selecting a target");
-                }
-                if let Some(launch) = pending.launch.as_ref() {
-                let socket = launch.receipt.as_ref().map(|receipt| receipt.server.socket.as_str())
+        }
+        if let Some(launch) = pending.launch.as_ref() {
+            let socket = launch.receipt.as_ref().map(|receipt| receipt.server.socket.as_str())
                     .or_else(|| launch.birth_inventory.as_ref().map(|inventory| inventory.socket()))
-                    .context("terminal handoff has no captured physical socket; restore its original ownership evidence")?;
-                let complete = crate::tmux::utils::capture_pane_birth_inventory(
-                    Some(socket), &crate::tmux::TmuxCommandDeadline::new(),
-                ).context("cannot prove terminal pane absence from its complete physical inventory")?;
-                if let Some(receipt) = launch.receipt.as_deref() {
-                    if complete.receipt_present(receipt)? {
-                        let actual = inst.tmux_session()?;
-                        let probe = crate::session::Instance::ensure_terminal_handoff_pane_matches(actual.name(),
-                            crate::session::TerminalHandoffKey { id: pending.id, generation: pending.generation }, launch)?;
-                        anyhow::ensure!(probe == crate::tmux::utils::PaneProbe::Dead,
-                            "terminal handoff pane is live; close it explicitly in tmux before selecting a target");
-                    }
-                } else {
-                    complete.ensure_only_preexisting_panes(
-                        launch.birth_inventory.as_ref().context("missing pre-birth physical inventory")?,
+                    .context("terminal handoff has neither a pane receipt nor a pre-launch inventory; no target was changed. Verify the original execution independently and recover the conversation in a separate session")?;
+            let complete = crate::tmux::utils::capture_pane_birth_inventory(
+                Some(socket),
+                &crate::tmux::TmuxCommandDeadline::new(),
+            )
+            .context("cannot prove terminal pane absence from its complete physical inventory")?;
+            if let Some(receipt) = launch.receipt.as_deref() {
+                if complete.receipt_present(receipt)? {
+                    let actual = inst.tmux_session()?;
+                    let probe = crate::session::Instance::ensure_terminal_handoff_pane_matches(
+                        actual.name(),
+                        crate::session::TerminalHandoffKey {
+                            id: pending.id,
+                            generation: pending.generation,
+                        },
+                        launch,
                     )?;
+                    anyhow::ensure!(probe == crate::tmux::utils::PaneProbe::Dead,
+                            "terminal handoff pane is live; close it explicitly in tmux before selecting a target");
                 }
-                } else {
-                    anyhow::ensure!(
+            } else {
+                complete.ensure_only_preexisting_panes(
+                    launch
+                        .birth_inventory
+                        .as_ref()
+                        .context("missing pre-birth physical inventory")?,
+                )?;
+            }
+        } else {
+            anyhow::ensure!(
                         stage == crate::session::TerminalHandoffStage::TerminalCommitOwed
                             && !pending.launch_started,
                         "terminal handoff has no pre-birth checkpoint; cannot prove an unknown birth absent"
                     );
-                }
-            }
+        }
+    }
+    let expected_handoff = serde_json::to_value(&inst.terminal_handoff)?;
+    let snapshot = inst;
+    let title = storage.update(|instances, _groups| {
+        super::patch_instance(instances, &target_id, |inst| {
+            anyhow::ensure!(
+                inst.created_at == snapshot.created_at
+                    && inst.lifecycle_generation == snapshot.lifecycle_generation
+                    && inst.title == snapshot.title
+                    && inst.terminal_scopes == snapshot.terminal_scopes
+                    && serde_json::to_value(&inst.terminal_handoff)? == expected_handoff,
+                crate::session::LifecycleReservationError::Superseded
+            );
             inst.source_profile = storage.profile().to_string();
             if inst.is_structured() && pending_recovery.is_none() {
                 anyhow::ensure!(args.store.is_some() && matches!((&new_intent, inst.acp_session_id.as_deref()), (crate::session::ResumeIntent::Use(sid), Some(acp_sid)) if sid == acp_sid),
@@ -3284,7 +3367,10 @@ mod session_mutation_tests {
             "#!/bin/sh\nexit 0\n",
         );
 
-        let mut inst = Instance::new("marked_session", "/tmp/x");
+        let mut inst = Instance::new(
+            "marked_session",
+            &crate::session::test_support::project_dir(temp.path()),
+        );
         inst.agent_session_id = Some(SID_A.to_string());
         inst.resume_probe_failed_sid = Some(SID_A.to_string());
         let (storage, id) = seed("set-sid-clear-marker", inst);
@@ -3375,6 +3461,35 @@ mod session_mutation_tests {
             .unwrap();
         assert!(set_session_id(profile, args()).await.is_err());
         assert_eq!(stored(&storage, &id).lifecycle_generation, 2);
+        for stage in [
+            TerminalHandoffStage::TerminalLaunchOwed,
+            TerminalHandoffStage::ProjectionCleanupOwed,
+        ] {
+            storage
+                .update(|rows, _| {
+                    let row = &mut rows[0];
+                    let conversation = serde_json::to_value(row.conversation_state())?;
+                    row.view = crate::session::View::Terminal;
+                    let handoff = row.terminal_handoff.as_mut().unwrap();
+                    handoff.stage = stage;
+                    handoff.launch = Some(serde_json::from_value(serde_json::json!({
+                        "generation": handoff.generation,
+                        "prior": conversation,
+                        "launched": conversation,
+                        "capture_started_at": null,
+                        "omp_capture_metadata": null,
+                        "confirm_desired_conversation": false,
+                    }))?);
+                    Ok(())
+                })
+                .unwrap();
+            let before = std::fs::read(storage.sessions_path()).unwrap();
+            let error = set_session_id(profile, args()).await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("neither a pane receipt nor a pre-launch inventory"));
+            assert_eq!(std::fs::read(storage.sessions_path()).unwrap(), before);
+        }
     }
 
     #[tokio::test]
@@ -3939,5 +4054,29 @@ mod daemon_route_tests {
         let result = row_from_snapshot(client, None, |rows| Ok(rows[0].clone())).await;
         assert!(result.is_err());
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod structured_import_refusal_tests {
+    use super::structured_import_refusal;
+    use crate::acp::resolved_agent::AcpAgentSource;
+    use crate::acp::AgentRegistry;
+
+    #[test]
+    fn structured_import_is_refused_only_for_a_takeover() {
+        let fresh = || {
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(
+                Vec::new(),
+            ))
+        };
+        assert!(structured_import_refusal(&fresh()).is_none());
+
+        let mut takeover = fresh();
+        takeover.agents.remove("claude-code");
+        takeover.agents.get_mut("claude").unwrap().source = AcpAgentSource::Plugin {
+            plugin_id: "p".into(),
+        };
+        assert!(structured_import_refusal(&takeover).is_some());
     }
 }

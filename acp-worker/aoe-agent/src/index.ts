@@ -16,13 +16,22 @@
 
 import * as acp from "@agentclientprotocol/sdk";
 import { Readable, Writable } from "node:stream";
-import { streamText, tool, stepCountIs, type ModelMessage } from "ai";
+import {
+  streamText,
+  tool,
+  stepCountIs,
+  type ModelMessage,
+  type FinishReason,
+  type StoppedBy,
+} from "ai";
 import { z } from "zod";
 import { appendTurn, createTranscript, loadTranscript } from "./transcript.ts";
 import { toolCallMeta } from "./aoeMeta.ts";
 import { classifyKind } from "./toolKind.ts";
 import { createAgentStream } from "./transport.ts";
 import { DEFAULT_MODEL, pickModel } from "./model.ts";
+import { shellInvocation } from "./shell.ts";
+import { budgetExhausted, cutoffNotice, maxSteps } from "./stepBudget.ts";
 
 interface SessionState {
   pendingPrompt: AbortController | null;
@@ -60,14 +69,15 @@ async function handlePrompt(
 
   try {
     const model = pickModel(session.modelId);
+    const stepBudget = maxSteps();
     const result = streamText({
       model,
       messages: session.messages,
       tools,
-      // Allow up to ~16 tool-call rounds in a single user turn so the
-      // agent can compose multiple Read/Write/Bash steps before
-      // returning to the user.
-      stopWhen: stepCountIs(16),
+      // Model steps allowed in one user turn, so the agent can compose
+      // many Read/Write/Bash rounds before returning. Set with
+      // AOE_AGENT_MAX_STEPS; see stepBudget.ts.
+      stopWhen: stepCountIs(stepBudget),
       abortSignal,
     });
 
@@ -75,6 +85,8 @@ async function handlePrompt(
       client.notify("session/update", { sessionId: params.sessionId, update });
 
     let assistantBuffer = "";
+    let finishReason: FinishReason | undefined;
+    let stoppedBy: StoppedBy | undefined;
     for await (const part of result.fullStream) {
       if (abortSignal.aborted) break;
       switch (part.type) {
@@ -117,6 +129,11 @@ async function handlePrompt(
           });
           break;
         }
+        case "finish": {
+          finishReason = part.finishReason;
+          stoppedBy = part.stoppedBy;
+          break;
+        }
         case "error": {
           const err = (part as { error: unknown }).error;
           throw err instanceof Error ? err : new Error(String(err));
@@ -156,6 +173,17 @@ async function handlePrompt(
     }
 
     session.pendingPrompt = null;
+    // A budget stop after tool work means the model never answered, whether
+    // or not it streamed a preamble first. Say so instead of reporting a
+    // normal end, so the client can tell the user the turn was cut off
+    // (#6772).
+    if (budgetExhausted(finishReason, stoppedBy)) {
+      await update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: cutoffNotice(stepBudget) },
+      }).catch(() => undefined);
+      return { stopReason: "max_turn_requests" };
+    }
     return { stopReason: "end_turn" };
   } catch (err) {
     session.pendingPrompt = null;
@@ -214,19 +242,24 @@ function buildTools(sessionId: string, client: acp.AgentContext) {
     }),
     Bash: tool({
       description:
-        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported.",
+        "Run a shell command and capture its output. Used for one-shot tasks; long-running processes are not supported. Do not background work with `&`, which holds the output and stalls the call until the process exits.",
       inputSchema: z.object({
-        command: z.string().describe("Shell command to run."),
+        command: z
+          .string()
+          .describe(
+            "Shell line to run under `/bin/sh -c`, so pipes, `&&` and globs work. When `args` is present, this is instead the path of the program to run.",
+          ),
         args: z
           .array(z.string())
           .optional()
-          .describe("Arguments passed to the command."),
+          .describe(
+            "Arguments for the program in `command`, each passed as one word. Any `args`, even an empty array, runs `command` as a program path; omit `args` to run `command` as a shell line.",
+          ),
       }),
       execute: async ({ command, args }) => {
         const { terminalId } = await client.request("terminal/create", {
           sessionId,
-          command,
-          args: args ?? [],
+          ...shellInvocation(command, args),
         });
         try {
           const exit = await client.request("terminal/wait_for_exit", {

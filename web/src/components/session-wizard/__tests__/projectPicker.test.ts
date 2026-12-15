@@ -81,7 +81,13 @@ describe("mergeRecentProjects", () => {
 });
 
 describe("splitSavedAndRecent", () => {
-  const recent = (path: string) => ({ path, displayName: path, lastAccessedAt: null, tool: "claude", sessionCount: 1 });
+  const recent = (path: string) => ({
+    path,
+    displayName: path,
+    lastAccessedAt: null,
+    tool: "claude",
+    sessionCount: 1,
+  });
 
   it("drops recents that are saved, matching across trailing slashes, and returns saved untouched", () => {
     const savedList = [saved("/repo/alpha/"), saved("/b")];

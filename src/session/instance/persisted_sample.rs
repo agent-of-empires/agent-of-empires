@@ -114,6 +114,7 @@ pub(crate) fn instance() -> Value {
     let mut row = json!({
         "id": "abcd1234",
         "title": "title",
+        "mcp_toggles": {"docs": false},
         "terminal_scopes": scopes,
         "last_auto_title": "auto",
         "first_launch_names_agent": true,
@@ -130,6 +131,7 @@ pub(crate) fn instance() -> Value {
         "created_at": when,
         "last_accessed_at": when,
         "idle_entered_at": when,
+        "last_idle_at": when,
         "launch_executable": "/bin/claude",
         "archived_at": when,
         "ignored_at": when,
@@ -151,7 +153,7 @@ pub(crate) fn instance() -> Value {
         "plugin_meta": {"aoe.web": {"key": "value"}},
         "created_by_plugin": "aoe.web",
         "plugin_create_idempotency": {"key": "k", "payload_hash": "h"},
-        "suggestion": {"provider_id": "p", "id": "i", "profile": "default"},
+        "suggestion": {"provider_id": "p", "id": "i", "profile": "default", "source_url": "https://github.com/o/r/pull/42"},
     });
     let rest = json!({
         "pending_initial_turn": {
@@ -164,6 +166,7 @@ pub(crate) fn instance() -> Value {
             "error_code": "c",
             "id": "turn",
             "origin": "tui",
+            "origin_session": "s",
         },
         "queued_prompts": [{
             "id": "q",
@@ -177,6 +180,7 @@ pub(crate) fn instance() -> Value {
             "origin": "cli",
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
+        "prompt_receipts": { "prompt-id": "delivered" },
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
@@ -244,6 +248,17 @@ pub(crate) fn instance() -> Value {
         "sandbox_launch": {"launch_id": "l", "container": container},
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
+        "unproven_native_birth_generation": 5_000_000_000_u64,
+        "native_birth_checkpoint": {
+            "generation": 5_000_000_000_u64,
+            "session_name": "agent",
+            "receipt": {"identity": pane, "server": server},
+            "prior": state,
+            "launched": state,
+            "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
+            "launch_executable": "/bin/claude",
+            "omp_capture_metadata": omp,
+        },
         "prior_tool_session_ids": {"claude": {
             "agent_session_id": "sid",
             "agent_session_binding": conversation,
@@ -252,6 +267,7 @@ pub(crate) fn instance() -> Value {
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+        "mcp_links": ["peer"],
         "notify_on_waiting": true,
         "notify_on_idle": true,
         "notify_on_error": true,

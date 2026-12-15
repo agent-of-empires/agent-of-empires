@@ -68,6 +68,39 @@ fn after_failed_commit_for_test(storage: &Storage) {
     }
 }
 
+async fn settle_deferred_release<F>(
+    retry: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+    mut attempt: impl FnMut() -> F,
+) where
+    F: std::future::Future<Output = Result<Result<()>, tokio::task::JoinError>>,
+{
+    let mut delay = std::time::Duration::from_secs(1);
+    let mut reported = None;
+    loop {
+        let error = match attempt().await {
+            Ok(Ok(())) => break,
+            Ok(Err(error)) => error,
+            Err(error) => {
+                anyhow::Error::new(error).context("native reservation release task failed")
+            }
+        };
+        let detail = format!("{error:#}");
+        if reported.as_ref() != Some(&detail) {
+            tracing::warn!(target: "session.lifecycle", error = %detail, "native reservation release failed");
+            reported = Some(detail);
+        }
+        if !retry {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(std::time::Duration::from_secs(60));
+    }
+}
+
 // The caller retains namespace and operation exclusion on a blocking worker.
 pub(crate) struct NativeSessionStore {
     storage: Storage,
@@ -181,6 +214,11 @@ impl NativeSessionStore {
         self.update_runtime_fields(instance, |row| {
             super::reload::merge_runtime_fields(instance.clone(), row);
         })
+    }
+
+    /// Publish the runtime-only explanation of a status the commit just persisted.
+    pub(crate) fn adopt_last_error(&self, instance: &Instance, error: String) -> Result<()> {
+        self.update_runtime_fields(instance, |row| row.last_error.set(error))
     }
 
     /// The caller retains title/lifecycle exclusion through observation and adoption.
@@ -414,7 +452,7 @@ impl NativeSessionStore {
     fn commit_with_status(
         &self,
         mutation: &mut SessionMutation<'_>,
-        status: super::reload::StatusCommit,
+        status: Option<super::reload::StatusCommit>,
     ) -> Result<()> {
         self.check_source()?;
         let reload = self
@@ -461,7 +499,7 @@ impl NativeSessionStore {
             .block_on(super::reload::adopt_committed_profiles(
                 &self.state,
                 [(self.storage.profile(), rows, groups)],
-                |id| (self.status_id.as_deref() == Some(id)).then_some(status),
+                |id| status.filter(|_| self.status_id.as_deref() == Some(id)),
                 &reload,
                 &publication,
             ))
@@ -550,6 +588,22 @@ impl SessionStore for NativeSessionStore {
         generation: u64,
         lifecycle: Option<crate::session::StorageFlock>,
     ) -> Result<()> {
+        if matches!(
+            release,
+            crate::session::LifecycleRelease::IndeterminateLaunch(_)
+        ) {
+            self.storage.verify_bound_profile()?;
+            let (rows, _) = self.storage.load_complete_with_groups()?;
+            if !rows.iter().any(|row| {
+                row.id == id
+                    && row.lifecycle_reservation_is_owned(
+                        crate::session::LifecycleOperation::Launch,
+                        generation,
+                    )
+            }) {
+                return Ok(());
+            }
+        }
         let birth_proven = release.probe_birth()?;
         self.settle_lifecycle_reservation(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);
@@ -574,44 +628,30 @@ impl SessionStore for NativeSessionStore {
         work.spawn("lifecycle reservation release", async move {
             let mut namespace = namespace;
             let source = Arc::new((self, id));
-            let mut delay = std::time::Duration::from_secs(1);
-            let mut reported = false;
-            loop {
-                let fresh_namespace = if namespace.is_none() {
-                    Some(source.0.state.profile_namespace.clone().read_owned().await)
-                } else {
-                    None
-                };
+            let retry = matches!(
+                release,
+                crate::session::LifecycleRelease::IndeterminateLaunch(_)
+            );
+            settle_deferred_release(retry, &shutdown, || {
+                let source = Arc::clone(&source);
                 let namespace = namespace.take();
-                let attempt = Arc::clone(&source);
-                let retry = matches!(release, crate::session::LifecycleRelease::IndeterminateLaunch(_));
                 let release = release.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let _namespace = (namespace, fresh_namespace);
-                    attempt.0.release_lifecycle_reservation(&attempt.1, release, generation, None)
-                }).await;
-                match result {
-                    Ok(Ok(())) => break,
-                    Ok(Err(error)) => {
-                        if !reported {
-                            tracing::warn!(target: "session.lifecycle", %error, "native reservation release failed");
-                            reported = true;
-                        }
-                        if !retry {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(target: "session.lifecycle", %error, "native reservation release task failed");
-                        break;
-                    }
+                async move {
+                    let fresh_namespace = if namespace.is_none() {
+                        Some(source.0.state.profile_namespace.clone().read_owned().await)
+                    } else {
+                        None
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let _namespace = (namespace, fresh_namespace);
+                        source
+                            .0
+                            .release_lifecycle_reservation(&source.1, release, generation, None)
+                    })
+                    .await
                 }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                delay = (delay * 2).min(std::time::Duration::from_secs(60));
-            }
+            })
+            .await;
         });
     }
 
@@ -670,11 +710,15 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, super::reload::StatusCommit::Lifecycle)
+        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle))
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, super::reload::StatusCommit::LaunchReady)
+        self.commit_with_status(mutation, Some(super::reload::StatusCommit::LaunchReady))
+    }
+
+    fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(mutation, None)
     }
 
     fn migrate_sandbox_store(
@@ -688,7 +732,7 @@ impl SessionStore for NativeSessionStore {
             crate::migrations::migrate_sandbox_store_for_with(id, Some(reporter), self, runtime)
         });
         // Content isolation also retires conversation bindings in this profile.
-        match (result, self.commit(&mut |_, _| Ok(()))) {
+        match (result, self.commit_metadata(&mut |_, _| Ok(()))) {
             (Err(mut error), Err(commit_error)) => {
                 tracing::warn!(
                     target: "server.session_store",
@@ -952,15 +996,65 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn deferred_indeterminate_release_retries_after_worker_panics() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        for retry in [false, true] {
+            let mut attempts = 0;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                settle_deferred_release(retry, &shutdown, || {
+                    attempts += 1;
+                    let n = attempts;
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            assert_ne!(n, 1, "release worker panicked before settlement");
+                            Ok(())
+                        })
+                        .await
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, if retry { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_indeterminate_release_caps_retry_delays() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut previous = Instant::now();
+        let mut elapsed_secs = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(300),
+            settle_deferred_release(true, &shutdown, || {
+                let now = Instant::now();
+                elapsed_secs.push((now - previous).as_secs());
+                previous = now;
+                let result = if elapsed_secs.len() == 9 {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("release not settled"))
+                };
+                std::future::ready(Ok(result))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(elapsed_secs, [0, 1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn runtime_adoption_retains_pi_capture_after_probe_path_changes() {
         use crate::session::poller::{PollerSpawn, SessionPoller};
         use std::sync::Mutex;
         use std::time::Duration;
 
-        if which::which("tmux").is_err() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(root.path());
         let _budget = crate::session::poller::test_support::IsolatedBudget::with_ceiling(2);
@@ -1127,6 +1221,58 @@ mod tests {
                     offered.lock().unwrap().stop();
                 }
             }
+        }
+    }
+
+    /// A status-bound store's commit takes the row's status from disk, as the Stop commit must; a
+    /// metadata commit keeps the live one, so a Retry's sandbox commit leaves its `Starting`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_a_status_commit_writes_the_stored_status_over_the_live_row() {
+        use crate::session::{Status, View};
+        let _home = crate::session::test_support::isolate_app_dir();
+        for (case, metadata, want) in [
+            ("lifecycle", false, Status::Idle),
+            ("metadata", true, Status::Starting),
+        ] {
+            let mut row = Instance::new("status commit", "/tmp");
+            row.source_profile = "default".into();
+            row.view = View::Structured;
+            row.status = Status::Idle;
+            let id = row.id.clone();
+            Storage::new_unwatched("default")
+                .unwrap()
+                .update(|rows, _| {
+                    *rows = vec![row.clone()];
+                    Ok(())
+                })
+                .unwrap();
+            let mut live = row.clone();
+            live.status = Status::Starting;
+            let state = crate::server::test_support::build_test_app_state(vec![live]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let committer = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let native = NativeSessionStore::open(committer, "default", Some(id)).unwrap();
+                let mut rename = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
+                    rows[0].title = "renamed".into();
+                    Ok(())
+                };
+                if metadata {
+                    native.commit_metadata(&mut rename)
+                } else {
+                    native.commit(&mut rename)
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let rows = state.instances.read().await;
+            assert_eq!(
+                (rows[0].status, rows[0].title.as_str()),
+                (want, "renamed"),
+                "{case}"
+            );
         }
     }
 

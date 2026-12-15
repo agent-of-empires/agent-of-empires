@@ -6,9 +6,7 @@ import {
   type ShortcutKeyEvent,
   formatHelpShortcut,
   matchShortcut,
-  formatTourShortcut,
 } from "../shortcuts";
-import { TOUR_STEPS } from "../tourSteps";
 
 // Ctrl+Q matches only while an embedded terminal or structured composer owns focus; bare keys remain textless.
 const ev = (partial: Partial<ShortcutKeyEvent>): ShortcutKeyEvent => ({
@@ -59,27 +57,10 @@ describe("label formatting (locked byte-for-byte against pre-refactor output)", 
     escape: "Esc",
     help: "?",
   };
-  const tour: Record<string, string> = {
-    palette: "⌘K / Ctrl+K",
-    sidebar: "⌘B / Ctrl+B",
-    sidebarFocus: "⌃Q / Ctrl+Q",
-    rightPanel: "⌘⌥B / Ctrl+Alt+B",
-    terminalFocus: "⌘` / Ctrl+`",
-    terminalSwitcher: "⌘⇧` / Ctrl+Shift+`",
-    new: "n",
-    newScratch: "⌘⇧N / Ctrl+Shift+N",
-    jumpAttention: "a",
-    diff: "D",
-    settings: "s",
-    escape: "Esc",
-    help: "?",
-  };
-
   for (const s of SHORTCUTS) {
-    it(`${s.id} renders the expected help (mac/other) and tour strings`, () => {
+    it(`${s.id} renders the expected help (mac/other) strings`, () => {
       expect(formatHelpShortcut(s.chord, true)).toBe(helpMac[s.id]);
       expect(formatHelpShortcut(s.chord, false)).toBe(helpOther[s.id]);
-      expect(formatTourShortcut(s.chord)).toBe(tour[s.id]);
     });
   }
 });
@@ -308,15 +289,5 @@ describe("matchShortcut behavior", () => {
       preventDefault: false,
       stopPropagation: false,
     });
-  });
-});
-
-describe("tour drift guard", () => {
-  it("every tour shortcut hint id resolves to a registered shortcut", () => {
-    for (const step of TOUR_STEPS) {
-      for (const hint of step.shortcutHints ?? []) {
-        expect(SHORTCUTS_BY_ID[hint.id], `step "${step.id}" hint "${hint.id}"`).toBeDefined();
-      }
-    }
   });
 });

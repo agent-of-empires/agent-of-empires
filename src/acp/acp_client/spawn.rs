@@ -1,7 +1,7 @@
 //! `SpawnConfig` and agent subprocess spawning, including the environment
 //! filter that decides which host variables the agent sees.
 
-use crate::acp::agent_compat::ProxyCompat;
+use crate::acp::agent_compat::{DeclaredCompat, ProxyCompat};
 use crate::acp::agent_registry::AgentSpec;
 use crate::session::SandboxInfo;
 use agent_client_protocol::v1::schema::McpServer;
@@ -31,6 +31,10 @@ pub struct ProxySpec {
     pub failure_policy: ProxyFailurePolicy,
     pub display_name: String,
     pub compat: ProxyCompat,
+    /// Holds the adapter behind the proxy to its plugin's declared compat in place of the
+    /// `ExpectedAgent` policy; `None` keeps that policy.
+    #[serde(default)]
+    pub adapter: Option<DeclaredCompat>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +112,9 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
+    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
+    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
@@ -125,7 +132,7 @@ impl SpawnConfig {
 
 /// Request-sourced keys may not redirect infrastructure the operator env
 /// controls or hook the dynamic linker. Provider auth keys are allowed.
-pub(super) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
+pub(crate) fn provider_env_denyreason(key: &str) -> Option<&'static str> {
     const INFRA_KEYS: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"];
     if key.is_empty() {
         Some("empty key")
@@ -190,18 +197,20 @@ pub(super) fn inherited_host_env_pairs(config: &SpawnConfig) -> Vec<(String, Str
 }
 
 /// Path-valued allowlist entries: valid on the host, meaningless in a
-/// container. A path-valued key added to `env_allowlist_for` belongs here.
-pub(super) fn is_host_only_path_env(key: &str) -> bool {
-    matches!(
-        key,
-        "CLAUDE_CONFIG_DIR"
-            | "CODEX_HOME"
-            | "GOOGLE_APPLICATION_CREDENTIALS"
-            | "AWS_CONFIG_FILE"
-            | "AWS_SHARED_CREDENTIALS_FILE"
-            | "AWS_WEB_IDENTITY_TOKEN_FILE"
-            | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
-    )
+/// container. A path-valued key added to `env_allowlist_for` belongs here, as does
+/// any key a plugin declared `host_only` (`declared`).
+pub(super) fn is_host_only_path_env(key: &str, declared: &[String]) -> bool {
+    declared.iter().any(|k| k == key)
+        || matches!(
+            key,
+            "CLAUDE_CONFIG_DIR"
+                | "CODEX_HOME"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
+        )
 }
 
 /// The adapter's `env_allowlist` (#3238) resolved against the live env, with
@@ -228,10 +237,17 @@ pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(St
     pairs
 }
 
-/// AoE's own adapter defaults, applied below every explicit env layer so a
-/// user-set value always wins.
-pub(super) fn adapter_default_env_pairs(config: &SpawnConfig) -> Vec<(String, String)> {
-    crate::acp::agent_compat::ExpectedAgent::from_command(&config.spec.command)
+/// AoE's own adapter defaults, or a plugin's declared ones, applied below every explicit
+/// env layer so a user-set value always wins.
+pub(super) fn adapter_default_env_pairs(spec: &AgentSpec) -> Vec<(String, String)> {
+    if let Some(env) = &spec.plugin_env {
+        return env
+            .defaults
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+    }
+    crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command)
         .default_env()
         .iter()
         .map(|&(key, value)| (key.to_string(), value.to_string()))
@@ -257,7 +273,7 @@ pub(super) fn apply_env_filter(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
-    for (key, value) in adapter_default_env_pairs(config) {
+    for (key, value) in adapter_default_env_pairs(&config.spec) {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
@@ -974,6 +990,41 @@ mod tests {
             }
         }
     }
+    /// A plugin row takes its allowlist and defaults from its declaration: a host value
+    /// beats a default, a host-only key still applies on the host, and the built-in adapter
+    /// defaults are not guessed from the command name.
+    #[test]
+    #[serial_test::serial]
+    fn apply_env_filter_applies_a_plugin_env_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("ZZ_TOKEN", "host-token"),
+            ("ZZ_HOME", "/host/zz"),
+            ("ZZ_UNLISTED", "leak"),
+        ]);
+        let mut config = env_test_spawn_config(tmp.path().to_path_buf());
+        config.spec.command = "claude-agent-acp".into();
+        config.spec.env_allowlist = Some(vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()]);
+        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: vec!["ZZ_TOKEN".into(), "ZZ_HOME".into()],
+            host_only: vec!["ZZ_HOME".into()],
+            defaults: [
+                ("ZZ_TOKEN".to_string(), "default-token".to_string()),
+                ("ZZ_REGION".to_string(), "eu".to_string()),
+            ]
+            .into(),
+        });
+
+        let applied = applied_env(&config);
+        let get = |key: &str| applied.get(key).map(String::as_str);
+        assert_eq!(get("ZZ_TOKEN"), Some("host-token"));
+        assert_eq!(get("ZZ_REGION"), Some("eu"));
+        assert_eq!(get("ZZ_HOME"), Some("/host/zz"));
+        assert_eq!(get("ZZ_UNLISTED"), None);
+        assert_eq!(get("CLAUDE_CODE_THINKING_DISPLAY"), None);
+    }
+
     #[test]
     #[serial_test::serial]
     fn unpinned_claude_allowlist_preserves_an_operator_store() {
@@ -1154,6 +1205,76 @@ mod tests {
         AcpClient::spawn(config, AcpSessionId("scripted".into()))
             .await
             .expect("spawn fake agent")
+    }
+
+    /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
+    /// stdio` does, and reports its version in `_meta` with no `agentInfo`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_adapter_starts_with_its_declared_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = dir.path().join("zzgrok.sh");
+        let adapter = bin.join("zzgrok");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ $# -eq 2 ] && [ \"$1\" = agent ] && [ \"$2\" = stdio ] || exit 64\n\
+             while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  \
+             case $line in\n    \
+             *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{},\"_meta\":{\"agentVersion\":\"1.0.112\"}}}\\n' \"$id\" ;;\n    \
+             *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sid-1\"}}\\n' \"$id\" ;;\n  \
+             esac\ndone\n",
+        )
+        .unwrap();
+        // `cp` writes the exec'd copy, so no fork here can hold it open (ETXTBSY).
+        assert!(std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&adapter)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plugin = dir.path().join("plugin");
+        std::fs::create_dir_all(plugin.join("bin")).unwrap();
+        std::fs::write(plugin.join("bin/proxy"), "").unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _path = crate::session::test_support::path_prepended(&bin);
+
+        for (adapter_args, starts) in [
+            (r#"["agent", "stdio"]"#, true),
+            (r#"["agent stdio"]"#, false),
+            ("[]", false),
+        ] {
+            let acp: aoe_plugin_api::agent_integration::AcpDeclaration = toml::from_str(&format!(
+                "id = \"zzgrok\"\ndisplay_name = \"Grok\"\nfailure_policy = \"refuse\"\n\
+                 adapter_args = {adapter_args}\n\
+                 [proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n"
+            ))
+            .unwrap();
+            let resolved = crate::acp::resolved_agent::ResolvedAcpAgent::from_plugin(
+                "acme.grok",
+                Some(&plugin),
+                "zzgrok",
+                &acp,
+                None,
+            )
+            .unwrap();
+            let mut config = reset_fake_spawn_config(&adapter, &cwd);
+            config.spec = resolved.spec;
+            let client = AcpClient::spawn(config, AcpSessionId("declared-args".into())).await;
+            assert_eq!(
+                client.is_ok(),
+                starts,
+                "adapter_args = {adapter_args}: {:?}",
+                client.as_ref().err()
+            );
+            if let Ok(client) = client {
+                let _ = client.shutdown().await;
+            }
+        }
     }
 
     /// Events until the channel closes, as `kind[:detail]` strings; a startup

@@ -979,22 +979,26 @@ last_seen_version = "{}"
         self.spawn(&[]);
     }
 
-    /// `env` arguments pinning autostart and daemon discovery in the pane. A
-    /// running tmux server keeps the environment of the client that started
-    /// it, so the policy goes on the command line: `set_env` values win and
-    /// everything else is unset. `env` needs every `-u` before the first
-    /// assignment.
+    /// `env` arguments pinning autostart, daemon discovery and the serve port
+    /// in the pane. A running tmux server keeps the environment of the client
+    /// that started it, so the policy goes on the command line: `set_env`
+    /// values win and everything else is unset. `env` needs every `-u` before
+    /// the first assignment.
     fn pane_env_policy(&self) -> String {
-        let (set, unset): (Vec<_>, Vec<_>) =
-            ["AOE_NO_AUTOSTART", "AOE_DAEMON_URL", "AOE_DAEMON_TOKEN"]
-                .into_iter()
-                .map(|name| {
-                    (
-                        name,
-                        self.extra_env.iter().rev().find(|(key, _)| key == name),
-                    )
-                })
-                .partition(|(_, value)| value.is_some());
+        let (set, unset): (Vec<_>, Vec<_>) = [
+            "AOE_NO_AUTOSTART",
+            "AOE_DAEMON_URL",
+            "AOE_DAEMON_TOKEN",
+            "AOE_SERVE_PORT",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                self.extra_env.iter().rev().find(|(key, _)| key == name),
+            )
+        })
+        .partition(|(_, value)| value.is_some());
         let unset = unset.into_iter().map(|(name, _)| format!("-u {name}"));
         let set = set.into_iter().map(|(name, value)| {
             let value = value
@@ -1142,7 +1146,7 @@ last_seen_version = "{}"
     /// later client cannot override them. A bare `Command::new("tmux")`
     /// pre-create therefore pins the *real* environment onto the server and
     /// `spawn`'s env is silently ignored: the TUI reads the real `$HOME`
-    /// (no seeded `config.toml` or `sessions.json`, so a first-run intro over
+    /// (no seeded `config.toml` or `sessions.json`, so a first-run welcome over
     /// an empty list) and talks to the wrong tmux socket.
     pub fn tmux_new_detached(&self, name: &str, cmd: &str) {
         let output = Command::new("tmux")
@@ -1875,14 +1879,14 @@ fn tui_input_barrier_survives_escape_in_same_read() {
     harness.spawn_tui();
     harness.wait_for("No sessions yet");
     harness.send_keys("n");
-    harness.wait_for("Title");
+    harness.wait_for(" New Session ");
 
     // One send-keys is one write, so the TUI reads Escape and the fence together.
     let f12 = ["1b", "5b", "32", "34", "7e"];
     let sequence = harness.input_sequence() + 1;
     harness.send_hex_keys(&[ESCAPE_CSI_U, &f12].concat());
     harness.wait_for_input_ack(sequence, Duration::from_secs(10));
-    assert!(!harness.capture_screen().contains("Title"));
+    assert!(!harness.capture_screen().contains(" New Session "));
 }
 
 #[cfg(unix)]

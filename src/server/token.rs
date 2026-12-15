@@ -277,6 +277,29 @@ pub(super) async fn load_or_generate_token_at(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) struct DaemonTokensGuard;
+
+    impl DaemonTokensGuard {
+        pub(crate) fn register(token: &str) -> Self {
+            register_daemon_tokens(Arc::new(TokenManager::new(
+                Some(token.to_string()),
+                Duration::from_secs(3600),
+            )));
+            Self
+        }
+    }
+
+    impl Drop for DaemonTokensGuard {
+        fn drop(&mut self) {
+            *DAEMON_TOKENS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

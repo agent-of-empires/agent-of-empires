@@ -12,7 +12,6 @@ import {
 } from "../lib/liveTermLines";
 import { cursorLineIndex, pointerPaneCell, unwrapPointer } from "../lib/liveMouse";
 import type { LiveFrame, LiveStats } from "../hooks/useLiveTerminal";
-import type { TypedLineEvent } from "../lib/typedLine";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { useTerminalGestureBoundary } from "../hooks/useTerminalGestureBoundary";
@@ -32,6 +31,7 @@ import { rowHeight } from "./live-terminal/rowHeight";
 import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from "../lib/terminalFonts";
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { selectedTerminalText, useShiftSelection } from "./live-terminal/useShiftSelection";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
 import { StrokeIcon } from "./icons";
 
@@ -105,11 +105,9 @@ export interface MobileLiveTerminalProps {
   /** Height a key row that comes and goes with the keyboard takes from the pane while shown; the grid adds it back,
    *  so showing or hiding the row never changes what tmux gets. */
   transientRowHeight?: number;
-  /** What the pane received from the keyboard, for the typing bar. */
-  onTyped?: (event: TypedLineEvent) => void;
   /** App's keyboard proxy holds focus for this terminal, as auto-open leaves it after a Session tap. */
   onProxyFocusChange?: (focused: boolean) => void;
-  /** Names where typing goes, since the typing bar shows the typed text instead while the keyboard is open. */
+  /** Names where typing goes, for a screen reader on the focused hidden input. */
   inputDescription?: string;
 }
 
@@ -118,7 +116,7 @@ function viewportDebugLine(): string {
   const html = document.documentElement;
   const root = document.getElementById("root")?.getBoundingClientRect().bottom ?? 0;
   const inset = getComputedStyle(html).getPropertyValue("--safe-area-bottom").trim();
-  const flags = ["data-ios-standalone", "data-editing"].filter((a) => html.hasAttribute(a)).join(",");
+  const flags = html.hasAttribute("data-ios-standalone") ? "data-ios-standalone" : "";
   return `vp inner=${innerHeight} vv=${Math.round(visualViewport?.height ?? 0)} root=${Math.round(root)} screen=${screen.height} sab=${inset} ${flags}`;
 }
 
@@ -164,7 +162,6 @@ export function MobileLiveTerminal({
   chatStyle,
   keyboardOpen,
   transientRowHeight = 0,
-  onTyped,
   onProxyFocusChange,
   inputDescription,
 }: MobileLiveTerminalProps) {
@@ -198,7 +195,14 @@ export function MobileLiveTerminal({
     },
     [reading],
   );
-  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+  const shiftSelect = useShiftSelection(scrollerRef);
+  // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
+  const { value: frame, held: selectionHeld } = useSelectionHold(
+    streamFrame,
+    scrollerRef,
+    absorbExposedHistory,
+    shiftSelect.pressing,
+  );
 
   const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
   // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
@@ -252,8 +256,8 @@ export function MobileLiveTerminal({
     const lineStartRow: number[] = new Array(lines.length);
     const keys: string[] = new Array(lines.length);
     const source: Array<{ line: number; wrap: number }> = [];
-    // Soft-wrapped runs link as one line; a run's rows keep their identity while its lines do.
-    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache);
+    // Wrapped runs link as one line; a run's rows keep their identity while its lines do.
+    const runs = linkifyWrappedRuns(lines, frame?.wrapped, runCache, cols);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const run = runs.get(i);
@@ -758,7 +762,6 @@ export function MobileLiveTerminal({
     onTabEscape,
     // A hardware keyboard never occludes, so it keeps focus for the next line.
     onSubmit: chatStyle && coarse && keyboardOpen ? dismissSoftKeyboard : undefined,
-    onTyped,
     onProxyFocusChange,
   });
 
@@ -769,16 +772,24 @@ export function MobileLiveTerminal({
   const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
-    <div className="absolute inset-0" data-live-terminal>
+    <div
+      className="absolute inset-0"
+      data-live-terminal
+      onDragOver={(e) => input.onDragOver(e.nativeEvent)}
+      onDrop={(e) => {
+        // Like click-to-type, a touch device keeps its keyboard closed.
+        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+      }}
+    >
       <div
         ref={scrollerRef}
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
-        onPointerDown={forward.onPointerDown}
-        onPointerMove={forward.onPointerMove}
-        onPointerUp={forward.endPointerForward}
-        onPointerCancel={forward.endPointerForward}
+        onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
+        onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
+        onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
+        onPointerCancel={(e) => shiftSelect.onPointerCancel(e) || forward.endPointerForward(e)}
         onContextMenu={(e) => {
           if (forwardModeRef.current) e.preventDefault();
         }}
@@ -848,7 +859,8 @@ export function MobileLiveTerminal({
 
       {showScrollbar && (
         <ForwardScrollbar
-          disabled={selectionHeld}
+          // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
+          disabled={selectionHeld || !active}
           pageNotches={pageNotches}
           scrollNotches={forward.scrollNotches}
           cancelScroll={cancelTouchWheelQueue}
@@ -858,7 +870,7 @@ export function MobileLiveTerminal({
       {LIVE_DEBUG && (
         <div
           aria-hidden="true"
-          className="absolute top-1 left-1 z-20 font-mono text-[10px] leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
+          className="absolute top-1 left-1 z-20 font-mono text-[10px] md:text-meta leading-tight text-amber-300 bg-black/80 rounded px-1.5 py-1 pointer-events-none whitespace-pre"
           data-live-debug
         >
           {[
@@ -916,8 +928,21 @@ export function MobileLiveTerminal({
         onKeyDownCapture={(e) => input.onKeyDownCapture(e.nativeEvent)}
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
+        // The textarea holds focus but never a selection, so a native copy takes the rendered one.
+        onCopy={(e) => {
+          const ta = e.currentTarget;
+          const selection = document.getSelection();
+          const scroller = scrollerRef.current;
+          // Only a selection wholly inside the terminal; one reaching into the page keeps the browser's copy.
+          const inside = (node: Node | null | undefined) => !!node && !!scroller?.contains(node);
+          if (ta.selectionStart !== ta.selectionEnd || !inside(selection?.anchorNode) || !inside(selection?.focusNode))
+            return;
+          const text = selectedTerminalText(selection);
+          if (!text.trim()) return;
+          e.preventDefault();
+          e.clipboardData.setData("text/plain", text);
+        }}
         onCompositionStart={() => input.onCompositionStart()}
-        onCompositionUpdate={(e) => input.onCompositionUpdate(e.nativeEvent)}
         onCompositionEnd={() => input.onCompositionEnd()}
       />
       {inputDescription && (

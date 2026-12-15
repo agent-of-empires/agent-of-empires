@@ -5,7 +5,7 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,7 @@ pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservati
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;
+pub(crate) use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;
@@ -177,10 +178,11 @@ pub(crate) enum TerminalContextResume {
     PreviousFailure,
 }
 pub use types::{
-    compose_initial_prompt, AuxiliaryObservation, AuxiliaryTarget, DirectoryIdentity,
-    LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation, PaneObservation, PanePresence,
-    PluginCreateIdempotency, SandboxInfo, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
-    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
+    DirectoryIdentity, LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation,
+    PaneObservation, PanePresence, PluginCreateIdempotency, SandboxInfo, SuggestionOrigin,
+    TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo,
+    MAX_INITIAL_PROMPT_BYTES,
 };
 pub(crate) use types::{
     PrimeAgentCapturePlan, PriorToolSession, ResumeIntent, SandboxPin, SandboxStoreTransitionPath,
@@ -227,10 +229,7 @@ pub struct HookStamp {
 /// session (#3642).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetectionState {
-    /// tmux's last-output timestamp for the pane at the last capture. A pane
-    /// that has drawn nothing since cannot have changed, so the capture is
-    /// skipped and the previous verdict stands: a parked session costs one
-    /// batched format read per poll rather than a subprocess.
+    /// tmux's last-output timestamp at the last capture.
     pub activity: Option<i64>,
     /// The wall-clock second in which the last capture was taken, stamped
     /// before it rather than after. `activity` has one-second granularity, so
@@ -240,6 +239,8 @@ pub struct DetectionState {
     /// end of that second. A clock that never satisfies that degrades to
     /// capturing every poll, which is the pre-gate behavior.
     pub captured_at: Option<i64>,
+    /// Whether the pane was dead at the last capture.
+    pub pane_dead: bool,
     /// The manifest rule that decided the last detection, for the
     /// status-change log. Names why a session is in the state it is in, which
     /// is what a wrong-state report needs and what a fingerprint of pane
@@ -298,6 +299,9 @@ pub struct PendingInitialTurn {
         skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
     )]
     pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
 }
 
 impl PendingInitialTurn {
@@ -381,6 +385,18 @@ pub(crate) struct TerminalHandoffLaunch {
     /// Negative evidence only; never substitutes for the launch's birth receipt.
     #[serde(default)]
     pub(crate) birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NativeBirthCheckpoint {
+    generation: u64,
+    session_name: String,
+    receipt: std::sync::Arc<LegacyToolObservation>,
+    prior: ConversationState,
+    launched: ConversationState,
+    capture_started_at: Option<SystemTime>,
+    launch_executable: Option<std::path::PathBuf>,
+    omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +598,17 @@ pub struct Instance {
     pub group_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// This session's own `mcp.access` level; `inherit` asks its project, profile and
+    /// the global setting.
+    #[serde(
+        default,
+        skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
+    )]
+    pub mcp_access: aoe_daemon_client::McpAccess,
+    /// Sessions the user linked to this one, so `tree` reach covers them without a shared
+    /// parent. Both sides hold the link; either side dropping it ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -614,6 +641,10 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
+    /// The latest transition into `Idle`, kept after the session leaves Idle. Only moves
+    /// forward; the Last activity sort reads it where `idle_entered_at` would reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_idle_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -788,6 +819,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
 
+    /// Digests of submission IDs that left the queue or began a worker handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
+
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking
     /// precedence over the legacy `yolo_mode` bool (which stays authoritative
@@ -906,6 +941,32 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
+    /// Runtime-only, launch-scoped: the leading positional words of `extra_args` the
+    /// outgoing launch already delivered. `None` strips every positional word;
+    /// `Some(words)` drops only those. Set by the restart handler; never serialized.
+    #[serde(skip)]
+    pub(crate) extra_args_delivered_turns: Option<Vec<String>>,
+
+    /// Runtime-only, launch-scoped: the `extra_args` the restart replaced, so a launch
+    /// that never started can put them back and keep the prompt undelivered.
+    #[serde(skip)]
+    pub(crate) replaced_extra_args: Option<String>,
+
+    /// Runtime-only, launch-scoped: the same as `extra_args_delivered_turns`, for the
+    /// stored command.
+    #[serde(skip)]
+    pub(crate) command_delivered_turns: Option<Vec<String>>,
+
+    /// Runtime-only, launch-scoped: the command the restart replaced, kept for the same
+    /// reason as `replaced_extra_args`.
+    #[serde(skip)]
+    pub(crate) replaced_command: Option<String>,
+
+    /// Runtime-only, launch-scoped: this launch created the pane that runs its command, so
+    /// its startup prompt may have been read already.
+    #[serde(skip)]
+    pub(crate) launch_created_pane: bool,
+
     /// Runtime-only: the child sid that settled a pending fork before the
     /// launch capture ran, so the resume policy does not drop it.
     #[serde(skip)]
@@ -927,6 +988,9 @@ pub struct Instance {
     pub notify_on_idle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_on_error: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub mcp_toggles: crate::session::mcp::mcp_toggle::McpToggles,
 
     /// External work-queue dispatcher completion callback: an HTTP POST
     /// fires here when this session transitions to Idle, Waiting, or Error.
@@ -1127,6 +1191,9 @@ pub struct Instance {
     /// A pane launch was dispatched but its birth has not been proved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unproven_native_birth_generation: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 
     /// Set when this pane's launch line carried the Pi session-id extension.
     /// After reload, the recorded Pi capture context admits its scoped publisher.

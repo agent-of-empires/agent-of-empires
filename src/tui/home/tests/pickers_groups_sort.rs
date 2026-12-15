@@ -660,6 +660,7 @@ fn test_terminal_view_keys() {
     }
 
     let env = create_test_env_with_sessions(1);
+    pin_tmux_attach();
     let mut view = env.view;
     assert_eq!(view.view_mode, ViewMode::Structured);
     let action = view.handle_key(key(KeyCode::Enter), None);
@@ -2533,6 +2534,7 @@ fn test_o_key_flat_items_follow_sort_order() {
     let mut env = create_test_env_with_mixed_sessions();
     assert_eq!(env.view.sort_order, SortOrder::Custom);
     env.view.handle_key(key(KeyCode::Char('o')), None);
+    env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Enter), None);

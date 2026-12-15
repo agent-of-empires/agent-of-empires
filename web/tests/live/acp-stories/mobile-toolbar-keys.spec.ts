@@ -110,7 +110,9 @@ while True:
     const latched = await ctrl.getAttribute("aria-pressed");
     await expect(input).not.toBeFocused();
     expect(await page.evaluate(() => document.activeElement instanceof HTMLTextAreaElement)).toBe(false);
-    await page.getByRole("button", { name: "Message story-mobile-keys", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Type in terminal. Opens the keyboard; keys go straight to story-mobile-keys" })
+      .click();
     await expect(input).toBeFocused();
     await page.keyboard.type("c");
     expect(await received()).toEqual(Buffer.from("\rc"));
@@ -178,15 +180,17 @@ while True:
     await expect(ctrl).toHaveAttribute("aria-pressed", "false");
   });
 
-  await test.step("compose Insert pastes through tmux into the pane", async () => {
+  await test.step("compose Send pastes through tmux into the pane and submits it", async () => {
     await page.getByRole("button", { name: "Compose", exact: true }).click();
     await page.getByRole("textbox", { name: "Message" }).fill("aoe-compose-marker");
-    await page.getByRole("button", { name: "Insert", exact: true }).click();
+    await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.locator("[data-live-content]").first()).toContainText("aoe-compose-marker", { timeout: 10_000 });
+    // The server awaits the paste and its Enter before reading the barrier from the same socket.
+    expect(await received()).toEqual(Buffer.from("aoe-compose-marker\r"));
   });
 
   await test.step("dragging the joystick up sends Arrow up", async () => {
-    const pad = page.getByRole("group", { name: "Arrow keys joystick" });
+    const pad = page.locator("[data-arrow-joystick]");
     await expect(pad).toBeVisible({ timeout: 15_000 });
     const box = (await pad.boundingBox())!;
     const cx = box.x + box.width / 2;

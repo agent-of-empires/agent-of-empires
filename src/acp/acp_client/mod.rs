@@ -22,6 +22,7 @@ mod opencode;
 mod pending;
 mod permission_handlers;
 mod plan;
+mod pre_assignment;
 mod rate_limit;
 mod raw_input;
 #[cfg(test)]
@@ -44,20 +45,24 @@ mod update_events;
 mod watchdog;
 
 pub use close::CloseSessionOutcome;
+pub(crate) use commands::PromptInput;
 pub(crate) use connection::CANCEL_ESCALATION_GRACE;
 pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
+pub(crate) use pre_assignment::CarriedPrompts;
 pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
+#[cfg(test)]
+pub(crate) use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
 pub(crate) use session_sandbox::{known_container_workdir, SandboxLayout};
-pub(crate) use spawn::host_environment_denyreason;
+pub(crate) use spawn::{host_environment_denyreason, provider_env_denyreason};
 pub use spawn::{ProxyFailurePolicy, ProxySpec, SpawnConfig};
 pub use turns::{CancelClaim, CancelOutcome, StopClaim, TurnProbe, TurnTracker};
 
@@ -83,7 +88,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::Instrument;
 
-use self::commands::{ClientCmd, ConnectMode, PromptInput};
+use self::commands::{ClientCmd, ConnectMode};
 use self::connection::{run_connection_task, ConnectionParams, RunnerLink};
 use self::control::{connect_runner_control_v3, ShutdownControlOnDrop};
 use self::delete::ACP_SESSION_DELETE_TIMEOUT;
@@ -92,6 +97,7 @@ use self::lifecycle::TerminalClaim;
 use self::pending::{
     ApprovalResolutionMessage, ElicitationResolutionMessage, PendingResolver, PendingResponders,
 };
+use self::pre_assignment::PreAssignment;
 use self::reset::{SESSION_RESET_IN_TASK_TIMEOUT, SESSION_RESET_TIMEOUT};
 use self::runner::spawn_runner_detached;
 #[cfg(debug_assertions)]
@@ -136,6 +142,10 @@ pub struct AcpClient {
     control_loss: Option<control::ControlLossHandle>,
     reattach: Option<Box<ReattachSpec>>,
     turns: Arc<TurnTracker>,
+    /// Prompts accepted before the session exists.
+    pre_assignment: Arc<PreAssignment>,
+    /// Shared with the connection; `send_prompt` queues behind it during an adopted turn.
+    carried_prompts: CarriedPrompts,
 }
 
 /// What dialing the same runner again needs; resume sends no session/new or load.
@@ -151,6 +161,7 @@ struct ReattachSpec {
     proxy: Option<ProxySpec>,
     /// A `neutral_boot` fallback ran the adapter raw; it keeps the neutral profile.
     degraded: bool,
+    adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     state: Arc<SessionState>,
 }
 
@@ -297,6 +308,8 @@ struct Launch {
     install_binary: String,
     /// Set when the runner launches a proxy; the hello is held to it.
     proxy: Option<ProxySpec>,
+    /// Holds the adapter to its plugin's declared compat in place of `ExpectedAgent`.
+    adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     source_profile: Option<String>,
     default_effort: Option<String>,
     default_model_config: std::collections::BTreeMap<String, String>,
@@ -306,6 +319,8 @@ struct Launch {
     claude_home: Option<PathBuf>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Arc<SessionState>,
+    /// Delivered once the session is established.
+    carried_prompts: CarriedPrompts,
 }
 
 async fn runner_exited(exit: Option<tokio::sync::watch::Receiver<Option<String>>>) -> String {
@@ -341,6 +356,10 @@ impl Launch {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let pending_responders: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
         let label = self.session_id.0.clone();
+        let pre_assignment = Arc::new(PreAssignment::new(matches!(
+            self.mode,
+            ConnectMode::Resume { .. }
+        )));
         let mut resources = SessionResources::new(
             self.cwd,
             self.additional_dirs,
@@ -360,6 +379,7 @@ impl Launch {
             profile: self.profile,
             expected_agent: ExpectedAgent::from_command(&self.install_binary),
             proxy: self.proxy,
+            adapter_compat: self.adapter_compat,
             source_profile: self.source_profile,
             default_effort: self.default_effort,
             default_model_config: self.default_model_config,
@@ -371,6 +391,8 @@ impl Launch {
             state: self.state.clone(),
             cancellation: self.cancellation.clone(),
             shutdown: shutdown.clone(),
+            pre_assignment: pre_assignment.clone(),
+            carried_prompts: self.carried_prompts.clone(),
         };
         let span = tracing::info_span!("acp_session", session = %label);
         let task = tokio::spawn(run_connection_task(transport, params).instrument(span));
@@ -388,6 +410,8 @@ impl Launch {
             control_loss: None,
             reattach: None,
             turns: self.state.turns.clone(),
+            pre_assignment,
+            carried_prompts: self.carried_prompts,
         };
         (client, ready_rx)
     }
@@ -413,6 +437,8 @@ impl AcpClient {
             control_loss: None,
             reattach: None,
             turns: Arc::default(),
+            pre_assignment: Arc::new(PreAssignment::new(true)),
+            carried_prompts: CarriedPrompts::default(),
         };
         (client, event_tx)
     }
@@ -601,18 +627,15 @@ impl AcpClient {
         (client, event_tx, cmds)
     }
 
-    /// Fails every driven reset with `message`.
+    /// Answers driven resets with the requested failure outcome.
     #[cfg(test)]
-    pub fn fake_for_test_reset_failure(
+    pub fn fake_for_test_reset_error(
         session_id: AcpSessionId,
-        message: impl Into<String>,
+        outcome: ResetSessionOutcome,
     ) -> (Self, mpsc::Sender<Event>) {
-        let message = message.into();
         Self::fake_with_consumer(session_id, move |cmd| match cmd {
             ClientCmd::ResetSession { respond_to, .. } => {
-                let _ = respond_to.send(ResetSessionOutcome::Failed {
-                    message: message.clone(),
-                });
+                let _ = respond_to.send(outcome.clone());
             }
             ClientCmd::DeleteSession { respond_to, .. } => {
                 let _ = respond_to.send(DeleteSessionOutcome::UnsupportedMethod);
@@ -692,6 +715,7 @@ impl AcpClient {
             profile: launch_profile(&config.agent_key, config.degraded.is_some()),
             install_binary: config.spec.command.clone(),
             proxy: config.proxy.clone(),
+            adapter_compat: config.adapter_compat.clone(),
             source_profile: config.source_profile.clone(),
             default_effort: config.default_effort.clone(),
             default_model_config: config.default_model_config.clone(),
@@ -705,6 +729,11 @@ impl AcpClient {
                 .cloned(),
             cancellation: cancellation.clone(),
             state: state.clone(),
+            carried_prompts: config
+                .launch_lease
+                .as_ref()
+                .and_then(|lease| lease.carried_prompts())
+                .unwrap_or_default(),
         };
 
         if let Some(socket_path) = config.socket_path.clone() {
@@ -731,6 +760,7 @@ impl AcpClient {
                 claude_home: launch.claude_home.clone(),
                 proxy: launch.proxy.clone(),
                 degraded: config.degraded.is_some(),
+                adapter_compat: launch.adapter_compat.clone(),
                 state: launch.state.clone(),
             };
             let mut client =
@@ -867,6 +897,7 @@ impl AcpClient {
         claude_home: Option<PathBuf>,
         proxy: Option<ProxySpec>,
         degraded: bool,
+        adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     ) -> Result<Self, AcpError> {
         let spec = ReattachSpec {
             socket_path,
@@ -878,6 +909,7 @@ impl AcpClient {
             claude_home,
             proxy,
             degraded,
+            adapter_compat,
             state: Arc::default(),
         };
         let mode = ConnectMode::Resume {
@@ -900,9 +932,10 @@ impl AcpClient {
         if let Some(lease) = &launch_lease {
             spec.state.turns.set_generation(lease.epoch());
         }
-        let install_binary = crate::acp::AgentRegistry::with_defaults()
-            .get(&spec.agent_key)
-            .map(|agent| agent.command.clone())
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let agent = registry.resolved(&spec.agent_key);
+        let install_binary = agent
+            .map(|agent| agent.spec.command.clone())
             .unwrap_or_default();
         spec.state.pin_fs_roots(&spec.cwd, &spec.additional_dirs);
         spec.state.verify_fs_root(
@@ -919,6 +952,7 @@ impl AcpClient {
             sandbox: spec.sandbox.clone(),
             profile: launch_profile(&spec.agent_key, spec.degraded),
             install_binary,
+            adapter_compat: spec.adapter_compat.clone(),
             proxy: spec.proxy.clone(),
             source_profile: spec.source_profile.clone(),
             // Resume sends no session/new or load, so defaults and MCP servers
@@ -935,6 +969,10 @@ impl AcpClient {
                     lease.cancellation().child_token()
                 }),
             state: spec.state.clone(),
+            carried_prompts: launch_lease
+                .as_ref()
+                .and_then(|lease| lease.carried_prompts())
+                .unwrap_or_default(),
         };
         let mut client =
             Self::connect_via_socket(spec.socket_path.clone(), launch, deadline, None).await?;
@@ -1040,12 +1078,49 @@ impl AcpClient {
                 }
             });
         }
-        self.send_cmd(ClientCmd::Prompt(PromptInput {
+        // Behind carried prompts it must keep their order and survive a second
+        // restart that takes the carrier. A carried prompt has no token, and is
+        // never registered, so a restart cannot take it from both lists.
+        let prompt = match self.carried_prompts.append_if_queued(PromptInput {
             blocks,
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
-        }))
-        .await
+            token: 0,
+        }) {
+            Ok(()) => return Ok(()),
+            Err(prompt) => prompt,
+        };
+        let prompt = self.pre_assignment.register(prompt);
+        let token = prompt.token;
+        let sent = self.send_cmd(ClientCmd::Prompt(prompt)).await;
+        if sent.is_err() {
+            self.pre_assignment.unregister(token);
+        }
+        sent
+    }
+
+    /// Prompts accepted before this client's session was assigned, in order,
+    /// and whether it was already assigned. Each prompt is delivered by the
+    /// replacement or skipped by this client's own command loop, never both.
+    pub(crate) fn take_unassigned_prompts(&self) -> (Vec<PromptInput>, bool) {
+        self.pre_assignment.take_for_handoff()
+    }
+
+    /// Drops the prompts accepted before assignment, so a restart carries none.
+    pub(crate) fn discard_unassigned_prompts(&self) {
+        self.pre_assignment.discard_unassigned();
+    }
+
+    /// A client whose session is not assigned yet, as a fresh start is.
+    #[cfg(test)]
+    pub(crate) fn unassigned_for_test(mut self) -> Self {
+        self.pre_assignment = Arc::new(PreAssignment::new(false));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_assigned_for_test(&self) {
+        self.pre_assignment.mark_assigned();
     }
 
     /// Best-effort `session/cancel`; Ok even with no turn in flight. With
@@ -1070,6 +1145,13 @@ impl AcpClient {
         &self.turns
     }
 
+    pub(super) fn live_turn_identity(&self) -> Option<TurnIdentity> {
+        if self.cmd_tx.as_ref()?.is_closed() {
+            return None;
+        }
+        self.turns.current()
+    }
+
     /// Cancel one subagent's work without ending the root turn. False when the
     /// child is unknown or cannot be cancelled.
     pub async fn cancel_child(&self, session_id: &str) -> Result<bool, AcpError> {
@@ -1085,7 +1167,10 @@ impl AcpClient {
     /// Skip the cancel-escalation grace: an in-flight turn ends as
     /// `user_forced`, which kills and respawns the worker (#1727).
     pub async fn force_cancel(&self) -> Result<(), AcpError> {
-        self.send_cmd(ClientCmd::ForceStop).await
+        let owner = self.turns.current();
+        self.send_cmd(ClientCmd::ForceStop).await?;
+        self.turns.end(owner);
+        Ok(())
     }
 
     /// Config-option mode wins over legacy `session/set_mode` when both exist.
@@ -1225,7 +1310,9 @@ impl AcpClient {
         // Rendered for the transcript before `build_response` consumes it (#2209).
         let answers = match &resolution {
             ElicitationResolution::Accept { answers } => summarize_answers(elicitation, answers),
-            ElicitationResolution::Decline | ElicitationResolution::Cancel => Vec::new(),
+            ElicitationResolution::Open
+            | ElicitationResolution::Decline
+            | ElicitationResolution::Cancel => Vec::new(),
         };
         let response = build_response(elicitation, resolution)
             .map_err(|e| AcpError::InvalidAnswer(e.to_string()))?;
@@ -1279,6 +1366,7 @@ impl AcpClient {
         let failed = |message: &str| ResetSessionOutcome::Failed {
             message: message.into(),
         };
+        let mut handed_off = false;
         let request = async {
             let cmd = ClientCmd::ResetSession {
                 text: text.to_string(),
@@ -1288,17 +1376,27 @@ impl AcpClient {
             if cmd_tx.send(cmd).await.is_err() {
                 return failed("connect task gone");
             }
-            rx.await
-                .unwrap_or_else(|_| failed("respond channel closed"))
+            handed_off = true;
+            rx.await.unwrap_or_else(|_| ResetSessionOutcome::Unknown {
+                message: "respond channel closed".into(),
+            })
         };
-        Ok(tokio::time::timeout(SESSION_RESET_TIMEOUT, request)
-            .await
-            .unwrap_or_else(|_| ResetSessionOutcome::Failed {
-                message: format!(
-                    "agent did not answer session/new within {}s",
-                    SESSION_RESET_TIMEOUT.as_secs()
-                ),
-            }))
+        Ok(
+            match tokio::time::timeout(SESSION_RESET_TIMEOUT, request).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let message = format!(
+                        "agent did not answer session/new within {}s",
+                        SESSION_RESET_TIMEOUT.as_secs()
+                    );
+                    if handed_off {
+                        ResetSessionOutcome::Unknown { message }
+                    } else {
+                        ResetSessionOutcome::Failed { message }
+                    }
+                }
+            },
+        )
     }
 
     pub async fn close_session(&self) -> CloseSessionOutcome {
@@ -1405,6 +1503,22 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reset_handoff_without_a_reply_has_unknown_outcome() {
+        let (client, _) = AcpClient::fake_with_consumer(AcpSessionId("reset".into()), |cmd| {
+            assert!(matches!(cmd, ClientCmd::ResetSession { .. }));
+        });
+        assert!(matches!(
+            client.reset_session("/clear").await.unwrap(),
+            ResetSessionOutcome::Unknown { .. }
+        ));
+        let disconnected = AcpClient::fake_for_test_dead_connection(AcpSessionId("gone".into()));
+        assert!(matches!(
+            disconnected.reset_session("/clear").await.unwrap(),
+            ResetSessionOutcome::Failed { .. }
+        ));
+    }
 
     struct OnDrop(Option<oneshot::Sender<()>>);
     impl Drop for OnDrop {
@@ -1551,6 +1665,7 @@ mod runner_exit_tests {
             sandbox: None,
             profile: launch_profile("claude-code", false),
             install_binary: String::new(),
+            adapter_compat: None,
             proxy: None,
             source_profile: None,
             default_effort: None,
@@ -1561,6 +1676,7 @@ mod runner_exit_tests {
             claude_home: None,
             cancellation: tokio_util::sync::CancellationToken::new(),
             state: Arc::new(SessionState::default()),
+            carried_prompts: CarriedPrompts::default(),
         };
         let (tx, rx) = tokio::sync::watch::channel(None);
         tx.send(Some("exit status: 101".into())).unwrap();

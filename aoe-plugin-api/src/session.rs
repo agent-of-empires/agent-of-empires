@@ -57,6 +57,11 @@ pub struct TurnSendRequest {
 pub struct MessageSendRequest {
     pub session_id: String,
     pub message: String,
+    /// Plugin-scoped: a repeat with the same key, session and message replays the first result
+    /// for 24 hours after a delivery the session took. A refusal, or a daemon stop during the
+    /// delivery, keeps no key. See `docs/plugin-api.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// How the host handled a message.
@@ -77,6 +82,9 @@ pub struct MessageSendResponse {
     pub disposition: MessageDisposition,
     /// A stopped or dormant session was woken to take the message.
     pub revived: bool,
+    /// The result of an earlier call with the same `idempotency_key`; nothing was delivered now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
 /// Request of `sessions.last_turn.get`.
@@ -153,14 +161,27 @@ mod tests {
 
     #[test]
     fn message_send_wire_shapes_are_stable() {
-        let response = MessageSendResponse {
+        let mut response = MessageSendResponse {
             disposition: MessageDisposition::Steered,
             revived: true,
+            replayed: false,
         };
         assert_eq!(
             serde_json::to_value(&response).expect("serialize"),
             serde_json::json!({"disposition": "steered", "revived": true})
         );
+        response.replayed = true;
+        assert_eq!(
+            serde_json::to_value(&response).expect("serialize"),
+            serde_json::json!({"disposition": "steered", "revived": true, "replayed": true})
+        );
+        let request: MessageSendRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "s",
+            "message": "hi",
+            "idempotency_key": "job@1"
+        }))
+        .expect("the key is optional");
+        assert_eq!(request.idempotency_key.as_deref(), Some("job@1"));
         let err = serde_json::from_value::<MessageSendRequest>(serde_json::json!({
             "session_id": "s",
             "message": "hi",

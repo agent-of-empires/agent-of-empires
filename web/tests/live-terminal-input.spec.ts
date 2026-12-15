@@ -10,6 +10,7 @@ import {
   liveContent,
   liveMatches,
   liveTexts,
+  openLiveSession,
   openLiveTerminal,
   pushModeFrame,
   scroller,
@@ -375,6 +376,20 @@ test.describe("Live terminal bundled font", () => {
       .toBe(true);
     await expect(scroller(page)).toHaveCSS("line-height", "18px");
   });
+
+  test("Nerd Font icons load the bundled symbols font only once one is on screen", async ({ page }) => {
+    const handle = await openLiveTerminal(page, { settings: null });
+    const symbolsStatus = () =>
+      page.evaluate(() => [...document.fonts].find((f) => f.family === "Symbols Nerd Font")?.status);
+    await handle.pushLiveFrame({ content: "❯ plain text ⚡♥\n", rows: 6, history: 0, cursor: null });
+    await expect.poll(() => liveContent(page).first().innerText()).toContain("plain text");
+    await page.evaluate(() => document.fonts.ready);
+    expect(await symbolsStatus()).toBe("unloaded");
+
+    // Powerline branch, a Font Awesome folder and a Material Design icon from the supplementary plane.
+    await handle.pushLiveFrame({ content: "  \u{f0001}\n", rows: 6, history: 0, cursor: null });
+    await expect.poll(symbolsStatus).toBe("loaded");
+  });
 });
 
 // #3342: rows rendered as one `white-space: pre` run take their column
@@ -431,5 +446,42 @@ test.describe("Live terminal glyph cell-width enforcement", () => {
     // The pure-ASCII line already honors the grid; it anchors the measurement.
     expect(Math.abs(ascii!.width - expected)).toBeLessThan(0.75);
     expect(Math.abs(mixed!.width - expected)).toBeLessThan(0.75);
+  });
+});
+
+test.describe("Live terminal image drop (desktop)", () => {
+  test.use(DESKTOP);
+
+  async function dropScreenshot(page: Page, path: string | null) {
+    const handle = await mockTerminalApis(page);
+    const uploads: unknown[] = [];
+    await page.route("**/api/sessions/*/paste-image", (r) => {
+      uploads.push(r.request().postDataJSON());
+      return path ? r.fulfill({ json: { path } }) : r.fulfill({ status: 413, json: { error: "too_large" } });
+    });
+    await openLiveSession(page, handle);
+    const dataTransfer = await page.evaluateHandle(() => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "Screenshot.png", { type: "image/png" }));
+      return dt;
+    });
+    for (const type of ["dragenter", "dragover", "drop"]) await scroller(page).dispatchEvent(type, { dataTransfer });
+    await expect.poll(() => uploads).toEqual([{ mime_type: "image/png", data: "iVBORw==" }]);
+    return handle;
+  }
+
+  const pasted = (handle: MockHandle) => liveTexts(handle).filter((t) => t.includes('"type":"paste"'));
+
+  // #6979: as in a native terminal, dropping a screenshot types a path the agent can read.
+  test("dropping an image uploads it and types its path into the pane", async ({ page }) => {
+    const handle = await dropScreenshot(page, "/repo/.aoe-pasted-images/aoe-paste-1.png");
+    await expect.poll(() => pasted(handle).some((t) => t.includes("aoe-paste-1.png"))).toBe(true);
+    await expect(page.getByLabel("Live terminal input")).toBeFocused();
+  });
+
+  test("a screenshot the Daemon refuses as too large says so and types nothing", async ({ page }) => {
+    const handle = await dropScreenshot(page, null);
+    await expect(page.getByText("Screenshot.png not attached: images over 5 MiB are refused.")).toBeVisible();
+    expect(pasted(handle)).toEqual([]);
   });
 });

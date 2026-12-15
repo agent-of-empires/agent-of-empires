@@ -31,11 +31,12 @@ use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
+use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
 use crate::acp::acp_client::reset::{
     await_reset_request, ResetRequestError, ResetSessionOutcome, SESSION_RESET_IN_TASK_TIMEOUT,
 };
-use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::session_identity::{ordered_session_request, SessionRequestError};
 use crate::acp::acp_client::turns::CancelOutcome;
 
 pub(super) struct Session {
@@ -64,6 +65,9 @@ pub(super) struct Session {
     /// Steers the adapter handed back unconsumed, run as ordinary turns.
     /// Kept here rather than re-sent on the bounded channel this task drains.
     pub(super) pending_prompts: VecDeque<PromptInput>,
+    /// Accepted before `cmd_rx`; stays shared until popped so a stop or a
+    /// second restart still sees what has not run.
+    pub(super) carried_prompts: CarriedPrompts,
 }
 
 /// A named cancel whose control write failed: the turn is still live, so the
@@ -177,8 +181,16 @@ impl Session {
                     acp_internal_error("native session is not established".into())
                 })?;
             let cancel_deadline = *shared.cancel_deadline.lock().unwrap();
-            // Fallback prompts go first so later messages cannot overtake them.
-            let cmd = match self.pending_prompts.pop_front() {
+            // Carried and fallback prompts go first. They wait while an adopted turn is
+            // outstanding, since sending now would supersede it; new prompts queue behind them.
+            let queued = if shared.adopted_turn_active.load(Ordering::Relaxed) {
+                None
+            } else {
+                self.carried_prompts
+                    .pop_front()
+                    .or_else(|| self.pending_prompts.pop_front())
+            };
+            let cmd = match queued {
                 Some(prompt) => Some(ClientCmd::Prompt(prompt)),
                 None => tokio::select! {
                     biased;
@@ -223,6 +235,16 @@ impl Session {
             };
             match cmd {
                 Some(ClientCmd::Prompt(prompt)) => {
+                    // A replacement worker owns it now.
+                    if shared.pre_assignment.is_handed_off(prompt.token) {
+                        continue;
+                    }
+                    if shared.adopted_turn_active.load(Ordering::Relaxed)
+                        && (!self.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
+                    {
+                        self.defer_to_carrier(prompt);
+                        continue;
+                    }
                     if self.run_prompt(prompt).await? {
                         break;
                     }
@@ -339,6 +361,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Moves a prompt queued behind the adopted turn to the shared carrier, so a
+    /// second restart still sees it. Tokens are per client, so it loses its own.
+    fn defer_to_carrier(&mut self, mut prompt: PromptInput) {
+        prompt.token = 0;
+        let mut deferred: Vec<_> = self.pending_prompts.drain(..).collect();
+        deferred.push(prompt);
+        if let Err(deferred) = self.carried_prompts.try_extend(deferred) {
+            self.pending_prompts.extend(deferred);
+        }
     }
 
     /// Finish the adopted turn, returning whether it must park for a rate limit.
@@ -534,6 +567,7 @@ impl Session {
         let req =
             NewSessionRequest::new(self.agent_cwd.clone()).mcp_servers(self.mcp_servers.clone());
         let connection = self.connection.clone();
+        let owner = self.shared.turns.current();
         let generation = ingress.begin();
         drop(transition_guard);
         let result = await_reset_request(deadline, || {
@@ -543,6 +577,7 @@ impl Session {
                 generation,
                 req,
                 |resp: &NewSessionResponse| resp.session_id.clone(),
+                self.control.is_some(),
             )
         })
         .await;
@@ -557,12 +592,18 @@ impl Session {
         if retained_id == self.acp_session_id {
             self.shared.apply_replay(std::mem::take(&mut replay)).await;
         }
+        let uncertain = matches!(
+            &result,
+            Err(ResetRequestError::TimedOut
+                | ResetRequestError::Request(SessionRequestError::Unconfirmed(_)))
+        );
         let message = match result {
             Ok(new_session) if new_session.session_id.0 != self.acp_session_id.0 => {
                 let new_id = new_session.session_id.clone();
                 // session/new is the irreversible commit; the loop picks the
                 // id back up from the ingress on its next iteration.
                 self.session_from_storage = false;
+                self.shared.turns.end(owner);
                 for event in self.shared.aoe.session_reset() {
                     self.shared.emit(event).await;
                 }
@@ -614,33 +655,46 @@ impl Session {
                  instead of creating a fresh one; restart the \
                  structured view worker to clear context"
                 .to_string(),
-            Err(ResetRequestError::Acp(e)) => {
-                warn!(target: "acp.protocol", error = ?e, "session/new request failed");
+            Err(ResetRequestError::Request(error)) => {
+                let error = error.into_acp_error();
+                warn!(target: "acp.protocol", ?error, "session/new request failed");
                 format!(
                     "session/new failed: {}",
-                    super::super::errors::public_error_message(&e)
+                    super::super::errors::public_error_message(&error)
                 )
+            }
+            Err(ResetRequestError::ExpiredBeforeRequest) => {
+                "reset deadline expired before sending session/new".to_string()
             }
             Err(ResetRequestError::TimedOut) => {
                 "agent did not answer session/new before the reset deadline".to_string()
             }
         };
         warn!(target: "acp.protocol", session = %label, "conversation reset failed: {message}");
+        // Replaying buffered updates can start the turn this terminal closes.
+        let retained_owner = self.shared.turns.current();
+        if retained_owner.is_some() && !self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            self.shared.between_prompt.deactivate();
+        }
         self.shared
-            .emit(Event::PromptRuntimeError {
-                message: message.clone(),
-                evidence: Some(crate::session::OperationErrorEvidence::new(
-                    crate::session::ErrorEvidenceSource::LocalPromptResult,
-                    crate::session::ErrorOperation::ContextReset,
-                )),
-            })
+            .publish_terminal(
+                retained_owner,
+                "session_reset_failed".into(),
+                vec![Event::PromptRuntimeError {
+                    message: message.clone(),
+                    evidence: Some(crate::session::OperationErrorEvidence::new(
+                        crate::session::ErrorEvidenceSource::LocalPromptResult,
+                        crate::session::ErrorOperation::ContextReset,
+                    )),
+                }],
+            )
             .await;
-        self.shared
-            .emit(Event::Stopped {
-                reason: "session_reset_failed".into(),
-            })
-            .await;
-        let _ = respond_to.send(ResetSessionOutcome::Failed { message });
+        let outcome = if uncertain {
+            ResetSessionOutcome::Unknown { message }
+        } else {
+            ResetSessionOutcome::Failed { message }
+        };
+        let _ = respond_to.send(outcome);
         Ok(())
     }
 
@@ -747,7 +801,7 @@ impl Session {
                 }
                 Some(Ok(resp.config_options))
             }
-            Err(ResetRequestError::Acp(e)) => {
+            Err(ResetRequestError::Request(e)) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,
@@ -756,7 +810,7 @@ impl Session {
                 );
                 Some(Err(e.to_string()))
             }
-            Err(ResetRequestError::TimedOut) => {
+            Err(ResetRequestError::ExpiredBeforeRequest | ResetRequestError::TimedOut) => {
                 warn!(
                     target: "acp.protocol",
                     session = %label,
@@ -830,6 +884,7 @@ mod tests {
                         None,
                         ingress.clone(),
                         None,
+                        Arc::new(super::PreAssignment::new(false)),
                     ));
                     let initial = connection.send_request(NewSessionRequest::new(cwd.path().to_path_buf()))
                         .block_task().await?;
@@ -857,6 +912,7 @@ mod tests {
                         cmd_rx,
                         lifecycle_rx,
                         pending_prompts: VecDeque::new(),
+                        carried_prompts: super::CarriedPrompts::default(),
                     };
                     let notification = || serde_json::from_value(serde_json::json!({
                         "sessionId":"s-fence-reset","update":{

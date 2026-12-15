@@ -233,7 +233,7 @@ impl Instance {
         };
         self.status = Status::Idle;
         self.idle_dormant_since = None;
-        self.idle_entered_at = None;
+        self.set_idle_entry(None);
         self.last_error.clear();
         self.last_error_evidence = None;
         self.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
@@ -282,7 +282,7 @@ impl Instance {
                 LaunchIndeterminateCause::OwnershipUnproven
             );
             stored.status = self.status;
-            stored.idle_entered_at = self.idle_entered_at;
+            stored.set_idle_entry(self.idle_entered_at);
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
@@ -293,12 +293,14 @@ impl Instance {
             }
             stored.first_launch_names_agent = false;
             stored.unproven_native_birth_generation = None;
+            stored.native_birth_checkpoint = None;
             stored.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation);
             Ok(true)
         })?;
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.unproven_native_birth_generation = None;
+        self.native_birth_checkpoint = None;
         self.first_launch_names_agent = false;
         Ok(())
     }
@@ -310,6 +312,7 @@ impl Instance {
         probe: &resume::LaunchProbe,
         sandbox_prior: Option<&resume::LaunchSandboxSnapshot>,
     ) -> Result<()> {
+        let birth_proven = probe.probe_birth()?;
         let (status, unproven_birth) = storage.update(|rows, _| {
             let row = rows
                 .iter_mut()
@@ -324,7 +327,7 @@ impl Instance {
                 generation,
                 &probe.expected,
                 sandbox_prior,
-                probe.pane.is_some(),
+                birth_proven,
             );
             Ok((row.status, row.unproven_native_birth_generation))
         })?;
@@ -332,6 +335,63 @@ impl Instance {
         self.unproven_native_birth_generation = unproven_birth;
         self.status = status;
         Ok(())
+    }
+
+    pub(crate) fn restore_refused_restart_fields(
+        &mut self,
+        before: &Instance,
+        admitted: &Instance,
+        refused_status: Status,
+    ) -> bool {
+        if self.created_at != admitted.created_at
+            || self.lifecycle_generation != admitted.lifecycle_generation
+            || self.lifecycle_reservation.is_some()
+        {
+            return false;
+        }
+
+        // Tool and conversation settings share one namespace. Restore the group
+        // only if no writer changed any of it since restart admission.
+        macro_rules! restore_group {
+            ($($field:ident),+ $(,)?) => {
+                if $(self.$field == admitted.$field)&&+ {
+                    $(self.$field.clone_from(&before.$field);)+
+                }
+            };
+        }
+        restore_group!(
+            tool,
+            detect_as,
+            agent_session_id,
+            agent_session_binding,
+            pi_session_path,
+            acp_session_id,
+            prior_tool_session_ids,
+            resume_intent,
+            resume_binding,
+            acp_load_session_capable,
+            resume_probe_failed_sid,
+            active_execution,
+            sandbox_launch,
+            acp_effort,
+            acp_model_config,
+            agent_model,
+            agent_provider,
+            import_pending,
+            fork_pending,
+            agent_name,
+        );
+        restore_group!(command);
+        restore_group!(extra_args);
+        restore_group!(last_accessed_at);
+        restore_group!(archived_at);
+        restore_group!(ignored_at);
+        restore_group!(snoozed_until);
+        if self.status == refused_status {
+            self.status = before.status;
+            restore_group!(idle_entered_at, idle_dormant_since);
+        }
+        true
     }
 
     pub(super) fn apply_indeterminate_launch(
@@ -345,6 +405,7 @@ impl Instance {
         if expected.matches_launch_observation(row) {
             if birth_proven && row.unproven_native_birth_generation == Some(generation) {
                 row.unproven_native_birth_generation = None;
+                row.native_birth_checkpoint = None;
             }
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
@@ -392,7 +453,7 @@ impl Instance {
                 return Ok(());
             }
             stored.status = status;
-            stored.idle_entered_at = if idle { self.idle_entered_at } else { None };
+            stored.set_idle_entry(self.idle_entered_at.filter(|_| idle));
             stored.last_accessed_at = self.last_accessed_at;
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
@@ -409,7 +470,7 @@ impl Instance {
         anyhow::ensure!(committed, LifecycleReservationError::Superseded);
         self.lifecycle_reservation = None;
         self.status = status;
-        self.idle_entered_at = if idle { self.idle_entered_at } else { None };
+        self.set_idle_entry(self.idle_entered_at.filter(|_| idle));
         Ok(())
     }
 
@@ -506,7 +567,7 @@ impl Instance {
             if let Some(status) = status {
                 stored.status = status;
                 if status != Status::Idle {
-                    stored.idle_entered_at = None;
+                    stored.set_idle_entry(None);
                 }
             }
             acquired = Some((generation, stored.lifecycle_reservation.clone()));
@@ -521,7 +582,7 @@ impl Instance {
         if let Some(status) = status {
             self.status = status;
             if status != Status::Idle {
-                self.idle_entered_at = None;
+                self.set_idle_entry(None);
             }
         }
         Ok(generation)
@@ -538,7 +599,7 @@ impl Instance {
         }
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         true
     }
@@ -560,7 +621,7 @@ impl Instance {
         self.lifecycle_reservation = None;
         self.status = status;
         if status != Status::Idle {
-            self.idle_entered_at = None;
+            self.set_idle_entry(None);
         }
         Ok(())
     }
@@ -973,12 +1034,28 @@ mod tests {
     }
 
     #[test]
+    fn stopping_an_idle_row_keeps_its_idle_time_for_last_activity() {
+        let mut row = Instance::new("s", "/tmp/x");
+        let idled = row.created_at + crate::time::Duration::hours(1);
+        row.status = Status::Idle;
+        row.idle_entered_at = Some(idled);
+        let generation = row
+            .try_acquire_lifecycle_reservation(
+                LifecycleOperation::Stop,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )
+            .unwrap();
+        assert!(row.finish_lifecycle_status(LifecycleOperation::Stop, generation, Status::Stopped));
+        assert_eq!(row.idle_entered_at, None);
+        assert_eq!(row.last_activity_at(), idled);
+    }
+
+    #[test]
     #[serial_test::serial]
     fn managed_refusal_retains_cleanup_diagnostics_without_public_reflection() {
         use crate::process::worker_registry::ScopeOwnership;
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
 
         for cleanup_pane in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -1652,20 +1729,15 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn indeterminate_release_clears_native_birth_marker_only_with_pane_proof() {
-        use crate::session::{LegacyToolIdentity, LegacyToolObservation, TmuxServerIdentity};
-
+    fn indeterminate_release_retries_probe_errors_but_not_missing_receipts() {
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
-        let pid = std::process::id();
-        let birth = crate::process::process_birth_identity(pid)
-            .unwrap()
-            .unwrap();
-        for proved in [false, true] {
-            let profile = if proved {
-                "proved-pane"
+        for with_receipt in [false, true] {
+            let profile = if with_receipt {
+                "transient-probe-error"
             } else {
-                "unproved-pane"
+                "missing-receipt"
             };
             let mut instance = Instance::new(profile, root.path().to_str().unwrap());
             instance.source_profile = profile.into();
@@ -1690,35 +1762,58 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+            let session = instance.tmux_session().unwrap();
+            let guard = with_receipt
+                .then(|| crate::tmux::test_helpers::TmuxTestSession::from_name(session.name()));
+            let receipt = guard.as_ref().map(|_| {
+                session
+                    .create_with_size_env_and_container_env(
+                        root.path().to_str().unwrap(),
+                        Some("exec sleep 60"),
+                        None,
+                        profile,
+                        &[],
+                        &[],
+                        None,
+                    )
+                    .unwrap()
+                    .expect("real pane receipt")
+            });
+            let pane_id = receipt
+                .as_ref()
+                .map(|receipt| receipt.identity.pane_id.clone());
             let probe = resume::LaunchProbe {
-                tmux_session: profile.into(),
-                pane: proved.then(|| {
-                    std::sync::Arc::new(LegacyToolObservation {
-                        identity: LegacyToolIdentity {
-                            session_id: "$1".into(),
-                            pane_id: "%1".into(),
-                            pane_pid: Some(pid),
-                        },
-                        server: std::sync::Arc::new(TmuxServerIdentity {
-                            socket: "test-socket".into(),
-                            pid,
-                            birth: birth.clone(),
-                        }),
-                    })
-                }),
+                tmux_session: session.name().to_owned(),
+                pane: receipt.map(std::sync::Arc::new),
                 expected: instance.conversation_state(),
             };
+            if with_receipt {
+                let observer =
+                    crate::tmux::utils::owned_probe_test_support::Observer::install(|output| {
+                        output.stdout.clear();
+                    });
+                assert!(instance
+                    .release_indeterminate_launch(&storage, generation, &probe, None)
+                    .is_err());
+                let row = storage.load().unwrap().remove(0);
+                assert!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+                assert_eq!(row.unproven_native_birth_generation, Some(generation));
+                drop(observer);
+            }
 
             instance
                 .release_indeterminate_launch(&storage, generation, &probe, None)
                 .unwrap();
 
-            let expected = (!proved).then_some(generation);
+            let expected = (!with_receipt).then_some(generation);
             assert_eq!(instance.unproven_native_birth_generation, expected);
-            assert_eq!(
-                storage.load().unwrap()[0].unproven_native_birth_generation,
-                expected
-            );
+            let row = storage.load().unwrap().remove(0);
+            assert_eq!(row.unproven_native_birth_generation, expected);
+            assert!(row.lifecycle_reservation.is_none());
+            if let Some(pane_id) = pane_id {
+                assert_eq!(crate::tmux::first_pane_id(session.name()), Some(pane_id));
+                assert!(session.exists_live() && !session.is_pane_dead());
+            }
         }
     }
 
@@ -1878,9 +1973,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
         let profile = "lifecycle-rollback-scope";
         let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
             .and_set("AOE_TMUX_SOCKET", temp.path().join("tmux.sock"));
         let held_at_release = Rc::new(RefCell::new(Vec::new()));

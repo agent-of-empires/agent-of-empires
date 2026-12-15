@@ -22,6 +22,9 @@ import { ApprovalCard } from "../ApprovalCard";
 
 import { AskUserQuestionCard } from "../AskUserQuestionCard";
 
+import { sessionState } from "../sessionState";
+import { StoppedCard } from "../StateCard";
+import { pickWorkerStoppedVariant } from "../workerStoppedBanner";
 import {
   SessionBanners,
   ScheduledWakeupBanner,
@@ -60,6 +63,7 @@ describe("operation and interaction error banners", () => {
     const props = {
       sessionId: "s",
       acpWorkerState: "running" as const,
+      canRestart: false,
       startingAgent: null,
       trashedAt: null,
       archivedAt: null,
@@ -118,6 +122,7 @@ describe("interaction card retries through the session hook", () => {
                   sessionId={sessionId}
                   state={acp.state}
                   acpWorkerState="running"
+                  canRestart={false}
                   startingAgent={null}
                   trashedAt={null}
                   archivedAt={null}
@@ -158,6 +163,7 @@ describe("interaction card retries through the session hook", () => {
             },
           };
           const elicitation: Elicitation = {
+            mode: "form",
             nonce,
             message: "Answer the question",
             tool_call_id: null,
@@ -210,7 +216,7 @@ describe("interaction card retries through the session hook", () => {
           });
           // Pending cards are daemon-folded control state, not a client fold
           // of the raw request event. Establish the actual card before failure.
-          lastSocket().message({ kind: "reduced_state", state: requested });
+          lastSocket().message({ kind: "reduced_state", seq: 2, state: requested });
           await flushAsync();
           expect((screen.getByRole("button", { name: buttonName }) as HTMLButtonElement).disabled).toBe(false);
           expect(latest.pendingApprovals.map((card) => card.nonce)).toEqual(kind === "approval" ? [nonce] : []);
@@ -224,6 +230,7 @@ describe("interaction card retries through the session hook", () => {
           lastSocket().message({ session_id: sessionId, seq: 4, event: { Stopped: { reason: "prompt_failed" } } });
           lastSocket().message({
             kind: "reduced_state",
+            seq: 4,
             state: { ...requested, turn_active: false, operation_error: evidence },
           });
           await flushAsync();
@@ -340,6 +347,47 @@ describe("WorkerRestartingBanner", () => {
   });
 });
 
+describe("SessionBanners startup error beside an incompatible adapter", () => {
+  it("leaves a refused adapter's paired startup error to its card, and shows any other startup error", () => {
+    const refusal: AcpEvent[] = [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
+    ];
+    const cases: Array<[string, AcpEvent[], boolean]> = [
+      ["adapter refused, as the Daemon sends it", refusal, false],
+      ["a startup error alone", [{ AgentStartupError: { message: "spawn failed: claude-agent-acp exited 1" } }], true],
+    ];
+    for (const [label, events, banner] of cases) {
+      const state = events.reduce(
+        (s, event, i): ReturnType<typeof emptyAcpState> =>
+          reducer(s, { kind: "frame", frame: { session_id: "s-1", seq: i + 1, event } }),
+        emptyAcpState(),
+      );
+      render(
+        <SessionBanners
+          sessionId="s-1"
+          state={state}
+          acpWorkerState="absent"
+          trashedAt={null}
+          archivedAt={null}
+          snoozedUntil={null}
+          dismissError={() => {}}
+        />,
+      );
+      expect(screen.queryByTestId("startup-error-banner") !== null, label).toBe(banner);
+      cleanup();
+    }
+  });
+});
+
 describe("SessionBanners login-required startup error", () => {
   it("logs in the tool of the session it belongs to", async () => {
     const fetchSpy = vi.fn().mockResolvedValue({
@@ -451,7 +499,7 @@ describe("StartupWaitLine", () => {
   it("names the Agent and counts up, then says it's still starting, with no duration", () => {
     vi.useFakeTimers();
     reducedMotion(false);
-    render(<StartupWaitLine sessionId="s1" agent="Claude Code" sentPending={false} queuedPending={false} canRestart />);
+    render(<StartupWaitLine sessionId="s1" agent="Claude Code" queuedPending={false} canRestart />);
     expect(line().textContent).toContain("Starting Claude Code… You can type now.");
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:00");
     act(() => vi.advanceTimersByTime(6_000));
@@ -476,9 +524,7 @@ describe("StartupWaitLine", () => {
   ])("%s", (_label, reduce) => {
     vi.useFakeTimers();
     reducedMotion(reduce);
-    const { unmount } = render(
-      <StartupWaitLine sessionId="s1" agent="Codex" sentPending={false} queuedPending={false} canRestart />,
-    );
+    const { unmount } = render(<StartupWaitLine sessionId="s1" agent="Codex" queuedPending={false} canRestart />);
     const glyph = () => line().firstElementChild!.textContent;
     const first = glyph();
     act(() => vi.advanceTimersByTime(180 * 4));
@@ -517,11 +563,9 @@ describe("StartupWaitLine", () => {
       <StartupWaitLine
         sessionId="s1"
         agent="Claude Code"
-        sentPending={false}
         queuedPending={false}
         canRestart
         restartEpoch={3}
-        sentStopped={false}
         onRestarted={onRestarted}
       />,
     );
@@ -538,7 +582,7 @@ describe("StartupWaitLine", () => {
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe(elapsedAfter);
     expect(restart() === null).toBe(failure === null);
     expect(screen.queryByTestId("startup-wait-restart-error")?.textContent ?? null).toBe(failure);
-    expect(onRestarted.mock.calls).toEqual(failure === null ? [[3, false]] : []);
+    expect(onRestarted.mock.calls).toEqual(failure === null ? [[3]] : []);
   });
 
   it("acknowledges a restart with the epoch it was requested in", async () => {
@@ -554,11 +598,9 @@ describe("StartupWaitLine", () => {
       <StartupWaitLine
         sessionId="s1"
         agent="Claude Code"
-        sentPending={false}
         queuedPending={false}
         canRestart
         restartEpoch={restartEpoch}
-        sentStopped={false}
         onRestarted={onRestarted}
       />
     );
@@ -568,14 +610,15 @@ describe("StartupWaitLine", () => {
     // The replacement is assigned before the restart request answers.
     rerender(line(1));
     await act(async () => respond({ ok: true, status: 200, text: () => Promise.resolve("") }));
-    expect(onRestarted.mock.calls).toEqual([[0, false]]);
+    expect(onRestarted.mock.calls).toEqual([[0]]);
   });
 
   const frame = (seq: number, event: AcpEvent): Action => ({
     kind: "frame",
     frame: { session_id: "s1", seq, event },
   });
-  /** The owner StructuredView gives SessionBanners, with a sent prompt waiting on the start and the restart held. */
+  /** What StructuredView gives SessionBanners and the Stopped card, with a sent prompt waiting on the start and the
+   *  restart held. */
   function renderOwner() {
     vi.useFakeTimers();
     reducedMotion(true);
@@ -601,22 +644,50 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
+      const startingAgent = isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null;
+      const { card } = sessionState({
+        agent: "Claude Code",
+        incompatible: null,
+        containerGone: null,
+        readOnly: false,
+        serverDown: false,
+        waitingFor: startingAgent,
+        workerStarting: state.workerRestarting,
+        workerDown: state.workerStopped,
+        stopped:
+          pickWorkerStoppedVariant({
+            workerStopped: state.workerStopped,
+            startupError: state.startupError,
+            trashedAt: null,
+            archivedAt: null,
+            snoozedUntil: null,
+          }) === "generic",
+      });
       return (
-        <SessionBanners
-          sessionId="s1"
-          state={state}
-          startingAgent={isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null}
-          canRestart
-          onRestarted={(epoch, stoppedSent) => send({ kind: "restart_started", epoch, stoppedSent })}
-          onRestartFailed={(epoch, message, stoppedSent) =>
-            send({ kind: "restart_failed", epoch, message, stoppedSent })
-          }
-          acpWorkerState="resuming"
-          trashedAt={null}
-          archivedAt={null}
-          snoozedUntil={null}
-          dismissError={vi.fn()}
-        />
+        <>
+          <SessionBanners
+            sessionId="s1"
+            state={state}
+            startingAgent={startingAgent}
+            canRestart
+            onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
+            onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
+            acpWorkerState="resuming"
+            trashedAt={null}
+            archivedAt={null}
+            snoozedUntil={null}
+            dismissError={vi.fn()}
+          />
+          {card === "stopped" && (
+            <StoppedCard
+              start={{ state: "idle", respawn: async () => true }}
+              agent="Claude Code"
+              restartFailure={state.restartFailure}
+              canRestart
+              canSend
+            />
+          )}
+        </>
       );
     }
     render(<Owner />);
@@ -628,39 +699,24 @@ describe("StartupWaitLine", () => {
         act(async () => respond({ ok: status < 400, status, text: () => Promise.resolve(body) })),
     };
   }
-  const cost = () => screen.queryByTestId("startup-wait-restart-cost")?.textContent;
   const restartFailure = () => screen.queryByTestId("worker-stopped-restart-failure")?.textContent ?? null;
-
-  it("keeps saying the sent message was stopped when the restart's stop lands first and the replacement stalls", async () => {
-    const owner = renderOwner();
-    // The Daemon answers the restart only after the old Worker stopped, so its stop arrives first.
-    owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    await owner.respond(200, "");
-    expect(screen.getByTestId("startup-wait-line")).toBeTruthy();
-    // The replacement stalls too.
-    act(() => vi.advanceTimersByTime(30_000));
-    expect(cost()).toBe("The message you sent was stopped. Send it again once Claude Code is ready.");
-    owner.dispatch(frame(3, { UserPromptSent: { text: "hi" } }));
-    expect(cost()).toBe("Restarting stops the message you sent. Send it again once Claude Code is ready.");
-  });
 
   it.each([
     [500, "restart spawn failed: boom"],
     // A 4xx can follow the stop too; the unmounted line is what says so.
     [409, "session changed during restart preflight; retry the restart"],
-  ])("names a restart that failed with %i after its stop on the stopped banner", async (status, body) => {
+  ])("names a restart that failed with %i after its stop on the Stopped card", async (status, body) => {
     const owner = renderOwner();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     await owner.respond(status, body);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
     expect(restartFailure()).toBe(
-      `Restart failed: Server returned ${status}. ${body} The message you sent was stopped. Send it again once you reconnect.`,
+      `Restart failed: Server returned ${status}. ${body} Any message you sent was stopped. Send it again once Claude Code starts.`,
     );
   });
 
-  it("tells the startup error banner the sent message was stopped when the replacement fails before the restart answers", async () => {
+  it("tells the startup error banner to send again when the replacement fails before the restart answers", async () => {
     const owner = renderOwner();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     owner.dispatch(
@@ -668,54 +724,29 @@ describe("StartupWaitLine", () => {
     );
     await owner.respond(500, "restart spawn failed: boom");
     expect(screen.getByTestId("startup-error-banner-sent-stopped").textContent).toContain(
-      "The message you sent was stopped.",
+      "Send it again once claude is ready.",
     );
     expect(restartFailure()).toBeNull();
   });
 
-  it("leaves a refusal before the stop on the line, not on a later stop's banner", async () => {
+  it("leaves a refusal before the stop on the line, not on a later stop's card", async () => {
     const owner = renderOwner();
     await owner.respond(409, "worker_not_stopped: the previous worker has not finished stopping");
     expect(screen.getByTestId("startup-wait-restart-error").textContent).toContain("worker_not_stopped");
     // The user then stops the start themselves.
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
     expect(restartFailure()).toBeNull();
   });
 
   it.each([
-    [
-      "warns that a sent prompt will be stopped",
-      true,
-      false,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready.",
-    ],
-    [
-      "says queued messages still go to the replacement",
-      false,
-      true,
-      "Queued messages are sent once Claude Code is ready.",
-    ],
-    [
-      "says both when a sent and a queued prompt wait",
-      true,
-      true,
-      "Restarting stops the message you sent. Send it again once Claude Code is ready. Queued messages are sent once Claude Code is ready.",
-    ],
-    ["has no caption with nothing pending", false, false, ""],
-  ])("Restart %s", (_label, sentPending, queuedPending, description) => {
+    ["says queued messages still go to the replacement", true, "Queued messages are sent once Claude Code is ready."],
+    ["has no caption with nothing pending", false, ""],
+  ])("Restart %s", (_label, queuedPending, description) => {
     vi.useFakeTimers();
     reducedMotion(true);
     render(
-      <StartupWaitLine
-        sessionId="s1"
-        agent="Claude Code"
-        sentPending={sentPending}
-        queuedPending={queuedPending}
-        canRestart
-        restartEpoch={0}
-        sentStopped={false}
-      />,
+      <StartupWaitLine sessionId="s1" agent="Claude Code" queuedPending={queuedPending} canRestart restartEpoch={0} />,
     );
     act(() => vi.advanceTimersByTime(30_000));
     const describedBy = screen.getByRole("button", { name: "Restart Claude Code" }).getAttribute("aria-describedby");
@@ -764,12 +795,8 @@ describe("SessionBanners Retry", () => {
           state={state}
           startingAgent={isNewSessionStarting(state, connection, "running", true) ? "Claude Code" : null}
           canRestart
-          onRestarted={(epoch, stoppedSent, retriedError) =>
-            send({ kind: "restart_started", epoch, stoppedSent, retriedError })
-          }
-          onRestartFailed={(epoch, message, stoppedSent) =>
-            send({ kind: "restart_failed", epoch, message, stoppedSent })
-          }
+          onRestarted={(epoch, retriedError) => send({ kind: "restart_started", epoch, retriedError })}
+          onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
           acpWorkerState="running"
           trashedAt={null}
           archivedAt={null}
@@ -850,7 +877,7 @@ describe("SessionBanners startup line", () => {
     render(
       <SessionBanners
         sessionId="s1"
-        state={{ ...emptyAcpState(), turnActive: true }}
+        state={{ ...emptyAcpState(), queuedPrompts: [{ id: "q1", text: "hi", queuedAt: "2026-01-01T00:00:00Z" }] }}
         startingAgent="Claude Code"
         canRestart={canRestart}
         acpWorkerState="running"

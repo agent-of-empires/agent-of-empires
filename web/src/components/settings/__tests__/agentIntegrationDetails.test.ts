@@ -12,6 +12,7 @@ describe("agentIntegrationDetails", () => {
         card_aliases: { read: ["Open"] },
         special_titles: { workflow_names: ["Flow"] },
         memory_path_regex: "memory/[a-z]+$",
+        free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
       },
     });
     expect(after).toEqual([
@@ -19,6 +20,7 @@ describe("agentIntegrationDetails", () => {
       "profile read cards: Open",
       "profile workflow titles: Flow",
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
+      'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);
@@ -38,6 +40,7 @@ describe("agentIntegrationDetails", () => {
             model_flag: "--model",
             yolo: { kind: "env", key: "AUTO", value: "1" },
             container_env: { HOME_DIR: "/tmp\u001b[2J" },
+            env: { ID_FILE: "{instance_dir}/session_id" },
             install_hint: "install \u202enow",
             host_only: true,
             send_keys_enter_delay_ms: 150,
@@ -57,6 +60,7 @@ describe("agentIntegrationDetails", () => {
       "launch flags: oneshot -p; instruction --prompt={}; model --model; yolo AUTO=1",
       "enter delay: 150 ms",
       "sandbox environment: HOME_DIR=/tmp\\u{1b}[2J",
+      'launch environment: ID_FILE="{instance_dir}/session_id"',
       "aliases: alias",
       "resume: flags --continue / --new",
       "capture: omp (host pane_scoped, sandbox unsupported)",
@@ -68,6 +72,41 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("keeps one launch environment entry from reading as two", () => {
+    const envLine = (env: Record<string, string>) =>
+      agentIntegrationDetails({ tool: "agent", launch: { env } }).find((line) =>
+        line.startsWith("launch environment:"),
+      );
+    // Unquoted, this value renders exactly as the two-entry declaration below.
+    expect(envLine({ FIRST: "one, SECOND=two" })).toBe('launch environment: FIRST="one, SECOND=two"');
+    expect(envLine({ FIRST: "one", SECOND: "two" })).toBe('launch environment: FIRST="one", SECOND="two"');
+    // A quote or backslash in the value is escaped, or it ends the quoting early.
+    expect(envLine({ FIRST: 'a", SECOND="b' })).toBe('launch environment: FIRST="a\\", SECOND=\\"b"');
+    expect(envLine({ FIRST: "a\\" })).toBe('launch environment: FIRST="a\\\\"');
+  });
+
+  it("discloses declared pane rules", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        detection: {
+          mode: "native_or_pane",
+          pane: [
+            { status: "running", contains: "Working" },
+            { status: "waiting", regex: "^proceed\\?" },
+            { status: "running", regex: "a\u202eb" },
+          ],
+        },
+      }),
+    ).toEqual([
+      "detection: native_or_pane",
+      'pane rule: running when it matches contains "Working"',
+      "pane rule: waiting when it matches regex ^proceed\\?",
+      "pane rule: running when it matches regex a\\u{202e}b",
+      "native replies: no",
+    ]);
   });
 
   it("discloses alternative launch variants", () => {
@@ -117,5 +156,67 @@ describe("agentIntegrationDetails", () => {
     expect(agentIntegrationDetails({ tool: "agent" }, "")).not.toContainEqual(
       expect.stringContaining("sandbox reports"),
     );
+  });
+  it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        acp: {
+          id: "agent-acp",
+          display_name: "Agent\u202e",
+          proxy: { command: "bin/proxy" },
+          adapter: {
+            upstream_package: "@acme/agent-acp",
+            upstream_pin: "2.1.0",
+            package_dir: "adapter",
+            binary: { assets: { "aarch64-apple-darwin": "agent-darwin" }, digests: "sha256_asset" },
+          },
+          adapter_args: ["agent", "stdio", "a b", "it's", "x\u001by"],
+          env: { allowlist: ["KEY", "HOME_DIR"], host_only: ["HOME_DIR"], defaults: { REGION: "eu" } },
+          compat: {
+            expected_agent_name: "@acme/agent-acp",
+            min_version: "2.0.0",
+            capability_min_versions: { steering: "2.1.0" },
+          },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          failure_policy: "refuse",
+        },
+      }),
+    ).toEqual([
+      "native replies: no",
+      "Provides ACP agent agent-acp (Agent\\u{202e}) through proxy bin/proxy",
+      "ACP adapter arguments: agent stdio 'a b' 'it'\\''s' 'x\\u{1b}y'",
+      "ACP adapter: @acme/agent-acp@2.1.0",
+      "ACP adapter directory: adapter",
+      "ACP adapter binaries: aarch64-apple-darwin = agent-darwin; digests from sha256 asset",
+      "ACP env forwarded: KEY, HOME_DIR (host only)",
+      "ACP env defaults: REGION=eu",
+      "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
+      "ACP modes: auto (unattended)",
+      "ACP failure policy: refuse the session",
+    ]);
+  });
+
+  it("omits absent ACP sections and an empty launch table", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        launch: { container_env: {} },
+        acp: {
+          id: "min",
+          aliases: ["min-cli", "m"],
+          display_name: "Min",
+          proxy: { command: "bin/p" },
+          compat: { capability_min_versions: { steering: "1.2.0" } },
+          failure_policy: "neutral_boot",
+        },
+      }),
+    ).toEqual([
+      "native replies: no",
+      "Provides ACP agent min (Min) through proxy bin/p",
+      "ACP aliases: min-cli, m",
+      "ACP compat: steering from 1.2.0",
+      "ACP failure policy: start on the neutral boot",
+    ]);
   });
 });

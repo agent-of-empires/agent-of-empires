@@ -1105,10 +1105,10 @@ pub(crate) fn resume_after_conversion(
                         storage,
                         None,
                         false,
-                        false,
                         super::ResumeLaunchOptions {
                             resume_policy: super::ResumeAttemptPolicy::HonorAutoResumeSetting,
                             restart: true,
+                            discard_sandbox_container: false,
                             conversation_carry: None,
                         },
                     )

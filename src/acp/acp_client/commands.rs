@@ -16,11 +16,13 @@ use crate::acp::state::TurnIdentity;
 /// receives, and refs to the stored attachments among them, which a refusal
 /// hands back so Retry resends the same payload.
 #[derive(Debug, Clone, Default)]
-pub(super) struct PromptInput {
+pub(crate) struct PromptInput {
     pub(super) blocks: Vec<ContentBlock>,
     pub(super) attachments: Vec<PromptAttachmentRef>,
     /// What the user typed when `blocks` carry more (default instructions).
     pub(super) original: Option<String>,
+    /// Names this prompt in the client's pre-assignment tracker; 0 when untracked.
+    pub(super) token: u64,
 }
 
 impl PromptInput {
@@ -39,6 +41,7 @@ impl From<Vec<ContentBlock>> for PromptInput {
             blocks,
             attachments: Vec::new(),
             original: None,
+            token: 0,
         }
     }
 }

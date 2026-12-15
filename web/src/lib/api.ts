@@ -20,6 +20,7 @@ import type {
   CreateProgress,
   CreateStage,
   CreateSessionRequest,
+  McpAccessChoice,
   CreationTrustFingerprint,
   ImportableSession,
   SettingsFieldDescriptor,
@@ -32,10 +33,11 @@ import type {
   SuggestionsSnapshot,
 } from "./types";
 import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import type { FreeTextOptions } from "./agentProfile";
 import { clearDeviceBindingSecret, getOrCreateDeviceBindingSecret } from "./deviceBinding";
-import { INLINE_ELEVATION_HEADER } from "./fetchInterceptor";
 import { scopeParam, type DiffScope } from "./diffScope";
 import { notifySuggestionsChanged } from "./suggestionEvents";
+import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
@@ -205,7 +207,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -347,7 +349,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -527,25 +529,41 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
+const PASTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+/** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
+export class PasteImageError extends Error {
+  readonly reason: "too_large" | "unsupported" | "failed";
+  constructor(reason: PasteImageError["reason"]) {
+    super(`image upload ${reason}`);
+    this.reason = reason;
+  }
+}
+
 /**
- * Upload a clipboard image pasted into the live terminal. The host writes it
+ * Upload an image pasted or dropped into the live terminal. The host writes it
  * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Returns null on any failure.
- * See #2678.
+ * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
+ * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
+ * when it fails. See #2678.
  */
 export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+  if (!canUpload()) return null;
+  // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
+  if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
+  let reply: Reply;
   try {
-    if (!canUpload()) return null;
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    const body = await fetchJson<Payload>(
-      `/api/sessions/${id}/paste-image`,
-      jsonInit("POST", { mime_type: file.type, data }),
-    );
-    return stringField(body, "path") ?? null;
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
   } catch {
-    return null;
+    throw new PasteImageError("failed");
   }
+  const path = reply.ok ? stringField(reply.payload, "path") : undefined;
+  if (path !== undefined) return path;
+  if (reply.status === 413) throw new PasteImageError("too_large");
+  // The Daemon's 400s for an encoded file are an empty one or bytes that are not an accepted image.
+  throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
@@ -627,11 +645,8 @@ export function sessionRawFileUrl(id: string, filePath: string): string {
 // --- Settings ---
 
 /** Sections and fields come from the server schema (`SchemaSettings`, generated), so a name the
- *  server lacks fails to compile. `app_state`, `hooks` and plugin sections are outside the schema. */
+ *  server lacks fails to compile. `hooks` and plugin sections are outside the schema. */
 export type SettingsResponse = SchemaSettings & {
-  app_state?: {
-    has_seen_web_tour?: boolean;
-  };
   hooks?: HooksOverride;
 } & { [K in `plugin:${string}`]?: Record<string, unknown> };
 
@@ -762,10 +777,20 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
     }).then((s) => {
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -987,6 +1012,9 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
@@ -1016,15 +1044,41 @@ export interface PluginAgentProfile {
   special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
+  free_text_options?: FreeTextOptions | null;
+}
+
+export interface PluginAcpDeclaration {
+  id: string;
+  aliases?: string[];
+  display_name: string;
+  proxy: { command: string };
+  adapter?: {
+    upstream_package: string;
+    upstream_pin: string;
+    package_dir: string;
+    binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
+  };
+  adapter_args?: string[];
+  env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
+  compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
+  profile?: { modes?: { id: string; approval_class: string }[] };
+  failure_policy: "neutral_boot" | "refuse";
+}
+
+export interface PluginAgentPaneRule {
+  status: "running" | "waiting" | "idle" | "error";
+  contains?: string;
+  regex?: string;
 }
 
 export interface PluginAgentIntegration {
   tool: string;
+  acp?: PluginAcpDeclaration;
   command?: string;
   provider_versions?: string[];
   replies?: boolean;
   launch?: PluginAgentLaunch;
-  detection?: { mode: "native_only" };
+  detection?: { mode: "native_only" | "native_or_pane"; pane?: PluginAgentPaneRule[] };
   profile?: PluginAgentProfile;
   reply_fallback?: { allow: PluginAgentKey[]; deny: PluginAgentKey[]; allow_always?: PluginAgentKey[] };
 }
@@ -1299,6 +1353,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
+  placement?: "header" | "sidebar";
+  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  split_view?: boolean;
 }
 
 export interface PluginUiState {
@@ -1465,21 +1523,6 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
   return announceOutcome(sendSave("/api/settings?layer=machine", jsonInit("PATCH", updates)));
 }
 
-/** Like `updateMachineSettings`, but reports a needed passphrase to the caller
- *  instead of raising the global elevation prompt. */
-export async function updateMachineSettingsInline(
-  updates: Record<string, unknown>,
-): Promise<SaveOutcome | "elevation_required"> {
-  const headers = { [INLINE_ELEVATION_HEADER]: "1", "X-Aoe-Write-Stamp": `${writeTab}.${++writeSeq}` };
-  const init = { ...jsonInit("PATCH", updates, headers), signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) };
-  const reply = await send("/api/settings?layer=machine", init).catch(() => null);
-  if (reply?.status === 403 && stringField(reply.payload, "error") === "elevation_required")
-    return "elevation_required";
-  const outcome = reply ? saveOutcome(reply) : "uncertain";
-  if (outcome !== "rejected") notifySettingsChanged();
-  return outcome;
-}
-
 /**
  * Sets the global theme (name and/or color mode). Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
@@ -1489,21 +1532,6 @@ export async function updateMachineSettingsInline(
  */
 export function updateTheme(patch: { name?: string; color_mode?: string }): Promise<SaveOutcome> {
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
-}
-
-/**
- * Marks the first-run dashboard tour as seen for this server. Single-purpose
- * endpoint (not PATCH /api/settings) so the cosmetic flag stays off the
- * passphrase/elevation wall. Returns false on read-only servers (403) or
- * network failure; callers treat that as nonfatal and suppress the tour in
- * memory for the current page.
- */
-export async function markWebTourSeen(): Promise<boolean> {
-  try {
-    return await fetchOk("/api/app-state/web-tour-seen", { method: "POST" });
-  } catch {
-    return false;
-  }
 }
 
 // --- Tips ---
@@ -1520,6 +1548,8 @@ export interface TipsResponse {
   enabled: boolean;
   /** Web-eligible tips in catalog order, each flagged with its seen state. */
   tips: TipDto[];
+  /** Sessions ever created, across profiles. */
+  sessions_created: number;
 }
 
 /** Fetch the web-surface tips and whether tips are enabled. Null on failure so
@@ -1528,8 +1558,8 @@ export function fetchTips(): Promise<TipsResponse | null> {
   return fetchJson<TipsResponse>("/api/tips");
 }
 
-/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Mirrors
- *  {@link markWebTourSeen}: off the elevation wall, blocked on read-only. */
+/** Mark one tip seen (mark-seen-on-view). Best-effort; returns success. Off the
+ *  elevation wall, blocked on read-only. */
 export async function markTipSeen(id: string): Promise<boolean> {
   try {
     return await fetchOk("/api/app-state/tip-seen", jsonInit("POST", { id }));
@@ -1780,6 +1810,9 @@ export interface ServerAbout {
   };
   /** This daemon run's id; a create's retries send it back as `retry_origin`. */
   create_boot_id?: string;
+  /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
+   *  Optional so a mocked payload can leave it out. */
+  platform?: string;
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
@@ -1806,12 +1839,31 @@ export function fetchTelemetryStatus(): Promise<TelemetryStatus | null> {
 /// Set the opt-in state. The daemon owns the anonymous install id; the
 /// browser never posts to the telemetry backend itself. Returns the updated
 /// status, or null on failure.
-export async function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
-  try {
-    return await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
-  } catch {
-    return null;
+export function setTelemetryConsent(enabled: boolean): Promise<TelemetryStatus | null> {
+  const save = ++telemetryConsentSaves;
+  // One write at a time, in the order the user chose, so the Daemon keeps the latest choice.
+  const sent = telemetryConsentQueue.then(() => sendTelemetryConsent(enabled, save));
+  telemetryConsentQueue = sent;
+  return sent;
+}
+let telemetryConsentSaves = 0;
+let telemetryConsentQueue: Promise<unknown> = Promise.resolve();
+
+async function sendTelemetryConsent(enabled: boolean, save: number): Promise<TelemetryStatus | null> {
+  // Not timed out: an abandoned write can still commit at the Daemon after the next choice.
+  const status = await fetchJson<TelemetryStatus>("/api/telemetry/consent", jsonInit("POST", { enabled }));
+  if (status) {
+    notifyTelemetryConsent(status);
+    return status;
   }
+  // The newest save failed: show what the Daemon holds, which an earlier save may have set.
+  if (save === telemetryConsentSaves) {
+    void fetchTelemetryStatus().then((held) => {
+      // A save made during the read is newer than what it returned.
+      if (held && save === telemetryConsentSaves) notifyTelemetryConsent(held);
+    });
+  }
+  return null;
 }
 
 /// Allowlisted usage-signal names the daemon accepts on `/api/telemetry/seen`.
@@ -2232,6 +2284,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2249,10 +2302,7 @@ export interface QueueAttachmentUpload {
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2261,8 +2311,8 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
+): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
+  return fetchJson(
     queuePath(sessionId),
     jsonInit(
       "POST",
@@ -2290,8 +2340,19 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
@@ -2300,8 +2361,15 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
 }
 
 /** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
+  try {
+    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
+    if (res.status === 204) return "cleared";
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
+  } catch {
+    // The request may have reached the daemon.
+  }
+  return "uncertain";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---
@@ -2339,6 +2407,36 @@ export async function installAcpAgent(sessionId: string): Promise<InstallAgentRe
   }
   if (!payload) throw new Error("Server returned an invalid or empty response");
   return payload as unknown as InstallAgentResponse;
+}
+
+/** Why an adapter install didn't finish; `retry` once the user can try again as is. */
+export interface InstallAdapterFailure {
+  message: string;
+  retry: boolean;
+}
+
+/**
+ * Install an Agent's pinned ACP adapter into aoe's data dir. Resolves to null once installed. On
+ * `elevation_required` the passphrase prompt opens and the failure asks for a retry.
+ */
+export async function installAgentAdapter(agent: string): Promise<InstallAdapterFailure | null> {
+  try {
+    const { ok, status, payload } = await send(`/api/acp/agents/${encodeURIComponent(agent)}/install`, {
+      method: "POST",
+    });
+    if (ok) return null;
+    const code = stringField(payload, "error");
+    if (code === "elevation_required") return { message: "Confirm your passphrase, then install again.", retry: true };
+    // A failed npm run or a timeout may be transient, and a proxy (no error code) can time out
+    // a long install that then finishes; trying again is cheap once the adapter is current.
+    const retry =
+      code === "install_failed" ||
+      code === "install_timeout" ||
+      (!code && (status === 502 || status === 504 || status === 524));
+    return { message: rawMessage(payload) || `Server returned ${status}`, retry };
+  } catch {
+    return { message: "Couldn't reach the server.", retry: true };
+  }
 }
 
 /** How to install a session's ACP adapter, from `GET /acp/install-info`. */
@@ -2410,6 +2508,23 @@ export async function signOutAllDevices(): Promise<boolean> {
     return await fetchOk("/api/login/logout-all", { method: "POST" });
   } catch {
     return false;
+  }
+}
+
+/**
+ * `aoe hooks approve` from the dashboard. Resolves to null once approved, or the sentence to show;
+ * on `elevation_required` the passphrase prompt opens and the sentence asks for a retry.
+ */
+export async function approveAgentHooks(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/hooks/approve", { method: "POST" });
+    if (res.ok) return null;
+    if (res.status === 403 && res.headers.get("AoE-Error-Code") === "elevation_required")
+      return "Confirm your passphrase, then allow again.";
+    const payload = (await res.json().catch(() => null)) as Payload | null;
+    return rawMessage(payload) || `Couldn't allow agent hooks (server returned ${res.status}).`;
+  } catch {
+    return "Couldn't reach the server.";
   }
 }
 
@@ -2802,41 +2917,34 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   }
 }
 
-/** Progress of an in-flight create sent with `key`; null once it has finished. */
-export async function fetchCreateProgress(key: string): Promise<CreateProgress | null> {
+/** The Daemon's answer for a `Creating` row with no create behind it, as a restart leaves one. */
+export const CREATE_OUTCOME_UNKNOWN = "create_outcome_unknown";
+
+/** Progress of an in-flight create sent with `key`; null once it has finished, or before it
+ *  is registered. `untilNamed` holds the answer until the Daemon names the Session, for at
+ *  most 10s: an answer without `session_id` means ask again. */
+export async function fetchCreateProgress(
+  key: string,
+  untilNamed = false,
+): Promise<CreateProgress | typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const res = await fetch(`/api/sessions/create-progress/${encodeURIComponent(key)}`);
-    return res.ok ? ((await res.json()) as CreateProgress) : null;
+    const res = await fetch(
+      `/api/sessions/create-progress/${encodeURIComponent(key)}${untilNamed ? "?wait=session_id" : ""}`,
+    );
+    if (res.ok) return (await res.json()) as CreateProgress;
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
   } catch {
     return null;
   }
 }
 
-// --- Clone ---
-
-export async function cloneRepo(
-  url: string,
-  opts?: { destination?: string; shallow?: boolean; bare?: boolean },
-): Promise<{ ok: boolean; path?: string; error?: string }> {
+/** Whether a Creating row has a create behind it, for a row with no `idempotency_key` to poll. */
+export async function fetchCreationOutcome(sessionId: string): Promise<typeof CREATE_OUTCOME_UNKNOWN | null> {
   try {
-    const body: Record<string, unknown> = { url };
-    if (opts?.destination) body.destination = opts.destination;
-    if (opts?.shallow) body.shallow = true;
-    if (opts?.bare) body.bare = true;
-    const res = await fetch("/api/git/clone", jsonInit("POST", body));
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: data.message || `Clone failed (${res.status})`,
-      };
-    }
-    return { ok: true, path: data.path };
-  } catch (e) {
-    return {
-      ok: false,
-      error: `Network error: ${e instanceof Error ? e.message : "connection failed"}`,
-    };
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/creation`);
+    return res.headers.get("aoe-error-code") === CREATE_OUTCOME_UNKNOWN ? CREATE_OUTCOME_UNKNOWN : null;
+  } catch {
+    return null;
   }
 }
 
@@ -3246,6 +3354,71 @@ export async function updateSessionGroup(id: string, group: string): Promise<Ses
   }
 }
 
+/** A saved level: the daemon's mutation, or the re-read session and snapshot cursor when only a re-read confirmed it. */
+export type McpAccessSave = { mutation: SessionMutation };
+
+/** Set a session's own aoe tools reach (`inherit` clears it). A 403 `elevation_required`
+ *  pops the global passphrase prompt (handled by the fetch interceptor). A 5xx, an unreadable
+ *  success or a lost response may follow a committed write, so the session is re-read before
+ *  the save is called failed; a 4xx rejected it before anything was stored. */
+export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoice): Promise<McpAccessSave | null> {
+  let uncertain: boolean;
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-access`,
+      jsonInit("PATCH", { mcp_access: mcpAccess }),
+    );
+    const mutation = await sessionMutation(res);
+    if (mutation) return { mutation };
+    uncertain = res.ok || res.status >= 500;
+  } catch {
+    uncertain = true;
+  }
+  if (!uncertain) return null;
+  const sessions = await fetchSessions();
+  const row = sessions?.sessions.find((session) => session.id === id);
+  return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
+    ? { mutation: { session: row, cursor: sessions.cursor } }
+    : null;
+}
+
+/** A refusal carries the Daemon's code and message, e.g. `request_changed` when the Session
+ *  replaced its request or `not_found` when none is pending. */
+export type AccessAnswerResult =
+  | { ok: true; mutation: SessionMutation | null }
+  | { ok: false; code?: string; message?: string };
+
+/** Answer a Session's pending aoe access request; `request_id` is the id of the request shown, so a
+ *  request the Session replaced meanwhile is refused (409) instead of answered. Accepting needs a recent passphrase: a 403
+ *  `elevation_required` pops the global prompt (handled by the fetch interceptor).
+ *  `level` lowers an accepted escalation. */
+export async function answerAccessRequest(
+  id: string,
+  answer: { request_id: number; accept: boolean; level?: Exclude<McpAccessChoice, "inherit"> },
+): Promise<AccessAnswerResult> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/access-request`, jsonInit("POST", answer));
+    if (res.ok) return { ok: true, mutation: await sessionMutation(res) };
+    const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+    return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** End a link between two Sessions, from either side. */
+export async function removeSessionLink(id: string, peer: string): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-links/${encodeURIComponent(peer)}`,
+      jsonInit("DELETE"),
+    );
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
+}
+
 /** Three-preset helper for the sidebar context menu:
  *  - "off":     set all three overrides to false (silence this session)
  *  - "default": clear all three overrides (inherit server defaults)
@@ -3579,7 +3752,13 @@ export interface McpServerView {
   headerNames?: string[];
   provenance: string;
   shadowed?: string[];
+  loginId?: string;
+  loginAction?: McpLoginAction;
+  loginSupport?: "required" | "not_required" | "unknown";
+  loginSupportReason?: string;
 }
+
+export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
 export interface McpConflictView {
   name: string;
@@ -3591,14 +3770,21 @@ export interface McpConflictView {
 
 export interface McpServersResponse {
   agent: string;
+  profile?: string | null;
   effective: McpServerView[];
   keptOnRemoval: McpServerView[];
+  disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
 }
 
-export function fetchMcpServers(agent?: string): Promise<McpServersResponse | null> {
-  const q = agent ? `?agent=${encodeURIComponent(agent)}` : "";
+export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
+  const params = [
+    agent ? `agent=${encodeURIComponent(agent)}` : "",
+    refresh ? "refresh=true" : "",
+    typeof refresh === "string" ? `only=${encodeURIComponent(refresh)}` : "",
+  ].filter(Boolean);
+  const q = params.length ? `?${params.join("&")}` : "";
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
@@ -3658,6 +3844,157 @@ export function updateMcpServer(name: string, input: McpServerInput): Promise<Mc
 
 export function deleteMcpServer(name: string): Promise<McpMutationResult> {
   return mcpMutation(`/api/mcp/servers/${encodeURIComponent(name)}`, "DELETE");
+}
+
+export interface McpLoginSummary {
+  id: string;
+  server: string;
+  provenance: string;
+  project: string | null;
+  resource_origin: string;
+  needs_login: boolean;
+  expires_at: number | null;
+}
+
+export interface McpLoginRefusal {
+  ok: false;
+  status: number;
+  code: string | null;
+}
+
+export type McpLoginStartResult =
+  | { ok: true; attemptId: string; authorizationUrl: string; redirectMode: "daemon" | "paste" }
+  | McpLoginRefusal;
+export type McpLoginAttemptResult =
+  | { ok: true; status: "pending" | "logged_in" | "failed" | "expired" | "cancelled"; verified: boolean }
+  | McpLoginRefusal;
+export type McpLoginCompleteResult = { ok: true; verified: boolean } | McpLoginRefusal;
+export type McpLogoutResult = { ok: true; revocationFailed: boolean } | McpLoginRefusal;
+
+export async function fetchMcpLogins(): Promise<McpLoginSummary[] | null> {
+  const list = await fetchJson<{ logins?: unknown } | null>("/api/mcp/auth");
+  return list && Array.isArray(list.logins) ? (list.logins as McpLoginSummary[]) : null;
+}
+
+async function mcpLoginRequest(
+  url: string,
+  init: RequestInit,
+): Promise<{ ok: true; payload: Payload } | McpLoginRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, payload };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, status: reply.status, code };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+export async function startMcpLogin(server: string, provenance?: string): Promise<McpLoginStartResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/start",
+    jsonInit("POST", { server, ...(provenance ? { provenance } : {}) }),
+  );
+  if (!reply.ok) return reply;
+  const attemptId = stringField(reply.payload, "attempt_id");
+  const authorizationUrl = stringField(reply.payload, "authorization_url");
+  if (!attemptId || !authorizationUrl) return { ok: false, status: 200, code: null };
+  const redirectMode = stringField(reply.payload, "redirect_mode") === "daemon" ? "daemon" : "paste";
+  return { ok: true, attemptId, authorizationUrl, redirectMode };
+}
+
+const ATTEMPT_STATES = new Set(["pending", "logged_in", "failed", "expired", "cancelled"]);
+
+export async function cancelMcpLoginAttempt(attemptId: string): Promise<void> {
+  await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "DELETE" });
+}
+
+export async function fetchMcpLoginAttempt(attemptId: string): Promise<McpLoginAttemptResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/attempts/${encodeURIComponent(attemptId)}`, { method: "GET" });
+  if (!reply.ok) return reply;
+  const status = stringField(reply.payload, "status");
+  if (!status || !ATTEMPT_STATES.has(status)) return { ok: false, status: 200, code: null };
+  return {
+    ok: true,
+    status: status as "pending" | "logged_in" | "failed" | "expired" | "cancelled",
+    verified: reply.payload.verified === true,
+  };
+}
+
+export async function completeMcpLogin(attemptId: string, redirectUrl: string): Promise<McpLoginCompleteResult> {
+  const reply = await mcpLoginRequest(
+    "/api/mcp/auth/complete",
+    jsonInit("POST", { attempt_id: attemptId, redirect_url: redirectUrl }),
+  );
+  return reply.ok ? { ok: true, verified: reply.payload.verified === true } : reply;
+}
+
+export async function deleteMcpLogin(id: string): Promise<McpLogoutResult> {
+  const reply = await mcpLoginRequest(`/api/mcp/auth/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return reply.ok ? { ok: true, revocationFailed: reply.payload.revocation_failed === true } : reply;
+}
+
+export type McpToggleLayer = "global" | "profile" | "project" | "session";
+
+export type McpPluginListStatus = "offered" | "no_answer" | "not_running";
+
+export interface McpToggleRow {
+  key: string;
+  plugin_id: string | null;
+  builtin?: boolean;
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  shadowed_by: string | null;
+  unknown: boolean;
+  plugin_status: McpPluginListStatus | null;
+  loses_collision?: boolean;
+  inherited?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+  stored?: { enabled: boolean; decided_by: McpToggleLayer | "default" };
+}
+
+export interface McpToggleList {
+  rows: McpToggleRow[];
+  plugins: { plugin_id: string; status: McpPluginListStatus }[];
+  layers_unreadable: boolean;
+}
+
+export interface McpToggleTarget {
+  profile?: string;
+  project?: string;
+  session?: string;
+}
+
+export type McpToggleWriteResult = { ok: true } | { ok: false; code: string | null; message: string };
+
+export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggleList | null> {
+  const query = new URLSearchParams(
+    Object.entries(target).filter((entry): entry is [string, string] => !!entry[1]),
+  ).toString();
+  const list = await fetchJson<Partial<McpToggleList> | null>(`/api/mcp/toggles${query ? `?${query}` : ""}`);
+  return list && Array.isArray(list.rows) && Array.isArray(list.plugins)
+    ? { rows: list.rows, plugins: list.plugins, layers_unreadable: list.layers_unreadable === true }
+    : null;
+}
+
+export async function setMcpToggle(
+  layer: McpToggleLayer,
+  key: string,
+  enabled: boolean | null,
+  target: McpToggleTarget,
+): Promise<McpToggleWriteResult> {
+  try {
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    if (reply.ok) return { ok: true };
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    return {
+      ok: false,
+      code: reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null,
+      message: stringField(payload, "message") ?? `Server error (${reply.status})`,
+    };
+  } catch (e) {
+    return { ok: false, code: null, message: networkError(e) };
+  }
 }
 
 // --- Skills (#3050) ---
@@ -3812,49 +4149,19 @@ export async function fetchTaskOutput(sessionId: string, taskId: string): Promis
   );
 }
 
-// --- Setup wizard ---
-
-export type SetupStepKey = "theme_telemetry" | "agents" | "project" | "worktrees" | "sandbox" | "notifications";
-
-export interface SetupStep {
-  key: SetupStepKey;
-  required: boolean;
-  /** Set up: a setting differs from its default wherever it was set, or the defaults were confirmed here. */
-  configured: boolean;
-  /** The user kept this optional step's defaults in the wizard. */
-  confirmed: boolean;
-  skipped: boolean;
-}
+// --- First run ---
 
 export interface SetupStatus {
   finished: boolean;
-  /** The user left for the dashboard, so `/` stops redirecting to `/setup`. */
+  /** First run was skipped from the TUI welcome. */
   deferred: boolean;
-  banner_dismissed: boolean;
-  steps: SetupStep[];
-  tmux: boolean;
-  git: boolean;
-  access: { serve_mode: string; tunnel_url?: string };
+  /** Where the first session starts, from the TUI welcome. */
+  project_path?: string;
+  /** The served Profile has an Agent to start a session with. */
+  agent_installed: boolean;
 }
 
-export type SetupPatch = Partial<{
-  skip_step: SetupStepKey;
-  confirm_step: SetupStepKey;
-  unskip_step: SetupStepKey;
-  finished: boolean;
-  deferred: boolean;
-  banner_dismissed: boolean;
-}>;
-
-export type ContainerRuntimeKind = "docker" | "podman" | "apple_container";
-
-export interface RuntimeStatus {
-  kind: ContainerRuntimeKind;
-  installed: boolean;
-  running: boolean;
-  /** How to start it on the Daemon's platform. */
-  start_command: string;
-}
+export type SetupPatch = Partial<{ finished: boolean; deferred: boolean }>;
 
 export function fetchSetup(): Promise<SetupStatus | null> {
   return fetchJson<SetupStatus>("/api/setup", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
@@ -3867,9 +4174,6 @@ export function updateSetup(patch: SetupPatch): Promise<{ ok: boolean; message?:
   });
 }
 
-export function fetchSetupRuntimes(): Promise<RuntimeStatus[] | null> {
-  return fetchJson<RuntimeStatus[]>("/api/setup/runtimes");
-}
 // --- Suggested sessions ---
 
 export type SuggestionResult<T = undefined> = { ok: true; data: T } | { ok: false; error: string; stale: boolean };
@@ -3944,9 +4248,21 @@ export const restoreSuggestion = (providerId: string, id: string) =>
 export const updateSuggestionSource = (providerId: string, criterion: string, enabled: boolean) =>
   suggestionMutation("/api/suggestions/sources", "PATCH", { provider_id: providerId, criterion, enabled });
 
-/** Turns auto start on for a kind (at most `cap` items per refresh) or off. */
-export const putSuggestionAutoStart = (providerId: string, criterion: string, enabled: boolean, cap?: number) =>
-  suggestionMutation("/api/suggestions/auto-start", "PUT", { provider_id: providerId, criterion, enabled, cap });
+/** Turns auto start on for a kind (at most `cap` items per refresh, `inFlight` running per Project) or off. */
+export const putSuggestionAutoStart = (
+  providerId: string,
+  criterion: string,
+  enabled: boolean,
+  cap?: number,
+  inFlight?: number,
+) =>
+  suggestionMutation("/api/suggestions/auto-start", "PUT", {
+    provider_id: providerId,
+    criterion,
+    enabled,
+    cap,
+    in_flight: inFlight,
+  });
 
 /** Resolves the wizard prefill. Creates nothing. */
 export const prepareSuggestion = (providerId: string, id: string) =>

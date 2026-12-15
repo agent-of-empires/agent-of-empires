@@ -182,6 +182,9 @@ describe("UserMessage plugin origin", () => {
     expect(labels).toHaveLength(2);
     expect(labels[0]!.textContent).toBe("Sent by plugin cron");
     expect(labels[1]!.textContent).toBe("Sent by session 01234567");
+    expect(container.querySelector('[data-testid="user-message-origin-link"]')?.getAttribute("href")).toBe(
+      "/session/0123456789abcdef",
+    );
     expect(container.textContent).toContain("text sent");
     expect(container.textContent).toContain("text typed");
   });
@@ -317,6 +320,24 @@ describe("AssistantMessage group parts", () => {
     rerender(<Harness messages={messages("a longer reply")} />);
     getByText("a longer reply");
     expect(groupParses()).toBe(afterMount);
+  });
+
+  it("renders adjacent thoughts inside a group as separate Thinking blocks", () => {
+    const thought = (id: string, text: string): ActivityRow => ({ id, kind: "thinking", text, at, messageStart: true });
+    const rows: ActivityRow[] = [
+      { id: "u1", kind: "user_prompt", text: "go", at },
+      start("t1"),
+      thought("th1", "first thought"),
+      thought("th2", "second thought"),
+      start("t2"),
+      { id: "m1", kind: "message", text: "Done.", at },
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    fireEvent.click(screen.getByText("2 actions"));
+    const blocks = [...container.querySelectorAll("details")].filter(
+      (d) => d.querySelector("summary")?.textContent === "Thinking",
+    );
+    expect(blocks.map((d) => d.textContent)).toEqual(["Thinkingfirst thought", "Thinkingsecond thought"]);
   });
 });
 

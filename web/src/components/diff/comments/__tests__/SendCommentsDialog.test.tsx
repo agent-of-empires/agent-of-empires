@@ -220,6 +220,23 @@ describe("SendCommentsDialog", () => {
     expect(reportTelemetrySeen).not.toHaveBeenCalled();
   });
 
+  it("ignores Escape while sending, and closes as soon as the failure shows", async () => {
+    let finish!: (value: { ok: boolean; status: number; text: () => Promise<string> }) => void;
+    fetchMock.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { container, onClose } = setup();
+    fireEvent.click(sendButton(container));
+    await waitFor(() => expect(sendButton(container).textContent?.trim()).toBe("Sending..."));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    finish({ ok: false, status: 500, text: () => Promise.resolve("boom") });
+    await waitFor(() => {
+      expect(container.textContent).toContain("Failed to send (500)");
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("while sending, shows Sending..., ignores a second click and Escape", async () => {
     let resolveFetch: (v: { ok: boolean }) => void = () => {};
     fetchMock.mockReturnValue(new Promise((resolve) => (resolveFetch = resolve)));

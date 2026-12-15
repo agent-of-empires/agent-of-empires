@@ -57,7 +57,7 @@ export function RejectedPromptsStrip({
   };
   return (
     <Strip tone={AMBER_STRIP}>
-      <div className="pb-1.5 text-[11px] uppercase tracking-wider text-amber-300">
+      <div className="pb-1.5 text-[11px] md:text-meta uppercase tracking-wider text-amber-300">
         <span className="inline-flex items-center gap-1">
           <AlertTriangle className="h-3 w-3" />
           Rejected ({rejected.length})
@@ -66,20 +66,20 @@ export function RejectedPromptsStrip({
       <ul className="flex flex-col gap-1.5">
         {rejected.map((r) => (
           <li key={r.id} className={`group ${AMBER_ROW}`}>
-            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-semibold text-amber-300">
+            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-[10px] md:text-meta font-semibold text-amber-300">
               !
             </span>
             <div className="min-w-0 flex-1">
               {/* Bounded so a huge paste cannot push the composer off-screen. */}
-              <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs text-amber-100">
+              <p className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs md:text-meta text-amber-100">
                 {r.text}
               </p>
               {r.attachments?.length ? (
-                <p className="mt-0.5 truncate text-[10px] text-amber-300/90">
+                <p className="mt-0.5 truncate text-[10px] md:text-meta text-amber-300/90">
                   {r.attachments.map((a) => a.name ?? a.kind).join(", ")}
                 </p>
               ) : null}
-              <p className="mt-0.5 text-[10px] text-amber-400/80">
+              <p className="mt-0.5 text-[10px] md:text-meta text-amber-400/80">
                 {r.reason === "prompt_failed"
                   ? "The agent rejected the prompt."
                   : "Agent was busy; prompt was not sent."}
@@ -89,7 +89,7 @@ export function RejectedPromptsStrip({
               type="button"
               onClick={() => void retry(r)}
               disabled={disabled || retrying.has(r.id)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] md:text-meta font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30"
               aria-label="Retry rejected prompt"
             >
               <RotateCcw className="h-3 w-3" />
@@ -217,9 +217,9 @@ export function SessionNoticesStrip({
             <li key={notice.id} className={tone.row}>
               <Icon className={tone.icon} />
               <div className="min-w-0 flex-1">
-                <p className="text-xs leading-5 text-text-primary">{notice.title}</p>
+                <p className="text-xs md:text-meta leading-5 text-text-primary">{notice.title}</p>
                 {notice.description ? (
-                  <p className="mt-0.5 text-[11px] leading-4 text-text-primary">{notice.description}</p>
+                  <p className="mt-0.5 text-[11px] md:text-meta leading-4 text-text-primary">{notice.description}</p>
                 ) : null}
               </div>
               <button
@@ -257,8 +257,8 @@ export function ModeSwitchFailedNotice({
       <div className={AMBER_ROW}>
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
         <div className="min-w-0 flex-1">
-          <p className="text-xs leading-5 text-amber-100">{friendly}</p>
-          <p className="mt-0.5 font-mono text-[10px] text-amber-400/70">{failure.reason}</p>
+          <p className="text-xs md:text-meta leading-5 text-amber-100">{friendly}</p>
+          <p className="mt-0.5 font-mono text-[10px] md:text-meta text-amber-400/70">{failure.reason}</p>
         </div>
         <button type="button" onClick={onDismiss} className={AMBER_DISMISS} aria-label="Dismiss mode-switch notice">
           <X className="h-3 w-3" />
@@ -268,10 +268,29 @@ export function ModeSwitchFailedNotice({
   );
 }
 
+function stripTooltip(queued: QueuedPrompt[], agent: string): string {
+  if (queued.some((q) => q.waiting))
+    return "A message isn't sent yet. This browser sends it after your earlier message.";
+  if (queued.some((q) => q.pending))
+    return "A message isn't sent yet. This browser sends it when you're back online or reopen this chat.";
+  return `Sends when ${agent} is free, even if you close this tab.`;
+}
+
+function rowAction(
+  prompt: QueuedPrompt,
+  reason: QueuedReason,
+  blocked: boolean,
+  soloAliases: readonly string[],
+): QueuedAction {
+  if (prompt.waiting) return "dropOnly";
+  if (blocked) return "disabled";
+  return isClearAlias(prompt.text, soloAliases) ? reason.soloAction : reason.action;
+}
+
 interface QueuedPromptsStripProps {
   queued: QueuedPrompt[];
   onRemove: (id: string) => void;
-  onEdit: (id: string, text: string) => void;
+  onEdit: (id: string, text: string) => Promise<boolean>;
   onClear: () => void;
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
@@ -308,20 +327,18 @@ export function QueuedPromptsStrip({
   const touchOnly = useIsMobileInput();
   const [expanded, setExpanded] = useState(false);
   if (queued.length === 0) return null;
+  const heldReason = queued.some((q) => q.held)
+    ? "Delivery unconfirmed. Remove all held prompts to continue."
+    : undefined;
+  const queueReason = heldReason ?? reason.reason;
+  const sendBlocked = heldReason ?? blockedReason;
   const layout = queuedStripLayout({ queuedCount: queued.length, isMobile, expanded });
   const visible = queued.slice(0, layout.visibleCount);
   return (
     <Strip tone="border-surface-800 bg-surface-900/60" testId="queued-strip">
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-[11px] text-text-subtle">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 pb-1.5 text-meta text-text-secondary">
         {/* The Daemon holds the queue, except rows it hasn't confirmed yet: those live only here. */}
-        <Tooltip
-          multiline
-          text={
-            queued.some((q) => q.pending)
-              ? "A message isn't sent yet. This browser sends it when you're back online or reopen this chat."
-              : `Sends when ${agent} is free, even if you close this tab.`
-          }
-        >
+        <Tooltip multiline text={heldReason ?? stripTooltip(queued, agent)}>
           <span
             tabIndex={0}
             data-testid="queued-strip-header"
@@ -332,9 +349,9 @@ export function QueuedPromptsStrip({
               {`${reason.label} (${queued.length})`}
             </span>
             {/* Sentence case after the label; at a narrow width it wraps under it rather than truncating. */}
-            {reason.reason && (
+            {queueReason && (
               <span data-testid="queued-strip-reason" className="min-w-0 wrap-anywhere">
-                · {reason.reason}
+                · {queueReason}
               </span>
             )}
           </span>
@@ -363,7 +380,7 @@ export function QueuedPromptsStrip({
                 <li
                   aria-hidden="true"
                   data-testid="queued-solo-boundary"
-                  className="flex items-center gap-2 px-1 text-[10px] uppercase tracking-wider text-amber-300/60"
+                  className="flex items-center gap-2 px-1 text-[10px] md:text-meta uppercase tracking-wider text-amber-300/60"
                 >
                   <span className="h-px flex-1 bg-amber-500/20" />
                   fires separately
@@ -378,11 +395,9 @@ export function QueuedPromptsStrip({
                 onStartAndSend={onStartAndSend}
                 onStopTurn={onStopTurn}
                 canSendNow={canSendNow}
-                action={
-                  blockedReason ? "disabled" : isClearAlias(q.text, soloAliases) ? reason.soloAction : reason.action
-                }
+                action={rowAction(q, reason, !!sendBlocked, soloAliases)}
                 disabledReason={
-                  blockedReason ??
+                  sendBlocked ??
                   reason.disabledReason ??
                   // Only a "sends …" reason reads as a sentence after "this message".
                   (reason.reason?.startsWith("sends ") ? `Waiting: this message ${reason.reason}` : undefined)
@@ -393,14 +408,16 @@ export function QueuedPromptsStrip({
         })}
       </ul>
       {/* Touch shows no tooltip, so the strip says how to edit; a touch-only device has no ↑ or Esc. */}
-      <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-[11px] leading-4 text-text-subtle">
-        {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
-      </p>
+      {queued.some((q) => !q.held) && (
+        <p data-testid="queued-strip-edit-hint" className="mt-1.5 text-meta text-text-secondary">
+          {touchOnly ? TOUCH_EDIT_HINT : DESKTOP_EDIT_HINT}
+        </p>
+      )}
       {layout.toggleLabel && (
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="mt-1.5 w-full rounded-md border border-dashed border-status-unread/40 px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
+          className="mt-1.5 w-full rounded-md border border-dashed border-status-unread/40 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
         >
           {layout.toggleLabel}
         </button>
@@ -437,7 +454,7 @@ function QueuedPromptRow({
 }: {
   prompt: QueuedPrompt;
   onRemove: () => void;
-  onEdit: (text: string) => void;
+  onEdit: (text: string) => Promise<boolean>;
   onSendNow: () => void;
   onStartAndSend?: () => void;
   onStopTurn?: () => void;
@@ -451,18 +468,18 @@ function QueuedPromptRow({
 
   return (
     <li className="group flex items-start gap-2 rounded-lg border border-dashed border-status-unread/60 bg-transparent px-2.5 py-1.5">
-      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-status-unread/15 text-[10px] font-semibold text-status-unread">
+      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-status-unread/15 text-[10px] md:text-meta font-semibold text-status-unread">
         ⏱
       </span>
       {editing ? (
         <QueuedPromptEditor
           key={prompt.id}
           initial={prompt.text}
+          held={Boolean(prompt.held)}
           onCancel={() => setEditing(false)}
-          onSave={(text) => {
+          onSave={async (text) => {
             const trimmed = text.trim();
-            if (trimmed && trimmed !== prompt.text) onEdit(trimmed);
-            setEditing(false);
+            return trimmed && trimmed !== prompt.text ? onEdit(trimmed) : true;
           }}
         />
       ) : (
@@ -472,9 +489,10 @@ function QueuedPromptRow({
             <button
               type="button"
               onClick={() => setEditing(true)}
-              title="Click to edit"
+              disabled={prompt.held}
+              title={prompt.held ? undefined : "Click to edit"}
               className={[
-                "w-full text-left text-xs leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
+                "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
                 isLong && !rowExpanded ? "line-clamp-3" : "block",
               ].join(" ")}
@@ -482,6 +500,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"
@@ -489,7 +508,7 @@ function QueuedPromptRow({
                 e.stopPropagation();
                 setRowExpanded((v) => !v);
               }}
-              className={`${ROW_CONTROL} text-[11px] font-medium text-status-unread hover:text-text-primary`}
+              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-status-unread hover:text-text-primary`}
               aria-label={rowExpanded ? "Collapse queued message" : "Show full queued message"}
             >
               {rowExpanded ? "Show less" : "…"}
@@ -500,7 +519,7 @@ function QueuedPromptRow({
               {prompt.attachments.map((att, i) => (
                 <span
                   key={`${att.name ?? att.kind}-${i}`}
-                  className="flex items-center gap-1 rounded border border-status-unread/40 py-0.5 pl-0.5 pr-1.5 text-[10px] text-text-secondary"
+                  className="flex items-center gap-1 rounded border border-status-unread/40 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
                   title={att.name ?? att.kind}
                 >
                   {att.kind === "image" && att.dataB64 ? (
@@ -572,7 +591,7 @@ function QueuedRowAction({
           aria-disabled="true"
           aria-label={why}
           data-testid="queued-send-now"
-          className={`${ROW_CONTROL} cursor-not-allowed text-text-subtle opacity-60 ${text ? "px-1.5 text-[11px] font-medium" : ""}`}
+          className={`${ROW_CONTROL} cursor-not-allowed text-text-subtle opacity-60 ${text ? "px-1.5 text-[11px] md:text-meta font-medium" : ""}`}
         >
           {text ?? <SendHorizontal className="h-3.5 w-3.5" />}
         </button>
@@ -585,7 +604,7 @@ function QueuedRowAction({
         type="button"
         onClick={handler}
         data-testid="queued-send-now"
-        className={`${ROW_CONTROL} px-1.5 text-[11px] font-medium text-text-primary hover:bg-surface-800`}
+        className={`${ROW_CONTROL} px-1.5 text-[11px] md:text-meta font-medium text-text-primary hover:bg-surface-800`}
       >
         {text}
       </button>
@@ -607,38 +626,53 @@ function QueuedRowAction({
 
 function QueuedPromptEditor({
   initial,
+  held,
   onCancel,
   onSave,
 }: {
   initial: string;
+  held: boolean;
   onCancel: () => void;
-  onSave: (text: string) => void;
+  onSave: (text: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState(initial);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const saving = useRef(false);
+  const save = () => {
+    if (held || saving.current) return;
+    saving.current = true;
+    void onSave(draft).then((saved) => {
+      saving.current = false;
+      if (saved && textarea.current?.value === draft) onCancel();
+    });
+  };
   return (
     <>
       <textarea
+        ref={textarea}
         autoFocus
         value={draft}
+        readOnly={held}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => onSave(draft)}
+        onBlur={save}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
-            onSave(draft);
+            save();
           } else if (e.key === "Escape") {
             e.preventDefault();
             onCancel();
           }
         }}
         rows={Math.min(6, Math.max(1, draft.split("\n").length))}
-        className="min-w-0 flex-1 resize-none bg-transparent text-xs leading-5 text-text-primary outline-none placeholder:text-text-dim"
+        className="min-w-0 flex-1 resize-none bg-transparent text-xs md:text-meta leading-5 text-text-primary outline-none placeholder:text-text-dim"
       />
       <button
         type="button"
+        disabled={held}
         onMouseDown={(e) => e.preventDefault()}
-        onClick={() => onSave(draft)}
-        title="Save (Enter)"
+        onClick={save}
+        title={held ? "Delivery unconfirmed" : "Save (Enter)"}
         className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
         <Check className="h-3.5 w-3.5" />

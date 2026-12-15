@@ -388,7 +388,8 @@ async fn run(
         Some(Commands::Settings { command }) => return exit_zero(cli::settings::run(command)),
         Some(Commands::Mcp { command }) => {
             let profile = cli.profile.clone().unwrap_or_default();
-            return exit_zero(cli::mcp::run(&profile, command).await);
+            let explicit = read_source.explicit_profile.is_some();
+            return exit_zero(cli::mcp::run(&profile, explicit, command).await);
         }
         // Reads need no app data; writes go through the Daemon, which needs migrated data.
         Some(Commands::Skill { command }) if !command.writes() => {
@@ -415,7 +416,8 @@ async fn run(
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
-                | cli::session::SessionCommands::SetWorktreeName(_)),
+                | cli::session::SessionCommands::SetWorktreeName(_)
+                | cli::session::SessionCommands::Stop(_)),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,

@@ -79,6 +79,8 @@ In the dashboard, links in transcript messages open in a new tab. Local `path:li
 
 On desktop, Enter sends and Shift+Enter inserts a newline, in both surfaces. On touch-primary devices plain Enter inserts a newline and the Send button is the only way to dispatch, avoiding accidental partial sends; a tablet with a hardware keyboard keeps the desktop convention. On-screen dictation commits into the composer correctly.
 
+In the dashboard, when Send won't simply send, a line under the composer says what it will do: wait while a new session or a restarted agent starts, or start a stopped session and then send. The line is left out once the dashboard finds the daemon unreachable (a session list check fails), since a message sent then is lost. When nothing can be sent, as when a sandbox's container is gone or the daemon is read-only, the empty field says why instead. A stopped session, a gone container and an out-of-date adapter each also get a card at the end of the transcript with the fix: **Start**, **Recreate container**, or the adapter's update steps.
+
 Tapping anywhere in the transcript focuses the composer and raises the soft keyboard, while tapping a control inside a message still does its own thing. While the composer is folded away (see [the dashboard guide](../guides/web/dashboard.md#on-mobile)) it cannot be typed into or focused, and tapping the transcript does nothing.
 
 ### Attachments
@@ -101,6 +103,12 @@ The composer keeps messages the session cannot accept yet:
 
 The daemon owns the queue, so any client reads the same entries and they survive a page reload, a reconnect, and leaving the view. Queued attachment bytes become eligible for periodic cleanup 24 hours after queueing; a drain batch is dropped unsent only when it has neither text nor remaining attachments, otherwise it is sent without the cleaned-up ones.
 
+In the dashboard, **Clear all** waits for earlier sends. If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself once that Clear has finished.
+
+If the dashboard cannot confirm a Clear it already sent, it pauses sending in that session and keeps the draft. A later confirmation or refusal lets you send again. If the browser's request ends without a clear result, click **Resume sending** to refresh the queue, then send the draft yourself. An earlier Clear can still finish after you resume or reload and remove a later queued message.
+
+In the dashboard, a message you send while an earlier one is still being sent waits in the queued strip, where you can edit or remove it. Each earlier message holds back the next one for at most 15 seconds, plus about 5 seconds per MB of attachments. A waiting message with attachments is lost if you reload the page.
+
 Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓ to save), or, with the composer empty and the caret at the start, press `↑` to pull the most recent queued prompt back in; `↑` and `↓` walk the queue and restore your draft once you step past the newest. A banner (TUI: the composer border title) reads **Editing queued message N of M** while you recall, `Esc` abandons the edit, and sending updates that entry in place rather than queueing a duplicate.
 
 ## Stopping a turn
@@ -113,10 +121,10 @@ Force stop restarts the worker and kills the whole command tree. The agent resum
 
 Two kinds of runs fold into collapsible cards:
 
-- **Silent tool work**: three or more consecutive tool calls with no agent text between them collapse into an "actions" card of at most ten; a longer run splits into several cards.
-- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed.
+- **Silent tool work**: consecutive tool calls and thinking with no agent text between them collapse into one "actions" card, however long the stretch. It needs at least two calls and three items counting thoughts. The Thinking blocks stay inside the expanded card, in the order they happened.
+- **Consecutive TodoWrite updates**: three or more back-to-back todo updates fold into one card titled "updated N times", showing the latest list while collapsed. A thought between updates ends the fold, so it stays where it happened.
 
-Folding only fires on an unbroken run of the same shape, and the threshold is three, so a status update between two real actions stays inline as its own card.
+A todo update among real actions, or a sub-agent card, stays its own card and splits the stretch; the actions on each side fold on their own.
 
 In the dashboard, **Jump to latest** immediately moves to the newest output and keeps following through folds and streaming updates. Scroll away to read earlier content without being pulled back by streaming text; reopening the page keeps that reading position. Folding preserves an opened tool card's position; focus the transcript to scroll with the keyboard.
 

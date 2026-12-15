@@ -4,6 +4,7 @@ import { devices, type Page } from "@playwright/test";
 import { mockTerminalApis, type MockHandle } from "./helpers/terminal-mocks";
 import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { HIDDEN_INPUT_SENTINEL as S } from "../src/lib/hiddenInputDiff";
+import { TOOLBAR_KEYS_REVISION } from "../src/lib/terminalToolbarKeys";
 
 // iOS Korean input (WebKit bug 274700) rewrites the last syllable as deleteContentBackward + insertText with no
 // composition events, and iOS dictation replaces its hypothesis in place, so the hidden input retains typed text and
@@ -59,7 +60,15 @@ const { defaultBrowserType: _iphoneBrowser, ...iPhone13 } = devices["iPhone 13"]
 test.describe("Live terminal IME syllable rewrite", () => {
   test.use(iPhone13);
 
-  async function openSession(page: Page, handle: MockHandle) {
+  async function openSession(page: Page, handle: MockHandle, { ctrl = false } = {}) {
+    // Ctrl is not in the default key row, so the Ctrl latch rows store one with it.
+    if (ctrl)
+      await page.addInitScript((revision) => {
+        localStorage.setItem(
+          "aoe-web-settings",
+          JSON.stringify({ mobileToolbarKeys: ["esc", "tab", "ctrl", "paste"], mobileToolbarKeysRevision: revision }),
+        );
+      }, TOOLBAR_KEYS_REVISION);
     await page.goto("/");
     await openMobileSidebar(page);
     await clickSidebarSession(page, "pinch-test");
@@ -117,7 +126,7 @@ test.describe("Live terminal IME syllable rewrite", () => {
   // #3877: a Ctrl-latched letter never reaches the pane, so it must not stay in the textarea to be deleted later.
   test("a letter the Ctrl latch turned into a control code is not retained", async ({ page }) => {
     const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
+    await openSession(page, handle, { ctrl: true });
 
     const start = handle.liveMessages.length;
     await page.locator('button[aria-label="Ctrl"]').click();
@@ -148,7 +157,7 @@ test.describe("Live terminal IME syllable rewrite", () => {
   // #3885: a Ctrl-latched chord also clears a non-empty shadow.
   test("a Ctrl chord over existing retained text drops it", async ({ page }) => {
     const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
+    await openSession(page, handle, { ctrl: true });
 
     const start = handle.liveMessages.length;
     await softKey(page, "insertText", "한");
@@ -189,7 +198,7 @@ test.describe("Live terminal IME syllable rewrite", () => {
 
   test("refused composition commits cannot seed the next rewrite", async ({ page }) => {
     const handle = await mockTerminalApis(page);
-    await openSession(page, handle);
+    await openSession(page, handle, { ctrl: true });
     for (const selector of [INPUT, PROXY]) {
       const start = handle.liveMessages.length;
       await page.locator('button[aria-label="Ctrl"]').click();

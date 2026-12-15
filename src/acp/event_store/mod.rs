@@ -2,12 +2,15 @@
 
 mod account_limits;
 mod attachments;
+mod checkpoint;
 #[cfg(test)]
 mod corpus;
 pub(crate) mod identity;
 mod rate_limit;
+pub(crate) mod read_stats;
 mod replay;
 mod search;
+mod transcript_checkpoint;
 mod turns;
 mod wakeups;
 
@@ -24,9 +27,12 @@ use crate::events;
 
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
+pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
-pub use replay::ReplayPage;
+pub(crate) use replay::last_replay_gap_end;
+pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
+pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
@@ -43,40 +49,26 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "TurnStarted",
 ];
 
-/// Selects the shell starts among task starts (`recent` is the start row).
-const SHELL_START: &str =
-    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NULL";
-const WORKFLOW_START: &str =
-    "json_extract(recent.event_json, '$.BackgroundTaskStarted.workflow') IS NOT NULL";
-
-/// Background work as its (start, end, id field, kept groups) events. Teardown
-/// and cold folds find open work by pairing them, so the retention prune pins
-/// both halves, and [`prune_completed_background_work`] drops a pair once it
-/// ends, except the newest ended starts of each kept group, so the shell panel
-/// survives a reload and workflows cannot displace shells.
-const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str, &[&str])] = &[
-    (
-        "BackgroundTaskStarted",
-        "BackgroundTaskFinished",
-        "task_id",
-        &[SHELL_START, WORKFLOW_START],
-    ),
+/// Background work as its (start, end, id field) events. Teardown and cold
+/// folds find open work by pairing them, so the retention prune pins both
+/// halves, and [`prune_completed_background_work`] drops a pair once it ends.
+/// Background tasks are pruned by [`prune_background_tasks`] instead.
+const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
     (
         "BackgroundAgentLaunched",
         "BackgroundAgentCompleted",
         "agent_id",
-        &[],
     ),
-    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id", &[]),
+    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
 ];
 
-/// How often (in seqs) a session's completed background work is swept, which
-/// amortizes the delete scans.
+/// How often (in seqs) a session's completed background work and superseded
+/// `TurnStarted` rows are swept, which amortizes the delete scans.
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
 /// Rows the retention prune keeps: the non-substantive events above, plus the
-/// background work events of [`BACKGROUND_WORK_EVENTS`] and a run's latest
-/// progress (one row per run, see [`replace_run_progress`]).
+/// background work and task events and a run's latest progress (one row per
+/// run, see [`replace_run_progress`]).
 const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "AvailableCommandsUpdated",
     "ModesAvailable",
@@ -111,8 +103,18 @@ pub struct EventStore {
     max_events_per_session: usize,
     /// Bumped after every committed write a projection of the log can see.
     revision: AtomicU64,
+    /// Event rows the replay pages have read.
+    #[cfg(test)]
+    rows_read: AtomicU64,
+    /// Most event rows one replay read returned.
+    #[cfg(test)]
+    largest_read: AtomicU64,
     #[cfg(test)]
     retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
+    #[cfg(test)]
+    floor_fails: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -164,8 +166,16 @@ impl EventStore {
         // Prefix "acp" maps to the existing acp_events / acp_attachments tables.
         let schema = events::Schema::new("acp")?;
         let mut conn = events::open(db_path, &schema)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_acp_events_session_discriminant_created_at
+             ON acp_events(session_id, discriminant, created_at)",
+        )
+        .context("create background-agent probe index")?;
         identity::install(&mut conn)?;
         account_limits::ensure_schema(&conn).context("create account limits table")?;
+        checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
+        transcript_checkpoint::ensure_schema(&conn)
+            .context("create transcript checkpoint table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -191,7 +201,15 @@ impl EventStore {
             max_events_per_session,
             revision: AtomicU64::new(0),
             #[cfg(test)]
+            rows_read: AtomicU64::new(0),
+            #[cfg(test)]
+            largest_read: AtomicU64::new(0),
+            #[cfg(test)]
             retained_read_gate: Mutex::new(None),
+            #[cfg(test)]
+            floor_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            through_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -213,29 +231,73 @@ impl EventStore {
         self.revision.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn rows_read(&self) -> u64 {
+        self.rows_read.load(Ordering::SeqCst)
+    }
+
+    /// Whether the rows read pass `above` within `within`.
+    #[cfg(test)]
+    pub(crate) fn wait_rows_read_above(&self, above: u64, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while self.rows_read() <= above {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn largest_read(&self) -> u64 {
+        self.largest_read.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn count_read(&self, rows: usize) {
+        self.rows_read.fetch_add(rows as u64, Ordering::SeqCst);
+        self.largest_read.fetch_max(rows as u64, Ordering::SeqCst);
+    }
+
     pub(super) fn bump_revision(&self) {
         self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[track_caller]
     fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        read_stats::record("writer_conn");
+        conn
     }
 
+    #[track_caller]
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
-        self.read_conn
-            .as_ref()
-            .unwrap_or(&self.conn)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        match self.read_conn.as_ref() {
+            Some(conn) => {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("shared_read_conn");
+                conn
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+                read_stats::record("writer_conn");
+                conn
+            }
+        }
     }
     /// A connection for read-only queries that does not wait on writes.
+    #[track_caller]
     fn reader(&self) -> ReadConn<'_> {
         if self.read_conn.is_none() {
             return ReadConn::Writer(self.conn());
         }
         let idle = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         match idle.map_or_else(|| open_reader(&self.db_path), Ok) {
-            Ok(conn) => ReadConn::Pooled(self, Some(conn)),
+            Ok(conn) => {
+                read_stats::record("pooled_read");
+                ReadConn::Pooled(self, Some(conn))
+            }
             Err(e) => {
                 warn!(target: "acp.event_store", "read handle unavailable; reading on the writer: {e:#}");
                 ReadConn::Writer(self.conn())
@@ -256,11 +318,53 @@ impl EventStore {
             .unwrap();
     }
 
+    /// Make the replay floor read fail while the bounds and row scans keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_floor_reads(&self) {
+        self.floor_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make every append fail while reads keep working, or restore appends.
+    #[cfg(test)]
+    pub(crate) fn test_set_writes_failing(&self, failing: bool) {
+        let sql = if failing {
+            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        } else {
+            "DROP TRIGGER fail_writes"
+        };
+        self.conn().execute_batch(sql).unwrap();
+    }
+
+    /// Make bounded replays (`replay_through`) fail while other reads keep working.
+    #[cfg(test)]
+    pub(crate) fn test_fail_through_reads(&self) {
+        self.through_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Append one event (a duplicate seq is ignored), then prune past the retention cap.
     pub fn record(&self, session_id: &str, seq: u64, event: &Event) -> Result<()> {
         let json = serde_json::to_string(event)
             .with_context(|| format!("serialise event for {session_id}@{seq}"))?;
         self.record_json(session_id, seq, event, json)
+    }
+
+    /// Append `events` as seqs `1..` in one transaction, for seeding long logs.
+    #[cfg(test)]
+    pub(crate) fn test_record_all(&self, session_id: &str, events: &[Event]) {
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction().unwrap();
+        for (i, event) in events.iter().enumerate() {
+            let json = serde_json::to_string(event).unwrap();
+            events::insert_event(&tx, &self.schema, session_id, i as u64 + 1, &json, now_ms)
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        self.bump_revision();
     }
 
     /// Append a `RateLimit` whose reset was copied from an earlier event, stamped with when that
@@ -323,20 +427,29 @@ impl EventStore {
             duplicate = inserted == 0,
             "recorded event"
         );
-        events::prune_retention(
+        let pruned = events::prune_retention(
             &conn,
             &self.schema,
             session_id,
             self.max_events_per_session,
             RETENTION_PINNED_EVENT_DISCRIMINANTS,
         );
+        // A rung summarizes events a prune may have removed.
+        if pruned > 0 {
+            if let Err(e) = transcript_checkpoint::delete(&conn, session_id) {
+                warn!(target: "acp.event_store", session = %session_id, "delete transcript checkpoints: {e}");
+            }
+        }
         if self.max_events_per_session != 0 && seq.is_multiple_of(COMPLETED_WORK_SWEEP_INTERVAL) {
-            prune_completed_background_work(
+            if let Some(cutoff) = events::retention_cutoff(
                 &conn,
                 &self.schema,
                 session_id,
                 self.max_events_per_session,
-            );
+            ) {
+                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
+            }
         }
         Ok(())
     }
@@ -440,6 +553,8 @@ impl EventStore {
             self.schema.attachments_table(),
             self.schema.pending_attachments_table(),
             self.schema.rate_limit_budgets_table(),
+            checkpoint::CHECKPOINT_TABLE,
+            transcript_checkpoint::TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -472,7 +587,20 @@ impl EventStore {
     }
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
-        let deleted = events::delete_topic(&self.conn(), &self.schema, session_id);
+        let deleted = {
+            let mut conn = self.conn();
+            // One transaction, so no reader sees rungs of a deleted log.
+            let deleted = conn.transaction().and_then(|tx| {
+                checkpoint::delete(&tx, session_id);
+                transcript_checkpoint::delete(&tx, session_id)?;
+                let deleted = events::delete_topic(&tx, &self.schema, session_id);
+                tx.commit().map(|()| deleted)
+            });
+            deleted.unwrap_or_else(|e| {
+                warn!(target: "acp.event_store", session = %session_id, "delete session: {e}");
+                0
+            })
+        };
         self.bump_revision();
         debug!(
             target: "acp.event_store",
@@ -507,6 +635,27 @@ fn replace_run_progress(
     Ok(())
 }
 
+/// Deletes every `TurnStarted` past the retention cutoff except the newest,
+/// which the cold fold keeps as the live turn token.
+fn prune_superseded_turn_starts(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    cutoff: i64,
+) {
+    let sql = format!(
+        "DELETE FROM {t} WHERE session_id = ?1
+           AND discriminant = 'TurnStarted'
+           AND seq <= ?2
+           AND seq < (SELECT MAX(seq) FROM {t} WHERE session_id = ?1
+             AND discriminant = 'TurnStarted')",
+        t = schema.events_table()
+    );
+    if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
+        warn!(target: "acp.event_store", "prune superseded turn starts {session_id}: {e}");
+    }
+}
+
 /// Deletes background work that has ended and fell past the retention cutoff,
 /// leaving open work pinned. Starts go first, so an end is never removed while
 /// its start survives (that start would then read as open).
@@ -514,24 +663,9 @@ fn prune_completed_background_work(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
-    max_events: usize,
+    cutoff: i64,
 ) {
     let events = schema.events_table();
-    // The same cutoff `events::prune_retention` uses.
-    let cutoff: Option<i64> = conn
-        .query_row(
-            &format!(
-                "SELECT seq FROM {events} WHERE session_id = ?1
-                 ORDER BY seq DESC LIMIT 1 OFFSET ?2"
-            ),
-            rusqlite::params![session_id, max_events as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
-    let Some(cutoff) = cutoff else {
-        return;
-    };
     // Pinned progress of an ended run goes before its end can be deleted.
     let delete_progress = format!(
         "DELETE FROM {events} AS progress
@@ -548,41 +682,18 @@ fn prune_completed_background_work(
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
-    for (start, end, id, kept_groups) in BACKGROUND_WORK_EVENTS {
+    for (start, end, id) in BACKGROUND_WORK_EVENTS {
         // An end closes only the starts before it: ids may be reused.
-        let closed = |started: &str| {
-            format!(
-                "EXISTS (
-                   SELECT 1 FROM {events} AS ended
-                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
-                     AND ended.seq > {started}.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract({started}.event_json, '$.{start}.{id}'))"
-            )
-        };
-        // Open starts are pinned, so they do not count toward the kept ones.
-        let keep = crate::acp::state::MAX_FINISHED_BACKGROUND_SHELLS;
-        let kept: String = kept_groups
-            .iter()
-            .map(|group| {
-                format!(
-                    "AND started.seq NOT IN (
-                       SELECT recent.seq FROM {events} AS recent
-                       WHERE recent.session_id = ?1 AND recent.discriminant = '{start}'
-                         AND {group} AND {}
-                       ORDER BY recent.seq DESC LIMIT {keep})",
-                    closed("recent")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n               ");
         let delete_started = format!(
             "DELETE FROM {events} AS started
              WHERE started.session_id = ?1 AND started.seq <= ?2
                AND started.discriminant = '{start}'
-               {kept}
-               AND {}",
-            closed("started")
+               AND EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
+                     AND ended.seq > started.seq
+                     AND json_extract(ended.event_json, '$.{end}.{id}') =
+                         json_extract(started.event_json, '$.{start}.{id}'))"
         );
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
@@ -602,6 +713,148 @@ fn prune_completed_background_work(
             }
         }
     }
+    if let Err(e) = prune_background_tasks(conn, schema, session_id, cutoff) {
+        warn!(target: "acp.event_store", "prune background tasks {session_id}: {e:#}");
+    }
+}
+
+/// Folds the task events up to `cutoff` with the live fold and prunes them:
+/// a plain id keeps only its latest start and the finish that closed it; an id
+/// owning a workflow run keeps every event (runs are never evicted); any other
+/// id keeps none. Cap eviction depends on history a restart erases, so the
+/// kept rows are replayed first: if they would not rebuild the live tasks and
+/// runs, nothing is deleted.
+fn prune_background_tasks(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+    cutoff: i64,
+) -> Result<()> {
+    use super::state::{AcpState, BackgroundTaskStatus::Running};
+
+    let events = schema.events_table();
+    let task_events = "('BackgroundTaskStarted', 'BackgroundTaskFinished')";
+    let rows: Vec<(i64, String)> = conn
+        .prepare(&format!(
+            "SELECT seq, event_json FROM {events}
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+             ORDER BY seq"
+        ))?
+        .query_map(rusqlite::params![session_id, cutoff], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut decoded = Vec::with_capacity(rows.len());
+    for (seq, json) in rows {
+        let event = decode(&json).with_context(|| format!("decode task event {seq}"))?;
+        decoded.push((seq, event));
+    }
+    let mut state = AcpState::default();
+    let mut starts = std::collections::HashMap::new();
+    let mut finishes = std::collections::HashMap::new();
+    // Per evicted id: the rows of the finished records that made it overflow.
+    let mut witnesses: Vec<(String, Vec<i64>)> = Vec::new();
+    for (seq, event) in decoded.iter().cloned() {
+        let mut finished_id = None;
+        match &event {
+            Event::BackgroundTaskStarted { task_id, .. } => {
+                starts.insert(task_id.clone(), seq);
+                finishes.remove(task_id);
+            }
+            Event::BackgroundTaskFinished { task_id, .. }
+                if state
+                    .background_tasks
+                    .iter()
+                    .any(|t| t.task_id == *task_id && t.status == Running) =>
+            {
+                finishes.insert(task_id.clone(), seq);
+                finished_id = Some(task_id.clone());
+            }
+            _ => {}
+        }
+        let before: Vec<(String, bool)> = match finished_id {
+            Some(_) => state
+                .background_tasks
+                .iter()
+                .map(|t| (t.task_id.clone(), t.workflow))
+                .collect(),
+            None => Vec::new(),
+        };
+        state.apply_event(seq as u64, event)?;
+        let Some(trigger) = finished_id else { continue };
+        for (id, workflow) in before {
+            if state.background_tasks.iter().any(|t| t.task_id == id) {
+                continue;
+            }
+            let rows = state
+                .background_tasks
+                .iter()
+                .filter(|t| t.workflow == workflow && t.status != Running)
+                .map(|t| &t.task_id)
+                .chain([&trigger])
+                .flat_map(|id| [starts.get(id), finishes.get(id)])
+                .flatten()
+                .copied()
+                .collect();
+            witnesses.push((id, rows));
+        }
+    }
+    let full_ids: std::collections::BTreeSet<&str> = state
+        .workflow_runs
+        .iter()
+        .map(|r| r.task_id.as_str())
+        .collect();
+    let kept_seqs: Vec<i64> = state
+        .background_tasks
+        .iter()
+        .flat_map(|t| [starts.get(&t.task_id), finishes.get(&t.task_id)])
+        .flatten()
+        .copied()
+        .chain(
+            witnesses
+                .iter()
+                .filter(|(id, _)| full_ids.contains(id.as_str()))
+                .flat_map(|(_, rows)| rows.iter().copied()),
+        )
+        .collect();
+    let mut replayed = AcpState::default();
+    for (seq, event) in decoded {
+        let id = match &event {
+            Event::BackgroundTaskStarted { task_id, .. }
+            | Event::BackgroundTaskFinished { task_id, .. } => task_id.as_str(),
+            _ => continue,
+        };
+        if kept_seqs.contains(&seq) || full_ids.contains(id) {
+            replayed.apply_event(seq as u64, event.clone())?;
+        }
+    }
+    if replayed.background_tasks != state.background_tasks
+        || replayed.workflow_runs != state.workflow_runs
+    {
+        debug!(
+            target: "acp.event_store",
+            "kept the task log of {session_id} unpruned: the pruned log would not replay to the live state"
+        );
+        return Ok(());
+    }
+    conn.execute(
+        &format!(
+            "DELETE FROM {events}
+             WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
+               AND seq NOT IN (SELECT value FROM json_each(?3))
+               AND COALESCE(
+                     json_extract(event_json, '$.BackgroundTaskStarted.task_id'),
+                     json_extract(event_json, '$.BackgroundTaskFinished.task_id'))
+                   NOT IN (SELECT value FROM json_each(?4))"
+        ),
+        rusqlite::params![
+            session_id,
+            cutoff,
+            serde_json::to_string(&kept_seqs)?,
+            serde_json::to_string(&full_ids)?
+        ],
+    )?;
+    Ok(())
 }
 
 /// A `RateLimit`'s JSON stamped as inheriting its reset, see `record_inherited_rate_limit`.
@@ -1027,6 +1280,8 @@ mod tests {
             },
             "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
                 task_id: "b-1".into(),
+                status: None,
+                exit_code: None,
                 ended_at: None,
             },
             "WorkflowRunStarted" => Event::WorkflowRunStarted {

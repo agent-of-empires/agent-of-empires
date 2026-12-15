@@ -190,6 +190,25 @@ pub(crate) fn wait_for_pane_command(pane_id: &str, expected: &str) {
     }
 }
 
+/// Waits for the pane to report running a shell, and returns that name.
+///
+/// tmux can still name a pane's previous program while a fresh one starts, so a
+/// probe that refuses a shell has to see one first.
+pub(crate) fn wait_for_pane_shell(pane_id: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let current = pane_field(pane_id, "#{pane_current_command}");
+        if crate::tmux::utils::is_shell_command(&current) {
+            return current;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} still reports {current:?}, not a shell"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(crate) fn wait_for_pane_dead(pane_id: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

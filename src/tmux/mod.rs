@@ -20,19 +20,34 @@ pub(crate) mod vt;
 pub(crate) mod wraps;
 
 pub use composite::PaneGeom;
-pub use detect::{HookObservation, InputLine, Observation, ObservationKey};
+pub use detect::{HookObservation, InputLine, InputLineWait, Observation, ObservationKey};
 pub(crate) use session::{peel_trailing_semicolons, submit_text, SubmitText};
 pub use session::{
-    PaneCursor, PaneEnvMutation, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL, VT_OWNER_TTL,
+    PaneCursor, PaneEnvMutation, ReadyIn, Session, SIZE_OWNER_HEARTBEAT, SIZE_OWNER_TTL,
+    VT_OWNER_TTL,
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
-pub use status_detection::{detect_status_from_content_in, DetectionPlan};
+pub use status_detection::{detect_status_from_content_in, detector_applies, DetectionPlan};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
 pub(crate) use tool_session::{LegacyToolScope, LegacyToolUnavailable};
 pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 
 pub(crate) use session_kind::{append_session_kind_args, SessionKind};
+
+#[doc(hidden)]
+#[cfg(feature = "e2e-tests")]
+pub fn tmux_pipe_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_pipe_support(version) == Some(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
 
 #[doc(hidden)]
 #[cfg(feature = "e2e-tests")]
@@ -58,6 +73,7 @@ pub mod test_support {
 }
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 #[cfg(test)]
@@ -116,45 +132,73 @@ fn tmux_socket() -> Option<TmuxSocket> {
     static SOCKET: OnceLock<Option<TmuxSocket>> = OnceLock::new();
     SOCKET
         .get_or_init(|| {
-            if let Some(explicit) = std::env::var_os(TMUX_SOCKET_ENV) {
-                if !explicit.is_empty() {
-                    return Some(TmuxSocket::Path(PathBuf::from(explicit)));
-                }
-            }
-            if let Some(path) = build_isolation_socket() {
-                return Some(TmuxSocket::Path(path));
-            }
-            socket_from_config_name(configured_socket_name())
+            let env = std::env::var_os(TMUX_SOCKET_ENV);
+            // Per-process so concurrent test binaries never share a server.
+            #[cfg(test)]
+            let env = env.filter(|v| !v.is_empty()).or_else(|| {
+                Some(
+                    std::env::temp_dir()
+                        .join(format!("aoe-unit-test-tmux-{}.sock", std::process::id()))
+                        .into_os_string(),
+                )
+            });
+            resolve_socket(env, BUILD_KIND, debug_app_dir, configured_socket_name)
         })
         .clone()
 }
 
-/// The build-specific isolation socket path, if this build forces one. Test
-/// and debug builds get their own server so they can never poison an installed
-/// release build's shared tmux server (#2608). Release builds return `None` so
-/// the user's `tmux.socket_name` setting (or the default socket) applies.
-fn build_isolation_socket() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        // Per-process so concurrent test binaries never share a server.
-        return Some(
-            std::env::temp_dir().join(format!("aoe-unit-test-tmux-{}.sock", std::process::id())),
-        );
+/// Which socket namespace this binary belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildKind {
+    Release,
+    Debug,
+}
+
+const BUILD_KIND: BuildKind = if cfg!(debug_assertions) {
+    BuildKind::Debug
+} else {
+    BuildKind::Release
+};
+
+/// The pure resolution behind [`tmux_socket`]: `env_socket` is the
+/// `AOE_TMUX_SOCKET` value, `app_dir` yields the debug build's app directory
+/// (`None` if unavailable) and `configured_name` yields the `tmux.socket_name`
+/// setting. Each provider is called only when no higher-priority socket wins.
+fn resolve_socket(
+    env_socket: Option<OsString>,
+    kind: BuildKind,
+    app_dir: impl FnOnce() -> Option<PathBuf>,
+    configured_name: impl FnOnce() -> Option<String>,
+) -> Option<TmuxSocket> {
+    if let Some(explicit) = env_socket.filter(|v| !v.is_empty()) {
+        return Some(TmuxSocket::Path(PathBuf::from(explicit)));
     }
-    #[cfg(all(not(test), debug_assertions))]
-    {
-        match crate::session::get_app_dir() {
-            Ok(dir) => return Some(dir.join("tmux.sock")),
-            Err(e) => tracing::warn!(
+    if kind == BuildKind::Debug {
+        if let Some(dir) = app_dir() {
+            return Some(TmuxSocket::Path(dir.join("tmux.sock")));
+        }
+    }
+    socket_from_config_name(configured_name())
+}
+
+/// The app directory a debug build isolates its tmux socket in. `None` for
+/// release and unit-test builds, or when the directory cannot be resolved.
+fn debug_app_dir() -> Option<PathBuf> {
+    if BUILD_KIND == BuildKind::Release || cfg!(test) {
+        return None;
+    }
+    match crate::session::get_app_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!(
                 target: "tmux.socket",
                 error = %e,
                 "get_app_dir() failed; debug build falling back to tmux's default socket, \
                  which a dev build can share with (and poison for) release (#2608)"
-            ),
+            );
+            None
         }
     }
-    #[allow(unreachable_code)]
-    None
 }
 
 /// The user-configured tmux socket name (`tmux.socket_name`), if any.
@@ -273,27 +317,35 @@ pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     cmd
 }
 
+struct Prefixes {
+    session: &'static str,
+    terminal: &'static str,
+    container_terminal: &'static str,
+    tool: &'static str,
+}
+
+const fn prefixes(kind: BuildKind) -> Prefixes {
+    match kind {
+        BuildKind::Release => Prefixes {
+            session: "aoe_",
+            terminal: "aoe_term_",
+            container_terminal: "aoe_cterm_",
+            tool: "aoe_tool_",
+        },
+        BuildKind::Debug => Prefixes {
+            session: "aoe_dev_",
+            terminal: "aoe_dev_term_",
+            container_terminal: "aoe_dev_cterm_",
+            tool: "aoe_dev_tool_",
+        },
+    }
+}
+
 // Debug builds use a separate socket and prefix so dev and release sessions never mix.
-pub const SESSION_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_"
-} else {
-    "aoe_"
-};
-pub const TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_term_"
-} else {
-    "aoe_term_"
-};
-pub const CONTAINER_TERMINAL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_cterm_"
-} else {
-    "aoe_cterm_"
-};
-pub const TOOL_PREFIX: &str = if cfg!(debug_assertions) {
-    "aoe_dev_tool_"
-} else {
-    "aoe_tool_"
-};
+pub const SESSION_PREFIX: &str = prefixes(BUILD_KIND).session;
+pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
+pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
+pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -2176,6 +2228,7 @@ impl Drop for BlockedProbeWorker<'_> {
 #[cfg(test)]
 pub(crate) struct AgentAvailabilityGuard {
     prev: Option<HashMap<String, (bool, std::time::Instant)>>,
+    prev_binaries: HashMap<String, String>,
 }
 
 #[cfg(test)]
@@ -2186,6 +2239,11 @@ impl AgentAvailabilityGuard {
                 .read()
                 .expect("agent availability lock")
                 .clone(),
+            prev_binaries: DISCOVERED_AGENT_BINARIES
+                .read()
+                .expect("discovered agent binaries lock")
+                .clone()
+                .unwrap_or_default(),
         }
     }
 
@@ -2217,6 +2275,9 @@ impl AgentAvailabilityGuard {
         if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
             *cache = None;
         }
+        if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+            *binaries = None;
+        }
     }
 
     /// Whether the memo currently holds any answer.
@@ -2234,6 +2295,13 @@ impl Drop for AgentAvailabilityGuard {
     fn drop(&mut self) {
         if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
             *cache = self.prev.take();
+        }
+        if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+            *binaries = if self.prev_binaries.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut self.prev_binaries))
+            };
         }
     }
 }
@@ -3315,17 +3383,28 @@ fn agent_available_direct(
     use crate::agents::DetectionMethod;
     match &agent.detection {
         DetectionMethod::Which(binary) => {
-            if binary.contains('/') || binary.contains('\\') {
-                return Some(std::path::Path::new(binary).exists());
+            let mut all_paths = true;
+            for candidate in std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
+            {
+                if candidate.contains('/') || candidate.contains('\\') {
+                    if std::path::Path::new(candidate).exists() {
+                        return Some(true);
+                    }
+                    continue;
+                }
+                all_paths = false;
+                let found = agent_probe_output(
+                    Command::new("which").arg(candidate),
+                    AGENT_PROBE_TIMEOUT,
+                    cancel,
+                )
+                .is_some_and(|output| output.status.success());
+                if found {
+                    return Some(true);
+                }
             }
-            let found = agent_probe_output(
-                Command::new("which").arg(binary),
-                AGENT_PROBE_TIMEOUT,
-                cancel,
-            )
-            .is_some_and(|output| output.status.success());
-            if found {
-                Some(true)
+            if all_paths {
+                Some(false)
             } else {
                 None
             }
@@ -3342,32 +3421,47 @@ fn agent_available_direct(
     }
 }
 
-/// One probe command per agent, chained with `;` so every probe runs
-/// regardless of earlier results. Each hit prints a `AOE_AGENT_OK <name>`
-/// marker line that [`parse_login_shell_probe`] picks out of whatever else
-/// the user's login shell prints (motd, nvm chatter, ...).
+/// One probe command per agent (or per candidate binary), chained with `;` so
+/// every probe runs regardless of earlier results. Each hit prints an
+/// `AOE_AGENT_OK <name>` marker line that [`parse_login_shell_probe`] picks
+/// out of whatever else the user's login shell prints (motd, nvm chatter, ...).
 fn login_shell_probe_script(agents: &[&crate::agents::AgentDef<'_>]) -> String {
     use crate::agents::DetectionMethod;
-    agents
-        .iter()
-        .map(|agent| {
-            let probe = match &agent.detection {
-                DetectionMethod::Which(binary) => {
-                    format!("which {}", shell_words::quote(binary))
+    let mut probes = Vec::new();
+    for agent in agents {
+        let quoted_name = shell_words::quote(agent.name);
+        match &agent.detection {
+            DetectionMethod::Which(binary) => {
+                if agent.fallback_binaries.is_empty() {
+                    probes.push(format!(
+                        "which {} >/dev/null 2>&1 && echo {} {}",
+                        shell_words::quote(binary),
+                        LOGIN_PROBE_MARKER,
+                        quoted_name
+                    ));
+                } else {
+                    for candidate in
+                        std::iter::once(*binary).chain(agent.fallback_binaries.iter().copied())
+                    {
+                        let quoted_candidate = shell_words::quote(candidate);
+                        probes.push(format!(
+                            "which {quoted_candidate} >/dev/null 2>&1 && echo {LOGIN_PROBE_MARKER} {quoted_name} {quoted_candidate}"
+                        ));
+                    }
                 }
-                DetectionMethod::RunWithArg(binary, arg) => {
-                    format!("{} {}", shell_words::quote(binary), shell_words::quote(arg))
-                }
-            };
-            format!(
-                "{} >/dev/null 2>&1 && echo {} {}",
-                probe,
-                LOGIN_PROBE_MARKER,
-                shell_words::quote(agent.name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+            }
+            DetectionMethod::RunWithArg(binary, arg) => {
+                probes.push(format!(
+                    "{} {} >/dev/null 2>&1 && echo {} {}",
+                    shell_words::quote(binary),
+                    shell_words::quote(arg),
+                    LOGIN_PROBE_MARKER,
+                    quoted_name
+                ));
+            }
+        }
+    }
+    probes.join("; ")
 }
 
 const LOGIN_PROBE_MARKER: &str = "AOE_AGENT_OK";
@@ -3376,9 +3470,26 @@ fn parse_login_shell_probe(stdout: &str) -> std::collections::HashSet<String> {
     stdout
         .lines()
         .filter_map(|line| line.trim().strip_prefix(LOGIN_PROBE_MARKER))
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
         .collect()
+}
+
+fn parse_login_shell_probe_binaries(stdout: &str) -> HashMap<String, HashSet<String>> {
+    let mut matched: HashMap<String, HashSet<String>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix(LOGIN_PROBE_MARKER) else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        if let (Some(name), Some(binary)) = (tokens.next(), tokens.next()) {
+            matched
+                .entry(name.to_string())
+                .or_default()
+                .insert(binary.to_string());
+        }
+    }
+    matched
 }
 
 /// One login shell for all agents, since profile startup is slow.
@@ -3390,19 +3501,50 @@ fn login_shell_probe(
         return std::collections::HashSet::new();
     }
     let shell = crate::session::user_shell();
-    agent_probe_output(
+    let Some(output) = agent_probe_output(
         Command::new(&shell).args(["-lc", &login_shell_probe_script(agents)]),
         LOGIN_SHELL_PROBE_TIMEOUT,
         cancel,
-    )
-    .map(|o| parse_login_shell_probe(&String::from_utf8_lossy(&o.stdout)))
-    .unwrap_or_default()
+    ) else {
+        return std::collections::HashSet::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let matched_binaries = parse_login_shell_probe_binaries(&stdout);
+    if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+        let map = binaries.get_or_insert_with(HashMap::new);
+        for agent in agents {
+            if agent.fallback_binaries.is_empty() {
+                continue;
+            }
+            if let Some(found_bins) = matched_binaries.get(agent.name) {
+                if let Some(preferred) = agent
+                    .candidate_binaries()
+                    .find(|candidate| found_bins.contains(*candidate))
+                {
+                    map.insert(agent.name.to_string(), preferred.to_string());
+                }
+            } else {
+                map.remove(agent.name);
+            }
+        }
+    }
+    parse_login_shell_probe(&stdout)
 }
 
 /// Process-wide positive and negative availability cache. Startup warms it for
 /// settings and API callers; TTL expiry and Recheck refresh external installations.
 static AGENT_AVAILABILITY: RwLock<Option<HashMap<String, (bool, std::time::Instant)>>> =
     RwLock::new(None);
+
+/// Executable names discovered via login-shell probe for agents with fallback binaries.
+static DISCOVERED_AGENT_BINARIES: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+pub(crate) fn discovered_agent_binary(agent_name: &str) -> Option<String> {
+    DISCOVERED_AGENT_BINARIES
+        .read()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(agent_name).cloned())
+}
 
 /// Refresh external installations without charging every settings keystroke for a probe.
 const AGENT_AVAILABILITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -3413,6 +3555,9 @@ static AGENT_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 thread_local! {
     static AGENT_PROBE_MISS_GATE: std::cell::RefCell<Option<(
+        std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
+    )>> = const { std::cell::RefCell::new(None) };
+    static AGENT_PROBE_WARM_READ_GATE: std::cell::RefCell<Option<(
         std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
     static AGENT_PROBE_LOCK_CONTENDED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
@@ -3436,6 +3581,9 @@ pub(crate) fn invalidate_agent_availability() {
     let _probe_guard = lock_agent_probe();
     if let Ok(mut cache) = AGENT_AVAILABILITY.write() {
         *cache = None;
+    }
+    if let Ok(mut binaries) = DISCOVERED_AGENT_BINARIES.write() {
+        *binaries = None;
     }
 }
 
@@ -3468,21 +3616,74 @@ fn partition_cached_agents<'a>(
 pub(crate) fn probe_agents_available(
     agents: &[&crate::agents::AgentDef<'_>],
 ) -> std::collections::HashSet<String> {
-    probe_agents_available_inner(agents, None, false)
+    probe_agents_available_inner(agents, None, false).0
+}
+
+fn snapshot_discovered_binaries(
+    agents: &[&crate::agents::AgentDef<'_>],
+    found: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut discovered = HashMap::new();
+    if let Ok(cache) = DISCOVERED_AGENT_BINARIES.read() {
+        if let Some(map) = cache.as_ref() {
+            for name in found {
+                if let Some(bin) = map.get(name) {
+                    discovered.insert(name.clone(), bin.clone());
+                }
+            }
+        }
+    }
+    for agent in agents {
+        if found.contains(agent.name)
+            && !agent.fallback_binaries.is_empty()
+            && !discovered.contains_key(agent.name)
+        {
+            if let Some(bin) = agent
+                .candidate_binaries()
+                .find(|candidate| which::which(candidate).is_ok())
+            {
+                discovered.insert(agent.name.to_string(), bin.to_string());
+            }
+        }
+    }
+    discovered
 }
 
 fn probe_agents_available_inner(
     agents: &[&crate::agents::AgentDef<'_>],
     cancel: Option<&tokio_util::sync::CancellationToken>,
     force: bool,
-) -> std::collections::HashSet<String> {
-    let (mut found, uncached) = if force {
+) -> (std::collections::HashSet<String>, HashMap<String, String>) {
+    let (mut found, mut uncached) = if force {
         (HashSet::new(), agents.to_vec())
     } else {
         partition_cached_agents(agents)
     };
+    #[cfg(test)]
+    if let Some((entered, resume)) =
+        AGENT_PROBE_WARM_READ_GATE.with(|gate| gate.borrow_mut().take())
+    {
+        let _ = entered.send(());
+        let _ = resume.recv();
+    }
     if uncached.is_empty() {
-        return found;
+        let discovered = snapshot_discovered_binaries(agents, &found);
+        let inconsistent: Vec<_> = agents
+            .iter()
+            .copied()
+            .filter(|agent| {
+                found.contains(agent.name)
+                    && !agent.fallback_binaries.is_empty()
+                    && !discovered.contains_key(agent.name)
+            })
+            .collect();
+        if inconsistent.is_empty() {
+            return (found, discovered);
+        }
+        for agent in inconsistent {
+            found.remove(agent.name);
+            uncached.push(agent);
+        }
     }
 
     #[cfg(test)]
@@ -3495,7 +3696,8 @@ fn probe_agents_available_inner(
     let _probe_guard = if let Some(cancel) = cancel {
         loop {
             if cancel.is_cancelled() {
-                return found;
+                let discovered = snapshot_discovered_binaries(agents, &found);
+                return (found, discovered);
             }
             match AGENT_PROBE_LOCK.try_lock() {
                 Ok(guard) => break guard,
@@ -3512,11 +3714,24 @@ fn probe_agents_available_inner(
         *AGENT_AVAILABILITY
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        *DISCOVERED_AGENT_BINARIES
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
-    let (already_found, uncached) = partition_cached_agents(&uncached);
+    let (already_found, mut uncached) = partition_cached_agents(&uncached);
     found.extend(already_found);
+    let discovered = snapshot_discovered_binaries(agents, &found);
+    for agent in agents {
+        if found.contains(agent.name)
+            && !agent.fallback_binaries.is_empty()
+            && !discovered.contains_key(agent.name)
+        {
+            found.remove(agent.name);
+            uncached.push(*agent);
+        }
+    }
     if uncached.is_empty() {
-        return found;
+        return (found, discovered);
     }
 
     // Pass 1 is cheap per agent (`which` / a version run on the inherited
@@ -3525,7 +3740,8 @@ fn probe_agents_available_inner(
     let mut needs_shell: Vec<&crate::agents::AgentDef<'_>> = Vec::new();
     for agent in uncached {
         if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            return found;
+            let discovered = snapshot_discovered_binaries(agents, &found);
+            return (found, discovered);
         }
         match agent_available_direct(agent, cancel) {
             Some(ok) => results.push((agent.name, ok)),
@@ -3534,7 +3750,8 @@ fn probe_agents_available_inner(
     }
     let shell_found = login_shell_probe(&needs_shell, cancel);
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        return found;
+        let discovered = snapshot_discovered_binaries(agents, &found);
+        return (found, discovered);
     }
     for agent in needs_shell {
         results.push((agent.name, shell_found.contains(agent.name)));
@@ -3552,11 +3769,30 @@ fn probe_agents_available_inner(
             found.insert(name.to_string());
         }
     }
-    found
+    let discovered = snapshot_discovered_binaries(agents, &found);
+    (found, discovered)
 }
 
 pub(crate) fn is_agent_available(agent: &crate::agents::AgentDef<'_>) -> bool {
     probe_agents_available(&[agent]).contains(agent.name)
+}
+
+/// Resolve and capture the host executable name for an agent with fallback binaries.
+pub(crate) fn probe_agent_discovered_binary(agent: &crate::agents::AgentDef<'_>) -> Option<String> {
+    if agent.fallback_binaries.is_empty() {
+        return None;
+    }
+    if let Some(found) = agent
+        .candidate_binaries()
+        .find(|bin| which::which(bin).is_ok())
+    {
+        return Some(found.to_string());
+    }
+    let (found, mut discovered) = probe_agents_available_inner(&[agent], None, false);
+    found
+        .contains(agent.name)
+        .then(|| discovered.remove(agent.name))
+        .flatten()
 }
 
 /// A nonblocking UI snapshot: cached answers, with local PATH lookups for misses.
@@ -3576,16 +3812,18 @@ pub(crate) fn agent_availability_snapshot(
             }
         }
     }
-    found.extend(
-        uncached
-            .into_iter()
-            .filter_map(|agent| match agent.detection {
-                crate::agents::DetectionMethod::Which(binary) if which::which(binary).is_ok() => {
-                    Some(agent.name.to_string())
-                }
-                _ => None,
-            }),
-    );
+    found.extend(uncached.into_iter().filter_map(|agent| {
+        match agent.detection {
+            crate::agents::DetectionMethod::Which(binary)
+                if std::iter::once(binary)
+                    .chain(agent.fallback_binaries.iter().copied())
+                    .any(|candidate| which::which(candidate).is_ok()) =>
+            {
+                Some(agent.name.to_string())
+            }
+            _ => None,
+        }
+    }));
     found
 }
 
@@ -3633,7 +3871,7 @@ impl AvailableTools {
         force: bool,
     ) -> Self {
         let refs: Vec<_> = crate::agents::listed_agents().collect();
-        let found = probe_agents_available_inner(&refs, Some(cancel), force);
+        let (found, _) = probe_agents_available_inner(&refs, Some(cancel), force);
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
@@ -3728,7 +3966,7 @@ fn load_session(config: crate::session::config::Config) -> crate::session::confi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// Invalidation must clear after an in-flight probe publishes, not before.
     #[test]
     #[serial_test::serial]
@@ -3768,7 +4006,7 @@ mod tests {
 
     // Isolate process-wide probe and socket state from unrelated tests.
     #[cfg(unix)]
-    pub(super) fn run_probe_test_in_subprocess() -> bool {
+    pub(crate) fn run_probe_test_in_subprocess() -> bool {
         const CHILD_ENV: &str = "AOE_AGENT_PROBE_TEST_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test thread");
@@ -4950,6 +5188,100 @@ mod tests {
         ] {
             let got = socket_from_config_name(configured.map(str::to_string));
             assert_eq!(got, want, "{configured:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_socket_picks_the_namespace_per_build_kind() {
+        use BuildKind::{Debug, Release};
+        let path = |p: &str| Some(TmuxSocket::Path(PathBuf::from(p)));
+        let name = |n: &str| Some(TmuxSocket::Name(n.to_string()));
+        let dir = || Some(PathBuf::from("/app"));
+        let cfg = || Some("work".to_string());
+        let env = |v: &str| Some(OsString::from(v));
+        for (label, env_socket, kind, app_dir, configured, want) in [
+            (
+                "env wins, release",
+                env("/e.sock"),
+                Release,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "env wins, debug",
+                env("/e.sock"),
+                Debug,
+                dir(),
+                cfg(),
+                path("/e.sock"),
+            ),
+            (
+                "empty env, debug",
+                env(""),
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "empty env, release",
+                env(""),
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            (
+                "debug uses app dir",
+                None,
+                Debug,
+                dir(),
+                cfg(),
+                path("/app/tmux.sock"),
+            ),
+            (
+                "debug without app dir",
+                None,
+                Debug,
+                None,
+                cfg(),
+                name("work"),
+            ),
+            (
+                "release ignores app dir",
+                None,
+                Release,
+                dir(),
+                cfg(),
+                name("work"),
+            ),
+            ("release without config", None, Release, dir(), None, None),
+            ("debug without anything", None, Debug, None, None, None),
+        ] {
+            let env_wins = env_socket.as_ref().is_some_and(|v| !v.is_empty());
+            let app_dir_wins = kind == Debug && app_dir.is_some();
+            let app_dir_calls = std::cell::Cell::new(0);
+            let configured_calls = std::cell::Cell::new(0);
+            let got = resolve_socket(
+                env_socket,
+                kind,
+                || {
+                    app_dir_calls.set(app_dir_calls.get() + 1);
+                    app_dir
+                },
+                || {
+                    configured_calls.set(configured_calls.get() + 1);
+                    configured
+                },
+            );
+            assert_eq!(got, want, "{label}");
+            if env_wins || kind == Release {
+                assert_eq!(app_dir_calls.get(), 0, "{label}: app dir not needed");
+            }
+            if env_wins || app_dir_wins {
+                assert_eq!(configured_calls.get(), 0, "{label}: config not needed");
+            }
         }
     }
 
@@ -6206,5 +6538,164 @@ AOE_AGENT_OK\n";
             ["kimi", "omp"].iter().map(|s| s.to_string()).collect(),
             "markers parse through profile noise; mid-line and empty markers are ignored"
         );
+    }
+
+    #[test]
+    fn login_shell_probe_script_includes_fallback_binaries() {
+        let claude = crate::agents::get_agent("claude").unwrap();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+        let script = login_shell_probe_script(&[claude, cursor]);
+        assert_eq!(
+            script,
+            "which claude >/dev/null 2>&1 && echo AOE_AGENT_OK claude; \
+             which agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor agent; \
+             which cursor-agent >/dev/null 2>&1 && echo AOE_AGENT_OK cursor cursor-agent"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn cursor_detected_via_cursor_agent_fallback_on_clean_path() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let login_bin = home.path().join("login-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&login_bin).unwrap();
+
+        let make_exec = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Hermetic `which` checking only the current PATH directories.
+        make_exec(
+            &bin.join("which"),
+            "#!/bin/sh\nIFS=:; for d in $PATH; do [ -x \"$d/$1\" ] && exit 0; done; exit 1\n",
+        );
+        make_exec(&bin.join("login-shell"), "#!/bin/sh\nexit 0\n");
+
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path().to_path_buf()),
+            ("PATH", bin.clone()),
+            ("SHELL", bin.join("login-shell")),
+        ]);
+        let memo = AgentAvailabilityGuard::capture();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+
+        // Neither `agent` nor `cursor-agent` present.
+        memo.clear();
+        assert!(!agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(!probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+
+        // Only `cursor-agent` present on PATH.
+        let cursor_agent = bin.join("cursor-agent");
+        make_exec(&cursor_agent, "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "cursor-agent");
+
+        // Only `agent` present on PATH.
+        std::fs::remove_file(&cursor_agent).unwrap();
+        let agent_bin = bin.join("agent");
+        make_exec(&agent_bin, "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+
+        // Only `cursor-agent` present on login shell PATH.
+        std::fs::remove_file(&agent_bin).unwrap();
+        make_exec(&login_bin.join("cursor-agent"), "#!/bin/sh\nexit 0\n");
+        make_exec(
+            &bin.join("login-shell"),
+            &format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_words::quote(login_bin.to_str().unwrap())
+            ),
+        );
+        memo.clear();
+        assert!(!agent_availability_snapshot(&[cursor]).contains("cursor"));
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "cursor-agent");
+        assert_eq!(cursor.launch_base_command(), "cursor-agent");
+
+        // Both `agent` and `cursor-agent` on login shell PATH: primary `agent` wins.
+        make_exec(&login_bin.join("agent"), "#!/bin/sh\nexit 0\n");
+        memo.clear();
+        assert!(probe_agents_available(&[cursor]).contains("cursor"));
+        assert_eq!(cursor.resolved_binary(), "agent");
+    }
+
+    /// A concurrent refresh clearing discovery between the warm availability read
+    /// and the discovered-binary read must re-probe under `AGENT_PROBE_LOCK`
+    /// rather than returning `None` and falling back to the missing primary name.
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn warm_cache_probe_reprobes_when_refresh_clears_discovery_between_reads() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        let login_bin = home.path().join("login-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&login_bin).unwrap();
+
+        let make_exec = |path: &std::path::Path, content: &str| {
+            std::fs::write(path, content).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        make_exec(
+            &bin.join("which"),
+            "#!/bin/sh\nIFS=:; for d in $PATH; do [ -x \"$d/$1\" ] && exit 0; done; exit 1\n",
+        );
+        make_exec(&login_bin.join("cursor-agent"), "#!/bin/sh\nexit 0\n");
+        make_exec(
+            &bin.join("login-shell"),
+            &format!(
+                "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_words::quote(login_bin.to_str().unwrap())
+            ),
+        );
+
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path().to_path_buf()),
+            ("PATH", bin.clone()),
+            ("SHELL", bin.join("login-shell")),
+        ]);
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+        let cursor = crate::agents::get_agent("cursor").unwrap();
+
+        // Warm both availability and discovered-binary caches.
+        assert_eq!(
+            probe_agent_discovered_binary(cursor).as_deref(),
+            Some("cursor-agent")
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            AGENT_PROBE_WARM_READ_GATE.with(|gate| {
+                *gate.borrow_mut() = Some((entered_tx, resume_rx));
+            });
+            probe_agent_discovered_binary(cursor)
+        });
+
+        // Wait until the warm caller has read availability, then clear discovery
+        // before it reads `DISCOVERED_AGENT_BINARIES`.
+        entered_rx.recv().expect("warm read gate entered");
+        invalidate_agent_availability();
+        resume_tx.send(()).expect("warm read gate resumed");
+
+        assert_eq!(handle.join().unwrap().as_deref(), Some("cursor-agent"));
     }
 }

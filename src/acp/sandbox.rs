@@ -245,7 +245,7 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
         .storage()
         .acquire_instance_lifecycle_lock(&instance.id)?;
     validate_launch(store, instance)?;
-    store.commit(&mut |rows, _| {
+    store.commit_metadata(&mut |rows, _| {
         let row = rows
             .iter_mut()
             .find(|row| row.id == instance.id)
@@ -267,28 +267,32 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
 
 /// The environment the sandboxed launch of `agent` runs with, as far as its authentication
 /// goes: `sandbox_env`, then the request's `provider_env`, then the adapter's allowlisted
-/// host variables, exactly as the launch claims them. The adapter spec is resolved as the
-/// supervisor resolves it: the registry entry, else a custom `agent_acp_cmd` (no allowlist),
-/// else the `agent_detect_as` base.
+/// host variables, exactly as the launch claims them. The adapter is the one the supervisor
+/// launches ([`crate::acp::AgentRegistry::launched_row`]); a custom `agent_acp_cmd` has none.
 pub(crate) fn effective_launch_env(
     agent: &str,
     session: &crate::session::config::SessionConfig,
     sandbox_env: &[crate::containers::EnvEntry],
     request_env: &[(String, String)],
 ) -> Vec<crate::containers::EnvEntry> {
-    let registry = crate::acp::AgentRegistry::with_defaults();
-    let spec = registry.get(agent).or_else(|| {
-        if session.agent_acp_cmd.contains_key(agent) {
-            return None;
-        }
-        let base = crate::acp::inherited_acp_base(agent, &session.agent_detect_as)?;
-        registry.get(&base)
-    });
-    crate::acp::acp_client::effective_launch_env(
+    effective_launch_env_in(
+        &crate::acp::AgentRegistry::with_defaults(),
+        agent,
+        session,
         sandbox_env,
         request_env,
-        spec.and_then(|s| s.env_allowlist.as_deref()),
     )
+}
+
+fn effective_launch_env_in(
+    registry: &crate::acp::AgentRegistry,
+    agent: &str,
+    session: &crate::session::config::SessionConfig,
+    sandbox_env: &[crate::containers::EnvEntry],
+    request_env: &[(String, String)],
+) -> Vec<crate::containers::EnvEntry> {
+    let spec = registry.launched_row(agent, session).map(|row| &row.spec);
+    crate::acp::acp_client::effective_launch_env(sandbox_env, request_env, spec)
 }
 
 /// Discard first, persist the new mount stamp second, then build. A failed
@@ -315,7 +319,7 @@ fn reconcile_provider_container_with(
         );
     }
     store
-        .commit(&mut |rows, _| {
+        .commit_metadata(&mut |rows, _| {
             let row = rows
                 .iter_mut()
                 .find(|row| row.id == instance.id)
@@ -338,95 +342,19 @@ fn reconcile_provider_container_with(
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::containers::Teardown;
-    use crate::session::SandboxInfo;
-    use std::sync::atomic::Ordering;
+/// A fake `docker` on `PATH` whose containers are directories, for sandbox construction tests.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    pub(crate) struct ConstructionHookCleanup(pub(crate) String);
 
-    fn sandboxed(built_for: Option<&str>) -> Instance {
-        let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");
-        instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
-        instance.agent_provider = Some("vertex".into());
-        instance.sandbox_info = Some(SandboxInfo {
-            provider: built_for.map(str::to_owned),
-            enabled: true,
-            container_id: Some("old-container".into()),
-            image: "alpine:latest".into(),
-            container_name: "aoe-sandbox-stamp".into(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: Some("/old-workdir".into()),
-            workspace_root_identity: None,
-        });
-        instance
-    }
-
-    async fn native(
-        instance: &Instance,
-    ) -> (Arc<crate::server::AppState>, Arc<NativeSessionStore>) {
-        crate::server::test_support::seed_instances_on_disk_for_test(
-            "default",
-            vec![instance.clone()],
-        );
-        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        let (store, ()) = NativeSessionStore::open_for_launch(state.clone(), instance, ())
-            .await
-            .unwrap();
-        (state, store)
-    }
-
-    #[cfg(unix)]
-    fn construction_instance(project: &std::path::Path) -> Instance {
-        let mut instance = sandboxed(None);
-        instance.project_path = project.to_string_lossy().into_owned();
-        instance.tool = "bash".into();
-        instance.agent_provider = None;
-        instance.sandbox_store_generation =
-            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
-        let sandbox = instance.sandbox_info.as_mut().unwrap();
-        sandbox.container_id = None;
-        sandbox.container_name = crate::containers::DockerContainer::generate_name(&instance.id);
-        sandbox.container_workdir = None;
-        instance
-    }
-
-    #[cfg(unix)]
-    struct ConstructionHookCleanup(String);
-
-    #[cfg(unix)]
     impl Drop for ConstructionHookCleanup {
         fn drop(&mut self) {
             crate::hooks::cleanup_hook_status_dir(&self.0);
         }
     }
 
-    #[cfg(unix)]
-    async fn construct_for_test(
-        store: Arc<NativeSessionStore>,
-        mut instance: Instance,
-    ) -> (Instance, crate::containers::DockerContainer, bool) {
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let (container, created) = instance.ensure_container_with_hook_in(
-                &*store,
-                &tokio_util::sync::CancellationToken::new(),
-                None,
-                Instance::mint_before_start_env,
-            )?;
-            Ok((instance, container, created))
-        })
-        .await
-        .unwrap()
-        .unwrap()
-    }
-
-    #[cfg(unix)]
-    fn construction_runtime() -> (tempfile::TempDir, crate::session::test_support::EnvGuard) {
+    pub(crate) fn construction_runtime(
+    ) -> (tempfile::TempDir, crate::session::test_support::EnvGuard) {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
@@ -544,6 +472,130 @@ esac
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = crate::session::test_support::path_prepended(&bin);
         (root, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn admission_env_follows_the_launched_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/proxy"), "").unwrap();
+        let manifest = "id = \"zeta-plugin\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+             api_version = 37\ncapabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"refuse\"\n\
+             [agent_integrations.acp.env.defaults]\nZZ_ZETA_KEY = \"k\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 1\nprimitive_schema_version = 3\n";
+        let plugin = crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: Some(dir.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        };
+        let registry = crate::acp::AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(vec![plugin]),
+        );
+        let keys = |session: &crate::session::config::SessionConfig| -> Vec<String> {
+            effective_launch_env_in(&registry, "zeta", session, &[], &[])
+                .iter()
+                .map(|e| e.key().to_string())
+                .collect()
+        };
+        let mut session = crate::session::config::SessionConfig::default();
+        assert_eq!(keys(&session), vec!["ZZ_ZETA_KEY"]);
+
+        session
+            .agent_acp_cmd
+            .insert("zeta".into(), "my-adapter".into());
+        assert!(
+            keys(&session).is_empty(),
+            "a user command carries no plugin defaults"
+        );
+    }
+    #[cfg(unix)]
+    use super::test_support::{construction_runtime, ConstructionHookCleanup};
+    use super::*;
+    use crate::containers::Teardown;
+    use crate::session::SandboxInfo;
+    use std::sync::atomic::Ordering;
+
+    fn sandboxed(built_for: Option<&str>) -> Instance {
+        let mut instance = Instance::new("claude", "/tmp/aoe-provider-stamp");
+        instance.source_profile = "default".into();
+        instance.view = crate::session::View::Structured;
+        instance.agent_provider = Some("vertex".into());
+        instance.sandbox_info = Some(SandboxInfo {
+            provider: built_for.map(str::to_owned),
+            enabled: true,
+            container_id: Some("old-container".into()),
+            image: "alpine:latest".into(),
+            container_name: "aoe-sandbox-stamp".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: Some("/old-workdir".into()),
+            workspace_root_identity: None,
+        });
+        instance
+    }
+
+    async fn native(
+        instance: &Instance,
+    ) -> (Arc<crate::server::AppState>, Arc<NativeSessionStore>) {
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            "default",
+            vec![instance.clone()],
+        );
+        let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (store, ()) = NativeSessionStore::open_for_launch(state.clone(), instance, ())
+            .await
+            .unwrap();
+        (state, store)
+    }
+
+    #[cfg(unix)]
+    fn construction_instance(project: &std::path::Path) -> Instance {
+        let mut instance = sandboxed(None);
+        instance.project_path = project.to_string_lossy().into_owned();
+        instance.tool = "bash".into();
+        instance.agent_provider = None;
+        instance.sandbox_store_generation =
+            crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
+        let sandbox = instance.sandbox_info.as_mut().unwrap();
+        sandbox.container_id = None;
+        sandbox.container_name = crate::containers::DockerContainer::generate_name(&instance.id);
+        sandbox.container_workdir = None;
+        instance
+    }
+
+    #[cfg(unix)]
+    async fn construct_for_test(
+        store: Arc<NativeSessionStore>,
+        mut instance: Instance,
+    ) -> (Instance, crate::containers::DockerContainer, bool) {
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let (container, created) = instance.ensure_container_with_hook_in(
+                &*store,
+                &tokio_util::sync::CancellationToken::new(),
+                None,
+                Instance::mint_before_start_env,
+            )?;
+            Ok((instance, container, created))
+        })
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     #[cfg(unix)]

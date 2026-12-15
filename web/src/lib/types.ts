@@ -29,6 +29,8 @@ export interface SessionResponse {
   group_path: string;
   sort_index?: number | null;
   tool: string;
+  /** The agent's mode as its mode line shows it, such as "auto mode on"; absent when no mode line is read. */
+  agent_mode?: string;
   status: SessionStatus;
   /** Worker auto-stopped for inactivity (resumable), unlike a deliberate Stop. */
   dormant: boolean;
@@ -43,6 +45,8 @@ export interface SessionResponse {
   last_accessed_at: string | null;
   /** Last transition into Idle; unlike `last_accessed_at`, viewing does not bump it. */
   idle_entered_at: string | null;
+  /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
+  last_idle_at?: string | null;
   last_error: string | null;
   last_error_evidence?: OperationErrorEvidence | null;
   /** Why the initial prompt was not typed into this terminal session. */
@@ -58,6 +62,12 @@ export interface SessionResponse {
   /** Token for a conditional diff-base write when `workspace_repos` is empty. */
   diff_base_generation?: number;
   is_sandboxed: boolean;
+  /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
+  /** Sessions the user linked to this one, so its `tree` reach covers them without a shared parent. */
+  mcp_links?: string[];
+  /** What this Session asked its user for and still waits on. */
+  access_request?: AccessRequest;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -104,6 +114,8 @@ export interface SessionResponse {
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
+  /** How the worker is coming up; present only while `acp_worker_state` is `resuming`. */
+  acp_worker_start?: { kind: "first_start" | "resume"; started_at: string };
   /** The provider rate limit the daemon has this session parked on. */
   rate_limit?: RateLimitInfo;
   rate_limit_auto_resume?: boolean;
@@ -359,10 +371,12 @@ export interface AgentInfo {
   acp_args?: string[];
   /** Omitted for Active agents. Mirrors `AgentLifecycle` in src/agents.rs. */
   lifecycle?: AgentLifecycleInfo;
-  /** Resolved binary on the daemon's PATH, for installed built-in agents. */
-  path?: string;
   /** Installs the missing ACP adapter, when known. */
   acp_install_command?: string;
+  /** No terminal UI: runs only in Structured view (the bundled `aoe-agent`). */
+  structured_only?: boolean;
+  /** The missing adapter is one aoe pins and can install from the dashboard. */
+  acp_installable?: boolean;
 }
 
 export interface ProfileInfo {
@@ -403,14 +417,28 @@ export interface GroupInfo {
   archived?: boolean;
 }
 
+/** How far a Session's `aoe` tools reach; `inherit` defers to the next layer up. */
+export type McpAccessChoice = "inherit" | "tree" | "profile" | "full";
+
+/** A Session's open ask: a wider aoe tools reach, a link to a Session outside its reach, adopting one as a child, or searching for one by title. */
+export type AccessRequest = { id: number; reason: string; created_at: string } & (
+  | { kind: "escalate"; level: Exclude<McpAccessChoice, "inherit"> }
+  | { kind: "link"; peer: string }
+  | { kind: "adopt"; child: string }
+  | { kind: "find"; keywords: string[] }
+);
+
 export interface ProjectOverrides {
   worktree_enabled?: boolean;
   smart_rename?: boolean;
   sandbox_enabled?: boolean;
   /** The agent new sessions in this project start on, over `session.default_tool`. */
   default_tool?: string;
+  /** How far the `aoe` tools of a Session started in this project reach. Absent inherits. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** Values of plugin settings declared `per_project`, by plugin id then setting key. */
   plugin_settings?: Record<string, Record<string, unknown>>;
+  mcp_toggles?: Record<string, boolean>;
 }
 
 export interface ProjectInfo {
@@ -444,6 +472,8 @@ export interface CreateSessionRequest {
   tool: string;
   group?: string;
   yolo_mode?: boolean;
+  /** How far the new Session's aoe tools reach; omitted to inherit. Needs a recent passphrase. */
+  mcp_access?: Exclude<McpAccessChoice, "inherit">;
   /** Worktree mode without an explicit branch; the server derives it from the title. */
   worktree_enabled?: boolean;
   worktree_branch?: string;
@@ -502,6 +532,8 @@ export interface CreateProgress {
   /** The `on_create` command currently running. */
   hook: string | null;
   output: string[];
+  /** Set once the Session exists, so it can be opened while the create runs. */
+  session_id?: string;
 }
 
 /** A create the server refused, in the credential-free terms it sends to any client. */
@@ -647,8 +679,8 @@ export interface SuggestionSource {
   enabled: boolean;
   /** Placeholder names every item of this criterion carries. */
   variables: string[];
-  /** Set when open items of this kind start on their own, at most `cap` per refresh. */
-  auto_start?: { cap: number } | null;
+  /** Set when open items of this kind start on their own: at most `cap` per refresh, and `in_flight` running at once in any one Project. */
+  auto_start?: { cap: number; in_flight: number } | null;
 }
 
 /** How a kind starts a Session. `prompt` is a template with `{variables}` filled from each item; null uses the plugin's own prompt. */

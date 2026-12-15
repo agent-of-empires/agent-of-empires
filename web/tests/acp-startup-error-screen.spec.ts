@@ -1,5 +1,6 @@
-// The adapter compatibility screen: the setting unlocks Update on focus, the update while it runs and when it fails,
-// the phone layout with Recreate container, and a newer adapter's update-AoE steps with Use Terminal view.
+// The adapter compatibility card at the end of the transcript: the setting unlocks Update on focus, the update while it
+// runs and when it fails, the phone layout with Recreate container behind Details, and a newer adapter's update-AoE
+// steps with Use Terminal view. The card's arrival on a phone is in acp-state-cards-phone.spec.ts.
 
 import type { Page } from "@playwright/test";
 
@@ -26,6 +27,8 @@ async function openRefusedSession(page: Page, allow = false) {
           },
         },
       },
+      // The Daemon follows every compatibility refusal with a startup error (publish_rejection).
+      { AgentStartupError: { message: "claude-agent-acp 0.55.0 is older than the 0.82.0 this aoe needs" } },
     ],
   });
   const settings = { allow };
@@ -44,14 +47,14 @@ async function openRefusedSession(page: Page, allow = false) {
     }),
   );
   await openStructuredSession(page, mock);
-  const screen = page.getByTestId("startup-error-screen");
+  const screen = page.getByTestId("acp-viewport").getByTestId("startup-error-screen");
   await expect(screen.getByRole("heading", { name: "Claude needs an update in this sandbox" })).toBeVisible();
   return { screen, settings };
 }
 
 /** Copy reads as a button: a border and a fill, not bare text. */
 async function expectCopyIsAButton(screen: ReturnType<Page["getByTestId"]>) {
-  const copy = screen.getByRole("button", { name: "Copy" });
+  const copy = screen.getByRole("button", { name: "Copy", exact: true });
   const style = await copy.evaluate((el) => {
     const s = getComputedStyle(el);
     return { border: parseFloat(s.borderTopWidth), fill: s.backgroundColor };
@@ -101,6 +104,7 @@ for (const viewport of [
       const install = await holdInstall(page);
       await screen.getByRole("button", { name: "Update & restart" }).click();
       await expect.poll(install.started).toBe(true);
+      await screen.getByRole("button", { name: "Details" }).click();
 
       await expect(screen.getByRole("button", { name: "Updating…" })).toBeDisabled();
       await expect(screen.getByRole("button", { name: "Check again" })).toBeDisabled();
@@ -116,15 +120,15 @@ for (const viewport of [
       await expect(screen.getByText("Update failed")).toBeVisible();
       await expect(screen.getByTestId("startup-error-version")).toHaveText("npm exited with code 1");
       await expect(screen.getByTestId("startup-error-steps")).toHaveCount(0);
-      const command = screen.getByTestId("startup-error-install-command");
-      await expect(command).toHaveText(IN_CONTAINER);
-      await expect(command).toBeInViewport({ ratio: 1 });
-      await expectCopyIsAButton(screen);
       const retry = screen.getByRole("button", { name: "Try again" });
       await expect(retry).toBeEnabled();
-      await expect(retry).toBeInViewport({ ratio: 1 });
-      await expect(screen.getByText("npm ERR! code EACCES")).toHaveCount(0);
-      await screen.getByRole("button", { name: "Details" }).click();
+      await expect(screen.getByRole("button", { name: "Copy update command" })).toBeVisible();
+      // Details stays open across the failure, with the command and npm's output in it.
+      const command = screen.getByTestId("startup-error-install-command");
+      await expect(command).toHaveText(IN_CONTAINER);
+      await command.scrollIntoViewIfNeeded();
+      await expect(command).toBeInViewport({ ratio: 1 });
+      await expectCopyIsAButton(screen);
       await expect(screen.getByTestId("startup-error-install-output")).toHaveText("npm ERR! code EACCES");
       await expectNoSidewaysScroll(page);
     });
@@ -140,6 +144,8 @@ test("turning the setting on unlocks Update when the page regains focus", async 
   settings.allow = true;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(update).toBeEnabled();
+  await expect(screen.getByTestId("startup-error-allow-hint")).toHaveCount(0);
+  await screen.getByRole("button", { name: "Details" }).click();
   await expect(screen.getByTestId("startup-error-step-1")).toHaveText("✓Installs from the Web dashboard are allowed");
   await expect(screen.getByRole("button", { name: "Recreate container" })).toBeVisible();
 });
@@ -147,14 +153,15 @@ test("turning the setting on unlocks Update when the page regains focus", async 
 test.describe("at 375px", () => {
   test.use({ viewport: { width: 375, height: 812 } });
 
-  test("the buttons wrap and the command wraps inside its block", async ({ page }) => {
+  test("the two actions share a row, and the command in Details wraps inside its block", async ({ page }) => {
     const { screen } = await openRefusedSession(page);
     const update = screen.getByRole("button", { name: "Update & restart" });
-    const check = screen.getByRole("button", { name: "Check again" });
+    const copy = screen.getByRole("button", { name: "Copy update command" });
     const updateBox = (await update.boundingBox())!;
-    const checkBox = (await check.boundingBox())!;
-    expect(checkBox.y).toBeGreaterThan(updateBox.y);
+    const copyBox = (await copy.boundingBox())!;
+    expect(Math.abs(copyBox.y - updateBox.y)).toBeLessThan(1);
 
+    await screen.getByRole("button", { name: "Details" }).click();
     const command = screen.getByTestId("startup-error-install-command");
     await expect(command).toHaveText(IN_CONTAINER);
     expect(await command.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
@@ -168,9 +175,12 @@ test.describe("at 375px", () => {
     expect(overflow).toBeLessThanOrEqual(0);
   });
 
-  test("Recreate container fits beside the others and opens its confirmation on screen", async ({ page }) => {
+  test("Recreate container waits behind Details and opens its confirmation on screen", async ({ page }) => {
     const { screen } = await openRefusedSession(page);
+    await expect(screen.getByRole("button", { name: "Recreate container" })).toHaveCount(0);
+    await screen.getByRole("button", { name: "Details" }).click();
     const recreate = screen.getByRole("button", { name: "Recreate container" });
+    await recreate.scrollIntoViewIfNeeded();
     await expect(recreate).toBeInViewport({ ratio: 1 });
     await recreate.click();
     const dialog = page.getByRole("dialog", { name: "Recreate container" });
@@ -201,6 +211,7 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
           },
         },
       },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
     ],
   });
   const disables: string[] = [];
@@ -232,10 +243,19 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
     }),
   );
   await openStructuredSession(page, mock);
-  const screen = page.getByTestId("startup-error-screen");
+  const screen = page.getByTestId("acp-viewport").getByTestId("startup-error-screen");
   await expect(
     screen.getByRole("heading", { name: "Claude's adapter is newer than this version of AoE" }),
   ).toBeVisible();
+  // The transcript and composer stay, with Send blocked by the card's reason, which names AoE as the card does.
+  await expect(page.locator("[data-session-composer] textarea")).toBeDisabled();
+  await expect(page.locator("[data-session-composer] textarea")).toHaveAttribute("placeholder", "Update AoE to send.");
+  // The card owns recovery: no generic startup banner offers its own Install and retry, and the paired startup error
+  // turns the empty transcript's starter prompts into the not-running line, so nothing else can send.
+  await expect(page.getByTestId("startup-error-banner")).toHaveCount(0);
+  await expect(page.getByTestId("acp-empty-not-running")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Explain this codebase" })).toHaveCount(0);
+  await screen.getByRole("button", { name: "Details" }).click();
   await expect(screen.getByTestId("startup-error-aoe-update-command")).toHaveText("brew upgrade aoe");
   // Check again would restart it against the same AoE.
   await expect(screen.getByRole("button", { name: "Check again" })).toHaveCount(0);

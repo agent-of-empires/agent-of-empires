@@ -306,7 +306,7 @@ test("request refusal preserves the real Native owner, retained diagnostic, and 
   expect(owner()).toEqual(originalOwner);
   await expect(page.getByText("Action did not complete", { exact: true })).toBeVisible();
   await expect(page.getByText(diagnostic, { exact: true })).toBeVisible();
-  await expect(page.getByText("Structured view worker stopped", { exact: true })).toHaveCount(0);
+  await expect(page.locator('[data-testid="state-card"][data-state="stopped"]')).toHaveCount(0);
   await expect(page.getByRole("heading", { name: /couldn't start in Structured view/ })).toHaveCount(0);
   await expect(box).toBeEditable();
   await page.reload();

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{reconcile_acp_workers, ReapCadence};
+use crate::acp::state::StartupCause;
 use crate::acp::Event;
 use crate::server::AppState;
 use crate::session::test_support::AppDirGuard;
@@ -69,10 +70,24 @@ pub(super) struct Tick {
 impl Tick {
     /// Runs one tick with the cadence-gated passes sitting out.
     pub(super) async fn run(&mut self, state: &Arc<AppState>) {
+        self.run_with_rate_limit_pass(state, Some(Instant::now()))
+            .await;
+    }
+
+    /// Runs one tick in which the rate-limit auto-resume pass is due.
+    pub(super) async fn run_with_rate_limit_pass_due(&mut self, state: &Arc<AppState>) {
+        self.run_with_rate_limit_pass(state, None).await;
+    }
+
+    async fn run_with_rate_limit_pass(
+        &mut self,
+        state: &Arc<AppState>,
+        rate_limit: Option<Instant>,
+    ) {
         let now = Some(Instant::now());
         let mut cadence = ReapCadence {
             idle: now,
-            rate_limit: now,
+            rate_limit,
             terminal_repair: now,
         };
         reconcile_acp_workers(
@@ -103,4 +118,102 @@ pub(super) fn startup_errors(state: &AppState, id: &str) -> usize {
 
 pub(super) fn capacity_startup_errors(state: &AppState, id: &str) -> usize {
     count_startup_errors(state, id, |m| m.contains("capacity full"))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Logged {
+    ContainerGone,
+    Assigned,
+    OtherStartupError,
+}
+
+pub(super) fn log_events(state: &AppState, id: &str, events: &[Logged]) {
+    let supervisor = &state.acp_supervisor;
+    for event in events {
+        match event {
+            Logged::ContainerGone => supervisor.publish_startup_error_with_cause(
+                id,
+                "This Session's sandbox container is gone.".into(),
+                Some(StartupCause::ContainerMissing),
+            ),
+            Logged::Assigned => supervisor.test_publish_worker_attached(id),
+            Logged::OtherStartupError => supervisor.publish_startup_error(id, "boom".into()),
+        }
+    }
+}
+
+pub(super) fn newest_startup_cause(state: &AppState, id: &str) -> Option<StartupCause> {
+    state
+        .acp_event_store
+        .replay_from(id, 0)
+        .into_iter()
+        .rev()
+        .find_map(|(_, e)| match e {
+            Event::AgentStartupError { cause, .. } => Some(cause),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Logs a rate limit whose reset is long past, after a removed container when `container_gone`,
+/// all stored an hour ago so the auto-resume pass finds the park due.
+pub(super) fn log_rate_limit_park(state: &AppState, id: &str, container_gone: bool) {
+    let long_ago = crate::time::Timestamp::now() - crate::time::Duration::hours(1);
+    let container_gone = container_gone.then(|| Event::AgentStartupError {
+        message: "This Session's sandbox container is gone.".into(),
+        cause: Some(StartupCause::ContainerMissing),
+    });
+    let events: Vec<Event> = container_gone
+        .into_iter()
+        .chain([
+            Event::RateLimit {
+                info: crate::acp::state::RateLimitInfo {
+                    status: "limited".into(),
+                    resets_at: Some(long_ago),
+                    kind: "usage".into(),
+                },
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+            },
+        ])
+        .collect();
+    for (seq, event) in events.iter().enumerate() {
+        state
+            .acp_event_store
+            .record_at(id, seq as u64 + 1, event, long_ago.as_millis())
+            .unwrap();
+    }
+    state
+        .acp_supervisor
+        .hydrate_seqs([(id.to_string(), state.acp_event_store.highest_seq(id))]);
+}
+
+/// A sandboxed structured session, as the row the test state is built from.
+#[cfg(unix)]
+pub(super) fn sandboxed_instance(
+    home: &std::path::Path,
+    id: &str,
+    project_path: &str,
+    login_in_place: bool,
+) -> Instance {
+    let mut inst = structured_instance(id, project_path);
+    let shared = crate::session::test_support::sandbox_needing_login(home, &mut inst);
+    if login_in_place {
+        crate::session::test_support::write_fake_shared_credential(&shared);
+    }
+    inst
+}
+
+/// The runtime calls logged after `before` that are more than asking whether a container
+/// exists: anything that could create, start or remove one.
+#[cfg(unix)]
+pub(super) fn calls_beyond_inspection(calls: &std::path::Path, before: &str) -> Vec<String> {
+    let all = std::fs::read_to_string(calls).unwrap_or_default();
+    all.get(before.len()..)
+        .unwrap_or_default()
+        .lines()
+        .filter(|call| !call.starts_with("container inspect ") && !call.starts_with("logs "))
+        .map(str::to_string)
+        .collect()
 }

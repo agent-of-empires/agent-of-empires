@@ -253,6 +253,13 @@ pub(crate) enum PaneProbe {
 pub(crate) mod owned_probe_test_support {
     type Callback = Box<dyn FnMut(&mut std::process::Output)>;
     type RemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation)>;
+    type SharedRemovalCallback = Box<dyn FnOnce(&crate::session::LegacyToolObservation) + Send>;
+    static SHARED_BEFORE_REMOVAL: std::sync::Mutex<
+        Option<(String, String, SharedRemovalCallback)>,
+    > = std::sync::Mutex::new(None);
+    type SharedProbeCallback = Box<dyn FnMut(&mut std::process::Output) + Send>;
+    static SHARED_OBSERVER: std::sync::Mutex<Option<(String, String, SharedProbeCallback)>> =
+        std::sync::Mutex::new(None);
     thread_local! {
         static OBSERVER: std::cell::RefCell<Option<Callback>> = const { std::cell::RefCell::new(None) };
         static EXPIRE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -276,6 +283,27 @@ pub(crate) mod owned_probe_test_support {
             EXPIRE_REMOVAL.with(|slot| slot.set(false));
         }
     }
+    pub(crate) struct SharedObserver;
+    impl SharedObserver {
+        pub(crate) fn install(
+            expected: &crate::session::LegacyToolObservation,
+            callback: impl FnMut(&mut std::process::Output) + Send + 'static,
+        ) -> Self {
+            let mut slot = SHARED_OBSERVER.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some((
+                expected.server.socket.clone(),
+                expected.identity.pane_id.clone(),
+                Box::new(callback),
+            ));
+            Self
+        }
+    }
+    impl Drop for SharedObserver {
+        fn drop(&mut self) {
+            SHARED_OBSERVER.lock().unwrap().take();
+        }
+    }
     pub(crate) struct BeforeRemoval;
     impl BeforeRemoval {
         pub(crate) fn install(
@@ -295,18 +323,57 @@ pub(crate) mod owned_probe_test_support {
             });
         }
     }
+    pub(crate) struct SharedBeforeRemoval;
+    impl SharedBeforeRemoval {
+        pub(crate) fn install(
+            socket: String,
+            pane: String,
+            callback: impl FnOnce(&crate::session::LegacyToolObservation) + Send + 'static,
+        ) -> Self {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            assert!(slot.is_none());
+            *slot = Some((socket, pane, Box::new(callback)));
+            Self
+        }
+    }
+    impl Drop for SharedBeforeRemoval {
+        fn drop(&mut self) {
+            SHARED_BEFORE_REMOVAL.lock().unwrap().take();
+        }
+    }
     pub(super) fn before_removal(expected: &crate::session::LegacyToolObservation) {
         let callback = BEFORE_REMOVAL.with(|slot| slot.borrow_mut().take());
         if let Some(callback) = callback {
             callback(expected);
         }
+        let callback = {
+            let mut slot = SHARED_BEFORE_REMOVAL.lock().unwrap();
+            if slot.as_ref().is_some_and(|(socket, pane, _)| {
+                socket == &expected.server.socket && pane == &expected.identity.pane_id
+            }) {
+                slot.take().map(|(_, _, callback)| callback)
+            } else {
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            callback(expected);
+        }
     }
-    pub(super) fn observe(output: &mut std::process::Output) {
+    pub(super) fn observe(
+        expected: &crate::session::LegacyToolObservation,
+        output: &mut std::process::Output,
+    ) {
         OBSERVER.with(|slot| {
             if let Some(callback) = slot.borrow_mut().as_mut() {
                 callback(output);
             }
         });
+        if let Some((socket, pane, callback)) = SHARED_OBSERVER.lock().unwrap().as_mut() {
+            if socket == &expected.server.socket && pane == &expected.identity.pane_id {
+                callback(output);
+            }
+        }
     }
     pub(crate) fn expire_removal() {
         EXPIRE_REMOVAL.with(|slot| slot.set(true));
@@ -726,7 +793,7 @@ pub(crate) fn probe_owned_pane(
     #[cfg(test)]
     let output = {
         let mut output = output;
-        owned_probe_test_support::observe(&mut output);
+        owned_probe_test_support::observe(expected, &mut output);
         output
     };
     anyhow::ensure!(
@@ -825,10 +892,17 @@ pub(crate) fn remove_owned_pane(
     );
     let exclusive =
         "#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{window_linked},0}}}";
-    let condition =
-        format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:#{{&&:{process},{server}}},{exclusive}}}}}");
+    let ownership = format!("#{{&&:#{{&&:{session},{pane}}},#{{&&:{process},{server}}}}}");
+    let condition = format!("#{{&&:{ownership},{exclusive}}}");
     let target = crate::tmux::Session::tmux_command_string_literal(&identity.session_id);
     let effect = format!("kill-session -t {target} ; display-message -p aoe-probe-stopped");
+    let pane_target = crate::tmux::Session::tmux_command_string_literal(&identity.pane_id);
+    // display-message expands time formats, which can consume the '%' in pane IDs.
+    let refusal = crate::tmux::Session::tmux_command_format_string(&ownership);
+    let refusal = format!(
+        "if-shell -t {pane_target} -F {refusal} \
+         \"display-message -p aoe-probe-non-exclusive\" \"display-message -p aoe-probe-unproven\""
+    );
     let mut command = crate::tmux::tmux_query_command_for_socket(&expected.server.socket);
     command.args([
         "if-shell",
@@ -837,6 +911,7 @@ pub(crate) fn remove_owned_pane(
         "-F",
         &condition,
         &effect,
+        &refusal,
     ]);
     let deadline = crate::tmux::TmuxCommandDeadline::new();
     #[cfg(test)]
@@ -845,13 +920,24 @@ pub(crate) fn remove_owned_pane(
     owned_probe_test_support::before_removal(expected);
     let output = deadline.run(&mut command)?;
     anyhow::ensure!(
-        output.status.success()
-            && std::str::from_utf8(&output.stdout)?
-                .lines()
-                .any(|line| line == "aoe-probe-stopped"),
-        "owned dead pane changed before removal: {}",
+        output.status.success(),
+        "owned pane removal failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    match std::str::from_utf8(&output.stdout)?
+        .lines()
+        .find(|line| line.starts_with("aoe-probe-"))
+    {
+        Some("aoe-probe-stopped") => {}
+        Some("aoe-probe-non-exclusive") => {
+            return Err(crate::session::LaunchIndeterminateCause::NonExclusivePane.into());
+        }
+        _ => bail!(
+            "owned pane changed before removal: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
     crate::tmux::refresh_session_cache();
     Ok(())
 }
@@ -2498,9 +2584,7 @@ mod pane_probe_tests {
         use crate::tmux::test_helpers::{wait_for_pane_dead, TmuxTestSession};
 
         if std::env::var_os("AOE_TEST_PIPE_SOCKET_CHILD").is_none() {
-            if !crate::tmux::test_helpers::tmux_available() {
-                return;
-            }
+            crate::tmux::test_helpers::require_tmux!();
             let root = tempfile::tempdir().unwrap();
             let socket = root.path().join("probe-|é.sock");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2669,14 +2753,55 @@ mod pane_probe_tests {
 
     #[test]
     #[serial_test::serial]
+    fn live_pane_guard_classifies_an_atomic_peer_split_as_non_exclusive() {
+        use crate::tmux::test_helpers::{pane_field, TmuxTestSession};
+
+        crate::tmux::test_helpers::require_tmux!();
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let instance =
+            crate::session::Instance::new("atomic-peer-split", root.path().to_str().unwrap());
+        let session = instance.tmux_session().unwrap();
+        let _pane = TmuxTestSession::from_name(session.name());
+        let expected = create_observed_test_pane(&instance, root.path());
+        let _split = owned_probe_test_support::SharedBeforeRemoval::install(
+            expected.server.socket.clone(),
+            expected.identity.pane_id.clone(),
+            |target| {
+                let output = crate::tmux::tmux_command()
+                    .args([
+                        "split-window",
+                        "-t",
+                        &target.identity.pane_id,
+                        "exec sleep 60",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+            },
+        );
+
+        let error = remove_owned_pane(&expected, false).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::session::LaunchIndeterminateCause>(),
+            Some(&crate::session::LaunchIndeterminateCause::NonExclusivePane),
+            "{error:#}"
+        );
+        assert_eq!(
+            pane_field(&expected.identity.pane_id, "#{window_panes}"),
+            "2"
+        );
+        assert!(session.exists_live());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn dead_pane_cleanup_never_kills_a_peer_pane() {
         use crate::tmux::test_helpers::{
             pane_field, wait_for_pane_command, wait_for_pane_dead, TmuxTestSession,
         };
 
-        if !crate::tmux::test_helpers::tmux_available() {
-            return;
-        }
+        crate::tmux::test_helpers::require_tmux!();
         let root = tempfile::tempdir().unwrap();
         let _app = crate::session::test_support::isolate_app_dir_at(root.path());
         let instance = crate::session::Instance::new("shared-probe", root.path().to_str().unwrap());

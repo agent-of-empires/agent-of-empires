@@ -6,45 +6,51 @@ import { descriptor } from "../settings/__tests__/fixtures";
 
 // The pure config is asserted because the DOM renders the list twice.
 describe("buildSidebar", () => {
-  it("leads with the dashboard group, then sessions, environment and system", () => {
-    const order = buildSidebar().map((item) => (item.kind === "tab" ? item.id : `-- ${item.label}`));
-    expect(order).toEqual([
-      "-- Dashboard",
+  const order = (platform: string | undefined, suggestions = false) =>
+    buildSidebar(suggestions, platform).map((item) => (item.kind === "tab" ? item.id : `-- ${item.label}`));
+
+  it("groups the pages that have content, in order, leaving out the four with none yet, for a Linux Daemon", () => {
+    expect(order("linux")).toEqual([
+      "-- Appearance",
       "theme",
+      "layout",
+      "-- Notifications",
       "notifications",
-      "terminal",
-      "panels",
-      "diff",
+      "-- Access",
       "devices",
       "security",
+      "-- Agents & tools",
+      "mcp-servers",
+      "skills",
+      "plugins",
+      "-- New Sessions",
+      "defaults",
+      "worktrees",
+      "sandbox",
       "-- Sessions",
       "profiles",
-      "session",
-      "structured-view",
-      "mcp",
-      "skills",
-      "-- Environment",
-      "sandbox",
-      "worktree",
+      "idle-and-sleep",
+      "trash",
+      "-- Terminal",
+      "web-terminal",
       "tmux",
-      "systemd",
-      "sound",
       "-- System",
       "updates",
-      "telemetry",
-      "logging",
+      "usage-data",
       "logs",
-      "plugins",
       "cityhall",
     ]);
   });
-});
 
-describe("buildSidebar read-only", () => {
-  it("omits the Logs tab", () => {
-    const ids = (readOnly: boolean) => buildSidebar(readOnly).flatMap((i) => (i.kind === "tab" ? [i.id] : []));
-    expect(ids(false)).toContain("logs");
-    expect(ids(true)).not.toContain("logs");
+  it.each([["macos"], [undefined]])(
+    "leaves out Idle & sleep, which applies only on Linux, for a Daemon on %s",
+    (platform) => {
+      expect(order(platform)).toEqual(order("linux").filter((id) => id !== "idle-and-sleep"));
+    },
+  );
+
+  it("adds Suggestions after Plugins only with a suggestion provider", () => {
+    expect(order("linux", true)).toEqual([...order("linux").slice(0, 12), "suggestions", ...order("linux").slice(12)]);
   });
 });
 

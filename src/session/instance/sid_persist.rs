@@ -713,11 +713,13 @@ mod tests {
                     })
                     .unwrap();
             }
-            let _ = inst.persist_session_id_with_storage(&storage, &expected);
+            let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+            assert_eq!(outcome, SidPersistOutcome::Published);
             let disk = storage.load().unwrap();
             if conflict == "after" {
                 assert_eq!(disk[0].resume_intent, ResumeIntent::Cleared);
                 assert!(disk[0].active_execution.is_none());
+                assert!(disk[0].conversation_state().matches(&inst));
             } else {
                 assert_eq!(
                     disk[0]
@@ -754,7 +756,8 @@ mod tests {
         assert!(expected.awaits_fork_child());
 
         // Launch finalization with no child observed keeps the fork target.
-        let _ = inst.persist_session_id_with_storage(&storage, &expected);
+        let outcome = inst.persist_session_id_with_storage(&storage, &expected);
+        assert_eq!(outcome, SidPersistOutcome::Published);
         let row = storage.load().unwrap().remove(0);
         assert_eq!(
             row.resume_intent,
@@ -1678,6 +1681,7 @@ mod tests {
 
             let profile = "publish-applied";
             let mut inst = omp_inst(profile, "fpaw");
+            inst.project_path = crate::session::test_support::project_dir(temp.path());
             inst.pending_host_env = vec![
                 ("OMP_PROFILE".to_string(), "work".to_string()),
                 ("PI_CONFIG_DIR".to_string(), "/custom".to_string()),

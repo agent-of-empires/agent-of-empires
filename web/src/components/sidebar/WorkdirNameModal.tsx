@@ -41,7 +41,11 @@ export function WorkdirNameModal({
       heading="Edit workdir name"
       title={title}
       subtitle={
-        currentBranch && <div className="mt-1 text-[11px] text-text-dim font-mono">Current branch: {currentBranch}</div>
+        currentBranch && (
+          <div className="mt-1 text-meta text-text-secondary">
+            Current branch: <span className="font-mono">{currentBranch}</span>
+          </div>
+        )
       }
       onCancel={onCancel}
     >
@@ -77,7 +81,7 @@ export function WorkdirNameModal({
           Also rename git branch
         </label>
         {error && (
-          <div data-testid="workdir-modal-error" className="text-[11px] text-status-error">
+          <div data-testid="workdir-modal-error" className="text-[11px] md:text-meta text-status-error">
             {error}
           </div>
         )}

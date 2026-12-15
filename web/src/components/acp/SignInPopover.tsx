@@ -23,10 +23,10 @@ export interface SignInContext {
 }
 
 const ACTION_CLASS =
-  "inline-flex min-h-8 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-900 px-2.5 text-xs text-text-secondary transition-colors hover:bg-surface-800 hover:text-text-primary disabled:opacity-60";
+  "inline-flex min-h-8 items-center gap-1.5 rounded-md border border-surface-700 bg-surface-900 px-2.5 text-xs md:text-meta text-text-secondary transition-colors hover:bg-surface-800 hover:text-text-primary disabled:opacity-60";
 
 function Code({ children }: { children: React.ReactNode }) {
-  return <code className="rounded bg-surface-950 px-1 font-mono text-[12px]">{children}</code>;
+  return <code className="rounded bg-surface-950 px-1 font-mono text-[12px] md:text-meta">{children}</code>;
 }
 
 /**
@@ -83,7 +83,7 @@ export function SignInButton({
         aria-controls={open ? popoverId : undefined}
         aria-describedby={descriptionId}
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] text-status-error-text transition-colors hover:bg-surface-800"
+        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] md:text-meta text-status-error-text transition-colors hover:bg-surface-800"
       >
         <ShieldAlert className="size-3 shrink-0" aria-hidden />
         <span className="truncate">{label}</span>
@@ -135,7 +135,7 @@ function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInConte
       tabIndex={-1}
       aria-labelledby={headingId}
       data-testid="sign-in-popover"
-      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-xs text-text-secondary shadow-xl"
+      className="absolute bottom-full left-0 z-30 mb-2 w-80 focus:outline-none max-w-[calc(100vw-2rem)] rounded-lg border border-surface-700 bg-surface-850 p-3 text-meta text-text-secondary shadow-xl"
     >
       <h2 id={headingId} className="text-sm font-medium text-text-primary">
         {name} isn't signed in
@@ -146,7 +146,7 @@ function SignInPanel({ id, signIn, onLeave }: { id: string; signIn?: SignInConte
           <div className="mt-1 flex items-center gap-2 rounded-md border border-surface-700 bg-surface-950 py-1 pl-2 pr-1">
             <code
               data-testid="sign-in-command"
-              className="min-w-0 flex-1 break-all font-mono text-[12px] text-text-primary"
+              className="min-w-0 flex-1 break-all font-mono text-[12px] md:text-meta text-text-primary"
             >
               {steps.command}
             </code>

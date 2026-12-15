@@ -188,6 +188,23 @@ describe("SwitchAgentModal (rate_limit)", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("ignores Escape while a switch is in flight, and closes as soon as the failure shows", async () => {
+    let finish!: (value: null) => void;
+    mockSwitch.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { findByText, onClose } = mount();
+    fireEvent.click(await findByText(/Continue in Codex/));
+    await findByText("Switching...");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    finish(null);
+    await waitFor(() => {
+      screen.getByRole("alert");
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("surfaces fetchAcpAgents rejection in the modal error slot", async () => {
     mockFetchAgents.mockRejectedValue(new Error("agents fetch broke"));
     const { findByText, onPrefill } = mount();

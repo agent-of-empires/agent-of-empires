@@ -110,8 +110,8 @@ test.describe("Mobile keyboard detection and layout", () => {
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     // Claude's alternate-screen startup drops the first iOS input, so the selection stays a monitoring view until the keyboard opens.
     await openSession(page, handle, { mobileFontSize: 10, autoOpenKeyboard: true });
-    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Close keyboard" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Type in terminal\./ })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Hide keyboard" })).toHaveCount(0);
   });
 
   test("an unknown-version profile does not keep the keyboard closed", async ({ page }) => {
@@ -135,11 +135,11 @@ test.describe("Mobile keyboard detection and layout", () => {
     await expect.poll(proxyFocused).toBe(true);
   });
 
-  test("the typing bar's close button tracks input focus, not viewport heuristics", async ({ page }) => {
+  test("Hide keyboard tracks input focus, not viewport heuristics", async ({ page }) => {
     await setupAndOpen(page);
 
-    const close = page.getByRole("button", { name: "Close keyboard" });
-    await expect(page.getByRole("button", { name: "Message pinch-test" })).toBeVisible();
+    const close = page.getByRole("button", { name: "Hide keyboard" });
+    await expect(page.getByRole("button", { name: /^Type in terminal\./ })).toBeVisible();
     await expect(close).toHaveCount(0);
     await page.evaluate(() => {
       document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Live terminal input"]')?.focus();

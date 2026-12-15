@@ -28,6 +28,8 @@ pub enum NodeError {
         found: String,
         min: u32,
     },
+    #[error("downloading Node did not finish within {}s", .0.as_secs())]
+    FetchTimedOut(Duration),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -252,8 +254,13 @@ fn pinned_for(platform: NodePlatform) -> Option<&'static PlatformTarball> {
 }
 
 /// Download the pinned Node tarball from nodejs.org/dist and extract
-/// to the bundled location.
-pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
+/// to the bundled location. `fetch_timeout` bounds only the network fetch;
+/// extraction runs on a blocking thread under a process-wide lock, so it is
+/// serialized with every other caller even if this future is dropped.
+pub async fn download(
+    app_dir: &Path,
+    fetch_timeout: Option<Duration>,
+) -> Result<ResolvedNode, NodeError> {
     let platform = detect_platform();
     let tarball = pinned_for(platform).ok_or_else(|| {
         warn!(
@@ -271,8 +278,23 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     );
     info!(target: "acp.node", url = %url, "downloading Node runtime");
 
-    let bytes = reqwest::Client::new()
-        .get(&url)
+    let fetch = fetch_tarball(&url);
+    let bytes = match fetch_timeout {
+        Some(limit) => tokio::time::timeout(limit, fetch)
+            .await
+            .map_err(|_| NodeError::FetchTimedOut(limit))??,
+        None => fetch.await?,
+    };
+
+    let app_dir = app_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || install_tarball(&app_dir, tarball, &bytes))
+        .await
+        .map_err(|e| NodeError::Io(std::io::Error::other(e)))?
+}
+
+async fn fetch_tarball(url: &str) -> Result<Vec<u8>, NodeError> {
+    let body = reqwest::Client::new()
+        .get(url)
         .send()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("fetch: {e}"))))?
@@ -281,8 +303,23 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
         .bytes()
         .await
         .map_err(|e| NodeError::Io(std::io::Error::other(format!("body: {e}"))))?;
+    Ok(body.into())
+}
 
-    let actual = sha256_hex(&bytes);
+fn install_tarball(
+    app_dir: &Path,
+    tarball: &PlatformTarball,
+    bytes: &[u8],
+) -> Result<ResolvedNode, NodeError> {
+    // Adapter installs, plugin installs and a cancelled request's unpack all publish here.
+    static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publishing = PUBLISHING.lock().unwrap_or_else(|p| p.into_inner());
+    let bundled = bundled_node_path(app_dir);
+    // A download that waited here reuses the one published ahead of it.
+    if let Ok(node) = verify_path(&bundled, NodeSource::Bundled) {
+        return Ok(node);
+    }
+    let actual = sha256_hex(bytes);
     if !actual.eq_ignore_ascii_case(tarball.sha256) {
         return Err(NodeError::Io(std::io::Error::other(format!(
             "Node tarball SHA-256 mismatch: expected {} got {}",
@@ -291,16 +328,13 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     }
     info!(target: "acp.node", "downloaded {} bytes; SHA-256 verified", bytes.len());
 
-    // Extract under app_dir/acp/.
     let acp_dir = app_dir.join("acp");
     std::fs::create_dir_all(&acp_dir)?;
 
-    let cursor = std::io::Cursor::new(bytes);
-    let xz_decoder = xz2::read::XzDecoder::new(cursor);
+    let xz_decoder = xz2::read::XzDecoder::new(bytes);
     let mut archive = tar::Archive::new(xz_decoder);
     archive.unpack(&acp_dir)?;
 
-    // Move/rename the extracted dir to the stable name.
     let extracted = acp_dir.join(format!("node-v{}-{}", PINNED_NODE_VERSION, tarball.slug));
     let stable = acp_dir.join(format!("node-v{}", PINNED_NODE_VERSION));
     if stable.exists() {
@@ -308,7 +342,6 @@ pub async fn download(app_dir: &Path) -> Result<ResolvedNode, NodeError> {
     }
     std::fs::rename(&extracted, &stable)?;
 
-    let bundled = bundled_node_path(app_dir);
     verify_path(&bundled, NodeSource::Bundled)
 }
 
@@ -355,6 +388,25 @@ mod tests {
         assert_eq!(parse_major_minor("20"), Some((20, 0)));
         assert_eq!(parse_major_minor("18.17.1"), Some((18, 17)));
         assert_eq!(parse_major_minor("not a version"), None);
+    }
+
+    /// A download that finds the pinned Node already published keeps it rather than
+    /// unpacking over it.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_node_is_reused_without_unpacking() {
+        use std::os::unix::fs::PermissionsExt;
+        let app_dir = tempfile::tempdir().unwrap();
+        let node = bundled_node_path(app_dir.path());
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, format!("#!/bin/sh\necho v{PINNED_NODE_VERSION}\n")).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tarball = PlatformTarball {
+            slug: "test",
+            sha256: "not the hash of these bytes",
+        };
+        let resolved = install_tarball(app_dir.path(), &tarball, b"not a tarball").unwrap();
+        assert_eq!(resolved.path, node);
     }
 
     #[cfg(unix)]

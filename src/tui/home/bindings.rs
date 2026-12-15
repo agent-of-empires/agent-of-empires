@@ -28,6 +28,10 @@ use super::keybinds::{self, Keymap};
 use super::ViewMode;
 use crate::tui::dialogs::PaletteGroup;
 
+/// The sandbox image cancel prompt's confirming key, with no modifiers. Not configurable and not
+/// cancel-image-pull's, so holding the cancel key can't confirm it.
+pub(crate) const CONFIRM_CANCEL_PULL: KeyCode = KeyCode::Char('y');
+
 /// Logical action. Each variant is dispatched by `HomeView::run_action`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionId {
@@ -112,12 +116,14 @@ pub enum ActionId {
     /// Dismiss the update, status or image banner for this session. `App` owns the
     /// banner state, so it executes this before the home view sees the key.
     DismissUpdateBanner,
+    CancelImagePull,
     /// Scroll the preview back or forward a page.
     PreviewScrollUp,
     PreviewScrollDown,
     /// Log the sandboxes in (palette only; no chord). Listed only while
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
+    McpLogin,
     /// Open the selected session the way `default_attach_mode` says, or toggle the
     /// group under the cursor.
     Activate,
@@ -780,6 +786,17 @@ pub static BINDINGS: &[Binding] = &[
         help: Some(HelpMeta {
             section: HelpSection::Other,
             desc: "Dismiss update bar (this session)",
+        }),
+        palette: None,
+    },
+    Binding {
+        id: ActionId::CancelImagePull,
+        non_strict: &[ctrl('e')],
+        strict: &[ctrl('e')],
+        context: Context::AppOnly,
+        help: Some(HelpMeta {
+            section: HelpSection::Other,
+            desc: "Cancel sandbox image download",
         }),
         palette: None,
     },
@@ -1453,6 +1470,18 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
+    Binding {
+        id: ActionId::McpLogin,
+        non_strict: &[],
+        strict: &[],
+        context: Context::Always,
+        help: None,
+        palette: Some(PaletteMeta {
+            title: "Log in to an MCP server",
+            keywords: &["mcp", "login", "log in", "oauth", "sign in", "server"],
+            group: PaletteGroup::Actions,
+        }),
+    },
     // The mnemonic keys (a/A, n/N, r/R, t/T) are taken and the home keyspace is saturated
     // (see Fork), so "Auto-name now" lands on the free v/V pair. Gated to a
     // still-default-named session by the daemon handler.
@@ -1563,9 +1592,11 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::RetryTrash => "retry-trash",
         ActionId::OpenCommandPalette => "command-palette",
         ActionId::DismissUpdateBanner => "dismiss-update-banner",
+        ActionId::CancelImagePull => "cancel-image-pull",
         ActionId::PreviewScrollUp => "preview-scroll-up",
         ActionId::PreviewScrollDown => "preview-scroll-down",
         ActionId::SandboxLogin => "sandbox-login",
+        ActionId::McpLogin => "mcp-login",
         ActionId::Activate => "activate",
         ActionId::ActivateAlt => "activate-alt",
     }
@@ -1856,6 +1887,24 @@ mod tests {
     }
 
     #[test]
+    fn mcp_login_is_a_palette_entry() {
+        let binding = BINDINGS
+            .iter()
+            .find(|b| b.id == ActionId::McpLogin)
+            .unwrap();
+        assert!(binding.non_strict.is_empty() && binding.strict.is_empty());
+        assert!(binding.help.is_none());
+        assert_eq!(
+            binding.palette.as_ref().map(|p| p.title),
+            Some("Log in to an MCP server")
+        );
+        assert_eq!(palette_id(ActionId::McpLogin), "mcp-login");
+        assert!(crate::tui::dialogs::builtin_commands(false)
+            .iter()
+            .any(|c| c.id == "mcp-login"));
+    }
+
+    #[test]
     fn labels_match_mode() {
         assert_eq!(label(ActionId::Diff, false), "D");
         assert_eq!(label(ActionId::Diff, true), "Ctrl+D");
@@ -1966,8 +2015,22 @@ mod tests {
             }
         }
         // App-owned: never resolves in Home (so plugins keep Ctrl+X), yet App still matches it.
-        for c in [ctx(), live] {
-            assert_eq!(resolve_action(&ctrl_key('x'), false, &c), None);
+        for c in [&ctx(), &live] {
+            assert_eq!(resolve_action(&ctrl_key('x'), false, c), None);
+        }
+        // Ctrl+E cancels a sandbox image pull in both modes, and nothing else claims it.
+        for strict in [false, true] {
+            for c in [&ctx(), &live] {
+                assert_eq!(resolve_action(&ctrl_key('e'), strict, c), None);
+            }
+            assert!(is_bound(ActionId::CancelImagePull, strict, &ctrl_key('e')));
+            assert_eq!(label(ActionId::CancelImagePull, strict), "Ctrl+E");
+            for b in BINDINGS
+                .iter()
+                .filter(|b| b.id != ActionId::CancelImagePull)
+            {
+                assert!(!is_bound(b.id, strict, &ctrl_key('e')), "{:?}", b.id);
+            }
         }
         assert!(is_bound(
             ActionId::DismissUpdateBanner,

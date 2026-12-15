@@ -15,7 +15,9 @@ export function useKeyboardShortcuts(getActions: () => ShortcutActions, ready = 
           target.tagName === "TEXTAREA" ||
           // A select's type-ahead jumps to options by letter, so bare keys there are typing.
           target.tagName === "SELECT" ||
-          target.isContentEditable);
+          target.isContentEditable ||
+          // A form whose first focus is a button, so a stray letter can't act behind it.
+          !!target.closest("[data-no-bare-shortcuts]"));
 
       // A field that marks itself closes its own open list on Escape, as does a popover marked "open"
       // (it exists only while open); the surface around it stays.

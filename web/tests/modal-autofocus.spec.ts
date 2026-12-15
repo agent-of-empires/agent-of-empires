@@ -12,12 +12,13 @@ async function openMcpSettings(page: Page) {
           agent: "claude",
           effective: [{ name: "github", transport: "stdio", command: "gh-mcp", provenance: "global" }],
           keptOnRemoval: [],
+          disabled: [],
           conflicts: [],
           driftPaused: false,
         },
       }),
   );
-  await page.goto("/settings/mcp");
+  await page.goto("/settings/mcp-servers");
   await expect(page.getByRole("button", { name: "Add server" })).toBeEnabled();
 }
 

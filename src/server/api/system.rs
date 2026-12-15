@@ -137,19 +137,87 @@ pub struct AgentInfo {
     /// deprecated badge in the wizard picker and switch-agent modal.
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     pub lifecycle: crate::agents::AgentLifecycle,
-    /// Resolved binary on the daemon's PATH, for installed built-in agents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
+    /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured_only: bool,
+    /// The missing adapter is one aoe pins and can install itself, from the
+    /// dashboard (`POST /api/acp/agents/{agent}/install`) or `aoe acp doctor --fix`.
+    pub acp_installable: bool,
 }
 
-/// The install command for an ACP adapter, keyed on its binary name since the
-/// registry command may be a data-dir path (`aoe-agent`).
+/// The bundled `aoe-agent` row, when the New Session form offers it.
+fn bundled_agent_info(
+    config: &crate::session::config::Config,
+    policy: &crate::acp::agent_policy::AgentPolicy,
+    data_dir: Option<&std::path::Path>,
+    ready: impl FnOnce() -> bool,
+) -> Option<AgentInfo> {
+    use crate::acp::quickstart::{bundled_offered, BUNDLED_AGENT};
+    if !bundled_offered(config, policy, ready) {
+        return None;
+    }
+    let (acp_command, acp_args) = acp_command_fields(
+        crate::acp::AgentRegistry::with_defaults().get(BUNDLED_AGENT),
+        data_dir,
+    );
+    Some(AgentInfo {
+        kind: "builtin".to_string(),
+        name: BUNDLED_AGENT.to_string(),
+        display_name: BUNDLED_AGENT.to_string(),
+        icon: None,
+        binary: BUNDLED_AGENT.to_string(),
+        host_only: false,
+        always_yolo: false,
+        acp_always_yolo: false,
+        installed: true,
+        install_hint: String::new(),
+        oneshot_capable: false,
+        lifecycle: crate::agents::AgentLifecycle::Active,
+        acp_capable: true,
+        acp_installed: true,
+        acp_create_ready: true,
+        acp_allowed: true,
+        acp_command,
+        acp_args,
+        acp_install_command: None,
+        structured_only: true,
+        acp_installable: false,
+    })
+}
+
+/// The install command for an ACP adapter, keyed on its binary name.
 fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
-    let binary = std::path::Path::new(acp_command?).file_name()?.to_str()?;
-    crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
+    crate::acp::install_hints::install_hint_for(adapter_binary(acp_command)?).map(str::to_string)
+}
+
+fn adapter_binary(acp_command: Option<&str>) -> Option<&str> {
+    std::path::Path::new(acp_command?).file_name()?.to_str()
+}
+
+/// Install writes the bundled adapter to its path under the app data dir, so offer it only
+/// when the create launches that copy, by bare name or by that exact path.
+fn install_offered(
+    advertised: Option<&str>,
+    launched: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+) -> bool {
+    let (Some(binary), Some(launched)) = (
+        adapter_binary(advertised).filter(|b| crate::acp::adapters::is_bundled(b)),
+        launched,
+    ) else {
+        return false;
+    };
+    launched == binary
+        || data_dir.is_some_and(|dir| {
+            let path = launched.replace("${aoe_data_dir}", &dir.to_string_lossy());
+            // Path equality drops a trailing `/` or `/.`, which makes the launch fail.
+            !path.ends_with(|c: char| c == '.' || std::path::is_separator(c))
+                && std::path::Path::new(&path)
+                    == crate::acp::adapters::installed_bin_path(dir, binary)
+        })
 }
 
 /// Resolve the acp launch command + args for a built-in agent from
@@ -226,8 +294,9 @@ fn build_custom_agent_infos(
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
                 acp_args: Vec::new(),
-                path: None,
                 acp_install_command: None,
+                structured_only: false,
+                acp_installable: false,
             }
         })
         .collect();
@@ -308,7 +377,7 @@ pub async fn list_agents(
                     name: a.name.to_string(),
                     display_name: a.display_name.to_string(),
                     icon: None,
-                    binary: a.binary.to_string(),
+                    binary: a.resolved_binary().to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
                     acp_always_yolo: crate::agents::is_always_yolo(a.name),
@@ -322,8 +391,9 @@ pub async fn list_agents(
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
-                    path: None,
                     acp_install_command: None,
+                    structured_only: false,
+                    acp_installable: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -341,9 +411,13 @@ pub async fn list_agents(
             // registered even while a declaration provides the tool, so the row
             // keeps the adapter fields the builtin row would report. Selection
             // stays keyed on the bundled identity, not the plugin-chosen name.
-            let adapter = crate::plugin::bundled_agents::contains(integration.tool)
-                .then(|| acp_registry.get(integration.tool))
-                .flatten();
+            // A plugin's ACP agent reports its adapter, never its proxy.
+            let paired = acp_registry.paired_agent(integration.tool);
+            let adapter = paired.map(|agent| &agent.spec).or_else(|| {
+                crate::plugin::bundled_agents::contains(integration.tool)
+                    .then(|| acp_registry.get(integration.tool))
+                    .flatten()
+            });
             let (acp_command, acp_args) = acp_command_fields(adapter, data_dir.as_deref());
             let acp_capable = adapter.is_some();
             let launch = registry
@@ -400,8 +474,9 @@ pub async fn list_agents(
                 acp_command,
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
-                path: None,
                 acp_install_command: None,
+                structured_only: false,
+                acp_installable: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -410,7 +485,9 @@ pub async fn list_agents(
             agent_detect_as,
             &policy,
         ));
-        use crate::session::builder::structured::{adapter_installed, preparation_hooks_apply};
+        use crate::session::builder::structured::{
+            adapter_installed, launched_adapter_command, preparation_hooks_apply,
+        };
         let host_environment =
             crate::session::environment::resolve_host_environment_pairs(&config.environment);
         // The create resolves the repository's config over the profile's, which may re-alias
@@ -435,6 +512,11 @@ pub async fn list_agents(
                 if !agent.acp_installed {
                     agent.acp_install_command =
                         adapter_install_command(agent.acp_command.as_deref());
+                    agent.acp_installable = install_offered(
+                        agent.acp_command.as_deref(),
+                        launched_adapter_command(&agent.name, &config).as_deref(),
+                        data_dir.as_deref(),
+                    );
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -445,14 +527,12 @@ pub async fn list_agents(
                 &hooks_apply,
             );
         }
-        for agent in agents
-            .iter_mut()
-            .filter(|a| a.kind == "builtin" && a.installed)
-        {
-            agent.path = which::which(&agent.binary)
-                .ok()
-                .map(|p| p.display().to_string());
-        }
+        agents.extend(bundled_agent_info(
+            &config,
+            &policy,
+            data_dir.as_deref(),
+            crate::acp::quickstart::bundled_ready_cached,
+        ));
         agents
     })
     .await
@@ -1345,7 +1425,7 @@ pub struct ThemePatch {
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
 /// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the web-tour flag)
+/// surface. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1459,52 +1539,6 @@ pub async fn update_theme(
     }
 }
 
-/// Marks the web dashboard's first-run tour as seen for this server.
-///
-/// Single-purpose write so the cosmetic flag never widens the
-/// `PATCH /api/settings` surface (which carries security-sensitive
-/// sections like `sandbox`/`worktree`). Deliberately exempt from the
-/// elevation/passphrase wall: it flips one cosmetic bool, grants no
-/// capability, and `read_only` still blocks it. Persisted via
-/// `update_app_state` into `state.toml`, entirely separate from
-/// `config.toml`, so a corrupt global config can never block this flag.
-pub async fn mark_web_tour_seen(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-
-    let result = tokio::task::spawn_blocking(|| {
-        crate::session::update_app_state(|state| {
-            state.has_seen_web_tour = true;
-        })
-    })
-    .await;
-
-    match result {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"has_seen_web_tour": true})),
-        )
-            .into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(target: "http.api.system", "Marking web tour seen failed: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "save_failed",
-                "Failed to persist tour state",
-            )
-        }
-        Err(e) => {
-            tracing::error!(target: "http.api.system", "Marking web tour seen panicked: {}", e);
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "Internal server error",
-            )
-        }
-    }
-}
-
 #[derive(Serialize)]
 pub struct TipDto {
     pub id: String,
@@ -1524,6 +1558,8 @@ pub struct TipsResponse {
     /// seen. The frontend derives the badge count from the unseen ones and can
     /// still show seen tips in a collapsed section.
     pub tips: Vec<TipDto>,
+    /// `app_state.sessions_created`, so the dashboard holds the auto-pop until the user has settled in.
+    pub sessions_created: u64,
 }
 
 /// Returns the web-surface tips and whether tips are enabled, composed from the
@@ -1567,6 +1603,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Ok::<_, anyhow::Error>(TipsResponse {
             enabled: config.session.show_tips,
             tips,
+            sessions_created: config.app_state.sessions_created,
         })
     })
     .await;
@@ -1580,6 +1617,7 @@ pub async fn get_tips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             Json(TipsResponse {
                 enabled: false,
                 tips: Vec::new(),
+                sessions_created: 0,
             }),
         )
             .into_response(),
@@ -1593,10 +1631,10 @@ pub struct MarkTipSeenBody {
 
 /// Marks one tip seen by appending its id to the shared `app_state.tips_seen`
 /// in `state.toml`, so the dashboard's mark-seen-on-view sticks across devices
-/// and matches the TUI. Single-purpose write mirroring [`mark_web_tour_seen`]:
-/// exempt from the elevation wall, still blocked by `read_only`. Rejects an id
-/// that is not in the catalog so junk can't accumulate in the persisted seen
-/// list.
+/// and matches the TUI. Single-purpose write mirroring
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from the elevation wall,
+/// still blocked by `read_only`. Rejects an id that is not in the catalog so
+/// junk can't accumulate in the persisted seen list.
 pub async fn mark_tip_seen(
     State(state): State<Arc<AppState>>,
     body: Result<Json<MarkTipSeenBody>, axum::extract::rejection::JsonRejection>,
@@ -1655,9 +1693,10 @@ pub struct SetShowTipsBody {
 /// the-day modal. A dedicated single-purpose write rather than `PATCH
 /// /api/settings`, which the auth middleware elevation-gates: this is a cosmetic
 /// preference and must not trip the passphrase wall on a remote server. Mirrors
-/// [`mark_web_tour_seen`]: exempt from elevation, still blocked by `read_only`,
-/// and uses `Config::load()` so a corrupt config is not silently replaced. The
-/// same preference is also editable from the settings Interaction tab.
+/// [`mark_volume_ignores_globs_acknowledged`]: exempt from elevation, still
+/// blocked by `read_only`. Uses `Config::load()` so a corrupt config is not
+/// silently replaced. The same preference is also editable from the settings
+/// Interaction tab.
 pub async fn set_show_tips(
     State(state): State<Arc<AppState>>,
     body: Result<Json<SetShowTipsBody>, axum::extract::rejection::JsonRejection>,
@@ -1711,8 +1750,8 @@ pub struct DismissUpdateBody {
 /// persisting to the shared `app_state.dismissed_update_version` in
 /// `state.toml` so the dismissal sticks across devices (and matches the
 /// TUI's snooze) rather than living in per-browser localStorage.
-/// Single-purpose write mirroring [`mark_web_tour_seen`]: exempt from the
-/// elevation wall, still blocked by `read_only`.
+/// Single-purpose write mirroring [`mark_volume_ignores_globs_acknowledged`]:
+/// exempt from the elevation wall, still blocked by `read_only`.
 pub async fn dismiss_update(
     State(state): State<Arc<AppState>>,
     body: Result<Json<DismissUpdateBody>, axum::extract::rejection::JsonRejection>,
@@ -1780,10 +1819,10 @@ pub async fn get_web_ui_state(State(_state): State<Arc<AppState>>) -> impl IntoR
 
 /// Merge a partial update into `app_state.web_ui_state`. The body is a flat JSON
 /// object keyed by the frontend's localStorage keys: a string value sets the
-/// key, `null` deletes it. Mirrors [`mark_web_tour_seen`]'s exemptions (off the
-/// elevation wall, still blocked by `read_only`, `Config::load()` to avoid
-/// clobbering a corrupt config). Non-string, non-null values are ignored since
-/// localStorage values are always strings.
+/// key, `null` deletes it. Mirrors [`mark_volume_ignores_globs_acknowledged`]'s
+/// exemptions (off the elevation wall, still blocked by `read_only`), and uses
+/// `Config::load()` to avoid clobbering a corrupt config. Non-string, non-null
+/// values are ignored since localStorage values are always strings.
 pub async fn patch_web_ui_state(
     State(state): State<Arc<AppState>>,
     body: Result<
@@ -1859,9 +1898,10 @@ pub async fn patch_web_ui_state(
 
 /// Records that the user has acknowledged glob `volume_ignores` snapshot
 /// expansion (#2045), so the new-session wizard's confirm modal is shown once
-/// and never again. Single-purpose write mirroring [`mark_web_tour_seen`]: it
-/// flips one bool, grants no capability, stays exempt from the elevation wall,
-/// and `read_only` still blocks it.
+/// and never again. A single-purpose write, so the flag never widens
+/// `PATCH /api/settings`: it flips one bool in `state.toml`, grants no
+/// capability, stays exempt from the elevation wall, and `read_only` still
+/// blocks it.
 pub async fn mark_volume_ignores_globs_acknowledged(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -2430,6 +2470,9 @@ pub struct ServerAbout {
     /// This daemon run's id, which the web client sends back as a create's
     /// `retry_origin` so a restarted daemon never re-runs an attempt it cannot see.
     pub create_boot_id: String,
+    /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
+    /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
+    pub platform: &'static str,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2479,6 +2522,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         web_build_id: crate::server::web_build_id(),
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
+        platform: std::env::consts::OS,
     })
 }
 
@@ -3991,6 +4035,16 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn about_reports_the_daemon_platform() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let axum::Json(about) = super::get_about(axum::extract::State(state)).await;
+        let about = serde_json::to_value(about).unwrap();
+        assert_eq!(about["platform"], std::env::consts::OS);
+    }
+
     #[test]
     fn derive_sleep_inhibit_status_gates_held_on_backend() {
         // The last two rows are unreachable from the writer but pin the pure
@@ -4207,14 +4261,9 @@ mod tests {
             ("my-pi", "pi --profile work"),
             ("own-pi", "pi"),
             ("my-claude", "claude"),
-            ("my-settl", "settl"),
         ]);
-        let detect_as = custom_agents(&[
-            ("my-pi", "pi"),
-            ("own-pi", "pi"),
-            ("my-claude", "claude"),
-            ("my-settl", "settl"),
-        ]);
+        let detect_as =
+            custom_agents(&[("my-pi", "pi"), ("own-pi", "pi"), ("my-claude", "claude")]);
         let acp = custom_agents(&[("own-pi", "own-pi-acp")]);
         let entries = build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted());
         // (terminal, structured): a terminal session runs the base CLI, a structured one its adapter.
@@ -4222,7 +4271,6 @@ mod tests {
             ("my-pi", (true, true)),
             ("own-pi", (true, false)),
             ("my-claude", (false, false)),
-            ("my-settl", (true, false)),
         ] {
             let entry = entries.iter().find(|e| e.name == name).unwrap();
             assert_eq!(
@@ -4358,7 +4406,8 @@ mod tests {
 id = "aoe.takeover"
 name = "Takeover"
 version = "1.0.0"
-api_version = 33
+api_version = 37
+capabilities = ["acp.agent.provide"]
 
 [[agent_integrations]]
 tool = "omp"
@@ -4376,9 +4425,22 @@ command = "zzzeta"
 [[agent_integrations]]
 tool = "zzplain"
 command = "zzplain"
+
+[[agent_integrations]]
+tool = "zzacp"
+command = "zzacp"
+[agent_integrations.acp]
+id = "zzacp-agent"
+display_name = "Zacp"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
 "#;
         let dir = crate::plugin::plugins_dir().unwrap().join("aoe.takeover");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
@@ -4390,7 +4452,8 @@ command = "zzplain"
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4407,6 +4470,15 @@ command = "zzplain"
         else {
             panic!("list_agents failed");
         };
+
+        let acp_row = agents
+            .iter()
+            .find(|agent| agent.name == "zzacp")
+            .expect("the plugin row is listed");
+        assert!(acp_row.acp_capable, "a paired plugin ACP agent is capable");
+        // The adapter the proxy wraps, not the proxy itself.
+        assert_eq!(acp_row.acp_command.as_deref(), Some("zzacp"));
+        assert!(acp_row.acp_args.is_empty());
 
         let takeover = agents
             .iter()
@@ -4434,6 +4506,200 @@ command = "zzplain"
         assert_eq!(name_and_icon("zzplain"), ("zzplain", None));
         assert_eq!(name_and_icon("codex"), ("Codex", None));
         assert_eq!(name_and_icon("claude"), ("Claude Code", None));
+    }
+
+    /// A takeover of Claude lets `agent_acp_cmd` pick the adapter a create launches, so
+    /// Install, which puts the registry adapter in place, is offered only for that one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_is_offered_only_for_the_adapter_a_create_launches() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.claude-takeover"
+name = "Claude takeover"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+
+[[agent_integrations]]
+tool = "claude"
+display_name = "Claude Takeover"
+command = "claude --takeover"
+[agent_integrations.launch]
+instruction_flag = "--prompt={}"
+[agent_integrations.acp]
+id = "claude"
+display_name = "Claude Takeover"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 1
+primitive_schema_version = 3
+"#;
+        let dir = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("aoe.claude-takeover");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "#!/bin/sh\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("bin/proxy"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert(
+                "aoe.claude-takeover".into(),
+                crate::session::PluginConfig {
+                    dev: true,
+                    source: Some("local".into()),
+                    grant: Some(crate::session::CapabilityGrant {
+                        manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
+                            manifest.as_bytes(),
+                        ),
+                        capabilities: vec!["acp.agent.provide".into()],
+                        // A takeover without an env table keeps Claude's, which the grant names.
+                        env_policy: crate::plugin::agent_integration::inherited_env_policy(
+                            "aoe.claude-takeover",
+                            &aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+                                .unwrap()
+                                .agent_integrations,
+                        ),
+                        granted_at: crate::time::Timestamp::now(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        crate::session::create_profile("default").unwrap();
+        let launched = || {
+            let config = crate::session::config::profile_config::resolve_config_or_warn("default");
+            crate::session::builder::structured::launched_adapter_command("claude", &config)
+        };
+        assert_eq!(launched().as_deref(), Some("claude-agent-acp"));
+        let set_launch = |command: &str| {
+            crate::session::update_config(|config| {
+                config
+                    .session
+                    .agent_acp_cmd
+                    .insert("claude".into(), command.into());
+            })
+            .unwrap();
+        };
+        let installable = || async {
+            let state = crate::server::test_support::build_test_app_state(Vec::new());
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let Ok(Json(agents)) =
+                list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+            else {
+                panic!("list_agents failed");
+            };
+            agents
+                .into_iter()
+                .find(|agent| agent.name == "claude")
+                .expect("the takeover row is listed")
+                .acp_installable
+        };
+        let install_path = format!(
+            "${{aoe_data_dir}}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{}",
+            if cfg!(windows) { ".cmd" } else { "" }
+        );
+        for (command, offered) in [
+            ("/missing/custom-acp", false),
+            ("${aoe_data_dir}/wrong/claude-agent-acp", false),
+            (install_path.as_str(), true),
+        ] {
+            set_launch(command);
+            assert_eq!(launched().as_deref(), Some(command));
+            assert_eq!(installable().await, offered, "{command}");
+        }
+    }
+
+    #[test]
+    fn install_is_offered_for_the_bare_name_or_the_exact_install_path() {
+        let ext = if cfg!(windows) { ".cmd" } else { "" };
+        let install_path = |root: &str| {
+            format!("{root}/acp-worker/adapters/claude-agent-acp/node_modules/.bin/claude-agent-acp{ext}")
+        };
+        let data = Some(std::path::Path::new("/data"));
+        let bundled = Some("claude-agent-acp");
+        for (case, advertised, launched, data_dir, offered) in [
+            (
+                "bare bundled name",
+                bundled,
+                "claude-agent-acp".into(),
+                data,
+                true,
+            ),
+            (
+                "bare name without a data dir",
+                bundled,
+                "claude-agent-acp".into(),
+                None,
+                true,
+            ),
+            (
+                "bare name aoe doesn't bundle",
+                Some("claude"),
+                "claude".into(),
+                data,
+                false,
+            ),
+            (
+                "same name outside the data dir",
+                bundled,
+                "/opt/custom/claude-agent-acp".into(),
+                data,
+                false,
+            ),
+            (
+                "absolute install path",
+                bundled,
+                install_path("/data"),
+                data,
+                true,
+            ),
+            (
+                "unnormalized install path",
+                bundled,
+                install_path("${aoe_data_dir}//."),
+                data,
+                true,
+            ),
+            (
+                "install path with a trailing separator",
+                bundled,
+                format!("{}/", install_path("/data")),
+                data,
+                false,
+            ),
+            (
+                "install path with a trailing dot",
+                bundled,
+                format!("{}/.", install_path("/data")),
+                data,
+                false,
+            ),
+            (
+                "install path without a data dir",
+                bundled,
+                install_path("${aoe_data_dir}"),
+                None,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                install_offered(advertised, Some(launched.as_str()), data_dir),
+                offered,
+                "{case}"
+            );
+        }
     }
 
     /// Both fields follow the structured create check, so a custom agent counts when its
@@ -4647,6 +4913,37 @@ command = "zzplain"
     }
 
     #[test]
+    fn the_bundled_agent_is_listed_structured_only_when_the_form_would_offer_it() {
+        use crate::acp::agent_policy::AgentPolicy;
+        use crate::session::config::{Config, StructuredView};
+        let open = AgentPolicy::for_test(false, &[]);
+        let config = Config::default();
+        let row = bundled_agent_info(&config, &open, None, || true).expect("offered");
+        assert_eq!(row.name, "aoe-agent");
+        assert!(row.structured_only && row.installed && row.acp_create_ready);
+        assert!(serde_json::to_value(&row).unwrap()["structured_only"] == true);
+
+        assert!(bundled_agent_info(&config, &open, None, || false).is_none());
+        let closed = AgentPolicy::for_test(true, &["claude"]);
+        assert!(bundled_agent_info(&config, &closed, None, || true).is_none());
+        let mut off = Config::default();
+        off.acp.structured_view = StructuredView::Off;
+        assert!(bundled_agent_info(&off, &open, None, || panic!("not probed when off")).is_none());
+        // Setup reads the same rule, so an agent that takes the name is the only one counted.
+        let mut taken = Config::default();
+        taken
+            .session
+            .custom_agents
+            .insert("aoe-agent".into(), "my-agent".into());
+        assert!(bundled_agent_info(&taken, &open, None, || true).is_none());
+        assert!(!crate::acp::quickstart::bundled_offered(
+            &taken,
+            &open,
+            || true
+        ));
+    }
+
+    #[test]
     fn acp_command_fields_substitute_data_dir() {
         let dir = std::path::Path::new("/tmp/aoe-data");
         let spec = crate::acp::AgentSpec {
@@ -4654,6 +4951,7 @@ command = "zzplain"
             args: vec![],
             description: "custom".into(),
             env_allowlist: None,
+            plugin_env: None,
         };
         let (cmd, _) = acp_command_fields(Some(&spec), Some(dir));
         let cmd = cmd.expect("spec has a command");
@@ -5868,5 +6166,93 @@ command = "zzplain"
             get_session_agent_default_model(State(state), axum::extract::Path("missing".into()))
                 .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// On a `cursor-agent`-only host, `/api/agents` reports the resolved
+    /// `cursor-agent` binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_agents_reports_resolved_cursor_agent_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cursor_agent = bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", path.as_str())]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) =
+            list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+        else {
+            panic!("list_agents failed");
+        };
+        let cursor = agents.iter().find(|a| a.name == "cursor").unwrap();
+        assert!(
+            cursor.installed,
+            "cursor should be detected via cursor-agent"
+        );
+        assert_eq!(cursor.binary, "cursor-agent");
+    }
+
+    /// On a host where `cursor-agent` is only on the user's login-shell PATH
+    /// (not the daemon's own PATH), `/api/agents` still reports `cursor-agent`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_agents_reports_login_shell_only_cursor_agent_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let login_bin = temp.path().join("login_bin");
+        std::fs::create_dir_all(&login_bin).unwrap();
+        let cursor_agent = login_bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shell = temp.path().join("fake_login_shell.sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexec /bin/sh -c \"$2\"\n",
+                login_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shell_str = fake_shell.to_string_lossy().into_owned();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", "/usr/bin:/bin"),
+            ("SHELL", shell_str.as_str()),
+        ]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) =
+            list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+        else {
+            panic!("list_agents failed");
+        };
+        let cursor = agents.iter().find(|a| a.name == "cursor").unwrap();
+        assert!(
+            cursor.installed,
+            "cursor should be detected via login-shell cursor-agent"
+        );
+        assert_eq!(cursor.binary, "cursor-agent");
     }
 }

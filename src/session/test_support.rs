@@ -203,6 +203,20 @@ pub(crate) fn probing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     )
 }
 
+/// As [`probing_container_runtime`], except inspecting a container or reading its logs is
+/// logged and answered as no such container; any other call is logged and fails.
+#[cfg(unix)]
+pub(crate) fn missing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let calls = root.join("runtime-calls");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*|'logs '*) printf '%s\\n' \"$*\" >> '{}'; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            calls.display()
+        ),
+    )
+}
+
 /// As [`probing_container_runtime`], except every session container already exists, built for
 /// `agent_tool` and `running` or stopped; any other call is logged and fails.
 #[cfg(unix)]
@@ -231,6 +245,38 @@ pub(crate) fn hanging_pull_container_runtime(root: &Path) -> (EnvGuard, PathBuf)
 #[cfg(unix)]
 pub(crate) fn hanging_listing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
     hanging_container_runtime(root, "ps*")
+}
+
+/// As [`hanging_pull_container_runtime`], for inspecting a container.
+#[cfg(unix)]
+pub(crate) fn hanging_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    hanging_container_runtime(root, "'container inspect '*")
+}
+
+/// As [`missing_container_runtime`], except the first inspection finds the container.
+#[cfg(unix)]
+pub(crate) fn vanishing_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    let seen = root.join("inspected-once");
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) [ -e '{0}' ] || {{ : > '{0}'; exit 0; }}; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            seen.display()
+        ),
+    )
+}
+
+/// As [`missing_container_runtime`], except an inspection waits about 250ms for a second one, and
+/// leaves a `met.*` file in `root` when it comes.
+#[cfg(unix)]
+pub(crate) fn meeting_inspect_container_runtime(root: &Path) -> (EnvGuard, PathBuf) {
+    fake_container_runtime(
+        root,
+        &format!(
+            "case \"$*\" in --version|info|'system status') exit 0;; 'container inspect '*) : > '{0}'/probe.$$; i=0; while [ $(ls '{0}' | grep -c '^probe\\.') -lt 2 ] && [ $i -lt 12 ]; do i=$((i + 1)); sleep 0.02; done; [ $i -lt 12 ] && : > '{0}'/met.$$; echo \"Error: No such container: $*\" >&2; exit 1;; esac\n",
+            root.display()
+        ),
+    )
 }
 
 /// The calls matching `verb` (a shell pattern over the arguments) are logged and then run
@@ -456,6 +502,14 @@ pub(crate) fn isolate_home(temp: &Path) -> HomeGuard {
     ])
 }
 
+/// A project directory of the test's own under `temp`, for a test whose code reads project files (`.env`, the
+/// project config): a fixed path such as `/tmp/x` reads whatever the host left there (#6628).
+pub(crate) fn project_dir(temp: &Path) -> String {
+    let dir = temp.join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.display().to_string()
+}
+
 /// Captures every event emitted on the current thread until dropped.
 ///
 /// Scoped on purpose: a process-global capture subscriber serializes every
@@ -561,13 +615,22 @@ sandbox = "pane_scoped"
     install_agent_plugin("aoe.omp-cutover", &manifest);
 }
 
-/// Installs an approved plugin from `manifest`; a reserved-namespace id installs as a
-/// local dev plugin, the only unverified way to load one. Bind an isolated app
+/// Installs an approved plugin from `manifest`, granting the capabilities it declares; a
+/// reserved-namespace id installs as a local dev plugin, the only unverified way to load one. Bind an isolated app
 /// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
 pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+    let capabilities: Vec<String> = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+        .map(|parsed| {
+            parsed
+                .capabilities
+                .iter()
+                .map(|c| c.as_str().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
         .unwrap()
         .is_reserved_namespace();
@@ -579,7 +642,8 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
                 source: reserved.then(|| "local".to_owned()),
                 grant: Some(crate::session::CapabilityGrant {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
-                    capabilities: Vec::new(),
+                    capabilities,
+                    env_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
@@ -588,6 +652,47 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
     })
     .unwrap();
     crate::plugin::reload_registry();
+}
+
+/// Installs the approved plugin `acme.host-only`, declaring tool `hostplug` host-only. Bind an
+/// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_host_only_agent_plugin() {
+    install_agent_plugin(
+        "acme.host-only",
+        r#"id = "acme.host-only"
+name = "Host only"
+version = "1.0.0"
+api_version = 21
+
+[[agent_integrations]]
+tool = "hostplug"
+command = "hostplug"
+
+[agent_integrations.launch]
+host_only = true
+"#,
+    );
+}
+
+/// Installs the approved plugin `aoe.zeta`, providing ACP agent `zeta` for tool `zeta`, with
+/// `extra` TOML appended to its manifest. Bind an isolated app directory and
+/// `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_zeta_acp_plugin(extra: &str) {
+    let dir = crate::plugin::plugins_dir().unwrap().join("aoe.zeta");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/proxy"), "").unwrap();
+    install_agent_plugin(
+        "aoe.zeta",
+        &format!(
+            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n\
+             capabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n\
+             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+             protocol_version = 1\nprimitive_schema_version = 3\n{extra}"
+        ),
+    );
 }
 
 /// The error a launch of `tool` refused for the sandbox login carries.

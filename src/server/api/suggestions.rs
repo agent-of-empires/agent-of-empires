@@ -101,6 +101,9 @@ pub struct AutoStartBody {
     enabled: bool,
     /// Items one refresh may start; the default when omitted.
     cap: Option<u32>,
+    /// Sessions this kind may have running in one Project at once; the default
+    /// when omitted.
+    in_flight: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +573,17 @@ pub async fn put_suggestion_auto_start(
             format!("cap must be between 1 and {}", suggestions::MAX_CAP),
         );
     }
+    let in_flight = body.in_flight.unwrap_or(suggestions::DEFAULT_IN_FLIGHT);
+    if !(1..=suggestions::MAX_IN_FLIGHT).contains(&in_flight) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            format!(
+                "in_flight must be between 1 and {}",
+                suggestions::MAX_IN_FLIGHT
+            ),
+        );
+    }
     let stored = {
         let (host, provider_id, criterion) = (
             host.clone(),
@@ -583,7 +597,8 @@ pub async fn put_suggestion_auto_start(
                     profile,
                     &provider_id,
                     &criterion,
-                    body.enabled.then_some(cap),
+                    body.enabled
+                        .then_some(suggestions::AutoStart { cap, in_flight }),
                 )
             })
         })
@@ -600,7 +615,9 @@ pub async fn put_suggestion_auto_start(
             Json(json!({
                 "provider_id": body.provider_id,
                 "criterion": body.criterion,
-                "auto_start": body.enabled.then(|| json!({ "cap": cap })),
+                "auto_start": body
+                    .enabled
+                    .then(|| json!({ "cap": cap, "in_flight": in_flight })),
             }))
             .into_response()
         }
@@ -838,7 +855,8 @@ async fn start_outcome(
             "Choose another agent in the preset, then try again.".to_string()
         }
         "agent_hooks_not_approved" => {
-            "Approve agent hooks with `aoe hooks approve` in a terminal, then try again."
+            "Use Start with changes and choose Allow and launch, or run `aoe hooks approve` \
+             in a terminal and try again."
                 .to_string()
         }
         "sandbox_unavailable" => format!(
@@ -973,6 +991,17 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
+    start_suggestion_with(&state, body, None).await
+}
+
+/// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
+/// Session, carrying the kind and the Project path the sweep admitted it under,
+/// which is recorded against the Session so the kind's limit keeps counting it.
+pub(super) async fn start_suggestion_with(
+    state: &Arc<AppState>,
+    body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
+    auto: Option<crate::plugin::suggestions::AutoOrigin>,
+) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
     }
@@ -1035,6 +1064,26 @@ pub async fn start_suggestion(
             .into_response();
     };
 
+    // The sweep admitted this Session for another Project: one relinked between
+    // the two reads would be charged to a Project it does not run in. Its own
+    // code, not `stale_suggestion`, lets the sweep free the attempt it claimed.
+    if auto.as_ref().is_some_and(|auto| auto.project_path != path) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "project_changed",
+            "The suggestion's Project changed; the next refresh retries it",
+        );
+    }
+
+    // The sweep admitted this Session from an earlier read: an item that now
+    // needs the user (a YOLO preset, another Project linked) must not start
+    // unseen, and the Project alone does not say so.
+    if auto.is_some() {
+        if let Err(reason) = auto::eligible(&prefill) {
+            return api_error(StatusCode::CONFLICT, "eligibility_changed", reason);
+        }
+    }
+
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
     let profile = state.served_profile().to_string();
     let (review_profile, review_path) = (profile.clone(), path.clone());
@@ -1084,7 +1133,7 @@ pub async fn start_suggestion(
     };
     let reference = uuid::Uuid::new_v4().to_string();
     let response = super::sessions::create_session_with(
-        state,
+        state.clone(),
         false,
         &reference,
         false,
@@ -1093,6 +1142,9 @@ pub async fn start_suggestion(
             initial_turn: None,
             prompt_origin: crate::daemon::PromptOrigin::Unknown,
             via: crate::plugin::suggestions::StartedVia::Start(sent),
+            auto_start: auto,
+            level_elevated: true,
+            level_check: None,
         },
     )
     .await;
@@ -1563,7 +1615,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_start_says_how_to_get_past_it() {
         for (code, needle) in [
-            ("agent_hooks_not_approved", "aoe hooks approve"),
+            ("agent_hooks_not_approved", "choose Allow and launch"),
             (
                 "sandbox_unavailable",
                 "use Start with changes to run without the sandbox",

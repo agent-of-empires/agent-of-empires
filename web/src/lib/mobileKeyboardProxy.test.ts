@@ -6,6 +6,7 @@ import {
   clearMobileKeyboardProxyInput,
   deliverMobileKeyboardProxyInput,
   invalidateRetainedImeContext,
+  invalidateRetainedImeContextWhenIdle,
   registerMobileKeyboardProxyReceiver,
   type MobileKeyboardProxyInput,
 } from "./mobileKeyboardProxy";
@@ -144,6 +145,59 @@ describe("mobile keyboard proxy", () => {
     expect(second).toHaveBeenCalledWith(edit("x"));
     expect(first).not.toHaveBeenCalled();
     stop2();
+  });
+});
+
+describe("a rebind of the same textarea mid-composition", () => {
+  function composingThenRebound() {
+    const ta = document.createElement("textarea");
+    document.body.append(ta);
+    const unbind = bindHiddenInput(
+      ta,
+      vi.fn(() => true),
+      "test",
+    );
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent("compositionstart"));
+    ta.value = S + "android";
+    ta.dispatchEvent(new InputEvent("input", { isComposing: true }));
+    return { ta, unbind };
+  }
+
+  it("keeps a pending prompt-change reset, so the composition is sent and then dropped", () => {
+    const { ta, unbind } = composingThenRebound();
+    invalidateRetainedImeContextWhenIdle(ta);
+    unbind();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    ta.dispatchEvent(new CompositionEvent("compositionend", { data: "android" }));
+    expect(deliver.mock.calls).toEqual([[edit("android")]]);
+    expect(ta.value).toBe(S);
+  });
+
+  it("still defers a prompt-change reset to the composition's end", () => {
+    const { ta, unbind } = composingThenRebound();
+    unbind();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    invalidateRetainedImeContextWhenIdle(ta);
+    expect(ta.value, "mid-composition").toBe(S + "android");
+    ta.dispatchEvent(new CompositionEvent("compositionend", { data: "android" }));
+    expect(deliver.mock.calls).toEqual([[edit("android")]]);
+    expect(ta.value).toBe(S);
+  });
+
+  it("runs the reset at bind when the composition ended while unbound, and syncs the next edit", () => {
+    const { ta, unbind } = composingThenRebound();
+    invalidateRetainedImeContextWhenIdle(ta);
+    unbind();
+    ta.blur();
+    const deliver = vi.fn(() => true);
+    bindHiddenInput(ta, deliver, "test");
+    expect(ta.value).toBe(S);
+    ta.value = S + "a";
+    ta.dispatchEvent(new InputEvent("input"));
+    expect(deliver.mock.calls).toEqual([[edit("a")]]);
   });
 });
 
