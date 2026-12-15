@@ -452,6 +452,14 @@ impl DeclaredAgent {
     pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == capability)
+    }
 }
 
 /// Whether any active plugin declares a launch command for `tool`.
@@ -465,6 +473,20 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
                 && launch_declaration_applies(plugin, entry)
         })
     })
+}
+
+/// The plugin that provides `instance`'s agent for a pane transcript, when one does.
+///
+/// A `custom_agents` entry launches another program and owns nothing, while an
+/// `agent_command_override` or a stored command override wraps the plugin's own program,
+/// so it keeps plugin ownership.
+pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+    if instance.is_structured()
+        || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    declared_agent(super::registry(), &instance.tool, std::iter::empty())
 }
 
 /// Whether `plugin` may report a captured session id for `instance`.
@@ -1268,20 +1290,9 @@ pub fn replies_configured(instance: &Instance) -> bool {
 /// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
 /// another program, which feeds nothing.
 pub fn transcript_provided(instance: &Instance) -> bool {
-    !instance.is_structured()
-        && super::registry().active().any(|plugin| {
-            plugin
-                .manifest
-                .capabilities
-                .iter()
-                .any(|c| c.as_str() == super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
-                && plugin
-                    .manifest
-                    .agent_integrations
-                    .iter()
-                    .any(|entry| entry.tool == instance.tool)
-        })
-        && custom_ownership(instance, &instance.tool) == CustomOwnership::Plugin
+    transcript_provider(instance).is_some_and(|agent| {
+        agent.has_capability(super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+    })
 }
 
 /// Where the session's effective configuration leaves a tool name.
