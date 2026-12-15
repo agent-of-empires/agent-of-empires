@@ -74,9 +74,9 @@ pub(super) struct CreateSessionParams {
     #[serde(default)]
     create_new_branch: bool,
     base_branch: Option<String>,
-    /// Run the agent in a sandbox container.
-    #[serde(default)]
-    sandbox: bool,
+    /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
+    /// configured default.
+    sandbox: Option<bool>,
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -318,6 +318,7 @@ impl McpServer {
                 initial_turn,
                 level_elevated,
                 level_check,
+                sandbox_omitted: params.sandbox.is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
@@ -1019,7 +1020,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox,
+        "sandbox": params.sandbox.unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,

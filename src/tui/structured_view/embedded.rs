@@ -1576,6 +1576,7 @@ mod retained_tests {
                     if summary_races { 3 } else { 4 },
                     &Event::Stopped {
                         reason: "teardown complete".into(),
+                        initiator: None,
                     },
                 )
                 .unwrap();
@@ -1820,6 +1821,7 @@ mod retained_tests {
                         1,
                         &Event::Stopped {
                             reason: "done".into(),
+                            initiator: None,
                         },
                     )
                     .unwrap();

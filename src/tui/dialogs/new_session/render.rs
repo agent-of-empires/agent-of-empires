@@ -332,9 +332,13 @@ impl NewSessionDialog {
 
         // Cycler and suffix ordering are shared with the Restart dialog.
         let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
-        let selected_tool = self.available_tools[self.tool_index].as_str();
-        let shown_tool = crate::agents::labels_for(selected_tool)
-            .map_or_else(|| selected_tool.to_owned(), |labels| labels.0);
+        let selected_tool = self.selected_tool();
+        let shown_tool = if selected_tool.is_empty() {
+            "(none)".to_owned()
+        } else {
+            crate::agents::labels_for(selected_tool)
+                .map_or_else(|| selected_tool.to_owned(), |labels| labels.0)
+        };
         let mut tool_spans = tool_cycler_spans(
             "Agent:",
             &shown_tool,
@@ -1093,12 +1097,7 @@ impl NewSessionDialog {
     }
 
     fn render_tool_config(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let selected_tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let selected_tool = self.selected_tool();
         self.tool_config_rects = render_tool_config_overlay(
             frame,
             area,

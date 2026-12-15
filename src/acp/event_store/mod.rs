@@ -673,7 +673,7 @@ impl EventStore {
         )?;
         for json in rows {
             match serde_json::from_str::<Event>(&json?)? {
-                Event::Stopped { reason } if reason == "user_stopped" => return Ok(true),
+                Event::Stopped { reason, .. } if reason == "user_stopped" => return Ok(true),
                 Event::Stopped { .. } => {}
                 _ => anyhow::bail!("persisted Stopped discriminant has a different event payload"),
             }
@@ -1482,6 +1482,7 @@ mod tests {
                 1,
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             )
             .unwrap();
@@ -1493,6 +1494,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             ]
         };
@@ -1580,6 +1582,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 },
             ]
         };

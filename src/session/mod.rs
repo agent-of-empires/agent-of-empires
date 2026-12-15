@@ -24,6 +24,10 @@ mod groups;
 pub mod idle_reap;
 pub mod import;
 mod instance;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Terminal view cannot adopt an existing pane without a launch receipt. Inspect the pane and close it when safe before switching again.")]
+pub(crate) struct UnreceiptedTerminalPane;
 pub mod lifecycle;
 pub mod mcp;
 mod move_journal;
@@ -83,9 +87,11 @@ pub(crate) use instance::generate_id;
 #[cfg(test)]
 pub(crate) use instance::install_aliases;
 pub(crate) use instance::resume_profile_config;
+#[cfg(all(test, unix))]
+pub(crate) use instance::test_helpers::frozen_test_helper;
 #[cfg(test)]
 pub(crate) use instance::test_helpers::{
-    install_running_codex_sandbox, publish_host_pi_transcript,
+    install_running_codex_sandbox, publish_host_pi_transcript, seed_claude_transcript,
 };
 #[cfg(test)]
 pub(crate) use instance::ActiveExecution;
@@ -95,12 +101,12 @@ pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, AuxiliaryObservation, AuxiliaryTarget,
     ConversationBinding, ConversationProvenance, DetectionState, DirectoryIdentity,
     EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation, Instance,
-    LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity, LegacyToolObservation,
-    LifecycleOperation, LifecycleReservation, LifecycleReservationError, ManagedResumeCause,
-    PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency, PollerStart,
-    SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket, SessionGone,
-    StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View,
-    WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
+    LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
+    LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
+    ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
+    PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
+    SessionGone, StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo,
+    TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
     TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
 };
 pub(crate) use instance::{
@@ -116,10 +122,11 @@ pub(crate) use instance::{
 };
 pub(crate) use instance::{reports_tmux_session_gone, resolved_agent_for, UNBOUND_STORE_HINT};
 pub(crate) use instance::{
-    ConversationState, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
-    ResumeLaunchOptions, ResumeProfileConfig, TerminalContextResume,
+    ConversationState, LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused,
+    ResumeAttemptPolicy, ResumeLaunchOptions, ResumeProfileConfig,
+    RevivalStateChangedBeforeRemoval, TerminalContextResume,
 };
-pub(crate) use instance::{Handoff, Held, SandboxPin, Unserved};
+pub(crate) use instance::{Held, SandboxPin, Unserved};
 pub(crate) use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
 pub(crate) use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
@@ -204,9 +211,9 @@ pub(crate) use storage::{
     acquire_recovery_storage_flock, acquire_session_title_lock, acquire_storage_flock,
     acquire_storage_shared_flock, atomic_write, backup_before_migration, read_file_no_follow,
     replace_file_no_follow, resolve_symlink_chain, try_acquire_storage_flock, CaptureStorage,
-    GroupMovePlan, LaunchConfig, LockedDataFile, NativeStoreUnavailable, ProfileMoveRejected,
-    SessionCommitApplied, SessionMutation, SessionStore, StorageFlock, StorageTransition,
-    MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
+    GroupMovePlan, LaunchConfig, LifecycleRelease, LockedDataFile, NativeStoreUnavailable,
+    ProfileMoveRejected, SessionCommitApplied, SessionMutation, SessionStore, StorageFlock,
+    StorageTransition, MAX_SYMLINK_HOPS, STORAGE_LOCK_FILENAME,
 };
 pub use storage::{
     load_recent_projects, load_workspace_ordering, recent_project_entry_for, record_recent_project,

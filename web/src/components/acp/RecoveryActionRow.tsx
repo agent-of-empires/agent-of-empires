@@ -45,10 +45,13 @@ export function RecoveryActionRow({
   primary,
   secondary,
   install,
+  pair = false,
 }: {
   primary: RecoveryAction;
   secondary: RecoveryAction[];
   install: { error: string | null; output: string | null };
+  /** Two buttons that share one row at every width, instead of the primary filling a phone's row alone. */
+  pair?: boolean;
 }) {
   return (
     <>
@@ -63,7 +66,7 @@ export function RecoveryActionRow({
             title={action.title}
             aria-describedby={action.describedBy}
             aria-busy={action.busy || undefined}
-            className={action === primary ? `${PRIMARY} w-full sm:w-auto` : BUTTON_SECONDARY}
+            className={`${action === primary ? PRIMARY : BUTTON_SECONDARY} ${pair ? "min-w-0 flex-1 sm:flex-none" : action === primary ? "w-full sm:w-auto" : ""}`}
           >
             {action.busy && <Spinner />}
             {action.label}

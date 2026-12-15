@@ -32,25 +32,26 @@ function FieldShell({
   );
 }
 
-/** Edits a local draft while focused and commits on blur, so typing never fights the saved value. */
+/** Edits a local draft from focus or typing until it commits, so typing never fights the saved value. */
 function useDraft(value: string, onCommit: (draft: string) => void) {
   const [local, setLocal] = useState(value);
-  const [focused, setFocused] = useState(false);
+  const [editing, setEditing] = useState(false);
 
-  if (!focused && local !== value) setLocal(value);
+  if (!editing && local !== value) setLocal(value);
 
   const commit = () => {
     onCommit(local);
-    setFocused(false);
+    setEditing(false);
   };
   return {
     commit,
-    /** Whether the field shows the typed text; otherwise it shows `value`. */
-    editing: focused,
     props: {
       value: local,
-      onChange: (e: { target: { value: string } }) => setLocal(e.target.value),
-      onFocus: () => setFocused(true),
+      onChange: (e: { target: { value: string } }) => {
+        setLocal(e.target.value);
+        setEditing(true);
+      },
+      onFocus: () => setEditing(true),
       onBlur: commit,
     },
   };
@@ -210,7 +211,7 @@ export function TextField({
         ...draft.props,
         onChange: (e: { target: { value: string } }) => {
           draft.props.onChange(e);
-          onDraft(draft.editing ? e.target.value : null);
+          onDraft(e.target.value);
         },
         onFocus: () => {
           draft.props.onFocus();

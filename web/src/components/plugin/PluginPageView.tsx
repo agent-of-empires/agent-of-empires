@@ -425,6 +425,7 @@ export function PluginPageView({
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
+        placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
         split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
@@ -434,39 +435,54 @@ export function PluginPageView({
   );
 }
 
-/**
- * As Settings is headed: a wide screen has no row of its own, the app header showing Back and the title, with the
- * toggle of a page that declares split view in its middle; a phone gets a round back button beside a large title.
- */
+function SplitToggle({ split }: { split: { on: boolean; toggle: () => void } }) {
+  return (
+    <button
+      type="button"
+      onClick={split.toggle}
+      className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
+        split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
+      }`}
+      aria-label="Split view"
+      aria-pressed={split.on}
+      title="Split view"
+    >
+      <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
+    </button>
+  );
+}
+
+/** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page puts its title in
+ *  the header slot and draws nothing here on a phone. Until the page list arrives, it draws neither. */
 function PageHeader({
   title,
   onBack,
+  placement,
   split,
 }: {
   title: string;
   onBack: () => void;
+  placement: "header" | "sidebar" | null;
   split: { on: boolean; toggle: () => void } | null;
 }) {
   const slot = useHeaderPageSlot();
-  if (slot) {
-    return split
-      ? createPortal(
-          <button
-            type="button"
-            onClick={split.toggle}
-            className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
-              split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
-            }`}
-            aria-label="Split view"
-            aria-pressed={split.on}
-            title="Split view"
-          >
-            <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
-          </button>,
-          slot,
-        )
-      : null;
+  if (placement === null) return null;
+  if (placement === "sidebar") {
+    if (!slot) return null;
+    return createPortal(
+      <>
+        <span
+          className="min-w-0 max-w-80 truncate text-[13px] md:text-body font-medium text-text-primary"
+          title={title}
+        >
+          {title}
+        </span>
+        {split && <SplitToggle split={split} />}
+      </>,
+      slot,
+    );
   }
+  if (slot) return split ? createPortal(<SplitToggle split={split} />, slot) : null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button

@@ -149,6 +149,9 @@ pub struct RuntimeInfo {
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,
+    /// Supports the epoch- and profile-fenced Terminal stop route.
+    #[serde(default)]
+    pub cli_terminal_stop: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,
