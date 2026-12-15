@@ -664,7 +664,7 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
-    /// `page` only: where the desktop dashboard lists the page.
+    /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
     /// `page` only: the page can show the session it opens in a pane below itself.
@@ -675,14 +675,14 @@ pub struct UiContribution {
     pub lazy: bool,
 }
 
-/// Where the desktop dashboard lists a page; a phone lists every page in its drawer.
+/// Where the dashboard lists a page, and how the open page is framed. A phone lists every page in its drawer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PagePlacement {
-    /// An icon button in the top bar.
+    /// A header button on a wide screen. The open page takes the full width, with Back.
     #[default]
     Header,
-    /// A row in the sidebar (API v41).
+    /// A sidebar row (API v41). The open page keeps the session layout and has no Back button.
     Sidebar,
 }
 

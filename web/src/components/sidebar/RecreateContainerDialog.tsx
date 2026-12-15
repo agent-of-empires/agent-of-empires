@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type RefObject } from "react";
 import { recreateSessionContainer } from "../../lib/api";
 import { reportInfo } from "../../lib/toastBus";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
@@ -10,12 +10,15 @@ export function RecreateContainerDialog({
   sessionTitle,
   onClose,
   onRecreated,
+  returnTo,
 }: {
   sessionId: string;
   sessionTitle: string;
   onClose: () => void;
   /** The Daemon accepted the recreate and is restarting the Agent. */
   onRecreated?: () => void;
+  /** Where focus returns on close, read then; the button that opened it otherwise. */
+  returnTo?: RefObject<HTMLElement | null>;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +41,7 @@ export function RecreateContainerDialog({
     }
   };
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
-  useDialogFocus(confirmButtonRef);
+  useDialogFocus(confirmButtonRef, false, returnTo);
   useConfirmKeys(onClose, () => void confirm(), busy);
 
   return (

@@ -632,6 +632,7 @@ impl Session {
                 self.shared
                     .emit(Event::Stopped {
                         reason: "session_reset".into(),
+                        initiator: None,
                     })
                     .await;
                 let _ = respond_to.send(ResetSessionOutcome::Reset {

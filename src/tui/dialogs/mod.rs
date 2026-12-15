@@ -197,6 +197,10 @@ pub fn navigate_list(selected: &mut usize, len: usize, code: KeyCode) -> bool {
     true
 }
 
+fn no_agent_error(profile: &str) -> String {
+    format!("No agent is available in profile \"{profile}\".")
+}
+
 /// Next (or previous, if `backwards`) focus index among `len` elements, wrapping at both ends.
 pub fn cycle_focus(current: usize, len: usize, backwards: bool) -> usize {
     if len == 0 {
