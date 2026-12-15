@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { inputView, outputView, parseExact, shellJoin, valueNode, type ValueNode } from "./toolPayload";
+import {
+  objectView,
+  outputView,
+  parseExact,
+  shellJoin,
+  valueNode,
+  type PayloadSection,
+  type PayloadValue,
+  type ValueNode,
+} from "./toolPayload";
 
 const none = () => false;
 const text = (s: string, long = false) => ({ t: "text", s, long });
@@ -66,10 +75,10 @@ describe("shellJoin", () => {
   });
 });
 
-describe("inputView", () => {
-  it("keeps values in the tree and lifts long texts and argv lists into sections", () => {
+describe("objectView", () => {
+  it("makes one item per visible key in order: values as trees, long texts and argv lists as sections", () => {
     const long = "x".repeat(200);
-    const view = inputView(
+    const view = objectView(
       {
         _aoe_title: "hidden",
         owner: "acme",
@@ -83,11 +92,13 @@ describe("inputView", () => {
       },
       (k) => k.startsWith("_aoe_"),
     );
-    expect(view.fields.map((f) => [f.key, f.value.t])).toEqual([
+    expect(
+      view.items.map((i) =>
+        i.kind === "value" ? [i.key, i.value.t] : [i.key, i.kind, i.language, i.kind === "code" ? i.text : undefined],
+      ),
+    ).toEqual([
       ["owner", "text"],
       ["labels", "list"],
-    ]);
-    expect(view.sections.map((s) => [s.key, s.kind, s.language, s.kind === "code" ? s.text : undefined])).toEqual([
       ["body", "markdown", undefined, undefined],
       ["patch", "diff", undefined, undefined],
       ["script", "code", "bash", "ls\npwd"],
@@ -103,44 +114,65 @@ describe("inputView", () => {
     [["bash", "-c", "echo $1", "x"], "command", `bash -c 'echo $1' x`],
     [["python", "-c", "print(1)"], "command", "python -c 'print(1)'"],
   ])("shows %j under %j as %j", (argv, label, text) => {
-    const [section] = inputView({ command: argv }, none).sections;
-    expect([section!.key, section!.language, section!.text]).toEqual([label, "bash", text]);
+    const [section] = objectView({ command: argv }, none).items as PayloadSection[];
+    expect([section!.key, section!.label, section!.language, section!.text]).toEqual(["command", label, "bash", text]);
   });
 
   it("shares one node budget and the per-level cap across all input fields", () => {
-    const wide = inputView(Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, i])), none);
-    expect(wide.fields).toHaveLength(101);
-    expect(wide.fields.at(-1)).toEqual({ key: "…", value: { t: "more", n: 1 } });
-    const deep = inputView(
+    const wide = objectView(Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, i])), none);
+    expect(wide.items).toHaveLength(101);
+    expect(wide.items.at(-1)).toEqual({ key: "…", label: "…", kind: "value", value: { t: "more", n: 1 } });
+    const deep = objectView(
       Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, Array(15).fill(0)])),
       none,
-    );
+    ).items as PayloadValue[];
     const count = (n: ValueNode): number => 1 + (n.t === "list" ? n.items.reduce((s, i) => s + count(i), 0) : 0);
-    expect(deep.fields.reduce((s, f) => s + count(f.value), 0)).toBeLessThanOrEqual(1500 + deep.fields.length);
-    expect(deep.fields.at(-1)?.value.t).toBe("more");
+    expect(deep.reduce((s, f) => s + count(f.value), 0)).toBeLessThanOrEqual(1500 + deep.length);
+    expect(deep.at(-1)?.value.t).toBe("more");
+  });
+
+  it("counts long texts against the per-level cap like any other value", () => {
+    const view = objectView(
+      Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, "x".repeat(200)])),
+      none,
+    );
+    expect(view.items).toHaveLength(101);
+    expect(view.items.at(-1)).toEqual({ key: "…", label: "…", kind: "value", value: { t: "more", n: 1 } });
+  });
+
+  it.each([
+    ["## Why\n\n- a point", true, "markdown"],
+    ["## Why\n\n- a point", false, "text"],
+    ["[ERROR]: timeout\nretrying", false, "text"],
+    ["\x1b[31mred\x1b[0m\nmore", true, "text"],
+    [`${"*".repeat(20_001)}\n`, true, "text"],
+  ])("renders a prose-named %j with prose %s as %s", (body, prose, kind) => {
+    expect(objectView({ message: body }, none, prose).items[0]!.kind).toBe(kind);
   });
 
   it("treats an unnamed string holding a diff as a diff", () => {
-    expect(inputView({ change: `--- a/x\n+++ b/x\n${"y".repeat(160)}` }, none).sections[0]!.kind).toBe("diff");
+    expect(objectView({ change: `--- a/x\n+++ b/x\n${"y".repeat(160)}` }, none).items[0]!.kind).toBe("diff");
   });
 
   it("takes a language only from its own key table, never from an inherited property", () => {
-    const section = inputView(
+    const section = objectView(
       parseExact(JSON.stringify({ constructor: "x".repeat(200) })) as Record<string, unknown>,
       none,
-    ).sections[0]!;
+    ).items[0] as PayloadSection;
     expect(section.kind).toBe("text");
     expect(section.language).toBeUndefined();
   });
 });
 
 describe("outputView", () => {
-  it("turns JSON into a tree", () => {
-    expect(outputView('  {"a":1}\n')).toEqual({ kind: "tree", node: valueNode({ a: 1 }) });
-    expect(outputView("[1, 2]")).toEqual({ kind: "tree", node: valueNode([1, 2]) });
+  it("lays out a JSON object exactly like an input, and keeps a top-level array as one list", () => {
+    const result = { number: 7, body: "## Why\n\n- point", tags: ["a"] };
+    expect(outputView(`  ${JSON.stringify(result)}\n`)).toEqual({ ...objectView(result, none, false), json: true });
+    expect(outputView("[1, 2]")).toEqual({ items: [], list: valueNode([1, 2]), json: true });
   });
 
   it.each([
+    ["{}", false, "text", "{}"],
     ["{not json", false, "text", "{not json"],
     ["<testsuite><testcase/></testsuite>", false, "text", "<testsuite><testcase/></testsuite>"],
     ["[ERROR]: timeout", false, "text", "[ERROR]: timeout"],
@@ -150,7 +182,7 @@ describe("outputView", () => {
     ["# Title\n\ntext\n", true, "markdown", "# Title\n\ntext"],
     ["\x1b[31mred\x1b[0m\n", true, "text", "\x1b[31mred\x1b[0m\n"],
     ["*".repeat(20_001), true, "text", "*".repeat(20_001)],
-  ])("%j with prose %s is shown as %s", (raw, prose, kind, text) => {
-    expect(outputView(raw, prose)).toEqual({ kind, text });
+  ])("%j with prose %s is one %s section", (raw, prose, kind, text) => {
+    expect(outputView(raw, prose)).toEqual({ items: [{ key: kind, label: kind, kind, text }] });
   });
 });

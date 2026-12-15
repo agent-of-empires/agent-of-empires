@@ -5078,7 +5078,12 @@
         "src/components/acp/ToolCards.render.test.tsx",
         "tests/acp-tool-payload.spec.ts"
       ],
-      "components": ["web/src/components/acp/ToolPayload.tsx", "web/src/lib/toolPayload.ts"]
+      "components": [
+        "web/src/components/acp/ToolPayload.tsx",
+        "web/src/lib/toolPayload.ts",
+        "web/src/components/acp/ToolCardChrome.tsx",
+        "web/src/components/acp/WrapToggle.tsx"
+      ]
     },
     {
       "id": "acp.tool-run-folding",
