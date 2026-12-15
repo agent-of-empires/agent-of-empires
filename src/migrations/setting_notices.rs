@@ -1,9 +1,79 @@
 use crate::session::config::SettingNotice;
 use anyhow::Result;
 use std::path::Path;
+use tracing::{info, warn};
 
-pub(crate) fn register(_state_path: &Path, _notice: SettingNotice) -> Result<()> {
+const KEY: &str = "setting_notices";
+
+enum StateDoc {
+    Table(toml::Table),
+    NotToml,
+}
+
+impl Default for StateDoc {
+    fn default() -> Self {
+        Self::Table(toml::Table::new())
+    }
+}
+
+/// Edits `state.toml` as plain TOML so an unrelated invalid value cannot block the
+/// upgrade; a file that is not TOML keeps its bytes. A notice for a key already
+/// registered keeps its `from` and takes the new `to` and `version`.
+pub(crate) fn register(state_path: &Path, notice: SettingNotice) -> Result<()> {
+    let outcome = crate::session::LockedDataFile::open(state_path)?.update(
+        |content| match content.parse::<toml::Table>() {
+            Ok(table) => Ok(StateDoc::Table(table)),
+            Err(error) => {
+                warn!(target: "migrations.setting_notices", path = %state_path.display(), %error, "Preserved unparseable state.toml; its setting notices stay as they are");
+                Ok(StateDoc::NotToml)
+            }
+        },
+        |doc: &StateDoc| match doc {
+            StateDoc::Table(table) => Ok(toml::to_string_pretty(table)?),
+            StateDoc::NotToml => Ok(String::new()),
+        },
+        |doc| -> std::result::Result<bool, std::convert::Infallible> {
+            Ok(match doc {
+                StateDoc::Table(table) => upsert(table, &notice),
+                StateDoc::NotToml => false,
+            })
+        },
+    )?;
+    if let Ok((true, _)) = outcome {
+        info!(target: "migrations.setting_notices", path = %state_path.display(), key = %notice.key, "registered a setting notice");
+    }
     Ok(())
+}
+
+fn upsert(table: &mut toml::Table, notice: &SettingNotice) -> bool {
+    let entries = table
+        .entry(KEY)
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let Some(entries) = entries.as_array_mut() else {
+        return false;
+    };
+    let existing = entries
+        .iter_mut()
+        .filter_map(|entry| entry.as_table_mut())
+        .find(|entry| entry.get("key").and_then(|key| key.as_str()) == Some(&notice.key));
+    match existing {
+        Some(entry) => {
+            let unchanged = entry.get("to").and_then(|to| to.as_str()) == Some(&notice.to)
+                && entry.get("version").and_then(|v| v.as_str()) == Some(&notice.version);
+            entry.insert("to".into(), notice.to.clone().into());
+            entry.insert("version".into(), notice.version.clone().into());
+            !unchanged
+        }
+        None => {
+            entries.push(toml::Value::Table(toml::Table::from_iter([
+                ("key".to_string(), notice.key.clone().into()),
+                ("from".to_string(), notice.from.clone().into()),
+                ("to".to_string(), notice.to.clone().into()),
+                ("version".to_string(), notice.version.clone().into()),
+            ])));
+            true
+        }
+    }
 }
 
 #[cfg(test)]

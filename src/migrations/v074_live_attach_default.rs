@@ -6,6 +6,8 @@
 //! configs are sparse, so a `tmux` there is a real choice and stays.
 
 use super::config_file;
+use super::setting_notices::register;
+use crate::session::config::SettingNotice;
 use anyhow::Result;
 use std::path::Path;
 use tracing::info;
@@ -15,7 +17,8 @@ pub fn run() -> Result<()> {
     run_in(&app_dir.join("config.toml"), &app_dir.join("state.toml"))
 }
 
-pub(crate) fn run_in(path: &Path, _state: &Path) -> Result<()> {
+pub(crate) fn run_in(path: &Path, state: &Path) -> Result<()> {
+    let mut registered = Ok(());
     config_file::rewrite(path, |doc| {
         let Some(session) = doc.get_mut("session").and_then(|s| s.as_table_mut()) else {
             return false;
@@ -23,10 +26,21 @@ pub(crate) fn run_in(path: &Path, _state: &Path) -> Result<()> {
         if session.get("default_attach_mode").and_then(|v| v.as_str()) != Some("tmux") {
             return false;
         }
+        let notice = SettingNotice {
+            key: "session.default_attach_mode".into(),
+            from: "tmux".into(),
+            to: "live_send".into(),
+            version: "1.28.0".into(),
+        };
+        registered = register(state, notice);
+        if registered.is_err() {
+            return false;
+        }
         session.insert("default_attach_mode".into(), "live_send".into());
         info!(target: "migrations.v074", path = %path.display(), "moved session.default_attach_mode to live_send");
         true
-    })
+    })?;
+    registered
 }
 
 #[cfg(test)]
