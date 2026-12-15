@@ -240,6 +240,13 @@ export function tabOf(d: Pick<SettingsFieldDescriptor, "section" | "field" | "we
   return d.section.startsWith("plugin:") ? "plugins" : SECTION_TO_TAB[d.section];
 }
 
+/** Pages that render a field a Profile can override, in nav order: Settings shows the Profile picker on each, and a
+ *  Profile's view links to each. */
+export function profileScopedPages(schema: readonly SettingsFieldDescriptor[]): TabId[] {
+  const tabs = new Set(schema.filter((d) => d.profile_overridable && d.web_write.policy !== "local_only").map(tabOf));
+  return PAGES.map((p) => p.id).filter((id) => tabs.has(id));
+}
+
 /** Names of `section` fields rendered on `tab`. */
 export function fieldsOnTab(schema: SettingsFieldDescriptor[], section: string, tab: TabId): string[] {
   return schema.filter((d) => d.section === section && tabOf(d) === tab).map((d) => d.field);

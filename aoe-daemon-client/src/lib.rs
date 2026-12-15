@@ -142,6 +142,9 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
     }
     match code {
         ApiErrorCode::ManagedResumeRefused(cause) => cause.message(),
+        ApiErrorCode::LaunchIndeterminate => {
+            "Launch committed but readiness is unconfirmed; runtime preserved"
+        }
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
@@ -173,6 +176,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
         Some(ApiErrorCode::AgentHooksNotApproved) =>
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
+        Some(ApiErrorCode::LaunchIndeterminate) =>
+            "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -201,6 +206,11 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::HostOnlyAgentWorkerStopped) => "That agent only runs on the host, without a sandbox or worktree; the session's agent worker was stopped, restart the session to resume it".into(),
         Some(ApiErrorCode::LifecycleLocked) => {
             "Session is busy with another operation; nothing changed, retry when it finishes".into()
+        }
+        // The body is the refusal's own explanation, written for the person reading it.
+        Some(ApiErrorCode::AgentExtensionRefused) if !body.is_empty() => body.into(),
+        Some(ApiErrorCode::AgentExtensionRefused) => {
+            "The companion extension was refused; nothing changed".into()
         }
         Some(ApiErrorCode::TrashIncomplete) => {
             "Trash is in progress or unfinished; if interrupted, retry `aoe rm <id>` before another lifecycle action".into()
@@ -405,6 +415,37 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::Transport)?;
         let rows: Vec<ProfileRow> = self.request_json(self.http.get(url)).await?;
         default_of(rows).ok_or(DaemonClientError::Transport)
+    }
+
+    /// `GET /api/plugins/agent-extensions/offer`: the companion extension to offer a
+    /// tool, or `None` when there is nothing to ask.
+    pub async fn agent_extension_offer(
+        &self,
+        query: &AgentExtensionOfferQuery,
+    ) -> Result<Option<AgentExtensionOffer>, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/offer")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let response: AgentExtensionOfferResponse =
+            self.request_json(self.http.get(url).query(query)).await?;
+        Ok(response.offer)
+    }
+
+    /// `POST /api/plugins/agent-extensions/decision`: record the answer and, for an
+    /// install, write the files AoE owns.
+    pub async fn decide_agent_extension(
+        &self,
+        body: &AgentExtensionDecision,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("plugins/agent-extensions/decision")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(body))
+            .await?;
+        discard_bounded_body(&mut response).await
     }
 
     #[cfg(unix)]
@@ -1252,6 +1293,7 @@ impl DaemonClient {
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                         | ApiErrorCode::ResumeFailed
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::ManagedResumeRefused(_)
                         | ApiErrorCode::PurgeFailed
                 )
@@ -1282,6 +1324,7 @@ impl DaemonClient {
                         | ApiErrorCode::TrashIncomplete
                         | ApiErrorCode::LifecycleSuperseded
                         | ApiErrorCode::ManagedResumeRefused(_)
+                        | ApiErrorCode::LaunchIndeterminate
                         | ApiErrorCode::SandboxMigrationDeferred
                         | ApiErrorCode::SandboxMigrationFailed
                 )

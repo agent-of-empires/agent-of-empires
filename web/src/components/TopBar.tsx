@@ -39,6 +39,10 @@ interface Props {
   /** A wide screen's full page such as Settings: Back and its title replace the sidebar toggle, and the page fills
    *  the header's middle through `useHeaderPageSlot`. */
   page?: { title: string; onBack: () => void };
+  /** Mount the page slot without Back, so a sidebar plugin page can draw its title there. */
+  pageSlot?: boolean;
+  /** A phone's sidebar page: its title, in the center as a heading pill. A Session's own pill takes the spot. */
+  phonePageTitle?: string;
   /** A phone's views of the open Session, chosen from the ⋯; away from the agent, the pill names the view and
    *  back returns to the agent. */
   phoneViews?: {
@@ -90,6 +94,8 @@ export function TopBar({
   onOpenSessionMenu,
   phoneFloating = false,
   page,
+  pageSlot = false,
+  phonePageTitle,
   phoneViews,
   appMenu,
   needsYouCount,
@@ -286,6 +292,15 @@ export function TopBar({
               <span className="text-text-primary font-medium truncate">{activeSession.title}</span>
             </div>
           )}
+          {phoneFloat && phonePageTitle && !activeSession && (
+            // Same pill as a Session, but a heading: a page has no actions menu. Hidden while the slow-updates
+            // notice needs the center.
+            <h1 className="md:hidden min-w-0 max-w-full h-10 px-4 flex items-center justify-center rounded-full float-control group-has-[[data-live-slow-notice]]/center:hidden">
+              <span className="max-w-full truncate text-[13px] md:text-body font-semibold text-text-primary">
+                {phonePageTitle}
+              </span>
+            </h1>
+          )}
           {activeSession && (
             // A phone heads the Session with a floating pill, its title over its project, as Claude's app does;
             // it gives the slower-updates notice the room when that shows.
@@ -328,7 +343,7 @@ export function TopBar({
             </button>
           )}
           {/* Search lives in the sidebar on desktop with a Session open, and on the phone's session list. */}
-          {page ? (
+          {page || pageSlot ? (
             <div ref={setHeaderPageSlot} className="flex-1 min-w-0 flex items-center justify-end gap-3" />
           ) : (
             <div className={activeSession ? "hidden" : "hidden md:contents"}>

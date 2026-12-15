@@ -484,6 +484,14 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/plugins/discover", get(api::plugin_discover))
         .route("/api/plugins/details", get(api::plugin_details))
         .route(
+            "/api/plugins/agent-extensions/offer",
+            get(api::agent_extension_offer),
+        )
+        .route(
+            "/api/plugins/agent-extensions/decision",
+            post(api::decide_agent_extension).layer(read_only.clone()),
+        )
+        .route(
             "/api/plugins/{id}/enabled",
             post(api::set_plugin_enabled).layer(read_only.clone()),
         )

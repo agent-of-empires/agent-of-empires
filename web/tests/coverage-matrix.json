@@ -1510,7 +1510,7 @@
         "web/src/components/settings/SettingRow.tsx",
         "web/src/components/settings/FormFields.tsx"
       ],
-      "notes": "Settings › New Sessions › Worktrees draws the everyday worktree rows, then `session.pre_trust_agent_folders` and `session.tie_workdir_to_name` (both carry web_tab = \"worktrees\"; Defaults no longer draws them), then the worktree Advanced fold, closed, subtitled Bare repositories, workspaces, submodules. Under Where worktrees go a preview fills the sample repo my-app, branch fix-login and Session id 1a2b3c4d into the template as the field shows it, before any save, and back to the saved value only when a rejected save resets the field (one focused again keeps its text), in one pass as the Daemon does: ~, $VAR and ${VAR} stay as written and $$ reads $. Spaces show as typed, and a long path wraps on a phone. Typing sends no PATCH; only Enter or leaving the field saves. The text field is aria-describedby it. A session row toggled here PATCHes `{ session: { ... } }`. Desktop and iPhone 13."
+      "notes": "Settings › New Sessions › Worktrees draws the everyday worktree rows, then `session.pre_trust_agent_folders` and `session.tie_workdir_to_name` (both carry web_tab = \"worktrees\"; Defaults no longer draws them), then the worktree Advanced fold, closed, subtitled Bare repositories, workspaces, submodules. Under Where worktrees go a preview fills the sample repo my-app, branch fix-login and Session id 1a2b3c4d into the template as the field shows it, before any save, and back to the saved value only when a rejected save resets the field (one focused again, or typed in after Enter, keeps its text), in one pass as the Daemon does: ~, $VAR and ${VAR} stay as written and $$ reads $. Spaces show as typed, and a long path wraps on a phone. Typing sends no PATCH; only Enter or leaving the field saves. The text field is aria-describedby it. A session row toggled here PATCHes `{ session: { ... } }`. Desktop and iPhone 13."
     },
     {
       "id": "settings.advanced-fold",
@@ -1602,7 +1602,8 @@
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/FormFields.tsx"
-      ]
+      ],
+      "notes": "Typing in a text or number field after Enter starts a new edit, saved by the next Enter or by leaving the field."
     },
     {
       "id": "settings.notifications",
@@ -1931,13 +1932,22 @@
       "id": "profiles.page",
       "kind": "mocked-playwright",
       "risk": "high",
-      "specs": ["tests/profiles-page.spec.ts"],
+      "specs": [
+        "tests/profiles-page.spec.ts",
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/__tests__/SettingsView.schema-load.test.tsx"
+      ],
       "components": [
         "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/profiles/refusedDrafts.ts",
+        "web/src/components/settings/SettingsHeader.tsx",
+        "web/src/components/settings/settingsSubPage.ts",
         "web/src/components/SettingsView.tsx",
         "web/src/App.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
-      ]
+      ],
+      "notes": "With two or more Profiles: a list tagging the one that opens by default, New Profile, and the picked Profile's name with Rename, Make default and Delete (neither on the default), Delete confirming in the page and Cancel sending nothing, with focus back on Delete when the confirm closes without deleting; the Description saves once typing pauses (more typing restarts the wait), says Saved only while the field holds the saved text, or that it couldn't save with Try again (which keeps focus in the field); a rename or delete first sends unsaved text or waits for the newest save in flight (never resending older refused text), leaving the Profile shown (another Profile's row, New Profile, a rename or an Edit configuration page) stops while the description didn't save, a delete goes on regardless, and the Description takes no edits until every one that is waiting has finished; text not yet saved when Back, Forward or a resize shows another Profile is kept, saved, and on refusal reported in a banner naming its Profile, whose page shows it again with Try again, even after the Profile shown leaves the list or a delete leaves one Profile; a refusal that lands after the page unmounts (leaving for another Settings page) comes back with the banner, and its text with Try again, when the page does, until a later save commits or the Profile is deleted (in memory, so a reload drops it); a deleted Profile's refused text leaves no banner for a later Profile of that name; an Edit configuration page also waits on those kept fields and stays while any didn't save. A rename form names the Profile it opened on and closes once another is shown. Try again after a failed first load selects the default Profile. With one Profile: the explainer, its name and New Profile, plus its Description with Try again only while that holds text that didn't save. On a phone the list, then the picked Profile in its place as its own history entry, titled in the header with its name (no explainer and no second name, focus on that title, Rename in one group beside Make default and Delete, a rename retitles it): the Settings header's back and the browser's Back return to the list (focus back on its row), then to Settings. A Profile picked after widening is the one the phone's page shows on narrowing again, and the Profile a history entry names is the one shown and edited at any width, so a resize never switches it (Forward after a wide pick, a reload while wide, typing then widening), and a rename while wide retitles the phone's page for that Profile, while a delete while wide leaves it for the list. With one Profile, its Edit configuration links, hooks and MCP toggles show under its name, on a phone too. Widening while typing in a phone's Profile page keeps focus in Description. When the Settings schema fails to load, the configuration area shows the failure with Retry instead of hiding Edit configuration, and Profile management stays. Read-only shows no changes."
     },
     {
       "id": "web.primary-button-on-brand",
@@ -1961,9 +1971,15 @@
       "id": "profiles.edit-links",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"],
-      "notes": "A Profile's Edit configuration buttons each open their Settings page scoped to the Profile with ?profile=, Trash included, so the Profile's trash overrides stay reachable."
+      "specs": [
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts"
+      ],
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/settings/settingsRoutes.ts"
+      ],
+      "notes": "A Profile's Edit configuration buttons are the Settings pages that show the Profile picker, each page holding a field a Profile can override (Trash, Tmux, Updates and MCP servers included), and each opens its page scoped to the Profile with ?profile=. With no such page, there is no Edit configuration heading."
     },
     {
       "id": "profiles.hooks-readonly",
@@ -1994,8 +2010,17 @@
       "id": "profiles.description-edit-race",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/profiles/__tests__/ProfilesSection.test.tsx"],
-      "components": ["web/src/components/profiles/ProfilesSection.tsx"]
+      "specs": [
+        "src/components/profiles/__tests__/ProfilesSection.test.tsx",
+        "src/components/settings/__tests__/ProfileSelector.test.tsx"
+      ],
+      "components": [
+        "web/src/components/profiles/ProfilesSection.tsx",
+        "web/src/components/profiles/ProfileDescriptionField.tsx",
+        "web/src/components/profiles/refusedDrafts.ts",
+        "web/src/components/settings/ProfileSelector.tsx"
+      ],
+      "notes": "Saves and Profile actions that finish late: a refusal landing after the page came back shows on the field it reaches, unless the user typed since; a deleted Profile's field sends nothing when it goes; the banner a refused description raised clears once Try again saves it; a delete confirmation closes when Back or Forward shows another Profile; an action's navigation is dropped if Back or Forward moved off its entry or the page unmounted meanwhile, though its change still lands, while the page's own navigation, which lands a commit after the state it goes with, doesn't cancel a click made in between; a refusal landing between a field's render and its watch is shown, and a newer one replaces what a field opened with until the user types there, as a newer commit does, so the older text is never resent over it; a newer action on the page cancels an older one's navigation, so a double tap on a phone opens one history entry, a create doesn't open its Profile over one picked meanwhile and a delete doesn't step back off one picked meanwhile; a hidden field kept with older refused text resends nothing once a newer save commits; a save's result counts only while no newer save for that Profile has started, from any mount, and a field mounted later waits on a save still out before a rename or delete goes on; Try again is off while an action has the field locked; a create or rename from the Settings picker lets the page keep refusals for that name again; and Profile names are matched as own keys, so one named constructor is like any other."
     },
     {
       "id": "profiles.override",
@@ -2017,6 +2042,19 @@
       "risk": "medium",
       "specs": ["src/components/__tests__/SettingsView.test.tsx"],
       "components": []
+    },
+    {
+      "id": "wizard.companion-extension-offer",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/session-wizard/__tests__/SessionWizard.test.tsx"],
+      "components": [
+        "web/src/components/session-wizard/AgentExtensionDialog.tsx",
+        "web/src/components/session-wizard/ConfirmCreateDialog.tsx",
+        "web/src/components/session-wizard/SessionWizard.tsx",
+        "src/server/api/agent_extensions.rs"
+      ],
+      "notes": "The Daemon's offer for the agent's companion extension pauses a create: Install or Update answers through the decision endpoint, Skip answers skip, and a stale or refused answer shows a toast and still sends the create. The Daemon endpoint tests cover install, skip, a stale offer, and a target the user owns."
     },
     {
       "id": "modal.focus-trap",
@@ -3448,7 +3486,7 @@
         "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is instead a row under Search in a wide screen's sidebar, icon only on the compact rail, and joins the TopBar buttons while the sidebar is hidden or a page is open, opening it from the row with Enter moving focus to its TopBar button and Back returning focus to the row (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; the route hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; the page draws no row of its own on a wide screen, the split toggle of a page that declares `split_view` sitting in the header, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; a page without `split_view` has no toggle and openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; on a page that declares it, with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot beside the split toggle when the page declares `split_view`; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws no row of its own on a wide screen, the split toggle of a page that declares `split_view` sitting in the header, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, session.archive, session.trash and openSession, a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; a page without `split_view` has no toggle and openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; on a page that declares it, with split view on, openSession shows the session below the page with its docks, in `?session=` rather than navigating, pushes the selection, maximizes over the page without reloading it, and Open full navigates; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` (unit-tested in legacySessionRedirect.test.ts, no browser reload spec); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating in pluginBridge.test.ts; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -3718,7 +3756,7 @@
       "risk": "low",
       "specs": [
         "src/components/acp/__tests__/copyActions.test.tsx",
-        "src/components/acp/__tests__/StartupErrorScreen.test.tsx",
+        "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/components/acp/__tests__/BackgroundAgentsPanel.test.tsx",
         "src/components/acp/ToolCards.render.test.tsx",
         "src/components/diff/comments/__tests__/DiffCommentsUserCard.test.tsx",
@@ -3734,7 +3772,7 @@
         "web/src/components/acp/TodoCards.tsx",
         "web/src/components/acp/PlanStrip.tsx",
         "web/src/components/acp/ElicitationAnswerCard.tsx",
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/BackgroundAgentsPanel.tsx",
         "web/src/components/diff/StringDiff.tsx",
         "web/src/components/diff/comments/DiffCommentsUserCard.tsx"
@@ -4225,13 +4263,13 @@
         "src/components/__tests__/SandboxImageBanner.test.tsx",
         "src/components/__tests__/SandboxPullChip.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/acp/__tests__/StartupErrorScreen.test.tsx",
+        "src/components/acp/__tests__/AdapterCard.test.tsx",
         "src/lib/api.test.ts"
       ],
       "components": [
         "web/src/components/SandboxImageBanner.tsx",
         "web/src/hooks/useSandboxImageBanner.ts",
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/SandboxPullChip.tsx",
         "web/src/components/SandboxImageProvider.tsx",
         "web/src/components/TopBar.tsx"
@@ -5345,13 +5383,19 @@
       "id": "acp.startup-error-screen",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/StartupErrorScreen.test.tsx", "tests/acp-startup-error-screen.spec.ts"],
+      "specs": [
+        "src/components/acp/__tests__/AdapterCard.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx",
+        "src/components/acp/cardFocus.test.ts",
+        "src/components/acp/adapterProtocol.test.ts",
+        "tests/acp-startup-error-screen.spec.ts"
+      ],
       "components": [
-        "web/src/components/acp/StartupErrorScreen.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/sidebar/RecreateContainerDialog.tsx"
       ],
-      "notes": "Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. No text uses text-text-dim and some uses text-text-secondary, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch says which side is out of date from the Daemon's expected and received versions (its Debug form \"ProtocolVersion(2)\" or a bare 2): a newer adapter gets update-AoE steps with the Daemon's update_command (aoe update without one) and no Check again; an older one gets update-the-adapter steps, the Daemon's install command with where it runs (inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it), and Check again. An adapter AoE can't install says so. Protocol, wrong-package and non-installable cards offer Use Terminal view, which opens the switch-view dialog without switching, never for observers or where the dashboard can't switch."
+      "notes": "Shown as the card at the end of the transcript, with the transcript and composer kept and Send blocked by \"Update the adapter to send.\" (the card's first step, so \"Update AoE to send.\" for an adapter newer than AoE and \"Update the agent plugin or aoe to send.\" for a rejected plugin hello). The startup error the Daemon pairs with the refusal shows no generic startup banner, so the card alone offers recovery; the empty transcript shows the not-running line, not starter prompts. Copied stays with the command it copied, Recreate's dialog returns focus to Details if a late answer moved Recreate there, and focus inside the card moves on when a fix removes it: to the composer on a fine pointer, else (a phone, or a composer folded or not drawn) the transcript. It arrives compact: label, title, the version line and two actions in one row, with the steps, every other action and the rationale behind Details. Where the web dashboard may install, the row is the state's fix (Update & restart, Try again or Start the container) then Copy update command; where the fix happens elsewhere (a protocol mismatch, the wrong package, an adapter AoE can't update) it is Use Terminal view then Copy update command, which copies the hand-run command, or the AoE update for a newer adapter. A disabled Update & restart is described by a visible line saying to allow installs. Headlines name the Agent from install-info (\"The Agent\" before it answers), say \"in this sandbox\" only for a sandboxed update, and drop \"ACP\"; the update's version line uses the unscoped package name. One button label, Update & restart. While the update runs only it shows: step 2 reads Updating inside the container or Updating <Agent> with the restart hint, the fallback command is hidden and Check again is disabled. A done step 1 is one line. A failed update gets its own Update failed card: npm's exit code on the version line, or the error text with no code, npm's output under Details, Try again, and the fallback command, which wraps and has a bordered Copy button; asserted at desktop and 375px with no sideways scroll. If installs are turned off after the failure, the card shows the permission step and the disabled Try again points at it; a stopped container reported after the failure gets the stopped-container steps instead of the card. The divider above Details is neutral. Steps follow install-info: installs allowed, read-only or CityHall, sandboxed, a stopped container (whose manual steps start with Check again, which starts it), npm-installable. Re-reads it on focus so a setting turned on in the TUI unlocks Update; the in-container command comes from the Daemon. No text uses text-text-dim and some uses text-text-secondary, asserted across install-off, allowed, sandboxed, non-npm and protocol states. A sandboxed Session the Session menu could recreate (shared canRecreateContainer) gets Recreate container in every state once install-info confirms the Sandbox, never on read-only or CityHall; it opens the menu's confirmation, which fits at 375px, and Details describes it in the dialog's terms only where it's offered. A protocol mismatch says which side is out of date from the Daemon's expected and received versions (its Debug form \"ProtocolVersion(2)\" or a bare 2): a newer adapter gets update-AoE steps with the Daemon's update_command (aoe update without one) and no Check again; an older one gets update-the-adapter steps, the Daemon's install command with where it runs (inside this Session's container for a sandboxed Session with no container command, including while install-info loads or when it doesn't answer, and otherwise where the Daemon runs; a stopped container's steps start with Check again, which starts it), and Check again. An adapter AoE can't install says so. Protocol, wrong-package and non-installable cards offer Use Terminal view, which opens the switch-view dialog without switching, never for observers or where the dashboard can't switch."
     },
     {
       "id": "acp.startup-error-banner",
@@ -5372,7 +5416,7 @@
       "risk": "high",
       "specs": [
         "tests/container-gone.spec.ts",
-        "src/components/acp/__tests__/ContainerGoneBanner.test.tsx",
+        "src/components/acp/__tests__/ContainerGoneCard.test.tsx",
         "src/hooks/acpSession/reducer.test.ts",
         "src/hooks/acpSession/stateCache.test.ts",
         "src/components/session-wizard/__tests__/SessionWizard.test.tsx",
@@ -5380,7 +5424,7 @@
         "src/components/acp/QueuedPromptsStrip.test.tsx"
       ],
       "components": [
-        "web/src/components/acp/ContainerGoneBanner.tsx",
+        "web/src/components/acp/ContainerGoneCard.tsx",
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx",
@@ -5390,7 +5434,7 @@
         "web/src/components/MobileMainPane.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "An AgentStartupError with cause container_missing shows this banner instead of the generic one: no Retry or Use Terminal view, Recreate container (primary, full width at 375px) and New Session in the Project, named as its sidebar header (the folder name). The composer is disabled with \"Recreate the container to send messages.\" as its placeholder, since a send would start the Session and rebuild the container without the warning; a queued row's Start and send is disabled with the same reason, and the compaction reminder's Compact now isn't offered; an untyped startup error leaves all three as on main. Recreate confirms through the Session menu's dialog and, once the Daemon accepts it, hands over to the startup line as a Retry does. New Session opens the wizard with the Project, Agent and Structured view (kept over a Terminal view profile default, not over off), Group and title empty, sandbox and yolo from the defaults. The cause is set and cleared wherever the startup error is, a later untyped error replaces it, and it persists with the cached state."
+      "notes": "An AgentStartupError with cause container_missing shows a card at the end of the transcript instead of the generic banner above it: no Retry or Use Terminal view, Recreate container (primary, full width at 375px) and New Session in the Project, named as its sidebar header (the folder name). The composer is disabled with \"Recreate the container to send messages.\" as its placeholder, since a send would start the Session and rebuild the container without the warning; a queued row's Start and send is disabled with the same reason, and the compaction reminder's Compact now isn't offered; an untyped startup error leaves all three as on main. Recreate confirms through the Session menu's dialog and, once the Daemon accepts it, hands over to the startup line as a Retry does. New Session opens the wizard with the Project, Agent and Structured view (kept over a Terminal view profile default, not over off), Group and title empty, sandbox and yolo from the defaults. The cause is set and cleared wherever the startup error is, a later untyped error replaces it, and it persists with the cached state."
     },
     {
       "id": "acp.composer-reason-line",
@@ -5398,26 +5442,58 @@
       "risk": "medium",
       "specs": [
         "tests/acp-composer-reason.spec.ts",
-        "src/components/acp/composerReason.test.ts",
+        "src/components/acp/sessionState.test.ts",
         "src/components/acp/Composer.test.tsx",
         "src/components/acp/__tests__/SessionBanners.test.tsx"
       ],
       "components": [
-        "web/src/components/acp/composerReason.ts",
+        "web/src/components/acp/sessionState.ts",
         "web/src/components/acp/Composer.tsx",
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/SessionBanners.tsx"
       ],
-      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, only a blocking reason shows, since a send that fails then is not kept; until then a stopped Session keeps its line. Unreachable, Send keeps its plain name with \"Can't reach the Daemon right now.\" as its tooltip, in place of its own promise to send on resume or reconnect, idle or mid-turn. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The Stopped banner offers a send where the server takes prompts and the Daemon is reachable (a writable CityHall too, where a send wakes the Worker) and Reconnect only where it allows a restart, so a read-only Daemon offers neither."
+      "notes": "A line under the composer says what Send does when it won't simply send: a new Session starting, a Worker restarting, and a stopped Session (Send starts it, then sends). The line is the field's description, Send's accessible name and, once there is text, its tooltip, and sits in a polite status region that stays mounted. A blocking reason (a container that is gone, then a read-only Daemon) wins and shows as the placeholder, Send's name and tooltip, with no line; then the state cards' order (#6872). A rate-limit park is not read as stopped and has no line: Send tries again now. Once a failed session list read marks the Daemon unreachable, only a blocking reason shows, since a send that fails then is not kept; until then a stopped Session keeps its line. Unreachable, Send keeps its plain name with \"Can't reach the Daemon right now.\" as its tooltip, in place of its own promise to send on resume or reconnect, idle or mid-turn. The browser's offline event is not used: a loopback Daemon stays reachable offline. While a Clear holds Send off, Send is named plainly, connected or not. The line and the card at the end of the transcript come from one picker, so they never disagree (acp.state-card-stopped)."
+    },
+    {
+      "id": "acp.state-cards-phone",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/acp-state-cards-phone.spec.ts"],
+      "components": [
+        "web/src/components/acp/StateCard.tsx",
+        "web/src/components/acp/ContainerGoneCard.tsx",
+        "web/src/components/acp/AdapterCard.tsx",
+        "web/src/components/acp/StructuredView.tsx"
+      ],
+      "notes": "On the iPhone 13 profile the gone-container, stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and each fix works there: Recreate container opens its confirmation, Start spawns the Worker, and Use Terminal view opens the switch-view dialog. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view (#6872)."
+    },
+    {
+      "id": "acp.state-card-stopped",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/acp-composer-reason.spec.ts",
+        "src/components/acp/sessionState.test.ts",
+        "src/components/acp/__tests__/StateCard.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx",
+        "tests/acp-state-cards-phone.spec.ts"
+      ],
+      "components": [
+        "web/src/components/acp/sessionState.ts",
+        "web/src/components/acp/StateCard.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SessionBanners.tsx"
+      ],
+      "notes": "A stopped Worker with nothing else to explain it (not trashed, archived, snoozed or stopping, and no startup error) shows one card at the end of the transcript, after the approval and question cards, in place of the old banner over it: titled with the Agent (\"Claude Code is stopped\"), saying a send starts it again where the server takes prompts and the Daemon is reachable (a writable CityHall too, where a send wakes the Worker), and offering Start only where the server allows a restart, so a read-only Daemon offers neither. Start spawns the Worker as Reconnect did and says so, or names a refused start above whatever card the Session comes back to, even when the refusal arrives after starting removed the card; a restart that failed after its stop shows on the card with a note to send again once the Agent starts. A start under way shows no card, as its own line covers it. The picker that chooses the card also gives the line under the composer, one card at a time (#6872)."
     },
     {
       "id": "acp.container-gone-read-only",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/container-gone.spec.ts", "src/components/acp/__tests__/ContainerGoneBanner.test.tsx"],
-      "components": ["web/src/components/acp/ContainerGoneBanner.tsx"],
-      "notes": "Where the server refuses a restart (read-only and CityHall), the banner keeps the heading and says \"This Session's sandbox container is gone. Ask the owner to recreate the container.\" whatever the Session's state, offers no actions, and the composer's placeholder says the same; Details still shows the server's message."
+      "specs": ["tests/container-gone.spec.ts", "src/components/acp/__tests__/ContainerGoneCard.test.tsx"],
+      "components": ["web/src/components/acp/ContainerGoneCard.tsx"],
+      "notes": "Where the server refuses a restart (read-only and CityHall), the card keeps the heading and says \"This Session's sandbox container is gone. Ask the owner to recreate the container.\" whatever the Session's state, offers no actions, and the composer's placeholder says the same; Details still shows the server's message."
     },
     {
       "id": "acp.container-gone-recreate-unavailable",
@@ -5426,17 +5502,17 @@
       "issue": "https://github.com/agent-of-empires/agent-of-empires/issues/5729",
       "specs": [
         "tests/container-gone.spec.ts",
-        "src/components/acp/__tests__/ContainerGoneBanner.test.tsx",
+        "src/components/acp/__tests__/ContainerGoneCard.test.tsx",
         "src/components/__tests__/SessionRowSiblingTargets.test.tsx"
       ],
       "components": [
-        "web/src/components/acp/ContainerGoneBanner.tsx",
+        "web/src/components/acp/ContainerGoneCard.tsx",
         "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/MobileMainPane.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "#5729: the banner line, the read-only line and the composer's reason come from one remedy over recreateContainerBlock, the predicate behind the Session menu's Recreate container. Recreate is offered only when that predicate allows it; an archived Session says to unarchive it from the sidebar, a trashed one to restore it from Trash (with a Restore button where the view has one), and one being deleted to wait, with the composer saying the same where it's shown; one being created shows its creation view instead. Archived and trashed Sessions have no composer."
+      "notes": "#5729: the card's line, the read-only line and the composer's reason come from one remedy over recreateContainerBlock, the predicate behind the Session menu's Recreate container. Recreate is offered only when that predicate allows it; an archived Session says to unarchive it from the sidebar, a trashed one to restore it from Trash (with a Restore button where the view has one), and one being deleted to wait, with the composer saying the same where it's shown; one being created shows its creation view instead. Archived and trashed Sessions have no composer."
     },
     {
       "id": "acp.startup-error-banner-actions",
@@ -7355,9 +7431,14 @@
       "id": "settings.linux-only-pages",
       "kind": "mocked-playwright",
       "risk": "low",
-      "specs": ["tests/settings-linux-only.spec.ts"],
+      "specs": [
+        "tests/settings-linux-only.spec.ts",
+        "src/components/__tests__/SettingsView.test.tsx",
+        "src/components/settings/__tests__/settingsRoutes.test.ts",
+        "src/hooks/__tests__/useSettingsCommands.test.tsx"
+      ],
       "components": ["web/src/components/SettingsView.tsx"],
-      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. On any other or unknown platform the page, its search hits and its command palette entries are left out, and its URL opens another page. #6415."
+      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415."
     },
     {
       "id": "settings.search-empty-state",
