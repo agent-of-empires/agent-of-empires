@@ -556,7 +556,22 @@ test.describe("Plugin pages (#4460)", () => {
     const pageBox = async () => (await page.getByTestId("plugin-page-frame").boundingBox())!;
     const paneBox = async () => (await page.getByTestId("plugin-page-split-session").boundingBox())!;
     const divider = page.getByRole("separator", { name: "Resize split" });
-    const belowCols = lastResizeCols(live)!;
+    // Once two reads in a row agree, the terminal has fitted its pane.
+    const settledCols = async () => {
+      let last: number | undefined;
+      await expect
+        .poll(
+          () => {
+            const previous = last;
+            last = lastResizeCols(live);
+            return last !== undefined && last === previous;
+          },
+          { intervals: [300] },
+        )
+        .toBe(true);
+      return last!;
+    };
+    const belowCols = await settledCols();
     const below = await paneBox();
     expect(below.y).toBeGreaterThanOrEqual((await pageBox()).y + (await pageBox()).height);
 
@@ -578,20 +593,26 @@ test.describe("Plugin pages (#4460)", () => {
     await page.mouse.up();
     expect((await paneBox()).width).toBeGreaterThan(right.width + 180);
     await expect.poll(() => lastResizeCols(live)!).toBeGreaterThan(besideCols);
+    const draggedCols = await settledCols();
 
     await page.getByRole("button", { name: "Maximize session" }).click();
     await page.getByRole("button", { name: "Restore split" }).click();
 
     // Too narrow for two columns: below, with the choice kept for a wider window.
+    await page.getByRole("button", { name: "Show session below" }).focus();
     await page.setViewportSize({ width: 1000, height: 800 });
     await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
     await expect(page.getByRole("button", { name: /^Show session/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Split view" })).toBeFocused();
+    await expect.poll(() => lastResizeCols(live)).not.toBe(draggedCols);
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(divider).toHaveAttribute("aria-orientation", "vertical");
+    await expect.poll(() => lastResizeCols(live)).toBe(draggedCols);
 
     await page.getByRole("button", { name: "Show session below" }).click();
     await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
     expect((await paneBox()).height).toBe(below.height);
+    await expect.poll(() => lastResizeCols(live)).toBe(belowCols);
 
     expect(await frame.evaluate("window.kept")).toBe(true);
     await expect(page.locator("[data-live-content]").first()).toContainText("$ draft");

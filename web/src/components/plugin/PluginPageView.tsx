@@ -112,7 +112,13 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
 function pushChangedModes(
   port: { current: MessagePort | null },
   pushed: { current: string | null },
-  context: { readOnly: boolean; cityhall: boolean; pluginId: string; pageId: string; link: string | null },
+  context: {
+    readOnly: boolean;
+    cityhall: boolean;
+    pluginId: string;
+    pageId: string;
+    link: string | null;
+  },
 ) {
   const modes = `${context.readOnly}:${context.cityhall}`;
   if (!port.current || pushed.current === modes) return;
@@ -202,7 +208,12 @@ export function PluginPageView({
   const [attempt, setAttempt] = useState(0);
   // Keyed by URL, not the page object, which a poll replaces whenever any plugin's pages change.
   const pageUrl = page?.url;
-  const [minted, setMinted] = useState<{ url: string; attempt: number; ok: boolean; nonce: string } | null>(null);
+  const [minted, setMinted] = useState<{
+    url: string;
+    attempt: number;
+    ok: boolean;
+    nonce: string;
+  } | null>(null);
   const [lost, setLost] = useState(false);
   // Each keyed by attempt, so a retry starts hidden and unexpired.
   const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
@@ -487,9 +498,17 @@ function SplitControls({ split }: { split: SplitControl }) {
   const SplitIcon = beside ? Columns2 : PanelBottom;
   const SideIcon = beside ? Rows2 : Columns2;
   const sideLabel = beside ? "Show session below" : "Show session beside";
+  const splitButton = useRef<HTMLButtonElement>(null);
+  // A narrowed window removes the side button; focus on it moves to its neighbour, not the document body.
+  const keepFocus = useCallback((button: HTMLButtonElement) => {
+    return () => {
+      if (document.activeElement === button) splitButton.current?.focus();
+    };
+  }, []);
   return (
     <>
       <button
+        ref={splitButton}
         type="button"
         onClick={split.toggle}
         className={`${SPLIT_BUTTON} ${split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"}`}
@@ -501,6 +520,7 @@ function SplitControls({ split }: { split: SplitControl }) {
       </button>
       {split.toggleSide && (
         <button
+          ref={keepFocus}
           type="button"
           onClick={split.toggleSide}
           className={`${SPLIT_BUTTON} text-text-dim hover:text-text-secondary`}
@@ -579,7 +599,9 @@ function SplitLayout({
   const { storageKey, size, separator, cursor, growKey, shrinkKey } = SPLIT_SIDES[side];
   const [fractions, setFractions] = useState(() => ({ below: loadSplit("below"), beside: loadSplit("beside") }));
   const fraction = fractions[side];
-  const [dragging, setDragging] = useState(false);
+  // The side being dragged: a window resized across the breakpoint mid-drag ends the drag instead of resizing the other side.
+  const [dragged, setDragged] = useState<SplitSide | null>(null);
+  const dragging = dragged === side;
   const ref = useRef<HTMLDivElement>(null);
 
   const settle = (next: number) => {
@@ -609,8 +631,7 @@ function SplitLayout({
       setFractions((f) => ({ ...f, [side]: next }));
     };
     const onUp = () => {
-      setDragging(false);
-      if (latest !== null) safeSetItem(storageKey, String(latest));
+      setDragged(null);
       window.dispatchEvent(new Event("resize"));
     };
     document.addEventListener("mousemove", onMove);
@@ -622,6 +643,8 @@ function SplitLayout({
       document.removeEventListener("mouseup", onUp);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      setDragged(null);
+      if (latest !== null) safeSetItem(storageKey, String(latest));
     };
   }, [dragging, side, size, storageKey, cursor]);
 
@@ -647,7 +670,7 @@ function SplitLayout({
             data-testid="plugin-page-split-resize"
             onMouseDown={(e) => {
               e.preventDefault();
-              setDragging(true);
+              setDragged(side);
             }}
             onKeyDown={(e) => {
               const next = keySteps[e.key];

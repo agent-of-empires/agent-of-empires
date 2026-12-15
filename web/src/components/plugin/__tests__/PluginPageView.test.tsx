@@ -753,6 +753,30 @@ describe("PluginPageView", () => {
     expect(screen.getByText("session s")).toBe(view);
   });
 
+  it("ends a drag and hands focus on when the window narrows past the room for two columns", async () => {
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    localStorage.setItem("aoe-plugin-page-split-beside:acme.kit/board", "true");
+    const { rerender } = await readyFrame();
+    const pane = screen.getByTestId("plugin-page-split-session");
+    pane.parentElement!.getBoundingClientRect = () =>
+      ({ right: 1000, width: 1000, bottom: 800, height: 800 }) as DOMRect;
+    screen.getByRole("button", { name: "Show session below" }).focus();
+    fireEvent.mouseDown(screen.getByRole("separator", { name: "Resize split" }));
+    fireEvent.mouseMove(document, { clientX: 700 });
+
+    h.roomForBeside = false;
+    rerender(<Host />);
+    expect(localStorage.getItem("aoe-plugin-page-split-width")).toBe("0.3");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Split view" }));
+    // The drag is over: neither side follows the mouse, even once there is room again.
+    fireEvent.mouseMove(document, { clientX: 500, clientY: 200 });
+    expect(pane.style.height).toBe("50%");
+    h.roomForBeside = true;
+    rerender(<Host />);
+    fireEvent.mouseMove(document, { clientX: 500, clientY: 200 });
+    expect(pane.style.width).toBe("30%");
+  });
+
   it("reopens a page with the side its viewer chose", async () => {
     localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
     localStorage.setItem("aoe-plugin-page-split-beside:acme.kit/board", "true");
