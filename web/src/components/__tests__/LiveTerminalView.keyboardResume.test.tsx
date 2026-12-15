@@ -755,3 +755,25 @@ describe("LiveTerminalView key bar setting", () => {
     }
   });
 });
+
+describe("LiveTerminalView Ctrl while typing", () => {
+  it("shows Ctrl after Type in terminal, hides it when the keyboard closes, and keeps a latch", async () => {
+    localStorage.removeItem("aoe-web-settings");
+    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
+    await screen.findByRole("button", { name: TYPE });
+    expect(screen.queryByRole("button", { name: "Ctrl" }), "closed").toBeNull();
+    expect(screen.getByRole("button", { name: "Escape" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: TYPE }));
+    const ctrl = screen.getByRole("button", { name: "Ctrl" });
+    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(ctrl);
+    expect(ctrl.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide keyboard" }));
+    expect(screen.queryByRole("button", { name: "Ctrl" }), "hidden again").toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: TYPE }));
+    expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("true");
+  });
+});

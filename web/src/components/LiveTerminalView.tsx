@@ -4,6 +4,7 @@ import { useIsCoarsePointer } from "../hooks/useIsCoarsePointer";
 import { frameLines, useLiveTerminal } from "../hooks/useLiveTerminal";
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import { useMobileKeyBar } from "../lib/mobileKeyBar";
+import { visibleToolbarKeys } from "../lib/terminalToolbarKeys";
 import { MobileTerminalToolbar } from "./MobileTerminalToolbar";
 import { TerminalComposeSheet } from "./TerminalComposeSheet";
 import { composeDraftKey, useComposeDraftSaved } from "../lib/terminalComposeDrafts";
@@ -176,9 +177,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // iOS can drop the keyboard and keep the focus, as after an app switch.
   const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
-  // Mounted before the socket opens, like the typing bar, so the first resize counts it. With no keys the toolbar
-  // renders nothing, so the bar keeps the bottom edge.
-  const keyRowShown = !readOnly && coarse && showKeyBar && webSettings.mobileToolbarKeys.length > 0;
+  // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
+  // left the toolbar renders nothing, so the bar keeps the bottom edge.
+  const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal);
+  const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
   // Always the row is part of the layout and counts.
@@ -750,7 +752,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
       {keyRowShown && (
         <MobileTerminalToolbar
-          keys={webSettings.mobileToolbarKeys}
+          keys={toolbarKeys}
           // A hidden terminal stays mounted, so going inactive must end a hold in progress too.
           disabled={!live.state.connected || !active}
           captureWriteAdmission={captureWriteAdmission}

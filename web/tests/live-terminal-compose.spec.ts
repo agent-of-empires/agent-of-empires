@@ -134,7 +134,11 @@ test.describe("Live terminal mobile controls", () => {
     const handle = await openLiveTerminal(page, { mobile: true });
     const row = ["Escape", "Tab", "Paste from clipboard"];
     for (const name of [...row, "Enter"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
-    // Ctrl is in the catalog, not the default row.
+    // Ctrl is drawn only while the keyboard is open.
+    await expect(page.getByRole("button", { name: "Ctrl", exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: /^Type in terminal/ }).tap();
+    await expect(page.getByRole("button", { name: "Ctrl", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Hide keyboard" }).tap();
     await expect(page.getByRole("button", { name: "Ctrl", exact: true })).toHaveCount(0);
     // Compose sits in the typing bar, not the row.
     await expect(page.locator("[data-terminal-toolbar]").getByRole("button", { name: "Compose" })).toHaveCount(0);
