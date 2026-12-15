@@ -5070,6 +5070,17 @@
       "components": ["web/src/components/acp/WrapToggle.tsx"]
     },
     {
+      "id": "acp.tool-payload",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "src/lib/toolPayload.test.ts",
+        "src/components/acp/ToolCards.render.test.tsx",
+        "tests/acp-tool-payload.spec.ts"
+      ],
+      "components": ["web/src/components/acp/ToolPayload.tsx", "web/src/lib/toolPayload.ts"]
+    },
+    {
       "id": "acp.tool-run-folding",
       "kind": "mocked-playwright",
       "risk": "medium",
