@@ -2,8 +2,9 @@
 //!
 //! Profile-on-restart means a heavy respawn that re-applies the new
 //! profile's env (CLAUDE_CONFIG_DIR, API keys, MCP servers). Picking a
-//! profile auto-populates the tool from `config.session.default_tool`,
-//! mirroring `NewSessionDialog::reload_config_defaults`. A manual tool
+//! profile lists that profile's agents and selects the session's agent in
+//! its own profile, else the profile's `default_tool`, mirroring
+//! `NewSessionDialog::reload_config_defaults`. A manual tool
 //! override does not snap the profile, so users can keep the profile
 //! and swap only the engine.
 
@@ -14,6 +15,7 @@ use tui_input::Input;
 
 use super::DialogResult;
 use crate::session::config::profile_config::resolve_config_or_warn;
+use crate::tmux::AvailableTools;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::{
     handle_tool_config_key, profile_cycler_spans, render_tool_config_overlay, tool_cycler_spans,
@@ -43,6 +45,7 @@ pub struct RestartDialog {
     current_command_override: String,
     current_extra_args: String,
     available_profiles: Vec<String>,
+    cached_tools: AvailableTools,
     available_tools: Vec<String>,
     profile_index: usize,
     tool_index: usize,
@@ -74,27 +77,24 @@ impl RestartDialog {
         current_command_override: &str,
         current_extra_args: &str,
         available_profiles: Vec<String>,
-        available_tools: Vec<String>,
+        cached_tools: AvailableTools,
     ) -> Self {
         let profile_index = available_profiles
             .iter()
             .position(|p| p == current_profile)
             .unwrap_or(0);
-        let tool_index = available_tools
-            .iter()
-            .position(|t| t == current_tool)
-            .unwrap_or(0);
 
-        Self {
+        let mut dialog = Self {
             current_title: current_title.to_string(),
             current_profile: current_profile.to_string(),
             current_tool: current_tool.to_string(),
             current_command_override: current_command_override.to_string(),
             current_extra_args: current_extra_args.to_string(),
             available_profiles,
-            available_tools,
+            cached_tools,
+            available_tools: Vec::new(),
             profile_index,
-            tool_index,
+            tool_index: 0,
             focused_field: 0,
             command_override: Input::new(current_command_override.to_string()),
             extra_args: Input::new(current_extra_args.to_string()),
@@ -104,7 +104,9 @@ impl RestartDialog {
             profile_selector_area: Rect::default(),
             tool_selector_area: Rect::default(),
             hover: HoverState::default(),
-        }
+        };
+        dialog.reload_tools_for_profile();
+        dialog
     }
 
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<DialogResult<RestartData>> {
@@ -122,9 +124,7 @@ impl RestartDialog {
             self.focused_field = 0;
             if !self.available_profiles.is_empty() {
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
-                // Mirror keyboard cycling: when the profile changes,
-                // re-resolve the tool default so the picker updates too.
-                self.sync_tool_from_profile();
+                self.reload_tools_for_profile();
             }
             return Some(DialogResult::Continue);
         }
@@ -157,22 +157,6 @@ impl RestartDialog {
         )
     }
 
-    /// Re-resolve the default tool for the currently selected profile
-    /// and snap `tool_index` accordingly, matching the keyboard's
-    /// "cycle profile -> auto-pick its default_tool" behavior.
-    fn sync_tool_from_profile(&mut self) {
-        let Some(profile) = self.selected_profile().map(String::from) else {
-            return;
-        };
-        let cfg = resolve_config_or_warn(&profile);
-        if let Some(default_tool) = cfg.session.default_tool.as_ref() {
-            if let Some(idx) = self.available_tools.iter().position(|t| t == default_tool) {
-                self.tool_index = idx;
-            }
-        }
-        self.reload_tool_config();
-    }
-
     /// Returns the selected profile, or `None` if no profiles are
     /// available. The dialog refuses to submit in the `None` case; the
     /// no-profile state is only reachable via a bad config, but the
@@ -189,21 +173,29 @@ impl RestartDialog {
             .map(String::as_str)
     }
 
-    /// Profile change snaps tool to the profile's `default_tool` if that tool
-    /// exists in `available_tools`; otherwise leaves tool_index where it was.
-    /// Mirrors NewSessionDialog::reload_config_defaults so the behavior of
-    /// "picking a profile pre-populates the AI engine" matches across the
-    /// New / Rename / Restart modals.
-    fn reload_tool_from_profile(&mut self) {
+    /// Relist the selected profile's agents and select one.
+    fn reload_tools_for_profile(&mut self) {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
+        let previous = self
+            .selected_tool()
+            .unwrap_or(&self.current_tool)
+            .to_string();
         let config = resolve_config_or_warn(&profile);
-        if let Some(ref default_tool) = config.session.default_tool {
-            if let Some(idx) = self.available_tools.iter().position(|t| t == default_tool) {
-                self.tool_index = idx;
-            }
+        let mut tools = self.cached_tools.for_session(&config.session);
+        let on_own_profile = profile == self.current_profile;
+        if on_own_profile {
+            tools = tools.with_tool(&self.current_tool);
         }
+        self.available_tools = tools.into_list();
+        let position = |tool: &str| self.available_tools.iter().position(|t| t == tool);
+        self.tool_index = on_own_profile
+            .then(|| position(&self.current_tool))
+            .flatten()
+            .or_else(|| config.session.default_tool.as_deref().and_then(position))
+            .or_else(|| position(&previous))
+            .unwrap_or(0);
         self.reload_tool_config();
     }
 
@@ -215,11 +207,11 @@ impl RestartDialog {
         let Some(profile) = self.selected_profile().map(str::to_string) else {
             return;
         };
-        let tool = self
-            .selected_tool()
-            .or_else(|| self.available_tools.first().map(String::as_str))
-            .unwrap_or("claude")
-            .to_string();
+        let Some(tool) = self.selected_tool().map(str::to_string) else {
+            self.extra_args = Input::default();
+            self.command_override = Input::default();
+            return;
+        };
 
         // Round-trip guard: if the user cycled away and landed back on the
         // session's original profile + tool, restore the instance's live
@@ -271,6 +263,7 @@ impl RestartDialog {
         if key.code == KeyCode::Char('p')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && self.is_tool_field()
+            && self.selected_tool().is_some()
         {
             self.tool_config_mode = true;
             self.tool_config_focused_field = 0;
@@ -285,16 +278,15 @@ impl RestartDialog {
                     // whether to keep the dialog open or close it.
                     return DialogResult::Continue;
                 };
-                let new_tool = self.selected_tool().map(str::to_string);
+                let Some(new_tool) = self.selected_tool().map(str::to_string) else {
+                    return DialogResult::Continue;
+                };
                 let profile = if new_profile == self.current_profile {
                     None
                 } else {
                     Some(new_profile)
                 };
-                let tool = match new_tool {
-                    Some(t) if t == self.current_tool => None,
-                    other => other,
-                };
+                let tool = (new_tool != self.current_tool).then_some(new_tool);
                 let extra_args = {
                     let value = self.extra_args.value().trim().to_string();
                     if value == self.current_extra_args.trim() {
@@ -343,7 +335,7 @@ impl RestartDialog {
                 } else {
                     self.profile_index - 1
                 };
-                self.reload_tool_from_profile();
+                self.reload_tools_for_profile();
                 DialogResult::Continue
             }
             KeyCode::Right | KeyCode::Char(' ') if self.is_profile_field() => {
@@ -351,7 +343,7 @@ impl RestartDialog {
                     return DialogResult::Continue;
                 }
                 self.profile_index = (self.profile_index + 1) % self.available_profiles.len();
-                self.reload_tool_from_profile();
+                self.reload_tools_for_profile();
                 DialogResult::Continue
             }
             KeyCode::Left if self.is_tool_field() => {
@@ -437,6 +429,13 @@ impl RestartDialog {
         self.profile_selector_area = chunks[4];
         self.render_tool_selector(frame, chunks[5], theme);
         self.tool_selector_area = chunks[5];
+        if let (Some(profile), None) = (self.selected_profile(), self.selected_tool()) {
+            let error = Line::styled(
+                super::no_agent_error(profile),
+                Style::default().fg(theme.error),
+            );
+            frame.render_widget(Paragraph::new(error), chunks[6]);
+        }
         self.render_hints(frame, chunks[7], theme);
 
         if let Some(rect) = self
@@ -446,13 +445,7 @@ impl RestartDialog {
             paint_hover_bg(frame, rect, theme.selection);
         }
 
-        if self.tool_config_mode {
-            let selected_tool = self
-                .available_tools
-                .get(self.tool_index)
-                .or_else(|| self.available_tools.first())
-                .map(String::as_str)
-                .unwrap_or("claude");
+        if let (true, Some(selected_tool)) = (self.tool_config_mode, self.selected_tool()) {
             self.tool_config_rects = render_tool_config_overlay(
                 frame,
                 area,
@@ -487,28 +480,26 @@ impl RestartDialog {
     /// digit hotkeys, so it keeps the `[n/m]` badge; the "(configured)" summary
     /// and Ctrl+P hint make the tool-config overlay discoverable inline.
     fn render_tool_selector(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let value = self
-            .available_tools
-            .get(self.tool_index)
-            .map(String::as_str)
-            .unwrap_or("(none)");
+        let selected_tool = self.selected_tool();
         let mut spans = tool_cycler_spans(
             "Tool:",
-            value,
+            selected_tool.unwrap_or("(none)"),
             self.tool_index,
             self.available_tools.len(),
             false,
             self.is_tool_field(),
             theme,
         );
-        let has_config =
-            !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
-        spans.extend(tool_row_suffix_spans(
-            value,
-            has_config,
-            self.is_tool_field(),
-            theme,
-        ));
+        if let Some(tool) = selected_tool {
+            let has_config =
+                !self.extra_args.value().is_empty() || !self.command_override.value().is_empty();
+            spans.extend(tool_row_suffix_spans(
+                tool,
+                has_config,
+                self.is_tool_field(),
+                theme,
+            ));
+        }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -532,6 +523,7 @@ impl RestartDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::test_support::{declare_profile_agents, isolate_app_dir};
     use crate::tui::dialogs::test_keys::{ctrl_key, key, shift_key};
 
     fn profiles() -> Vec<String> {
@@ -541,11 +533,8 @@ mod tests {
             .collect()
     }
 
-    fn tools() -> Vec<String> {
-        ["claude", "codex", "settl"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+    fn tools() -> AvailableTools {
+        AvailableTools::with_tools(&["claude", "codex", "pi"])
     }
 
     /// A dialog with no pre-existing command override or extra args.
@@ -583,13 +572,17 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn new_seeds_from_the_current_session() {
+        let _home = isolate_app_dir();
         let d = RestartDialog::new("My Sess", "work", "codex", "", "", profiles(), tools());
         assert_eq!((d.profile_index, d.tool_index, d.focused_field), (1, 1, 0));
 
-        // A profile or tool that is no longer listed falls back to the first.
-        let d = RestartDialog::new("S", "ghost", "ghost-tool", "", "", profiles(), tools());
-        assert_eq!((d.profile_index, d.tool_index), (0, 0));
+        // A profile that is no longer listed falls back to the first.
+        for (tool, index) in [("ghost-tool", 0), ("pi", 2)] {
+            let d = RestartDialog::new("S", "ghost", tool, "", "", profiles(), tools());
+            assert_eq!((d.profile_index, d.tool_index), (0, index), "{tool}");
+        }
 
         let d = configured();
         assert_eq!(d.command_override.value(), "claude-wrapper");
@@ -598,7 +591,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn submits_only_what_changed() {
+        let _home = isolate_app_dir();
         let unchanged = submitted(dialog().handle_key(key(KeyCode::Enter)));
         assert_eq!(unchanged.profile, None);
         assert_eq!(unchanged.tool, None);
@@ -636,7 +631,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tab_and_arrows_move_focus_and_cycle_the_profile() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         for expected in [1, 0] {
             d.handle_key(key(KeyCode::Tab));
@@ -665,6 +662,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn cycling_the_tool_leaves_the_profile_and_live_overrides_intact() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.focused_field = 1;
         for (code, expected) in [(KeyCode::Right, 1), (KeyCode::Left, 0), (KeyCode::Left, 2)] {
@@ -696,7 +694,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tool_config_overlay_opens_only_from_the_tool_field() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.handle_key(ctrl_key(KeyCode::Char('p')));
         assert!(!d.tool_config_mode, "profile field has no overlay");
@@ -704,7 +704,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn tool_config_edits_both_fields_and_submits_them() {
+        let _home = isolate_app_dir();
         let mut d = with_overlay();
         d.handle_key(key(KeyCode::Char('z')));
         assert_eq!(d.command_override.value(), "z");
@@ -736,7 +738,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn clicks_in_the_overlay_focus_a_field_and_a_miss_changes_nothing() {
+        let _home = isolate_app_dir();
         let mut d = with_overlay();
         // Staged manually; the real rects come from render().
         d.tool_config_rects = vec![(0, Rect::new(2, 4, 60, 1)), (1, Rect::new(2, 6, 60, 1))];
@@ -754,7 +758,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn hover_highlights_a_selector_without_moving_focus() {
+        let _home = isolate_app_dir();
         let mut d = dialog();
         d.profile_selector_area = Rect::new(2, 4, 50, 1);
         d.tool_selector_area = Rect::new(2, 5, 50, 1);
@@ -766,7 +772,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn deprecated_tool_badge_survives_a_constrained_configured_row() {
+        let _home = isolate_app_dir();
         // Real geometry: 64 columns leaves a 60-column inner row. With three
         // tools, a command override and extra args, the lifecycle suffix has
         // to survive the trailing configuration metadata.
@@ -780,10 +788,7 @@ mod tests {
                 "custom-wrapper",
                 "--model long --verbose",
                 vec!["default".to_string()],
-                ["claude", "codex", "gemini"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
+                AvailableTools::with_tools(&["claude", "codex", "gemini"]),
             );
             dialog.focused_field = 1;
             let mut terminal = Terminal::new(TestBackend::new(64, 14)).expect("terminal");
@@ -809,5 +814,246 @@ mod tests {
                 assert!(content.contains("(configured) Ctrl+P"), "{content}");
             }
         }
+    }
+
+    enum Act {
+        Open,
+        Press(KeyCode),
+        Click,
+    }
+
+    type Profile<'a> = (&'a str, &'a [&'a str], Option<&'a str>);
+    type Step<'a> = (Act, &'a [&'a str], &'a str);
+
+    struct Case<'a> {
+        name: &'a str,
+        session_profile: &'a str,
+        session_tool: &'a str,
+        profiles: &'a [Profile<'a>],
+        steps: &'a [Step<'a>],
+    }
+
+    const RIGHT: Act = Act::Press(KeyCode::Right);
+    const LEFT: Act = Act::Press(KeyCode::Left);
+    const CACHED: &[&str] = &["claude", "codex"];
+    const ALPHA_LIST: &[&str] = &["claude", "codex", "alpha-agent"];
+    const ALPHA_AND_REMOVED: &[&str] = &["claude", "codex", "alpha-agent", "removed-agent"];
+    const BETA_LIST: &[&str] = &["claude", "codex", "beta-agent"];
+    const ALPHA_AGENT: Profile = ("alpha", &["alpha-agent"], None);
+    const PLAIN_ALPHA: Profile = ("alpha", &[], None);
+    const PLAIN_BETA: Profile = ("beta", &[], None);
+
+    #[test]
+    #[serial_test::serial]
+    fn the_agent_list_and_selection_follow_the_selected_profile() {
+        let cases = [
+            Case {
+                name: "each profile lists its own custom agent",
+                session_profile: "alpha",
+                session_tool: "claude",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], None)],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "claude"),
+                    (RIGHT, BETA_LIST, "claude"),
+                    (LEFT, ALPHA_LIST, "claude"),
+                ],
+            },
+            Case {
+                name: "an uninstalled built-in stays listed and selected in its own profile",
+                session_profile: "alpha",
+                session_tool: "gemini",
+                profiles: &[PLAIN_ALPHA, PLAIN_BETA],
+                steps: &[
+                    (Act::Open, &["claude", "codex", "gemini"], "gemini"),
+                    (RIGHT, CACHED, "claude"),
+                    (LEFT, &["claude", "codex", "gemini"], "gemini"),
+                ],
+            },
+            Case {
+                name: "a removed custom agent stays listed and selected",
+                session_profile: "alpha",
+                session_tool: "removed-agent",
+                profiles: &[ALPHA_AGENT, PLAIN_BETA],
+                steps: &[(Act::Open, ALPHA_AND_REMOVED, "removed-agent")],
+            },
+            Case {
+                name: "a default agent declared in the profile is selected",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], Some("beta-agent"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, BETA_LIST, "beta-agent"),
+                ],
+            },
+            Case {
+                name: "the profile's default wins over the agent selected before",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[
+                    ALPHA_AGENT,
+                    ("beta", &["alpha-agent", "beta-agent"], Some("beta-agent")),
+                ],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (
+                        RIGHT,
+                        &["claude", "codex", "alpha-agent", "beta-agent"],
+                        "beta-agent",
+                    ),
+                ],
+            },
+            Case {
+                name: "no default selects the first agent",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, PLAIN_BETA],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, CACHED, "claude"),
+                ],
+            },
+            Case {
+                name: "an unlisted default selects the first agent",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &[], Some("ghost"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (RIGHT, CACHED, "claude"),
+                ],
+            },
+            Case {
+                name: "a listed agent stays selected when its position changes",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["aaa-extra", "alpha-agent"], None)],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (
+                        RIGHT,
+                        &["claude", "codex", "aaa-extra", "alpha-agent"],
+                        "alpha-agent",
+                    ),
+                ],
+            },
+            Case {
+                name: "away and back selects the session's agent, not the profile default",
+                session_profile: "alpha",
+                session_tool: "codex",
+                profiles: &[("alpha", &[], Some("claude")), PLAIN_BETA],
+                steps: &[
+                    (Act::Open, CACHED, "codex"),
+                    (RIGHT, CACHED, "codex"),
+                    (LEFT, CACHED, "codex"),
+                ],
+            },
+            Case {
+                name: "click on Profile lists the next profile's agents and selects its default",
+                session_profile: "alpha",
+                session_tool: "alpha-agent",
+                profiles: &[ALPHA_AGENT, ("beta", &["beta-agent"], Some("codex"))],
+                steps: &[
+                    (Act::Open, ALPHA_LIST, "alpha-agent"),
+                    (Act::Click, BETA_LIST, "codex"),
+                ],
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let _home = isolate_app_dir();
+            for (profile, agents, default_tool) in case.profiles {
+                declare_profile_agents(profile, agents, *default_tool);
+            }
+            let mut d = RestartDialog::new(
+                "S",
+                case.session_profile,
+                case.session_tool,
+                "",
+                "",
+                case.profiles
+                    .iter()
+                    .map(|(profile, ..)| profile.to_string())
+                    .collect(),
+                AvailableTools::with_tools(CACHED),
+            );
+            d.profile_selector_area = Rect::new(2, 4, 50, 1);
+            for (index, (act, listed, selected)) in case.steps.iter().enumerate() {
+                match act {
+                    Act::Open => {}
+                    Act::Press(code) => {
+                        d.handle_key(key(*code));
+                    }
+                    Act::Click => {
+                        d.handle_click(4, 4);
+                    }
+                }
+                let kept = *selected == case.session_tool;
+                let submitted = submitted(d.handle_key(key(KeyCode::Enter)));
+                let observed = (
+                    d.available_tools.clone(),
+                    d.selected_tool().map(str::to_string),
+                    submitted.tool,
+                );
+                let expected = (
+                    listed
+                        .iter()
+                        .map(|tool| tool.to_string())
+                        .collect::<Vec<_>>(),
+                    Some(selected.to_string()),
+                    (!kept).then(|| selected.to_string()),
+                );
+                if observed != expected {
+                    mismatches.push(format!(
+                        "{} (step {index}): expected {expected:?}, got {observed:?}",
+                        case.name
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_profile_with_no_agent_refuses_restart() {
+        use crate::tui::dialogs::test_render::{draw, text};
+
+        let _home = isolate_app_dir();
+        declare_profile_agents("staffed", &["acct-agent"], None);
+        declare_profile_agents("bare", &[], None);
+        let mut d = RestartDialog::new(
+            "S",
+            "staffed",
+            "acct-agent",
+            "acct-agent-cmd",
+            "--foo",
+            vec!["staffed".to_string(), "bare".to_string()],
+            AvailableTools::with_tools(&[]),
+        );
+
+        d.handle_key(key(KeyCode::Right));
+        assert!(matches!(
+            d.handle_key(key(KeyCode::Enter)),
+            DialogResult::Continue
+        ));
+        d.handle_key(key(KeyCode::Tab));
+        d.handle_key(ctrl_key(KeyCode::Char('p')));
+        assert!(!d.tool_config_mode);
+        let screen = text(&draw(80, 20, |f, theme| d.render(f, f.area(), theme)));
+        assert!(
+            screen.contains("No agent is available in profile \"bare\"."),
+            "{screen}"
+        );
+        for suffix in ["(configured)", "Ctrl+P"] {
+            assert!(!screen.contains(suffix), "{screen}");
+        }
+
+        d.handle_key(key(KeyCode::Tab));
+        d.handle_key(key(KeyCode::Left));
+        let back = submitted(d.handle_key(key(KeyCode::Enter)));
+        assert_eq!((back.profile, back.tool), (None, None));
+        assert_eq!((back.command_override, back.extra_args), (None, None));
     }
 }

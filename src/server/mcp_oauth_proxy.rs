@@ -95,6 +95,7 @@ pub(super) async fn proxy_endpoint(
 
     let token = match state.mcp_auth.fresh_token_forced(id, &token).await {
         Ok(token) => token,
+        Err(TokenError::Rejected) if !replay => return relay(response),
         Err(error) => return token_refusal(&error, command),
     };
     if !replay {
@@ -263,8 +264,10 @@ fn token_refusal(error: &TokenError, command: Option<&str>) -> Response {
         format!("This MCP server needs a new login. Run `{command}`, then restart this session.")
     };
     match (error, command) {
-        (TokenError::NeedsLogin, Some(command)) => refusal(StatusCode::FORBIDDEN, login(command)),
-        (TokenError::NeedsLogin | TokenError::NotLoggedIn, _) => refusal(
+        (TokenError::NeedsLogin | TokenError::Rejected, Some(command)) => {
+            refusal(StatusCode::FORBIDDEN, login(command))
+        }
+        (TokenError::NeedsLogin | TokenError::Rejected | TokenError::NotLoggedIn, _) => refusal(
             StatusCode::FORBIDDEN,
             "This MCP server is not logged in. Run `aoe mcp login <server>`, then restart this session.",
         ),

@@ -1,4 +1,6 @@
-use std::{convert::Infallible, fmt};
+use std::{collections::HashSet, convert::Infallible, fmt};
+
+use serde::{Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
@@ -10,7 +12,7 @@ use super::storage::{
 use super::{TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX};
 use crate::acp::state::{PayloadCollection, ToolCall};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Buffer<Text> {
     pub first_seq: Option<u64>,
     pub text: Text,
@@ -23,7 +25,7 @@ impl<Text> Buffer<Text> {
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ToolLifecycle<Text> {
     Buffered(Buffer<Text>),
     Open(Buffer<Text>),
@@ -55,7 +57,7 @@ pub(crate) struct Core<B: Backend> {
     open_thought_group: Option<B::Text>,
     last_thought_id: Option<B::Text>,
     thought_start_pending: bool,
-    group_counter: u64,
+    pub(super) prior_rows_unseen: bool,
     pub(super) last_seq: u64,
     turn_active: bool,
     turn_has_output: bool,
@@ -77,7 +79,7 @@ impl<B: Backend> Core<B> {
             open_thought_group: None,
             last_thought_id: None,
             thought_start_pending: false,
-            group_counter: 0,
+            prior_rows_unseen: false,
             last_seq: 0,
             turn_active: false,
             turn_has_output: false,
@@ -112,11 +114,119 @@ impl<B: Backend> Core<B> {
         Ok(Projection { unfinished })
     }
 
+    fn message_chunk<'a>(
+        &mut self,
+        text: B::Input<'a>,
+        message_id: Option<B::Input<'a>>,
+    ) -> Result<(B::Text, bool), B::Error> {
+        let quota_notice = self.turn_has_message_text && self.backend.is_quota_notice(text)?;
+        let changed_message = match (message_id, &self.last_message_id) {
+            (Some(id), Some(previous)) => !self.backend.equal(previous, id)?,
+            _ => false,
+        };
+        let message_start = quota_notice || changed_message;
+        if let Some(id) = message_id {
+            self.last_message_id = Some(self.backend.retain(id)?);
+        }
+        if !self.turn_has_message_text {
+            self.turn_has_message_text = !self.backend.trim_empty(text)?;
+        }
+        if message_start {
+            self.open_message_group = None;
+        }
+        let group = self.message_group()?;
+        Ok((group, message_start))
+    }
+
+    fn thought_chunk<'a>(
+        &mut self,
+        text: B::Input<'a>,
+        message_id: Option<B::Input<'a>>,
+    ) -> Result<Option<(B::Text, bool)>, B::Error> {
+        if let (Some(id), Some(previous)) = (message_id, &self.last_thought_id) {
+            if !self.backend.equal(previous, id)? {
+                self.open_thought_group = None;
+                self.thought_start_pending = true;
+            }
+        }
+        if let Some(id) = message_id {
+            self.last_thought_id = Some(self.backend.retain(id)?);
+        }
+        if self.backend.trim_empty(text)? && self.open_thought_group.is_none() {
+            return Ok(None);
+        }
+        let group = match &self.open_thought_group {
+            Some(group) => group.clone(),
+            None => {
+                let group = self.fresh_group()?;
+                self.open_thought_group = Some(group.clone());
+                group
+            }
+        };
+        Ok(Some((
+            group,
+            std::mem::take(&mut self.thought_start_pending),
+        )))
+    }
+
+    pub(super) fn close_groups(&mut self) {
+        self.open_message_group = None;
+        self.open_thought_group = None;
+    }
+
+    fn close_other_groups(&mut self, event: &View<'_, B>) {
+        if !matches!(event, View::AgentMessageChunk { .. }) {
+            self.open_message_group = None;
+        }
+        if !matches!(event, View::AgentThoughtChunk { .. }) {
+            self.open_thought_group = None;
+        }
+    }
+
+    fn observe_turn(&mut self, event: &View<'_, B>) -> Result<(), B::Error> {
+        match event {
+            View::UserPromptSent { .. } | View::UserDiffCommentsPrompt { .. } => self.begin_turn(),
+            View::PromptCapabilities { steering } => self.steering = *steering,
+            View::Stopped | View::IncompatibleAgent => self.turn_active = false,
+            View::AgentStartupError { .. } => {
+                self.turn_active = false;
+                self.turn_has_output = true;
+            }
+            View::ThinkingStarted => {
+                self.turn_active = true;
+                self.turn_has_output = true;
+            }
+            View::ToolCallStarted { tool_call } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(tool_call.id)?;
+            }
+            View::ToolCallCompleted { tool_call_id, .. } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(*tool_call_id)?;
+            }
+            View::ToolCallUpdated { tool_call_id, .. } => {
+                self.turn_has_output |= !self.elicitation_tool_ids.contains(*tool_call_id)?
+                    && self
+                        .tools
+                        .get(*tool_call_id)?
+                        .is_none_or(|(_, tool)| matches!(&*tool, ToolLifecycle::Buffered(_)));
+            }
+            View::AgentMessageChunk { .. }
+            | View::AgentThoughtChunk { .. }
+            | View::ConversationCompacted
+            | View::SessionContextReset { .. }
+            | View::PromptRuntimeError { .. }
+            | View::SessionNotice { .. } => self.turn_has_output = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn observe_prior<'a>(&mut self, seq: u64, event: View<'a, B>) -> Result<(), B::Error> {
         if seq <= self.last_seq {
             return Ok(());
         }
         self.last_seq = seq;
+        self.observe_turn(&event)?;
+        self.close_other_groups(&event);
         match event {
             View::ToolCallStarted { tool_call } => {
                 if !self.elicitation_tool_ids.contains(tool_call.id)? {
@@ -146,21 +256,10 @@ impl<B: Backend> Core<B> {
                 self.elicitation_tool_ids.remove(tool_call_id)?;
             }
             View::AgentMessageChunk { text, message_id } => {
-                if !self.turn_has_message_text {
-                    self.turn_has_message_text = !self.backend.trim_empty(text)?;
-                }
-                if let Some(id) = message_id {
-                    self.last_message_id = Some(self.backend.retain(id)?);
-                }
+                self.message_chunk(text, message_id)?;
             }
-            View::AgentThoughtChunk {
-                message_id: Some(id),
-                ..
-            } => self.last_thought_id = Some(self.backend.retain(id)?),
-            View::UserPromptSent { .. } | View::UserDiffCommentsPrompt { .. } => {
-                self.last_message_id = None;
-                self.last_thought_id = None;
-                self.turn_has_message_text = false;
+            View::AgentThoughtChunk { text, message_id } => {
+                self.thought_chunk(text, message_id)?;
             }
             View::Stopped
             | View::AgentStartupError { .. }
@@ -178,31 +277,10 @@ impl<B: Backend> Core<B> {
             return Ok(self.backend.changes());
         }
         self.last_seq = seq;
-        if !matches!(&event, View::AgentMessageChunk { .. }) {
-            self.open_message_group = None;
-        }
-        if !matches!(&event, View::AgentThoughtChunk { .. }) {
-            self.open_thought_group = None;
-        }
+        self.close_other_groups(&event);
         match event {
             View::AgentMessageChunk { text, message_id } => {
-                let quota_notice =
-                    self.turn_has_message_text && self.backend.is_quota_notice(text)?;
-                let changed_message = match (message_id, &self.last_message_id) {
-                    (Some(id), Some(previous)) => !self.backend.equal(previous, id)?,
-                    _ => false,
-                };
-                let message_start = quota_notice || changed_message;
-                if let Some(id) = message_id {
-                    self.last_message_id = Some(self.backend.retain(id)?);
-                }
-                if !self.turn_has_message_text {
-                    self.turn_has_message_text = !self.backend.trim_empty(text)?;
-                }
-                if message_start {
-                    self.open_message_group = None;
-                }
-                let group = self.message_group()?;
+                let (group, message_start) = self.message_chunk(text, message_id)?;
                 self.turn_has_output = true;
                 let id = self
                     .backend
@@ -218,25 +296,8 @@ impl<B: Backend> Core<B> {
             }
             View::AgentThoughtChunk { text, message_id } => {
                 self.turn_has_output = true;
-                if let (Some(id), Some(previous)) = (message_id, &self.last_thought_id) {
-                    if !self.backend.equal(previous, id)? {
-                        self.open_thought_group = None;
-                        self.thought_start_pending = true;
-                    }
-                }
-                if let Some(id) = message_id {
-                    self.last_thought_id = Some(self.backend.retain(id)?);
-                }
-                if self.backend.trim_empty(text)? && self.open_thought_group.is_none() {
+                let Some((group, message_start)) = self.thought_chunk(text, message_id)? else {
                     return Ok(self.backend.changes());
-                }
-                let group = match &self.open_thought_group {
-                    Some(group) => group.clone(),
-                    None => {
-                        let group = self.fresh_group()?;
-                        self.open_thought_group = Some(group.clone());
-                        group
-                    }
                 };
                 let id = self
                     .backend
@@ -247,7 +308,7 @@ impl<B: Backend> Core<B> {
                     TranscriptRowKind::Thinking,
                     self.backend.retain(text)?,
                 );
-                row.message_start = std::mem::take(&mut self.thought_start_pending);
+                row.message_start = message_start;
                 self.append_one(row)
             }
             View::UserPromptSent {
@@ -345,9 +406,14 @@ impl<B: Backend> Core<B> {
                     self.finish_tool(tool_call_id)?;
                     return Ok(self.backend.changes());
                 }
-                let known = self.tools.get(tool_call_id)?.is_some_and(|(_, state)| {
-                    matches!(&*state, ToolLifecycle::Open(_) | ToolLifecycle::Terminal(_))
-                });
+                let known = self
+                    .tools
+                    .get(tool_call_id)?
+                    .is_some_and(|(_, state)| match &*state {
+                        ToolLifecycle::Open(_) => !self.prior_rows_unseen,
+                        ToolLifecycle::Terminal(_) => true,
+                        ToolLifecycle::Buffered(_) => false,
+                    });
                 let mut changes = if known {
                     self.backend.changes()
                 } else {
@@ -913,6 +979,19 @@ impl<B: Backend> Core<B> {
                 }
             } else if emit_rows {
                 let id = id.expect("open tool id");
+                if self.prior_rows_unseen {
+                    let started = self.ensure_tool_start(
+                        self.backend.borrow(&id),
+                        None,
+                        None,
+                        None,
+                        now.expect("sweep timestamp"),
+                        None,
+                    )?;
+                    for delta in started.into_iter() {
+                        changes.push(delta?)?;
+                    }
+                }
                 let row_id = self.backend.text(&[
                     Part::Literal("stopped-"),
                     Part::Text(self.backend.borrow(&id)),
@@ -1055,9 +1134,8 @@ impl<B: Backend> Core<B> {
         self.push(id, TranscriptRowKind::Notice, text)
     }
     fn fresh_group(&mut self) -> Result<B::Text, B::Error> {
-        self.group_counter += 1;
         self.backend
-            .text(&[Part::Literal("g"), Part::Number(self.group_counter)])
+            .text(&[Part::Literal("g"), Part::Number(self.last_seq)])
     }
     fn message_group(&mut self) -> Result<B::Text, B::Error> {
         if let Some(group) = &self.open_message_group {
@@ -1101,6 +1179,66 @@ fn patch<B: Backend>(row: &RowOf<B>) -> DeltaOf<B> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptPrefixState {
+    last_seq: u64,
+    turn_has_message_text: bool,
+    tools: Vec<(String, ToolLifecycle<String>)>,
+    elicitation_tool_ids: HashSet<String>,
+    retained_orphans: Vec<UnfinishedToolOutput>,
+    last_message_id: Option<String>,
+    last_thought_id: Option<String>,
+    open_message_group: Option<String>,
+    open_thought_group: Option<String>,
+    thought_start_pending: bool,
+    turn_active: bool,
+    turn_has_output: bool,
+    steering: bool,
+}
+
+impl Core<Memory> {
+    pub(super) fn prefix_state(&self) -> TranscriptPrefixState {
+        TranscriptPrefixState {
+            last_seq: self.last_seq,
+            turn_has_message_text: self.turn_has_message_text,
+            tools: self
+                .tools
+                .iter()
+                .map(|(id, tool)| (id.clone(), tool.clone()))
+                .collect(),
+            elicitation_tool_ids: self.elicitation_tool_ids.clone(),
+            retained_orphans: self.retained_orphans.clone(),
+            last_message_id: self.last_message_id.clone(),
+            last_thought_id: self.last_thought_id.clone(),
+            open_message_group: self.open_message_group.clone(),
+            open_thought_group: self.open_thought_group.clone(),
+            thought_start_pending: self.thought_start_pending,
+            turn_active: self.turn_active,
+            turn_has_output: self.turn_has_output,
+            steering: self.steering,
+        }
+    }
+
+    pub(super) fn from_prefix(prefix: TranscriptPrefixState) -> Self {
+        Self {
+            last_seq: prefix.last_seq,
+            turn_has_message_text: prefix.turn_has_message_text,
+            tools: prefix.tools.into_iter().collect(),
+            elicitation_tool_ids: prefix.elicitation_tool_ids,
+            retained_orphans: prefix.retained_orphans,
+            last_message_id: prefix.last_message_id,
+            last_thought_id: prefix.last_thought_id,
+            open_message_group: prefix.open_message_group,
+            open_thought_group: prefix.open_thought_group,
+            thought_start_pending: prefix.thought_start_pending,
+            turn_active: prefix.turn_active,
+            turn_has_output: prefix.turn_has_output,
+            steering: prefix.steering,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for Core<Memory> {
     fn default() -> Self {
         match Self::new(Memory) {
@@ -1125,7 +1263,7 @@ impl Clone for Core<Memory> {
             open_thought_group: self.open_thought_group.clone(),
             last_thought_id: self.last_thought_id.clone(),
             thought_start_pending: self.thought_start_pending,
-            group_counter: self.group_counter,
+            prior_rows_unseen: self.prior_rows_unseen,
             last_seq: self.last_seq,
             turn_active: self.turn_active,
             turn_has_output: self.turn_has_output,

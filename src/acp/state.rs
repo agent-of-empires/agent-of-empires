@@ -585,7 +585,8 @@ pub struct ArmedMonitor {
     worked: bool,
 }
 
-/// Finished background tasks kept for the Background panel's Recent group.
+/// Finished background tasks, and finished background agents, kept for the
+/// Background panel's Recent group.
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
 /// How a background task stands. Everything but `Running` is terminal.
@@ -740,7 +741,7 @@ pub struct BackgroundAgentRecord {
 
 /// What the main turn is doing for the sidebar. Kept apart from `turn_active`,
 /// which dispatch reads and which must not follow display-only signals.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SidebarPhase {
     #[default]
     Idle,
@@ -825,7 +826,7 @@ pub struct AcpState {
     /// `has_active_background_agent()`.
     #[serde(default)]
     pub turn_active: bool,
-    /// Sidebar projection input; rebuilt from the log, so never serialized.
+    /// Sidebar projection input. Off the wire; a checkpoint persists it.
     #[serde(skip)]
     pub sidebar_phase: SidebarPhase,
     /// A mid-turn prompt is injected into the running turn rather than queued.
@@ -851,6 +852,95 @@ pub struct AcpState {
 
     pub last_seq: u64,
     pub updated_at: Timestamp,
+}
+
+/// Version of a persisted fold checkpoint. Bump it whenever `apply_event`
+/// semantics or `AcpState`'s fields change: a checkpoint from another version
+/// is discarded and the log replayed from the start. Bump it too when
+/// `AcpState::sidebar_status` changes, since boot trusts the stored status.
+pub const FOLD_VERSION: u32 = 2;
+
+/// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
+#[derive(Serialize)]
+struct CheckpointRef<'a> {
+    state: &'a AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+#[derive(Deserialize)]
+struct Checkpoint {
+    state: AcpState,
+    sidebar_phase: SidebarPhase,
+    armed_monitor_worked: bool,
+}
+
+impl AcpState {
+    /// The whole fold as JSON, for [`Self::from_checkpoint`].
+    pub fn to_checkpoint(&self) -> serde_json::Result<String> {
+        // Exhaustive, so a new field fails to compile here: make sure it
+        // survives the round trip, then bump `FOLD_VERSION`.
+        let AcpState {
+            session_id: _,
+            agent: _,
+            model: _,
+            mode: _,
+            current_plan: _,
+            todos: _,
+            in_flight_tool: _,
+            pending_approvals: _,
+            pending_elicitations: _,
+            recent_diffs: _,
+            thinking: _,
+            rate_limit: _,
+            usage: _,
+            available_commands: _,
+            available_modes: _,
+            current_mode_id: _,
+            auth_status: _,
+            last_agent_switch: _,
+            startup_error: _,
+            integration_lost: _,
+            config_options: _,
+            config_option_switch_failed: _,
+            session_notices: _,
+            background_agents: _,
+            subagents: _,
+            background_tasks: _,
+            workflow_runs: _,
+            lifecycle_runs: _,
+            pending_wakeup: _,
+            armed_monitor,
+            turn_active: _,
+            sidebar_phase,
+            steering: _,
+            cancelling: _,
+            turn_seq: _,
+            turn_identity: _,
+            compacting: _,
+            compaction_tool_id: _,
+            last_seq: _,
+            updated_at: _,
+        } = self;
+        serde_json::to_string(&CheckpointRef {
+            state: self,
+            sidebar_phase: *sidebar_phase,
+            armed_monitor_worked: armed_monitor.as_ref().is_some_and(|m| m.worked),
+        })
+    }
+
+    pub fn from_checkpoint(json: &str) -> serde_json::Result<Self> {
+        let Checkpoint {
+            mut state,
+            sidebar_phase,
+            armed_monitor_worked,
+        } = serde_json::from_str(json)?;
+        state.sidebar_phase = sidebar_phase;
+        if let Some(monitor) = state.armed_monitor.as_mut() {
+            monitor.worked = armed_monitor_worked;
+        }
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1117,6 +1207,8 @@ pub enum Event {
     },
     Stopped {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
@@ -1312,6 +1404,7 @@ impl AcpState {
 
     /// The sidebar status this state implies. A live background agent keeps
     /// the row `Running` between main turns.
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn sidebar_status(&self) -> Status {
         match self.sidebar_phase {
             SidebarPhase::Error => Status::Error,
@@ -1328,6 +1421,7 @@ impl AcpState {
         !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
     }
 
+    // A change to this fold's semantics needs a FOLD_VERSION bump.
     pub fn apply_event(&mut self, seq: u64, event: Event) -> Result<u64, StateError> {
         match event {
             Event::PlanUpdated { plan } => self.current_plan = Some(plan),
@@ -1512,7 +1606,7 @@ impl AcpState {
                 self.sidebar_phase = SidebarPhase::Error;
             }
             Event::CancelRequested { .. } => self.cancelling = true,
-            Event::Stopped { reason } => self.end_turn(&reason),
+            Event::Stopped { reason, .. } => self.end_turn(&reason),
             Event::IncompatibleAgent { detail } => {
                 self.startup_error = Some(detail);
                 self.sidebar_phase = SidebarPhase::Error;
@@ -1642,8 +1736,12 @@ impl AcpState {
                         a.tools = tools;
                     }
                 }
+                self.cap_finished_background_agents();
             }
-            Event::SubagentUpdated { subagent, at } => self.apply_subagent(subagent, at),
+            Event::SubagentUpdated { subagent, at } => {
+                self.apply_subagent(subagent, at);
+                self.cap_finished_background_agents();
+            }
             Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -1809,7 +1907,7 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    fn clear_turn_token(&mut self) {
+    pub(crate) fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
     }
@@ -1877,6 +1975,7 @@ impl AcpState {
             Some(existing) => *existing = record,
             None => self.background_agents.push(record),
         }
+        self.cap_finished_background_agents();
     }
 
     /// The RFD snapshot is authoritative for the async agent that child
@@ -1907,6 +2006,23 @@ impl AcpState {
                 self.subagents.push(subagent);
             }
         }
+    }
+
+    /// Drop the oldest finished agents past the cap. A dropped agent's
+    /// record does not come back if its child runs again.
+    fn cap_finished_background_agents(&mut self) {
+        let mut drop = self
+            .background_agents
+            .iter()
+            .filter(|a| a.ended_at.is_some())
+            .count()
+            .saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+        self.background_agents.retain(|a| {
+            !(a.ended_at.is_some() && drop > 0 && {
+                drop -= 1;
+                true
+            })
+        });
     }
 
     fn background_agent(&mut self, agent_id: &str) -> Option<&mut BackgroundAgentRecord> {
@@ -2035,13 +2151,22 @@ pub(crate) mod test_support {
     pub(crate) fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         }
+    }
+
+    /// Every field of a fold, with `updated_at` (the wall clock of the last
+    /// apply) cleared.
+    pub(crate) fn comparable(state: &super::AcpState) -> String {
+        let mut state = state.clone();
+        state.updated_at = crate::time::Timestamp::default();
+        format!("{state:?}")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{chunk, prompt, stopped};
+    use super::test_support::{chunk, comparable, prompt, stopped};
     use super::*;
 
     fn fresh_state() -> AcpState {
@@ -3184,6 +3309,97 @@ mod tests {
         );
     }
 
+    /// Finished agents past the cap drop oldest first; running ones stay,
+    /// and a dropped agent's child running again does not bring it back.
+    #[test]
+    fn finished_background_agents_are_capped_oldest_first() {
+        let launch = |id: &str| Event::BackgroundAgentLaunched {
+            agent_id: id.into(),
+            tool_call_id: format!("tc-{id}"),
+            description: String::new(),
+            prompt: String::new(),
+            model: String::new(),
+            output_file: String::new(),
+            started_at: Timestamp::now(),
+            workflow: None,
+        };
+        let complete = |id: &str| Event::BackgroundAgentCompleted {
+            agent_id: id.into(),
+            status: BackgroundAgentStatus::Completed,
+            tools: vec![],
+            result: None,
+            warning: None,
+            ended_at: Timestamp::now(),
+        };
+        let mut s = applied([launch("run")]);
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
+            let id = format!("a{i}");
+            s.apply_event(s.last_seq + 1, launch(&id)).unwrap();
+            s.apply_event(s.last_seq + 1, complete(&id)).unwrap();
+        }
+        let ids: Vec<_> = s
+            .background_agents
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
+        assert_eq!(ids[0], "run", "running is never dropped");
+        assert_eq!(ids[1], "a3", "oldest finished dropped first");
+
+        let reopened = Event::SubagentUpdated {
+            subagent: SubagentRecord {
+                session_id: "child-a0".into(),
+                parent_session_id: "root".into(),
+                parent_tool_call_id: Some("tc-a0".into()),
+                title: None,
+                description: None,
+                state: SubagentState::Running,
+                stop_reason: None,
+                error: None,
+                cancel_capable: true,
+                model: None,
+                background: true,
+                runs: 0,
+            },
+            at: Timestamp::now(),
+        };
+        s.apply_event(s.last_seq + 1, reopened).unwrap();
+        assert!(s.background_agents.iter().all(|a| a.agent_id != "a0"));
+    }
+
+    /// A launch whose child already finished adds a finished record, which
+    /// must respect the cap like any other finish.
+    #[test]
+    fn a_launch_of_an_already_finished_agent_respects_the_cap() {
+        let mut events = Vec::new();
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS {
+            events.push(Event::BackgroundAgentLaunched {
+                agent_id: format!("f{i}"),
+                tool_call_id: format!("tc-f{i}"),
+                description: String::new(),
+                prompt: String::new(),
+                model: String::new(),
+                output_file: String::new(),
+                started_at: Timestamp::now(),
+                workflow: None,
+            });
+            events.push(Event::BackgroundAgentCompleted {
+                agent_id: format!("f{i}"),
+                status: BackgroundAgentStatus::Completed,
+                tools: vec![],
+                result: None,
+                warning: None,
+                ended_at: Timestamp::now(),
+            });
+        }
+        events.push(subagent(SubagentState::Idle, Some("end_turn")));
+        events.push(launched());
+        let s = applied(events);
+        assert_eq!(s.background_agents.len(), MAX_FINISHED_BACKGROUND_TASKS);
+        assert_eq!(s.background_agents[0].agent_id, "f1", "oldest dropped");
+        assert_eq!(s.background_agents.last().unwrap().agent_id, "a1");
+    }
+
     fn launched() -> Event {
         Event::BackgroundAgentLaunched {
             agent_id: "a1".into(),
@@ -3979,6 +4195,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         };
         let assigned = Event::AcpSessionAssigned {
             acp_session_id: "s2".into(),
@@ -3990,5 +4207,76 @@ mod tests {
         state.apply_event(3, assigned).unwrap();
         assert!(state.integration_lost.is_none());
         assert_ne!(state.sidebar_phase, SidebarPhase::Error);
+    }
+
+    /// Restoring a checkpoint taken at any seq and folding the rest of the log
+    /// must give the fold the whole log gives.
+    #[test]
+    fn a_checkpoint_plus_its_tail_folds_like_the_whole_log() {
+        let start = |id: &str| Event::ToolCallStarted {
+            tool_call: tool_call(id),
+        };
+        let approval = || Event::ApprovalRequested {
+            approval: crate::acp::permissions::build_approval(tool_call("t-a"), Vec::new()),
+        };
+        let monitor = || Event::MonitorArmed {
+            description: Some("watch".into()),
+        };
+        let events = vec![
+            // Steering is only ever reported in the handshake.
+            caps(true),
+            prompt("go"),
+            turn_started(1),
+            start("t-1"),
+            approval(),
+            Event::ElicitationRequested {
+                elicitation: Elicitation {
+                    nonce: Nonce("e-1".into()),
+                    message: "Pick".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
+                    requested_at: Timestamp::now(),
+                    resolved: None,
+                },
+            },
+            launched(),
+            Event::ConversationCompactionStarted,
+            cancel(),
+            stopped("cancelled"),
+            prompt("again"),
+            Event::ConversationCompacted,
+            subagent(SubagentState::Running, None),
+            stopped("end_turn"),
+            // Ends mid-turn, with a monitor that has seen work and a question open.
+            prompt("third"),
+            monitor(),
+            start("t-2"),
+            approval(),
+        ];
+        let fold = |state: &mut AcpState, events: &[Event], first: u64| {
+            for (i, event) in events.iter().enumerate() {
+                let _ = state.apply_event(first + i as u64, event.clone());
+            }
+        };
+        let mut full = fresh_state();
+        fold(&mut full, &events, 1);
+        assert_eq!(full.sidebar_status(), Status::Waiting);
+        for cut in 0..=events.len() {
+            let mut head = fresh_state();
+            fold(&mut head, &events[..cut], 1);
+            let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
+            fold(&mut resumed, &events[cut..], cut as u64 + 1);
+            assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
+            assert_eq!(
+                resumed.armed_monitor.as_ref().map(|m| m.worked),
+                Some(true),
+                "cut at {cut}"
+            );
+            assert!(resumed.steering, "cut at {cut}");
+        }
     }
 }

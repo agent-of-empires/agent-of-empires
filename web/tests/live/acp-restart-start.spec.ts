@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, expect } from "../helpers/liveTest";
 import { listSessions, waitForSessions } from "../helpers/aoeServe";
 import { replayJson } from "../helpers/acp";
+import { showMoreOptions } from "../helpers/wizard";
 
 test("Restart on the startup line replaces a start stuck in session/new, again if the replacement stalls too", async ({
   page,
@@ -32,8 +33,9 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   await page.goto(serve.baseUrl);
   await page.getByRole("button", { name: "New session", exact: true }).first().click();
   const wizard = page.getByTestId("session-wizard");
+  await wizard.getByTestId("wizard-project-row").click();
   await wizard.getByRole("button", { name: "Scratch", exact: true }).click();
-  await wizard.getByRole("button", { name: "Use a scratch folder" }).click();
+  await showMoreOptions(page);
   await expect(wizard.getByRole("radio", { name: "Structured view" })).toBeChecked({ timeout: 10_000 });
   await wizard.getByRole("button", { name: /Launch session/ }).click();
   const [session] = await waitForSessions(serve.baseUrl);
@@ -70,7 +72,7 @@ test("Restart on the startup line replaces a start stuck in session/new, again i
   // The replacement is stuck as well.
   await expect.poll(stalls, { timeout: 30_000 }).toBe(2);
   await expect(line).toBeVisible();
-  await expect(page.getByText("Structured view worker stopped")).toHaveCount(0);
+  await expect(page.locator('[data-testid="state-card"][data-state="stopped"]')).toHaveCount(0);
   await expect(restart).toHaveCount(0);
   // The count restarts when the browser handles the restart answer and when the replacement's line
   // mounts, either of which can land after a fast-forward. Advance until the line that is mounted crosses

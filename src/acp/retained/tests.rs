@@ -75,6 +75,7 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
         2,
         Event::Stopped {
             reason: "complete".into(),
+            initiator: None,
         },
     );
     feed(&context, &mut model, 3, tool("reused"));
@@ -116,6 +117,7 @@ fn retained_snapshots_survive_eviction_reuse_and_row_removal() {
         8,
         Event::Stopped {
             reason: "complete".into(),
+            initiator: None,
         },
     );
     feed(&context, &mut model, 9, tool("ask"));

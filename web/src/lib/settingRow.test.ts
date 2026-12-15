@@ -14,12 +14,16 @@ describe("settingTags", () => {
     ],
     ["tui_only", descriptor({ section: "session", field: "f", label: "L", tui_only: true }), ["Terminal app only"]],
     ["section acp", descriptor({ section: "acp", field: "f", label: "L" }), ["Structured view only"]],
-    ["section systemd", descriptor({ section: "systemd", field: "f", label: "L" }), ["Linux only"]],
+    [
+      "section systemd: the page shows only on Linux, so its rows carry no tag",
+      descriptor({ section: "systemd", field: "f", label: "L" }),
+      [],
+    ],
     ["a section only named like acp", descriptor({ section: "plugin:acp", field: "f", label: "L" }), []],
     [
       "several, in display order",
       descriptor({ section: "systemd", field: "f", label: "L", restart: true, tui_only: true }),
-      ["Needs restart", "Terminal app only", "Linux only"],
+      ["Needs restart", "Terminal app only"],
     ],
     [
       "false flags",

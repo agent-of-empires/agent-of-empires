@@ -65,7 +65,7 @@ export function CreateFailureBox({
       {tail.length > 0 && (
         <pre
           data-testid="create-failure-output"
-          className="mt-2 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-900 p-2 font-mono text-xs text-text-secondary"
+          className="mt-2 max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-900 p-2 font-mono text-xs md:text-meta text-text-secondary"
         >
           {tail.join("\n")}
         </pre>
@@ -75,7 +75,7 @@ export function CreateFailureBox({
         {view.secondary && button(view.secondary, false)}
       </div>
       {reference && (
-        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-text-subtle">
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-meta text-text-secondary">
           <span data-testid="create-failure-reference">
             Reference <span className="font-mono">{reference.slice(0, 8)}…</span> · in debug.log
           </span>

@@ -29,6 +29,7 @@ function resp(over: Partial<TipsResponse> = {}): TipsResponse {
       { id: "a", title: "A", body: "ba", seen: true },
       { id: "b", title: "B", body: "bb", seen: false },
     ],
+    sessions_created: 7,
     ...over,
   };
 }
@@ -46,6 +47,7 @@ describe("useTips", () => {
     expect(result.current.enabled).toBe(enabled);
     expect(result.current.tips).toHaveLength(count);
     expect(result.current.hasUnseen).toBe(hasUnseen);
+    expect(result.current.sessionsCreated).toBe(response ? 7 : 0);
     expect(result.current.isOpen).toBe(false);
   });
 
@@ -97,9 +99,8 @@ describe("shouldAutoPopTips", () => {
   const ready: TipsAutoPopGate = {
     loaded: true,
     hasUnseen: true,
-    tourSeenAtLoad: true,
-    onboardingReady: true,
-    tourActive: false,
+    sessionsCreated: 5,
+    dashboardSettled: true,
     automated: false,
   };
 
@@ -110,10 +111,10 @@ describe("shouldAutoPopTips", () => {
   it("blocks each individual gate", () => {
     expect(shouldAutoPopTips({ ...ready, loaded: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, hasUnseen: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourSeenAtLoad: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourSeenAtLoad: null })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, onboardingReady: false })).toBe(false);
-    expect(shouldAutoPopTips({ ...ready, tourActive: true })).toBe(false);
+    // A new user's first visits, even with a Session open, get no tip.
+    expect(shouldAutoPopTips({ ...ready, sessionsCreated: 0 })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, sessionsCreated: 4 })).toBe(false);
+    expect(shouldAutoPopTips({ ...ready, dashboardSettled: false })).toBe(false);
     expect(shouldAutoPopTips({ ...ready, automated: true })).toBe(false);
   });
 });

@@ -4,6 +4,139 @@ Contributor reference for the structured view (ACP) subsystem. Users want the [S
 
 aoe is the ACP *client*; each agent (Claude Code, Gemini, `aoe-agent`, ...) is the *server*. The daemon (`aoe serve`) supervises one detached worker per session and brokers the protocol between that worker and the web and TUI clients.
 
+## Data flow
+
+One Session has one runtime, and the runtime decides who owns the agent process. A **worker runtime** puts the agent on the runner's stdio (Structured view). A **pane runtime** puts it in a tmux pane (Terminal view). Everything below the daemon is exclusive to one of the two.
+
+```
+Client surfaces                  Daemon (aoe serve)                  Runtime
+
+  TUI  ──┐                    ┌──────────────────────┐
+  Web  ──┼── HTTP + WS ──────►│ supervisor            │
+  CLI  ──┘   (REST writes,    │ acp_event_store       │      ┌──────────────────┐
+             WS reads)        │ acp_events_tx         │─────►│ aoe __acp-runner │
+                             │ acp_ws fold per conn  │ ctl  │  (detached,      │
+                             └──────────────────────┘ v5   │   outlives the   │
+                                        │ <id>.control.sock  │   daemon)        │
+                                        │                    └────────┬─────────┘
+                                        │                             │ ACP JSON-RPC
+                                        │                             │ over stdio
+                                        │                    ┌────────▼─────────┐
+                                        │                    │ agent (claude,   │
+                                        │                    │ codex, aoe-agent)│
+                                        │                    └──────────────────┘
+                                        │
+  TUI  ── attach/capture ──────────────►│ tmux session <id> ── pane ── agent TUI
+  Web  ── terminal WS ─────────────────►│ (pipe-pane for status, send-keys to write)
+                                        │
+                                        │◄── integration-<plugin>.json ── plugin worker
+                                        │    (status; prompt by the TUI) (agent extension
+                                        │                                or provider store)
+```
+
+The worker path and the pane path are alternatives for the same Session, not layers. A worker runtime has no pane to attach to, and a pane runtime has no control socket to prompt through.
+
+### Read path (worker runtime)
+
+```
+agent ── ACP notification ──► runner ── ControlBody::Notify ──► seq ──► acp_events.db
+                                                                              │  (persist)
+                            control cache fold, then acp_events_tx broadcast ◄┘
+                                                                              │
+                    ┌─────────────────────────────────────────────────────────┤
+                    ▼                                                         ▼
+          each WS connection                               acp.event_listener in the daemon
+          folds AcpState + TranscriptModel                 (status, unread, session id,
+                    │                                      smart rename, idle reap)
+                    ▼
+   protocol ▸ event frames ▸ reduced_state ▸ transcript_snapshot / transcript_delta ▸ heartbeat
+```
+
+One ordered stream per Session, folded per connection and once more inside the daemon. The supervisor allocates `seq` under the session's counter before publishing (`src/acp/supervisor/mod.rs:1182`) and the sink records the event at that `seq` before folding the control cache and broadcasting it (`src/acp/supervisor/sink.rs:531-570`), so a live frame and its replayed copy carry the same `seq`. A record that fails is not published as itself: the sink substitutes an `AgentStartupError` at that `seq`, so the gap is visible rather than silent, and a reconnect still rebuilds from retained rows instead of trusting its cursor. What each projection carries is in [Who owns the state](#who-owns-the-state).
+
+### Write path (worker runtime)
+
+```
+client POST /api/sessions/{id}/acp/prompt
+        │
+        ▼  acp::dispatch::decide(state, worker liveness)
+   Sent │ Steered │ Queued { WorkerDown, IntegrationLost, Cancelling, Compacting, ... }
+        │                                          │
+        ▼                                          ▼
+   supervisor ── ControlBody::Prompt ──► runner ── session/prompt ──► agent
+        │                                    │
+        │◄── PromptStarted { prompt_req_id } ─┤
+        │◄── PromptCompleted { outcome } ─────┘       (turn end, error, or aborted)
+        ▼
+   seq'd event, broadcast, status recompute
+
+approvals and elicitations run the other way on the same channel:
+agent ── ServerCall{session/request_permission} ──► daemon ── Event::ApprovalRequested{nonce}
+      ◄── ServerResult / ServerError ──────────────  daemon ◄── POST /acp/approvals/{nonce}
+agent ── ServerCall{elicitation/create} ──────────► daemon ── Event::ElicitationRequested{nonce}
+      ◄── ServerResult / ServerError ──────────────  daemon ◄── POST /acp/elicitations/{nonce}
+```
+
+The daemon, not the client and not the runner, decides prompt disposition and owns the queue, because it is the only party that knows worker liveness, turn flags and rate-limit parks.
+
+### Reconnect and replay
+
+```
+WS connect (?since=<seq>)  ──► subscribe acp_events_tx  (before the replay)
+                           ──► page replay from acp_events.db, folding from seq 0
+                               and forwarding only seq > since (512 rows/read)
+                           ──► after the drain: reduced_state + transcript_snapshot
+                           ──► live loop
+```
+
+Subscribing before the replay is what makes the snapshot and the live stream overlap instead of gap; the fold is idempotent against that overlap. A cursor below the retained window is the ordinary case: one `cursor_outside_retained_history` frame, then a rebuilt snapshot. A drain that cannot finish is a different case and closes the socket with `replay incomplete`, so the Client reconnects instead of folding a partial history. This is why two Clients of one Session stay in sync without talking to each other: they share a cursor space, not a socket.
+
+### Why a Session has one runtime
+
+The agent conversation has one writer. On the worker runtime the runner holds the agent's stdin and stdout and owns every JSON-RPC id. On the pane runtime the tmux pane holds the agent process and the agent owns its own interface. Two runtimes on one Session would put two processes on one native conversation, which is the condition the terminal handoff code exists to avoid crossing.
+
+```
+                 one native conversation (store on disk)
+                          ▲                    ▲
+               writes     │                    │     writes
+        ┌─────────────────┴───┐        ┌───────┴─────────────┐
+        │ runner + agent      │        │ tmux pane + agent   │
+        │ (Structured view)   │        │ (Terminal view)     │
+        └─────────────────────┘        └─────────────────────┘
+                    mutually exclusive per Session
+```
+
+### Pane runtime: what a structured surface reads and answers
+
+The plugin agent integration is the adapter for everything a pane runtime cannot say in ACP. Its worker writes `<instance dir>/integration-<plugin>.json`, an `AgentIntegrationSnapshot` carrying the agent's status and, when one is pending, its prompt: an `Approval { id, title, allow_always }` or a `Question { questions }`. The daemon reads that file for status only, through `owned_status` (`src/session/instance/status_update.rs`). The prompt never reaches it: the TUI reads the snapshot itself and answers by calling `plugin::agent_integration::respond` in process, and `plugin::agent_integration::snapshot` has no caller outside the TUI's input handler.
+
+```
+today
+  plugin worker ── integration-<plugin>.json ──► TUI (reads and answers in process)
+        ▲                                             │
+        │                              integration-<plugin>.reply.json
+        └──── reply_keys sent into the pane ◄─────────┘
+
+  web dashboard: no path to either file
+```
+
+That is a Client owning a Session state change on a prompt the daemon never reads, so the Web dashboard can neither read a pane Session's prompt nor answer it. The target moves the write into the daemon and leaves the plugin as the transport:
+
+```
+target
+  plugin worker ── sessions.transcript.append (proposed) ─► daemon ── seq ──► acp_events.db ──► attached Clients
+        │                                          ▲
+        │ integration-<plugin>.json                │ POST /api/sessions/{id}/acp/approvals/{nonce}
+        └── pending prompt ──► daemon nonce ────────┘
+                                   │
+                                   ▼
+              integration-<plugin>.reply.json + reply_keys into the pane
+```
+
+The nonce broker (`src/acp/approvals.rs`) and its endpoint stay the same for both runtimes; only the transport behind the nonce differs, a `ServerCall` reply on the control socket for a worker runtime and the plugin reply file for a pane runtime. A plugin that declares no reply transport offers the surface without approvals, and the daemon reports that rather than a Client discovering it.
+
+A surface is not a runtime. It carries what the producing runtime exposes through its plugin declaration: a structured surface of a pane runtime can have a transcript, plan and approvals, while a terminal surface of a worker runtime has nothing to attach to, because no process holds a terminal for it. Prompts are the gap: `decide` queues `WorkerDown` only when the worker is neither running, nor idle-dormant, nor rate-limit parked (`src/acp/dispatch.rs:38`), so an idle-dormant worker is woken by the send and a pane runtime, which has none of those, is always queued, and only the worker drain delivers a queue. The pane runtime's composer needs its own delivery path.
+
 ## Worker lifecycle
 
 Workers are detached `aoe __acp-runner` processes that outlive the daemon. `aoe serve --stop` drops the connection without terminating them, and a later daemon reattaches over the control socket, so in-flight turns survive a daemon stop, crash, suspend, or build-only update. `aoe acp stop|kill <session>` terminates one deliberately.
@@ -13,7 +146,7 @@ Each runner registers at `<app_dir>/acp-workers/<session_id>.json` (pid, socket 
 Invariants worth knowing before touching this code:
 
 - **One owner per generation.** Every spawn, attach and respawn has a local lease epoch tied to its captured runner generation. Shutdown, the reaper, the drain task and the reconciler refuse stale authority. A spawn completing after a stop tears its own runner down instead of installing it. Stop remains pending until physical runner and scope retirement is proven, holding prompts and refusing resumes while the reconciler retries.
-- **`runner_version` is an attachment-compatibility generation**, separate from liveness and `build_version`. Generation 4 requires the runner to announce authoritative native identity before session callbacks; the control wire version is 4. An incompatible live runner is reaped before replacement, and an in-flight turn gets an explicit `Stopped { reason: "runner_protocol_upgraded" }`, since the daemon cannot truthfully drain a protocol it cannot attach to. Same-generation build changes stay attachable: idle workers are replaced immediately and busy ones respawn at the next idle boundary (`aoe ps --acp` marks them `(stale)`).
+- **`runner_version` is an attachment-compatibility generation**, separate from liveness and `build_version`. Generation 4 requires the runner to announce authoritative native identity before session callbacks; the control wire version is 5. An incompatible live runner is reaped before replacement, and an in-flight turn gets an explicit `Stopped { reason: "runner_protocol_upgraded" }`, since the daemon cannot truthfully drain a protocol it cannot attach to. Same-generation build changes stay attachable: idle workers are replaced immediately and busy ones respawn at the next idle boundary (`aoe ps --acp` marks them `(stale)`).
 - **Process-group termination.** Runners are group leaders via `setsid`, and every termination path signals the group, so the node wrapper and SDK child die with the runner rather than reparenting to PID 1. Prefer the verbs over `kill -9`, which leaves the runner no chance to clean up.
 - **Self-termination watchdog.** A runner polls its own registry record and exits when abandoned: record gone, superseded, or detached from any daemon past a 48h retention window (reset on reattach). This is the backstop for a daemon that dies without killing its runners.
 - **Detach buffer.** Only agent notifications and `PromptCompleted` survive a detach, in a queue bounded by frame count and encoded bytes that sheds the oldest first. Delivery is best effort, not durable or exactly once. Reverse calls outstanding at detach are cancelled toward the agent and queued replies are dropped; within the admitted native session `terminal/release` is idempotent cleanup, so it needs no tombstone.
@@ -30,7 +163,7 @@ Invariants worth knowing before touching this code:
 
 ## Terminal handoff
 
-Terminal handoff persists intent before retiring the original runner. It retains that intent through proven retirement, the exact Terminal commit, required terminal launch and projection cleanup. Cancellation or a committed-write adoption failure leaves recoverable debt, not a successful receipt. Recovery selects the matching intent and original authority; reservation age never permits another driver to steal it.
+Terminal handoff persists intent before retiring the original runner. Recovery retains the intent through proven retirement, the exact Terminal commit, required terminal launch and projection cleanup. Cancellation or a committed write awaiting adoption leaves recoverable debt. Recovery selects the matching intent and original authority; reservation age never permits another driver to steal it. If the matching intent’s generation differs from the Session’s current lifecycle generation, recovery ends the handoff and drops the stale intent. An archived or trashed Session refuses the Terminal launch for good, so a handoff owing that launch ends too. One already at the launch stage ends at a check before it claims anything, so it never claims a launch reservation: a claim bumps the lifecycle generation, and a retry loop must never do that. An earlier-stage handoff on such a Session may claim a launch reservation before its launch is refused with `StartBlocked`, and then ends in the same pass by releasing the reservation it holds. An ending drops the intent, so the projection cleanup that follows a launch is not run for it. When no other lifecycle reservation owns the status, recovery sets the error and, on a best-effort basis, publishes the reason as the Session's `last_error`. That reason is runtime-only: it is lost on restart and is not published if canonical adoption fails after the commit, so not every `Error` row has one. A failure to acquire the handoff driver is logged without recording a failure, so it has no backoff and recovery tries again on the next pass. Any other recovery failure keeps the intent and retries with a backoff that starts after five consecutive failures and caps at five minutes.
 
 A CLI-resumable handoff preserves the final native conversation and its exact execution/store binding, including newer identity from that recorded execution. Missing custody remains pending rather than launching a fresh conversation. Restore the original native store or explicitly bind a verified target with `aoe session set-session-id SESSION ID --store /absolute/store`. Explicitly clearing the ID with `aoe session set-session-id SESSION ""` authorizes a fresh terminal conversation. Target changes require completed original retirement, no active launch and no live pane; they retain handoff identity and invalidate older generation results. A marker-proven owned dead pane may remain for the ordinary start path to remove. A live, unowned or mismatched pane is retained. Retry disable to adopt an already-live matching pane without another launch.
 
@@ -107,15 +240,29 @@ receipts use per-row revisions so an older Retry cannot overwrite restored state
 
 The daemon folds the event stream once per WebSocket connection into two projections, so clients do not re-derive them:
 
-- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame is folded over the whole session even with a `since` cursor, because clients adopt it verbatim.
+- **Control state**: turn flags, pending approvals and elicitations, usage, plan, modes, slash commands, shipped as `reduced_state` on connect, on lag snapshots, and after events that can change a serialized control field (see `projects_control_state` in `src/acp/state.rs`). Other events, such as message chunks, send only `transcript_delta`. The reconnect cursor (`last_seq`, TUI `since`) also advances from `transcript_delta.seq`, so clients must not rely on `reduced_state` to advance a streaming cursor. `unchanged` names the cold fields the socket already holds, which the daemon omits rather than re-serializing. The connect frame covers the whole session even with a `since` cursor, because clients adopt it verbatim; it starts from the stored control checkpoint, not from seq 0.
 - **Transcript rows**: a `transcript_snapshot` on connect plus a `transcript_delta` (`Append` / `Patch` / `Remove`, reconciled by row id) per event, with `GET /api/sessions/{id}/acp/replay?view=rows` for history. Presentation (markdown, tool cards, diffs) stays client-side.
 
-With a `since` cursor, retained prefix events advance the projection watermark
-without recreating historical rows. Tool lifecycle and latest output survive
-the cursor, so later completions keep their correlation and turn ends close
+With a `since` cursor, prefix events advance the projection watermark
+without recreating historical rows. Tool lifecycle, latest output and turn
+state survive the cursor, so later completions keep their correlation and turn ends close
 only still-open tools once. Turn endings discard orphaned output; metadata
-alone does not reopen completed or elicited tools. After broadcast lag, both
-projections rebuild from retained history before processing queued frames.
+alone does not reopen completed or elicited tools. While `acp.replay_events`
+is 0, that prefix state is stored every 1,000 events (a rung), and a connect
+observes only the events after the newest rung at or below its cursor. A
+session without one builds it on that connect, unless the daemon's boot
+warm-up, which builds missing rungs and control checkpoints one long session
+at a time, got there first.
+
+A `since` of 0, or one more than 2,000 events behind, starts at the newest rung
+instead: `transcript_snapshot.base_seq` is the rung, `has_more_history` is
+true, and older rows come from the replay endpoint with
+`before=base_seq+1`. Replayed raw frames start after `base_seq` too, but live
+frames go out as queued, so one written during the connect can arrive at or
+below `base_seq` or repeat a replayed frame; clients dedupe frames by seq. `bounded=0`
+(sent by `aoe acp tail`) keeps the cursor instead. After broadcast
+lag, both projections rebuild the same way from the last seq the socket
+folded, as if it were the cursor, before processing queued frames.
 
 A non-zero `since` outside the retained window makes the daemon send one
 `cursor_outside_retained_history` frame (`since`, `lowest_seq`,
@@ -359,6 +506,13 @@ prefix for the composer's handshake state. Scrolling to the top prepends older
 history with the scroll position frozen. Each page fetches both frames and rows;
 failure on either leg abandons the page without advancing its cursor.
 
+The TUI loads only the newest page of rows (`before` past the head, 1,000
+events) on open and after a lag, and pages older rows in front of them when the
+reader scrolls to the top, keeping the row at the top of the pane in place. A
+`transcript_snapshot` whose `base_seq` is below the rows held puts its older
+rows in front of them. One with `has_more_history` merges when the rows held
+reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
+
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
 
 `aoe-agent` ships as sources inside `aoe`, is installed into the data dir on demand (a digest over its lockfile and sources decides whether the installed copy is current), and persists each native conversation in `${AOE_ARTIFACT_DIR}/aoe-agent-<native-session-id>.jsonl`. Only completed user/assistant text is persisted, not tool calls. A load of a missing or unreadable transcript fails explicitly rather than reporting an empty successful resume, which the view surfaces as a context reset; without an artifact directory, sessions are ephemeral and load is unavailable.
@@ -403,7 +557,9 @@ With `[acp] rate_limit_auto_resume`, the reconciler resumes the same worker once
 
 A worker that exits within ~10s (broken command, missing adapter, failed handshake) logs a `warn` on the `acp.runner` target and counts against a respawn budget: more than 3 spawns in a rolling 60s parks the session, publishes one `AgentStartupError`, and stops auto-respawning. Recovery is a dashboard retry, `aoe acp restart <session>`, or an `aoe serve` restart.
 
-A respawn reuses the stored launch, which can't rebuild a sandbox container. During the respawn backoff the drain asks the runtime whether the container exists; when the runtime says it is gone, the session parks at once with `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. A runtime error, or no answer within the backoff, lets the respawn go ahead.
+A respawn reuses the stored launch, which can't rebuild a sandbox container. When a sandboxed worker's stream closes, the drain asks the runtime whether the container exists, and the reaper asks too for a worker whose record is gone. `docker rm -f` ends the agent before the container disappears, so both keep asking for up to 500ms, wait up to 3s in all for an answer Docker is holding, and count a container being removed as gone, whether or not the record still exists. A stop or restart asked for skips the question, or voids the answer when it lands during the wait. When the container is gone, the Daemon publishes `AgentStartupError` whose `cause` is `{"kind": "container_missing"}`. In the drain, a container that still exists, a runtime error or no answer leaves the ordinary respawn rules in effect, so a worker whose record is gone still counts as stopped; the reaper tears the worker down either way.
+
+The session then waits while that error is its newest startup error and no `AcpSessionAssigned` follows it, unless its container exists again: before holding a session, the Daemon asks the runtime once, for up to 500ms, and a missing container, a runtime error or no answer keeps it waiting. The reconciler skips it, so queued messages stay queued and a Daemon restart doesn't start it. A user's prompt is queued, and a plugin message is refused with `container_missing`. An explicit start (`POST start`, Retry, `aoe acp restart`) or Recreate container ends the wait.
 
 ## Restart
 

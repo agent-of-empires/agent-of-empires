@@ -19,7 +19,7 @@ type PluginSortRef = { pluginId: string; entryId: string };
 
 const OPEN_TINT = "text-text-primary bg-surface-700/60";
 const GROUPINGS: readonly SidebarGroupBy[] = ["project", "group"];
-const SORTS: readonly SidebarSort[] = ["custom", "newest", "name"];
+const SORTS: readonly SidebarSort[] = ["custom", "newest", "last_activity", "name"];
 
 function Option({
   role,
@@ -50,7 +50,7 @@ function Option({
       onClick={(e) => onSelect(e.detail === 0)}
     >
       {label}
-      {hint && <span className="text-text-dim"> · {hint}</span>}
+      {hint && <span className="text-text-secondary"> · {hint}</span>}
     </MenuItem>
   );
 }
@@ -152,7 +152,7 @@ export function SidebarViewMenu({
           {lockReason && (
             <div
               id={reasonId}
-              className="px-3 pt-1 pb-1.5 text-[12px] text-text-muted"
+              className="px-3 pt-1 pb-1.5 text-[12px] md:text-meta text-text-muted"
               data-testid="sidebar-view-lock-reason"
             >
               {lockReason}

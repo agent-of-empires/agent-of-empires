@@ -76,6 +76,8 @@ pub struct FakeOAuthOptions {
     pub refresh_delay: Duration,
     pub hold_refresh: bool,
     pub hold_code_exchange: bool,
+    pub hold_revocation: bool,
+    pub reissue_tokens: bool,
     pub hold_registration: bool,
     pub refresh_revocation_unavailable: bool,
     pub slash_mount: bool,
@@ -100,6 +102,8 @@ impl Default for FakeOAuthOptions {
             refresh_delay: Duration::ZERO,
             hold_refresh: false,
             hold_code_exchange: false,
+            hold_revocation: false,
+            reissue_tokens: false,
             hold_registration: false,
             refresh_revocation_unavailable: false,
             slash_mount: false,
@@ -666,7 +670,11 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
         }
         _ => return oauth_error("unsupported_grant_type"),
     };
-    let access_token = ledger.mint("access");
+    let access_token = if fake.options.reissue_tokens {
+        "access-reissued".to_string()
+    } else {
+        ledger.mint("access")
+    };
     ledger.access_tokens.insert(access_token.clone());
     ledger.issued.push(access_token.clone());
     let mut response = json!({ "access_token": access_token, "token_type": "Bearer" });
@@ -674,7 +682,11 @@ fn issue(fake: &Fake, form: &HashMap<String, String>) -> Response {
         response["expires_in"] = json!(3600);
     }
     if issue_refresh {
-        let refresh_token = ledger.mint("refresh");
+        let refresh_token = if fake.options.reissue_tokens {
+            "refresh-reissued".to_string()
+        } else {
+            ledger.mint("refresh")
+        };
         ledger.refresh_tokens.insert(refresh_token.clone());
         ledger.issued.push(refresh_token.clone());
         response["refresh_token"] = json!(refresh_token);
@@ -687,17 +699,28 @@ async fn revoke(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let param = |name: &str| form.get(name).cloned().unwrap_or_default();
+    {
+        let ledger = fake.ledger.lock().unwrap();
+        if !ledger.clients.contains_key(&param("client_id")) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid_client" })),
+            )
+                .into_response();
+        }
+        if fake.options.refresh_revocation_unavailable
+            && param("token_type_hint") == "refresh_token"
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    if fake.options.hold_revocation {
+        fake.arrived.add_permits(1);
+        if let Ok(permit) = fake.release.acquire().await {
+            permit.forget();
+        }
+    }
     let mut ledger = fake.ledger.lock().unwrap();
-    if !ledger.clients.contains_key(&param("client_id")) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalid_client" })),
-        )
-            .into_response();
-    }
-    if fake.options.refresh_revocation_unavailable && param("token_type_hint") == "refresh_token" {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let token = param("token");
     ledger.access_tokens.remove(&token);
     ledger.refresh_tokens.remove(&token);

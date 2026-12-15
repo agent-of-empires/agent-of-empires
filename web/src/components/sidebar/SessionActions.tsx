@@ -7,6 +7,7 @@ import {
   smartRenameSession,
   summarizeSession,
   updateSessionGroup,
+  removeSessionLink,
   saveSessionMcpAccess,
   type SessionMutation,
 } from "../../lib/api";
@@ -141,7 +142,7 @@ export function SessionActionsMenu({
                   {model.sessionCount > 0 && (
                     <span
                       data-testid="sidebar-context-menu-summary"
-                      className="block font-sans text-xs text-text-subtle"
+                      className="block font-sans text-meta text-text-secondary"
                     >
                       {model.sessionCount === 1 && model.firstSession
                         ? `${model.firstSession.status} · ${model.firstSession.view === "structured" ? "Structured view" : "Terminal view"}`
@@ -365,6 +366,14 @@ function RowModals({
         returnFocusTo={returnFocusTo}
         sessionTitle={model.sessionTitle || label}
         current={model.firstSession?.mcp_access ?? "inherit"}
+        links={model.firstSession?.mcp_links}
+        onRemoveLink={async (peer) => {
+          if (!sessionId) return false;
+          const removed = await removeSessionLink(sessionId, peer);
+          if (!removed) return false;
+          onSessionMutation(removed);
+          return true;
+        }}
         onSave={async (level) => {
           if (!sessionId) return false;
           const saved = await saveSessionMcpAccess(sessionId, level);

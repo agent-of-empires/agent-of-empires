@@ -117,6 +117,10 @@ _Avoid_: workspace, separate workspace
 How far a Session's own `aoe` tools reach over `/mcp`: `tree` (itself, the Sessions it started and its siblings), `profile` (every live Session in its Profile) or `full`. Set by the `mcp.access` setting at global, Profile, Project and Session level, `inherit` deferring upward.
 _Avoid_: permission level, scope (for the setting), role
 
+**Access request**:
+What a Session asks its user for with `request_access` (a wider MCP access level) `request_link` (a link to another Session of its Profile) `request_adopt` (to take a Session of its Profile as a child) or `find_session` (to learn the id and title of Sessions by title). The asking tool call waits for the answer. It waits in memory, one per Session, until the user grants or denies it in the Session's transcript. A **link** the user grants is stored on both Sessions and lets each reach the other at `tree`, without making either the other's parent and without approval authority.
+_Avoid_: permission prompt, escalation (for a link)
+
 **Substrate**:
 The kind of place a Session runs: local, worktree, workspace, sandbox or scratch.
 _Avoid_: substrate for tmux vs acp (that axis is Terminal view vs Structured view)
@@ -178,12 +182,20 @@ _Avoid_: hook (unqualified), git hook
 
 ### Turns and views
 
+**Runtime**:
+How a Session's agent process is held: a tmux pane, or a detached ACP runner. One per Session, owned by the Daemon.
+_Avoid_: container runtime (that is the Sandbox's engine), backend, mode
+
+**Surface**:
+What a Client draws for a Session, its Structured view or its Terminal view. Today a Client reaches one directly. The target is that the Daemon serves the surfaces a Session offers, reports what each can do, and a Client attaches to one (ADR 0009).
+_Avoid_: Client (that is the program), frontend
+
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. The Agent runs under a Worker instead of a tmux pane.
+A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:
-A Session rendered as its raw tmux pane.
+A Session rendered as its raw tmux pane. Today it exists only over a pane runtime.
 _Avoid_: terminal (unqualified)
 
 **Paired terminal**:
@@ -235,7 +247,7 @@ _Avoid_: server, agent daemon
 
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
-_Avoid_: surface, frontend
+_Avoid_: surface (that is what a Client draws), frontend
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.
@@ -302,6 +314,14 @@ A Plugin's declarative descriptor, versioned by API version.
 
 **Contribution**:
 One typed thing a Manifest adds to AoE: command, keybind, setting, UI slot, status, theme.
+
+**Agent declaration**:
+A Contribution under `agent_integrations` that gives one tool its launch command, flags and ready markers, capture and reply contract, status hooks, trust record and structured-view profile, each gated by API version. Agent support migrates from the bundled `AgentDef` table to these declarations (ADR 0008).
+_Avoid_: agent integration (for the entry), AgentDef
+
+**Agent integration plugin**:
+A Plugin that contributes one or more Agent declarations, plus, where the provider needs them, the agent-side extension they install and a Plugin worker for what static fields cannot express. A plugin that declares only launch detail needs neither: a launch makes no worker call, so dynamic launch logic lives in the executable the declaration's `command` names. A plugin that builds that executable with `[[runtime.build]]` still declares a `[runtime]` and the `runtime.worker` capability, because the host builds it at install; neither runs at launch.
+_Avoid_: agent plugin, agent support
 
 **Capability**:
 A named permission a Plugin requests in its Manifest and is granted at install.

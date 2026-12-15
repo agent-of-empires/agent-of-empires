@@ -740,7 +740,7 @@ async fn shim_agent_emits_rate_limit_event() {
             Ok(Some(event)) => {
                 let stopped_rate_limited = matches!(
                     &event,
-                    Event::Stopped { reason } if reason == "rate_limited"
+                    Event::Stopped { reason, .. } if reason == "rate_limited"
                 );
                 events.push(event);
                 if stopped_rate_limited {
@@ -759,7 +759,7 @@ async fn shim_agent_emits_rate_limit_event() {
         .count();
     let stopped_rate_limited_count = events
         .iter()
-        .filter(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"))
+        .filter(|e| matches!(e, Event::Stopped { reason, .. } if reason == "rate_limited"))
         .count();
     let startup_error_count = events
         .iter()

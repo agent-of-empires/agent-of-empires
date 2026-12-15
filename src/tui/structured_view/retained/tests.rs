@@ -313,6 +313,7 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
         started("SECOND-INVOCATION"),
         Event::Stopped {
             reason: "done".into(),
+            initiator: None,
         },
     ]);
     for width in [32, 80, 32] {
@@ -385,6 +386,7 @@ fn reused_tool_id_with_empty_metadata_does_not_inherit_prior_arguments_or_diffs(
         Event::ToolCallStarted { tool_call: second },
         Event::Stopped {
             reason: "done".into(),
+            initiator: None,
         },
     ]);
     let document = context

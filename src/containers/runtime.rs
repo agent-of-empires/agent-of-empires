@@ -150,28 +150,48 @@ impl ContainerRuntime {
 
     /// Joins this process's running pull of `image`, or starts one.
     pub(crate) fn join_pull(&self, image: &str) -> image_pull::Waiter {
-        let base = self.base;
+        let runtime = ContainerRuntime {
+            base: self.base,
+            kind: self.kind,
+        };
         let pulled = image.to_string();
         image_pull::join_with(self.pull_key(image), move |pull| {
-            base.pull_until_cancelled(&pulled, pull)
+            runtime.base.pull_until_cancelled(&pulled, pull)?;
+            // The update check's local side, so a client compares it with an offer's digest.
+            pull.installed(match runtime.local_image_digest(&pulled) {
+                LocalDigest::Digest(digest) => Some(digest),
+                _ => None,
+            });
+            Ok(())
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn pull_state(&self, image: &str) -> image_pull::PullState {
         image_pull::state(&self.pull_key(image))
+    }
+
+    /// [`Self::pull_state`], with the id of the pull it describes, from the same lookup.
+    pub(crate) fn pull_state_and_flight(
+        &self,
+        image: &str,
+    ) -> (image_pull::PullState, Option<u64>) {
+        image_pull::state_and_flight(&self.pull_key(image))
     }
 
     pub(crate) fn running_pull_id(&self, image: &str) -> Option<u64> {
         image_pull::running_flight_id(&self.pull_key(image))
     }
 
-    /// Cancels this process's running pull of `image` for every waiter; see [`image_pull::cancel`].
+    /// Cancels this process's running pull of `image`, or only flight `expected`, for every
+    /// waiter; see [`image_pull::cancel`].
     pub(crate) fn cancel_pull(
         &self,
         image: &str,
+        expected: Option<u64>,
         backstop: std::time::Duration,
-    ) -> image_pull::PullState {
-        image_pull::cancel(&self.pull_key(image), backstop)
+    ) -> std::result::Result<(image_pull::PullState, Option<u64>), image_pull::Replaced> {
+        image_pull::cancel(&self.pull_key(image), expected, backstop)
     }
 
     fn pull_key(&self, image: &str) -> image_pull::PullKey {
@@ -227,24 +247,30 @@ impl ContainerRuntime {
         name: &str,
         command: &mut std::process::Command,
     ) -> Result<bool> {
-        self.container_exists_via(name, command, None)
+        Ok(self.inspect_existing(name, command, None)?.is_some())
     }
 
-    /// [`Self::does_container_exist`] that kills the probe once `cancel` fires.
-    pub fn does_container_exist_until_cancelled(
+    /// Whether the container exists and is not being removed. Kills the probe once `cancel` fires.
+    pub fn does_container_remain_until_cancelled(
         &self,
         name: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<bool> {
-        self.container_exists_via(name, &mut self.base.command(), Some(cancel))
+        let command = &mut self.base.command();
+        let Some(output) = self.inspect_existing(name, command, Some(cancel))? else {
+            return Ok(false);
+        };
+        let inspected: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let status = inspected.pointer("/0/State/Status").and_then(Value::as_str);
+        Ok(!matches!(status, Some("removing" | "dead")))
     }
 
-    fn container_exists_via(
+    fn inspect_existing(
         &self,
         name: &str,
         command: &mut std::process::Command,
         cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<bool> {
+    ) -> Result<Option<std::process::Output>> {
         match self.kind {
             RuntimeKind::Docker | RuntimeKind::Podman => {
                 command.args(["container", "inspect", name]);
@@ -259,11 +285,11 @@ impl ContainerRuntime {
             None => self.base.probe_output(command)?,
         };
         if !output.status.success() {
-            return self
-                .base
-                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr));
+            self.base
+                .classify_probe_failure(&String::from_utf8_lossy(&output.stderr))?;
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(output))
     }
 
     pub fn is_container_running(&self, name: &str) -> Result<bool> {
@@ -566,7 +592,7 @@ impl ContainerRuntime {
                     .filter(|path| std::path::Path::new(path).is_absolute())
                     .ok_or_else(malformed)?;
                 bind_mounts.push(VolumeMount {
-                    host_path: source,
+                    host_path: docker_bind_host_path(&source).to_owned(),
                     container_path: target.to_owned(),
                     read_only: !writable,
                 });
@@ -1019,6 +1045,20 @@ impl ContainerState {
     }
 }
 
+/// The host path of a bind source as `docker inspect` reports it. Docker Desktop
+/// for macOS reports host paths under its VM's `/host_mnt`, sometimes with a
+/// trailing slash.
+pub(super) fn docker_bind_host_path(source: &str) -> &str {
+    let source = source
+        .strip_prefix("/host_mnt")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(source);
+    match source.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    }
+}
+
 /// `--filter name=` matches substrings, so names are post-filtered to the exact prefix.
 fn parse_batch_states(stdout: &str, prefix: &str) -> HashMap<String, ContainerState> {
     stdout
@@ -1095,6 +1135,47 @@ mod tests {
         ];
         for (runtime, image, expected) in cases {
             assert_eq!(runtime.pull_command(image), expected, "{image:?}");
+        }
+    }
+
+    /// A pull's Done names what it installed: the image's repo digest after the pull, which is
+    /// what the update check compares an offer with.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_pull_reports_the_digest_it_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (image, inspect, want) in [
+            (
+                "ghcr.io/x/installed:1",
+                r#"echo "ghcr.io/x/installed@sha256:abc""#,
+                Some("sha256:abc"),
+            ),
+            ("ghcr.io/x/uninspectable:1", "exit 1", None),
+        ] {
+            let path = dir.path().join(image.replace(['/', ':'], "_"));
+            let script =
+                format!("#!/bin/sh\ncase \"$1\" in image) {inspect} ;; *) exit 0 ;; esac\n");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let runtime = ContainerRuntime {
+                base: RuntimeBase {
+                    binary: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
+                    ..RuntimeBase::DOCKER
+                },
+                kind: RuntimeKind::Docker,
+            };
+            runtime
+                .join_pull(image)
+                .wait(&tokio_util::sync::CancellationToken::new())
+                .unwrap();
+            assert_eq!(
+                runtime.pull_state(image),
+                image_pull::PullState::Done {
+                    digest: want.map(str::to_string)
+                },
+                "{image}: the Done didn't name what the pull installed"
+            );
         }
     }
 
@@ -1199,6 +1280,32 @@ mod tests {
         );
         for invalid in ["", " ", "junk", "7:", ":1", "7:x", "7:42:1"] {
             assert!(parse_workspace_root_label(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn docker_bind_sources_resolve_to_host_paths() {
+        let project = std::path::Path::new("/Users/me/repo");
+        for (source, is_project) in [
+            ("/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo", true),
+            ("/host_mnt/Users/me/repo/", true),
+            ("/host_mnt/Users/me/other", false),
+            ("/host_mntUsers/me/repo", false),
+        ] {
+            let payload = serde_json::json!([{
+                "Id": "container-id",
+                "State": {"Running": true},
+                "Mounts": [{
+                    "Type": "bind",
+                    "Source": source,
+                    "Destination": "/workspace",
+                    "RW": true,
+                }],
+            }]);
+            let inspected = ContainerRuntime::parse_inspected_container(&payload).unwrap();
+            let host = std::path::Path::new(&inspected.bind_mounts[0].host_path);
+            assert_eq!(host == project, is_project, "{source}");
         }
     }
 

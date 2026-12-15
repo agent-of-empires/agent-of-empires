@@ -71,6 +71,8 @@ pub enum PaletteAction {
     ToolSession(String),
     /// Open this http(s) link in the browser.
     OpenLink(String),
+    /// Open the running web dashboard in the browser.
+    OpenWebDashboard,
     /// The query matched an Age of Empires cheat code; toast its message.
     Cheat(String),
 }
@@ -645,6 +647,10 @@ mod tests {
         (
             ActionId::DismissUpdateBanner,
             "only meaningful while a banner shows",
+        ),
+        (
+            ActionId::CancelImagePull,
+            "only meaningful while an image downloads",
         ),
         (
             ActionId::PreviewScrollUp,

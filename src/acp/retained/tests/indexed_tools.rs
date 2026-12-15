@@ -250,6 +250,7 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
         input_update("input", &cut_preview, Some(&full_input)),
         Event::Stopped {
             reason: "done".into(),
+            initiator: None,
         },
         tool("a"),
     ];

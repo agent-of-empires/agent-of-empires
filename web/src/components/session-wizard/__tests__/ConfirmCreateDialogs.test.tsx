@@ -91,4 +91,13 @@ describe("VolumeIgnoresGlobDialog", () => {
     fireEvent.click(screen.getByTestId("volume-ignores-glob-proceed"));
     expect(onConfirm).toHaveBeenCalledWith(tick);
   });
+
+  it("draws the ticked checkmark in the on-brand label colour", () => {
+    renderGlobs();
+    const checkbox = screen.getByTestId("volume-ignores-glob-dont-show-again");
+    fireEvent.click(checkbox);
+    const mark = checkbox.querySelector("path")!;
+    expect(mark.getAttribute("stroke")).toBe("currentColor");
+    expect(mark.closest("span")!.classList).toContain("text-text-on-brand");
+  });
 });

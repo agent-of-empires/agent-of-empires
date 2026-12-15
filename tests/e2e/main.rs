@@ -17,6 +17,7 @@
 
 mod harness;
 
+mod acp_boot_checkpoints;
 mod acp_live_e2e;
 mod add_project_cli;
 mod archive_restore;

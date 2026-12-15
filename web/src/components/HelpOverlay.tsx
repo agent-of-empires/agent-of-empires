@@ -44,7 +44,7 @@ export function HelpOverlay({ onClose }: Props) {
       onDismiss={onClose}
       headerEnd={<CloseButton onClick={onClose} />}
       footer={
-        <p className="mr-auto text-[13px] md:text-sm text-text-dim">
+        <p className="mr-auto text-[13px] md:text-sm text-text-secondary">
           Single-key shortcuts are disabled when typing in inputs.{" "}
           {formatHelpShortcut(SHORTCUTS_BY_ID.palette.chord, IS_MAC)} works everywhere.
         </p>

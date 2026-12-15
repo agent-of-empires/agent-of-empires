@@ -56,12 +56,16 @@ without a token. To connect an agent, see
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. |
+| `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. A scoped session credential sees `access_request` and `mcp_links` only on its own row. |
 | `whoami` | none | `{session, mcp_access}`: the calling session (same row shape as `GET /api/sessions`) and the `mcp.access` level its tools reach (`full` for a plain session credential), when the request carries its own session credential; both `null` otherwise. |
 | `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal` or `structured`; omitted opens the Agent's configured default view, terminal for an Agent that cannot run structured view), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `mcp_access`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session kept it for delivery, stored as the create's first turn or queued for its worker); `sent` (submitted to a structured session, or typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (submitting or typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one, or `agent_blocked` when a plugin agent integration's declared blocked marker matched the screen; it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when it is in the profile being created in, otherwise the new session is top-level; `group` defaults to the parent's group. `mcp_access` (`tree`, `profile` or `full`) sets the new session's own level; a session credential cannot exceed its own, and a login session needs a recent passphrase to set one (`elevation_required`). |
 | `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's input box holds text a person typed and has not sent. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. Beyond those declarations, this check is only as good as the rules: a dialog they don't recognise, or any pane of an agent without a status manifest, is typed into, so `send` is not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` still types into such a pane. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`; `read_output` shows it, so don't resend it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
-| `set_mcp_access` | `session_id`, `mcp_access` (`tree`, `profile`, `full` or `inherit`) | `{session_id, mcp_access}`. Sets the session's own `mcp.access` level. Any caller without a scoped session credential may set any value, but a login session on a login-gated server needs a recent passphrase first (`elevation_required`); a scoped session credential may set only a session its own level reaches, and only to a level its own covers (`inherit` is refused for it, since it could resolve to a wider one). |
-| `send_to_parent` | `message` | What `send` returns, for a prompt sent to the calling session's parent. Listed in `tools/list` only when the caller has a parent in its own profile that is neither archived nor trashed; otherwise refused with `no_parent`. |
+| `set_mcp_access` | `session_id`, `mcp_access` (`tree`, `profile`, `full` or `inherit`) | `{session_id, mcp_access}`. Sets the session's own `mcp.access` level. Any caller without a scoped session credential may set any value, but a login session on a login-gated server needs a recent passphrase first (`elevation_required`); a scoped session credential may set only a session its own level reaches without counting links, and only to a level its own covers (`inherit` is refused for it, since it could resolve to a wider one). |
+| `request_access` | `mcp_access` (`tree`, `profile` or `full`), `reason` | `{status, mcp_access?}`. Asks the user to widen the calling session's own `mcp.access` level and waits for the answer, which the user gives in the session's transcript, where the call shows as a permission prompt (in the dashboard's structured view; a terminal-view session has no answer control yet, see #6770). `status` is `accepted` (with the granted `mcp_access`, which may be below the one asked), `denied`, `cancelled` (a newer request replaced it) or `timed_out` (no answer in 10 minutes; the request is withdrawn). Nothing changes until the user accepts. One request is pending per session and a new one replaces it. `already_covered` when the level already reaches that far, `out_of_scope` for a sandboxed caller. In memory only: a Daemon restart drops it. |
+| `request_link` | `session_id`, `reason` | `{status}`. Asks the user to link the calling session to another session of its profile, so each reaches the other at `tree` without a shared parent, and waits for the answer (`accepted`, `denied`, `unavailable`, `cancelled` or `timed_out`, as for `request_access`). `not_found` for a session that is missing, trashed, archived or in another profile; `out_of_scope` when the caller is sandboxed, and `not_found` for a sandboxed peer. The link is stored on both sessions (`mcp_links`), does not give approval authority, the right to parent or to set the other's `mcp.access`, and the user can remove it from the reach dialog. |
+| `request_adopt` | `session_id`, `reason` | `{status}`. Asks the user to let the calling session adopt another session of its profile, for one outside its reach, and waits for the answer (`accepted`, `denied`, `unavailable` when it can no longer be adopted, `cancelled` or `timed_out`). Checked when asked (`not_found`, `already_managed`, `invalid_request`, `out_of_scope`) and again when the user accepts (`409 adopt_unavailable`); only an accepted request changes the session's manager. A session the caller already manages is answered `accepted` at once, without a prompt. |
+| `find_session` | `keywords` (an array of 1 to 8 strings, such as `["staging", "restage"]`), `reason` | `{status, sessions?}`. Asks the user to let the calling session search for a session outside its reach by title, and waits for the answer. A session matches when its title holds any keyword (each at most 50 characters; the one to eight count distinct, non-blank keywords after trimming and lowercasing), in any case, and the sessions holding the most come first, so one call can carry every spelling. Accepting returns `sessions`, up to ten live sessions of the caller's profile as `{id, title}`, possibly none (a match already in the caller's reach counts toward the ten); `denied`, `cancelled` and `timed_out` return none. It reveals ids and titles only and grants no reach: `request_link` or `request_adopt` follows. `validation_failed` for no keywords, more than eight or a long one, `out_of_scope` for a sandboxed caller. |
+| `send_to_parent` | `message` | What `send` returns plus `parent_session_id`, for a prompt sent to the calling session's parent. Listed in `tools/list` only when the caller has a parent in its own profile that is neither archived nor trashed; otherwise refused with `no_parent`. |
 | `suggest_session` | `title`, `prompt`, and optionally `reason`, `project`, `id` | `{id}`. Adds a suggestion under Suggested sessions (the built-in Agent provider, [guide](guides/suggested-sessions.md#without-a-plugin)); the same `id` replaces it. The item's source reads as the calling session's title. |
 | `read_output` | `session_id`, `since` and `raw` (structured), `lines` (terminal, 1 to 2000, default 200) | A structured session's transcript after `since` as text, or its raw events, with `next_since` and `has_more`; a terminal session's pane capture. A text page holds whole events up to 48 KB, so following `next_since` reads every event once; one event that alone renders past 48 KB comes back whole as the only event on its page. |
 | `wait_for` | `session_id`, and optionally `states` (HTTP status spellings; default `Idle`, `Waiting`, `Stopped`, `Error`), `timeout_s` (default 60, at most 300), `after_seq` (structured) | `{status, timed_out, messages?, next_since?, has_more?, pending_approvals}`. Returns as soon as the status is in `states`, including when it already is; on timeout, `timed_out` is true and `status` is the current one. With `after_seq` (the `seq` from `send`), `Idle` counts only once that turn has ended, and `messages` is the transcript after it, paged like `read_output`; a terminal session ignores it. A session being deleted is refused with `not_found`, and a daemon shutting down with `busy`. |
@@ -96,8 +100,9 @@ the tools confine it to what its Session's `mcp.access` level reaches:
   applies at once. The global default is `tree`, a sandboxed Session never exceeds
   `tree`, and a repo's own config cannot set it. Writing it from the dashboard needs a
   recent passphrase.
-- It lists `whoami`, `list_sessions`, `create_session`, `send`, `set_mcp_access`,
-  `send_to_parent`, `read_output`, `wait_for`, `list_approvals` and `approve`.
+- It lists `whoami`, `list_sessions`, `create_session`, `send`,
+  `set_mcp_access`, `request_access`, `request_link`, `request_adopt`, `find_session`, `send_to_parent`, `read_output`,
+  `wait_for`, `list_approvals` and `approve`.
   `suggest_session` is refused with `out_of_scope`.
 - `set_mcp_access` takes the same Sessions as `send`, and only a level the caller's own
   covers (`tree`, `profile` or `full`, never `inherit`), so a Session can lower or hand
@@ -115,6 +120,7 @@ the tools confine it to what its Session's `mcp.access` level reaches:
   Session in reach, such as a peer the caller prompts or a Session it creates under a peer,
   can answer. `wait_for` returns `pending_approvals` to a scoped credential
   only for a Session it may administer, and to no credential for the caller's own.
+- `request_adopt` is the only way a session takes another as a child. It asks the user first, and any live session of the caller's profile that has no manager and is not an ancestor of the caller can be asked for, whether or not the caller's level reaches it; a sandboxed caller can ask only for sandboxed sessions.
 - `send_to_parent` puts a prompt into the caller's parent, so a leaked scoped credential
   can prompt that parent at every level.
 - `list_sessions` lists the Sessions the caller reaches: at `tree` itself, its descendants and
@@ -150,16 +156,35 @@ tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
 `waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
+An omitted `sandbox` follows the project's own setting, then
+`sandbox.enabled_by_default`, when a container runtime is available.
 `create_session` takes no hook-trust, callback, command-override, environment or
 fork fields, so repository hooks that need approval are refused with
 `hooks_need_trust` until someone trusts them in the dashboard.
 Listing does not persist workspace ordering or rebuild rows from mutable state.
 Read-only mode permits `list_sessions`, `whoami`, `read_output`, `wait_for` and
-`list_approvals`, and refuses `create_session`, `send`, `send_to_parent`, `suggest_session` and `approve`
+`list_approvals`, and refuses `create_session`, `send`, `set_mcp_access`, `request_access`, `request_link`, `request_adopt`, `find_session`, `send_to_parent`, `suggest_session` and `approve`
 with `read_only`. CityHall rejects `POST /mcp` with `403`,
 as it does other non-allowlisted POST routes, including over the owner socket.
 MCP POST requests remain tracked runtime work: shutdown interrupts them, and a
 long-running request can delay draining. No request is replayed automatically.
+
+## MCP server toggles
+
+AoE-owned MCP servers (the built-in `aoe` server, plugin-served servers and the
+servers of the global and profile `mcp.json`) can be switched on and off per
+layer; agent-native and project-local `.mcp.json` servers cannot. The decision comes from the first layer that has one:
+session, project, profile, global, then on. Servers keyed `plugin:<plugin id>/<server name>`
+are plugin-served; every other key is a server name.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/mcp/toggles?agent=&profile=&project=&session=` | `{"rows", "plugins", "layers_unreadable"}` for the scope the query names (a `session` takes its profile and project from the session, and its agent too unless `agent` names another). Each row carries `key`, `enabled`, the `decided_by` layer, `unknown` for a stored key that matches no server, and optional `stored` and `inherited` decisions. `layers_unreadable` is true when a layer could not be read; every decision that does not come from the session layer is then off. |
+| `PUT /api/mcp/toggles/{layer}` | `layer` is `global`, `profile`, `project` or `session`. Body `{"key", "enabled", "profile"?, "project"?, "session"?}`; `enabled` is required and `null` resets the key to inherit. `profile`, `project` and `session` name the scope the layer needs and are refused with `invalid_body` when missing. Answers `204`; an invalid key is `invalid_mcp_toggle_key`. |
+
+`PATCH /api/projects/{name}?scope=global` (or `?scope=profile&profile=<name>`; the
+scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
+`null`, which writes the project layer the same way.
 
 ## MCP server login
 
@@ -181,7 +206,7 @@ carries a token, an authorization code, a PKCE verifier or a client secret.
 | `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
 | `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
 | `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
-| `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. |
+| `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. When removing it fails, the call fails and the login stays, marked `needs_login` (in memory if that cannot be stored either), so the proxy no longer uses its tokens. |
 
 Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
 `id` its login has or would have in `GET /api/mcp/auth`. The id covers the
@@ -205,8 +230,8 @@ the same URL (best effort, same policy). `loginSupport` is `required`
 (`401` with protected resource metadata discovery accepts; `loginAction` `log_in`),
 `not_required` (the server answered with a success status and no `401`; `none`) or `unknown` (`check_login`).
 Any other non-`401` status (`403`, `405`, `500` and so on) leaves support `unknown`. An `unknown` row carries `loginSupportReason`: `not_checked` (never checked; ask with
-`refresh=true`), `pending` (a requested check has not finished; ask again shortly), `timeout`, `unreachable`, `blocked_url`, `no_metadata` or
-`unexpected_response`; nothing of the response is forwarded. Answers are cached per login
+`refresh=true`), `pending` (a requested check has not finished; ask again shortly), `timeout`, `unreachable`, `blocked_url`, `no_metadata`,
+`unexpected_response` or `store_unreadable` (the Daemon could not read its saved logins, so no row can say whether it has one; the Daemon logs why, and no probe is sent); nothing of the response is forwarded. Answers are cached per login
 id for 1 hour (5 minutes for `unknown`), probes of one server share a single request, at most 4
 run at once, each is cut off after 5 seconds. A shown answer stays until a check replaces
 it. `GET /api/mcp/servers?refresh=true` checks every eligible server that was never
@@ -406,7 +431,7 @@ rejects symlinks, special files, packages over 64 MiB, individual files over
 
 Native clients classify errors from the status and one `AoE-Error-Code` response header, never from the body. A missing, repeated, unknown or status-inconsistent value means "generic status". Plain HTTP from a non-loopback peer gets `426 tls_required` before authentication unless the bind sets `--dangerously-allow-plaintext-remote`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. A mismatched dashboard stays connecting until the update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
 ## Plugin lifecycle
 
@@ -523,7 +548,7 @@ Loopback HTTP does not verify the listener's OS user. If another local user bind
 
 Runtime snapshots include stored launch commands on both transports to preserve CLI output. Commands may contain inline secrets; treat clients allowed to read snapshots as trusted, and do not expose `--auth none` to untrusted peers. Human output from served reads strips C0/C1 control characters from daemon-provided fields; JSON retains the original values.
 
-Wire protocol **version 6** sends a `Hello` followed by a `Snapshot`. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
+Wire protocol **version 7** sends a `Hello` followed by a `Snapshot`. Projects carry `default_tool`, the override stored on that row, or `null` when the row sets none. When a global and a profile row share a path, sessions created in that profile use the profile row. An explicit tool choice, `--cmd`, or a fork's inherited agent wins over both. Rows synthesized from sessions (`registered: false`) always carry `null`, so check `registered` to tell the two apart. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
 
 Eligible verified-local CLI JSON listings include the display-only scope glob
 `aoe-session-<escaped-id>-*.scope` when local systemd scopes are enabled and
@@ -595,7 +620,7 @@ Change the one sidebar grouping and sort the Daemon owns. The body is
 ```json
 {
   "group_by": "project" | "group",
-  "sort": "custom" | "newest" | "name",
+  "sort": "custom" | "newest" | "last_activity" | "name",
   "client": "tui" | "web",
   "web_plugin_sort": "Cost" | null
 }
@@ -616,8 +641,11 @@ receives it as `sidebar_view` in the runtime snapshot and shows it. Refused unde
   it, and so does a patch with `"client": "web"` that sets `sort` without
   `web_plugin_sort`; an explicit `web_plugin_sort` in the same patch wins. The Daemon
   keeps it in memory only, so a restart clears it; the browser that set it
-  clears it when its page unloads, or on its next load if that clear was lost.
-  With several browsers the marker is the last one set, and any of them can clear it.
+  clears it when its page unloads, or on its next load if that clear was lost
+  and no remembered plugin sort applies.
+  With several browsers the marker is the last one set, and any of them can clear it;
+  a dashboard still applying its plugin sort sets it again on the next read that
+  shows none.
 
 The value as published:
 
@@ -776,7 +804,7 @@ consuming both surfaces must not compare the two directly.
 | Value | Meaning |
 | --- | --- |
 | `Starting` | Session was just created or restarted; activity detection may lag an already-live agent pane. |
-| `Running` | Agent is actively working. |
+| `Running` | Agent is actively working, or its pane is live but its agent cannot report status (a shell, or a custom agent without detection). |
 | `Waiting` | Agent has stopped and is waiting for user input. This is the signal a dispatcher should treat as "needs a prompt". |
 | `Idle` | The agent's turn has finished with no pending question. This is the signal a dispatcher should treat as "task complete". |
 | `Error` | The agent's pane reported an error. |
@@ -837,7 +865,7 @@ Repository hook and MCP approvals are persisted against the source repository
 before provisioning begins. Failure to persist approval aborts creation.
 
 The optional `cli` object carries CLI selection intent: `parent`, `projects`,
-`command`, `fork_source`, `generated_name`, `no_submodules`, and `worktree_path_id`.
+`command`, `fork_source`, `generated_name`, `no_submodules`, `workspace`, `no_sandbox`, and `worktree_path_id`.
 Selectors, project registries, configuration and paths are resolved on the Daemon host.
 A `cli.parent` follows `parent_session_id`'s rules and codes: a missing or trashed parent is
 `400 parent_not_found`. The parent is checked
@@ -851,6 +879,7 @@ launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
 `cli` keep the existing lifecycle. `GET /api/runtime` advertises `cli_creation: true`;
 clients must require it before sending CLI intent to avoid an older Daemon ignoring it.
+`cli_no_sandbox: true` means the Daemon honours `cli.no_sandbox`.
 Concurrent CLI requests with the same title and working directory cannot create duplicates.
 Interrupting the CLI while launch is pending leaves the created session intact;
 inspect Daemon state before retrying launch.
@@ -978,6 +1007,18 @@ Browser-created progress remains readable under ordinary HTTP authentication.
 Progress created through the owner Unix socket returns `404` to TCP clients,
 including loopback bearer clients; the Unix owner still receives it.
 This visibility follows creation origin, not secrecy of the public correlation key.
+Once the session's row exists, the progress also carries its `session_id`, so a
+client can open the session while the create still runs. The row exists as soon as
+the create is accepted, before worktree, image pull, hooks or the agent start. A create
+without `cli` that needs agent-hook approval is refused before its row, so it never names one. With
+`?wait=session_id` the progress holds its answer until it names the session or the create
+ends, for at most 10s; an answer without `session_id` means ask again. The key is registered as
+soon as the request holds it, but a progress request that arrives first still gets `404`.
+A key whose row is still `Creating` with no create behind it, as a Daemon restart leaves an
+unfinished create, answers `409` with `aoe-error-code: create_outcome_unknown`.
+`GET /api/sessions/{id}/creation` answers the same `409` by Session id, for a create sent
+without a key, and `204` otherwise. `DELETE /api/sessions/{id}` on such a row frees the
+unfinished create's Launch reservation, so the delete need not wait out its TTL.
 
 **Query parameters**
 
@@ -1086,11 +1127,13 @@ When `profile` is omitted, creation uses the server's selected profile or the co
 
 ## Sandbox image
 
-These endpoints back the dashboard's sandbox image banner (see
-[Available images](guides/sandbox.md#available-images)). They act only on a
-configured image: the global or a profile's `sandbox.default_image`. Any other
-image is refused with `400 unknown_image`, and an omitted one means the global
-`sandbox.default_image`. Images are checked and pulled with the configured
+These endpoints back the dashboard's sandbox image banner and the TUI's pull
+line (see [Available images](guides/sandbox.md#available-images)). They act only
+on a configured image: the global or a profile's `sandbox.default_image`. Any
+other image is refused with `400 unknown_image`, and an omitted one means the
+global `sandbox.default_image`. `unknown_image`, `pull_replaced` and the pull
+gate's three refusals set `AoE-Error-Code` to their code, so a client tells them
+apart without reading the body. Images are checked and pulled with the configured
 `container_runtime`. When the configuration can't be read, every endpoint except
 `image-dismiss` answers `500 config_unreadable` rather than fall back to defaults.
 
@@ -1102,8 +1145,9 @@ body. `POST /api/sessions` applies the same gate to
 [`pull_latest_image`](#post-apisessions).
 
 Both take an optional body: none for the global default image, or JSON
-`{"image": "<configured image>"}` sent as `application/json`. Any other body,
-including `{}`, gets `400 invalid_body`. A JSON body naming an image that isn't
+`{"image": "<configured image>"}` sent as `application/json`. A cancel may also
+send `flight`, with or without `image`. Any other body, including `{}`, gets
+`400 invalid_body`. A JSON body naming an image that isn't
 configured gets `400 unknown_image`.
 
 ### GET /api/sandbox/image-status
@@ -1125,6 +1169,7 @@ expires.
   "checks_enabled": true,
   "sandbox_in_use": true,
   "pull": { "state": "running", "phase": "downloading", "layers_done": 2, "layers_known": 5 },
+  "flight": 1764006000000000,
   "pull_blocked": null,
   "pull_command": "docker pull ghcr.io/acme/sandbox:latest",
   "runtime": "Docker"
@@ -1139,6 +1184,8 @@ expires.
 | `checks_enabled` | `false` when `[updates] update_check_mode` is `off`. `state` is then `unknown` with `checks_off`, and no registry is asked |
 | `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
+| `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
+| `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
 | `pull_blocked` | `read_only`, `cityhall` or `disabled` when the pull gate refuses, otherwise `null` |
 | `pull_command` | Always present: the runtime's pull command for the image, to run on the host when `pull_blocked` is set |
 | `runtime` | `Docker`, `Podman` or `Apple Container` |
@@ -1151,7 +1198,9 @@ expires.
   (`downloading`, then `unpacking`), `layers_done` and `layers_known`. Only
   Docker reports them; Podman and Apple Container report a bare
   `{"state": "running"}`.
-- `done`.
+- `done`, with `digest` when the runtime reports one: the image's repo digest
+  after the pull, comparable with `remote_digest`, so a client can tell which
+  update it installed. Apple Container reports none.
 - `cancelled`: ended by `image-pull/cancel`.
 - `failed`, with `reason` (`timeout`, `network`, `disk_space`, `auth` or
   `other`), `message` (the wording both clients show) and `error` (the
@@ -1169,8 +1218,10 @@ pull runs per image. It answers `202` straight away, and progress is read from
 `image-status`:
 
 ```json
-{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "running" } }
+{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "running" }, "flight": 1764006000000000 }
 ```
+
+`flight` is the id of the pull it started or joined, as in `image-status`.
 
 A pull started here keeps running when the page closes or a create waiting on it
 leaves. It ends when it finishes, is cancelled, or reaches the runtime's
@@ -1182,13 +1233,20 @@ Same body and gate as `image-pull`. Cancels the image's running pull for every
 waiter, waits up to 5 s for it to end, then answers `200`:
 
 ```json
-{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" } }
+{ "image": "ghcr.io/acme/sandbox:latest", "pull": { "state": "cancelled" }, "outcome_flight": 1764006000000000 }
 ```
 
 `pull` is normally `cancelled`; it is `done` or `failed`
 if the pull ended another way first, and `running` if it hasn't ended within
 5 s. With no pull running it answers the current state, so a repeat is
-harmless.
+harmless. The pull it answers for is named as in `image-status`: `flight`
+while `pull` is `running`, `outcome_flight` once it ended, and neither for
+`idle`.
+
+With `"flight": <id>` from `image-status` or `image-pull`, only that pull is
+cancelled. If another pull of the image is running instead, nothing is
+cancelled and the answer is `409 pull_replaced`. Without `flight`, whatever pull
+is running is cancelled.
 
 A create waiting on the cancelled pull fails with `400`:
 `sandbox_image_update_failed` for a `pull_latest_image` pull, or
@@ -1234,6 +1292,18 @@ attach only after applying a snapshot at or beyond that receipt in the same
 epoch, with matching lifecycle generation, profile, and live terminal identity.
 A successful terminal restart can still have canonical status `Starting`.
 Clients must not wait for `Idle` as an additional attachment grant.
+
+An unproved terminal launch or readiness check can return HTTP `409` with
+`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
+`observation_failed`, `stabilization_expired`, `ownership_unproven`, or
+`non_exclusive_pane`. For `non_exclusive_pane`, inspect the extra panes or linked
+window. Use Stop, then Start if you intend to stop the session. A refusal is
+not a ready target or a confirmed Agent exit. The response retains a mutation
+receipt when launch state was committed; no wake message or pending send is
+delivered. Clients validate any committed receipt before classifying this refusal,
+without requiring a response body. See
+[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
+for preservation and inspection guidance.
 
 ## GET and PUT /api/sessions/{id}/file
 
@@ -1297,7 +1367,8 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
 input box to clear, then refuses with `input_line_busy`. A box showing only
-Claude Code's dimmed suggestion counts as empty. Typing replaces the suggestion,
+Claude Code's dimmed suggestion counts as empty, including when the cursor
+highlights its first letter. Typing replaces the suggestion,
 so even one typed character is a draft. Other agents, text in a
 colour the check cannot place, and a box not drawn in Claude Code's usual
 layout are typed into as before. The light theme's
@@ -1352,6 +1423,54 @@ what the agent printed back, or as a polling read-only view.
 curl -sS \
   -H "Authorization: Bearer $AOE_TOKEN" \
   "http://localhost:8080/api/sessions/abc123/output?lines=80&format=text"
+```
+
+## GET /api/sessions/{id}/surfaces
+
+What this Session's runtime can serve each Client, so a Client attaches to a
+surface that exists instead of inferring one from the view. Every value comes
+from the runtime alone: no `[[agent_integrations]]` declaration changes the
+document, and the read touches no instance directory.
+
+**Response fields**
+
+| Field | Notes |
+| --- | --- |
+| `runtime` | `pane` or `worker`. One of them owns the agent process. |
+| `terminal` | `{keys, live_send, attachment}` on a `pane` runtime, and `null` on a `worker` runtime, whose agent is a piped adapter with no terminal. |
+| `structured` | `{transcript, prompt, plan, approvals, keys}`. |
+
+`terminal.keys` is true because raw keys reach the agent's own program.
+`live_send` and `attachment` are `single` and `many` today: they are constants
+until the attachment record exists, which is a later change.
+
+On a `worker` runtime, `structured.transcript`, `prompt` and `plan` name
+`worker`, because that runtime's event log and ACP dispatch carry them. On a
+`pane` runtime all three are `none` today: core parses no provider transcript
+into its event log, and this surface has no way to deliver a composer prompt
+into a pane. A terminal prompt still reaches the pane by other paths, such as a
+keystroke or `create_session`'s initial prompt.
+`approvals` is `control` on a `worker` runtime and `none` on a `pane` runtime: a
+pane integration's prompt is read and answered by the TUI in process, so the
+Daemon serves no approval path a Client could reach. `keys` is false, because a
+structured surface carries no raw keys.
+
+**Responses**
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | the document above | Session found |
+| `403` | CityHall refusal | CityHall mode, and the id is not a structured Session; this includes an id that matches no Session |
+| `404` | `{"error": "not_found", "message": "Session not found"}` | Outside CityHall mode, and no session has that id |
+
+`surfaces` does not require write access, so it works under `--read-only`.
+
+**Example**
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $AOE_TOKEN" \
+  "http://localhost:8080/api/sessions/abc123/surfaces"
 ```
 
 ## GET /api/sessions/{id}/acp/replay?view=retained
@@ -1414,7 +1533,7 @@ attachment is delivered. Genuine authority loss or an unknown outcome remains
 blocked until reconciled.
 
 A failed launch can still commit a lifecycle generation. The finite
-`aoe-error-code` values `start_failed`, `resume_failed`, and
+`aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
 `managed_resume_refused`, with valid same-epoch runtime receipt headers,
 acknowledge that preparation commit, not a successful
 launch. Clients must apply its snapshot before retrying. A later send or target
@@ -1422,6 +1541,12 @@ probe failure can likewise retain a preparation cursor; it does not acknowledge
 message delivery. Transport loss, local request-task failure, or malformed
 mutation receipts remain unknown; effect-free daemon refusals do not acknowledge
 a commit.
+
+A `launch_indeterminate` response with a valid committed receipt is a known
+refusal, not an unknown RPC outcome. It stays fenced until its snapshot is
+applied. The TUI then displays the refusal without quarantining the row or
+automatically attaching, sending, or replaying input; a new operation requires
+explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
@@ -1526,6 +1651,22 @@ Set the session's own `mcp.access` layer, which decides how far its `aoe` tools 
 
 The session response carries the stored value as `mcp_access`, omitted while it is `inherit`. On a login-gated server the write needs a recent passphrase, like every other write of that setting (`403 elevation_required`); the TUI and CLI reach the daemon with owner authority and need none. The same change is the MCP tool `set_mcp_access`, limited for a session credential to what its own level reaches and covers.
 
+## POST /api/sessions/{id}/access-request
+
+Answer what the session asked for through `request_access`, `request_link`, `request_adopt` or `find_session`; the session response carries it as `access_request` (`kind` `escalate` with `level`, `link` with `peer`, `adopt` with `child`, or `find` with `keywords`, plus `reason` and `created_at`) while it waits. JSON fields:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `request_id` | required | The `id` of the `access_request` shown. A request the session replaced meanwhile is refused with `409 request_changed`. |
+| `accept` | required | `true` applies the request, `false` drops it. |
+| `level` | the asked level | For an escalation: grant this level instead, at most the asked one and never `inherit`. |
+
+Accepting an escalation stores the level as the session's own `mcp.access`; accepting a link stores it on both sessions (`mcp_links`), and refuses with `409 link_unavailable` when either is trashed, archived, sandboxed or in another profile. Accepting needs a recent passphrase on a login-gated server (`403 elevation_required`); denying does not. `404` when nothing is pending or the session is trashed or archived. Writing the session's `mcp.access` by any route settles a pending escalation that level covers as accepted; a link, adoption, search or wider escalation stays pending.
+
+## DELETE /api/sessions/{id}/mcp-links/{peer}
+
+End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
+
 ## PATCH /api/sessions/{id}/diff-base
 
 Set or clear the diff base override of a session or one of its workspace repos. JSON fields:
@@ -1580,6 +1721,24 @@ ACP prompt responses classified as `503 worker_not_ready` carry `aoe-error-code:
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## CLI Terminal session stop
+
+`aoe session stop` selects a Terminal session in the requested profile, or
+the Daemon's default profile if no profile was specified. If `/api/runtime`
+does not advertise `cli_terminal_stop: true`, the CLI asks the user to upgrade
+the Daemon instead of sending a stop request. Otherwise it sends `POST
+/api/sessions/{id}/stop-terminal` with the runtime epoch and
+`{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
+profile or view. The CLI does not fall back to a local stop or an unguarded
+request. On a local connection it also refuses a different tmux socket.
+
+The route delegates to the same Terminal stop operation as `POST
+/api/sessions/{id}/stop`. The response adds `outcome: "stopped"` when the
+operation ran, or `"already_stopped"` for the existing no-op on a row marked
+`Stopped`. A no-op does not inspect resources. The Daemon preserves the
+owned final Hook or Prime conversation before teardown and reads Pi
+after a successful teardown. Use `aoe acp stop` for Structured sessions.
+
 ## Turn-conditioned cancel and stop
 
 `POST /api/sessions/{id}/acp/cancel` and `POST /api/sessions/{id}/stop` take an optional JSON body `{"if_turn_seq": n}`; `POST /api/sessions/{id}/acp/cancel/{n}` is the same conditional cancel as its own route, which the CLI uses so a daemon that predates it answers `404` instead of cancelling unconditionally. Only that route fails closed: a daemon that predates this change ignores the body on the other two routes and the query on `DELETE`, and acts unconditionally, so send a condition there only to a daemon that has this change. `DELETE /api/sessions/{id}/acp` takes it as `?if_turn_seq=n`. `n` is the seq of the `TurnStarted` event of the turn the caller saw. The action runs only while that turn is still the live one. Otherwise the answer is `409` with header `aoe-error-code: stale_target` and `{"error":"stale_target","turn_seq":null,"highest_seq":42,"message":"That turn is no longer running; nothing was changed"}` (`turn_seq` is the live turn's seq or `null`), and nothing was sent or stopped. A 409 can also mean the daemon has not yet folded an event the client already saw from the stream; retry the same target once if the turn still shows as running. Without the body the action is unconditional, as before.
@@ -1587,6 +1746,8 @@ If a write commits but canonical publication fails, the stop remains durable and
 A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel answers `{"disposition": "cancelling"}` instead when the turn was already being cancelled or stopped and nothing more was sent; an unconditional cancel always sends.
 
 A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
+
+For a Structured session, `POST /api/sessions/{id}/stop` also accepts `{"if_highest_seq": n, "initiator": "caller-token"}`. It commits the stop only if the stored history still ends at `n` and no newer sequence has been allocated. A mismatch returns `409 stale_target`; success includes `outcome.stopped_at_seq`. An unreadable history returns `503`. Combining `if_highest_seq` and `if_turn_seq`, using `if_highest_seq` for a Terminal session, or supplying a blank `initiator` returns `400 invalid_body`. When Structured teardown emits a `Stopped` event, its reason remains `user_stopped` and it includes the optional nonblank `initiator`. A stop with no owned worker or pending completion can succeed without emitting an event. Terminal stops do not record `initiator`.
 
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
@@ -1622,6 +1783,50 @@ A successful HTTP response reports `status` (`deleted`, `kept` or `partial`), `d
 
 Only IDs explicitly reported in `deleted` authorize removing local drafts, cached settings, selection or navigation state. Preserve `kept`, failed and omitted IDs. A 2xx response alone does not confirm the entire selection; a missing `deleted` array or transport failure requires reconciliation, not a replay of the old confirmation.
 
+
+## Retrying a Structured view prompt
+
+Give each new submission a fresh `prompt_id` in `POST /api/sessions/{id}/acp/prompt`.
+Keep that ID when retrying a lost reply, including when falling back to
+`POST /api/sessions/{id}/queue`, whose field is named `id`. New IDs must be
+1 to 256 bytes. The Daemon remembers
+accepted IDs for the life of their Session, including after restart or transcript
+pruning. A request refused before admission can retry with the same ID.
+Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
+the upgrade onward.
+
+Once the worker accepts the prompt, the Daemon returns `202` even if saving
+the receipt fails. It retries the write in the background. A retry with the
+same ID can still report `delivered` while the write is pending. If the Daemon
+restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+If a handoff write returns `500`, retry with the same ID.
+
+An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
+
+- `queued` includes `queued_id`. Read the current queue for the row.
+- `delivered` means the Daemon submitted the prompt to its worker command queue,
+  or confirmed a driven session reset. The worker may still be processing the command.
+- `cleared` means the row was removed without delivery.
+- `delivery_unknown` means the Daemon could not confirm a worker handoff.
+  The Daemon keeps the ID reserved. If the prompt came from the queue, its row
+  holds the queue until the row is removed.
+
+`GET /api/sessions/{id}/queue` omits rows while the Daemon hands them to
+the worker. If delivery remains unconfirmed after the handoff ends, the
+row reappears with `"held": true`.
+Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
+following prompts drain. An ID whose delivery is still unconfirmed replays
+as `delivery_unknown` after removal.
+
+A queue replay returns `200` with the current row or with its ID and one of
+`delivered: true`, `cleared: true`, or `delivery_unknown: true`.
+`PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.
+An edit to a row with unconfirmed delivery returns `409`. Remove the row and
+submit the edit under a fresh ID.
+To send a queued row now, pass its ID as `queued_prompt_id` and its current text as
+`text` on the ACP prompt endpoint. Use the row ID as `prompt_id` for retry.
+Promoting another row returns `409` while a row with unconfirmed delivery holds the queue.
+Refetch the row on `409 queued_prompt_changed`.
 
 ## Driving a session as a subagent
 

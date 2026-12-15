@@ -528,7 +528,10 @@ mod tests {
                     Some(("s", id)) => tool(id, id, "{}"),
                     Some(("o", id)) => done(id, false),
                     Some(("e", id)) => done(id, true),
-                    _ => Event::Stopped { reason: "x".into() },
+                    _ => Event::Stopped {
+                        reason: "x".into(),
+                        initiator: None,
+                    },
                 })
                 .collect();
             let got: Vec<String> = select(fold(&events), &[Role::Tool], None)

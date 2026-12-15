@@ -307,6 +307,7 @@ async fn malformed_retained_events_preserve_valid_output_and_report_incompletene
         Event::ThinkingEnded,
         Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         },
         Event::AgentMessageChunk {
             text: "LATER-CONTENT".into(),

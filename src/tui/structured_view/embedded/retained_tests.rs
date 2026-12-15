@@ -279,6 +279,7 @@ async fn mounted_reader_acquires_backfilled_stop_and_same_bounds_replacement() {
             3,
             &Event::Stopped {
                 reason: "teardown complete".into(),
+                initiator: None,
             },
         )
         .unwrap();
@@ -513,6 +514,7 @@ async fn stable_gaps_and_unrelated_writes_do_not_reload_retained_content() {
                 1,
                 &Event::Stopped {
                     reason: "done".into(),
+                    initiator: None,
                 },
             )
             .unwrap();

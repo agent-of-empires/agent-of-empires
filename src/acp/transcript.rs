@@ -130,7 +130,7 @@ pub enum TranscriptDelta<
     Remove(Text),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct UnfinishedToolOutput<Text = String> {
     pub tool_call_id: Text,
     pub text: Text,
@@ -179,6 +179,11 @@ impl RetainedTranscriptBuilder {
     }
 }
 
+pub use reducer::TranscriptPrefixState;
+
+/// Rebuild stored rungs when the prefix representation or fold changes.
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 5;
+
 /// Folds ACP events through the shared transcript reducer.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptModel {
@@ -202,6 +207,27 @@ impl TranscriptModel {
         self.inner.last_seq
     }
 
+    pub fn prefix_state(&self) -> TranscriptPrefixState {
+        self.inner.prefix_state()
+    }
+
+    pub fn from_prefix(prefix: TranscriptPrefixState) -> Self {
+        Self {
+            inner: reducer::Core::from_prefix(prefix),
+        }
+    }
+
+    pub(crate) fn hold_no_prior_rows(&mut self) {
+        self.inner.prior_rows_unseen = true;
+    }
+
+    pub fn observe_run(&mut self, run: &[(u64, Event)]) {
+        self.inner.close_groups();
+        for (seq, event) in run {
+            self.observe_prior(*seq, event);
+        }
+    }
+
     /// Observe prefix lifecycle without rendering rows.
     pub fn observe_prior(&mut self, seq: u64, event: &Event) {
         reducer::infallible(self.inner.observe_prior(seq, event::memory(event)));
@@ -209,6 +235,29 @@ impl TranscriptModel {
 
     pub fn apply_event(&mut self, seq: u64, event: &Event) -> Vec<TranscriptDelta> {
         reducer::infallible(self.inner.apply(seq, event::memory(event)))
+    }
+}
+
+const PLACEHOLDER_TOOL_NAME: &str = "tool call";
+
+fn tool_start_row(tool: ToolCall) -> TranscriptRow {
+    TranscriptRow {
+        id: format!("start-{}", tool.id),
+        group_id: format!("tool-{}", tool.id),
+        kind: TranscriptRowKind::ToolStart,
+        at: tool.started_at,
+        text: tool.name.clone(),
+        tool_call_id: Some(tool.id.clone()),
+        tool: Some(tool),
+        output: Vec::new(),
+        attachments: Vec::new(),
+        origin_plugin: None,
+        origin_session: None,
+        merged_prompt_ids: Vec::new(),
+        diff_comments: None,
+        elicitation_answers: Vec::new(),
+        async_subagent: false,
+        message_start: false,
     }
 }
 
@@ -222,6 +271,11 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
 /// repeated tool start (the twin of the web's `mergeServerRows` step).
 pub(crate) fn upsert_transcript_row(rows: &mut Vec<TranscriptRow>, incoming: TranscriptRow) {
     let Some(idx) = rows.iter().position(|r| r.id == incoming.id) else {
+        if let Some(start) = placeholder_start(&incoming) {
+            if !rows.iter().any(|r| r.id == start.id) {
+                rows.push(start);
+            }
+        }
         rows.push(incoming);
         return;
     };
@@ -250,6 +304,12 @@ pub(crate) fn merge_transcript_rows(
             // same batch, keeps its first position, as the per-row upsert does.
             Some(idx) => rows[idx] = merge_into(&rows[idx], incoming),
             None => {
+                if let Some(start) = placeholder_start(&incoming) {
+                    if !index.contains_key(&start.id) {
+                        index.insert(start.id.clone(), rows.len());
+                        rows.push(start);
+                    }
+                }
                 index.insert(incoming.id.clone(), rows.len());
                 rows.push(incoming);
             }
@@ -257,12 +317,117 @@ pub(crate) fn merge_transcript_rows(
     }
 }
 
+/// The start a client gives a terminal row whose start it may not hold, as the
+/// server does for a completion without one: a resume after a reset sends only
+/// the terminal of a tool whose start sat below the reset's rows.
+fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
+    if !matches!(
+        row.kind,
+        TranscriptRowKind::ToolComplete
+            | TranscriptRowKind::ToolError
+            | TranscriptRowKind::ToolStopped
+    ) {
+        return None;
+    }
+    let id = row.tool_call_id.clone()?;
+    Some(tool_start_row(ToolCall {
+        prompt: None,
+        id,
+        name: PLACEHOLDER_TOOL_NAME.to_string(),
+        kind: "other".to_string(),
+        args_preview: String::new(),
+        started_at: row.at,
+        parent_tool_call_id: None,
+        memory_recall: None,
+        diffs: Vec::new(),
+    }))
+}
+
+/// Insert an older page's rows in front of `rows`, in page order. A held tool
+/// start takes the older page's real start time and richer data. It stays put
+/// when it has that start time already or a held row that stays before it also
+/// precedes it in the older page, as in a page overlapping the held rows;
+/// otherwise it is a placeholder the newer page synthesized, and moves to its
+/// older page position. Any other repeat keeps the held row where it is.
+pub(crate) fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut seen = HashSet::new();
+    let older: Vec<_> = older
+        .into_iter()
+        .filter(|row| seen.insert(row.id.clone()))
+        .collect();
+    let page_pos: HashMap<String, usize> = older
+        .iter()
+        .enumerate()
+        .map(|(pos, row)| (row.id.clone(), pos))
+        .collect();
+    let mut held = HashSet::new();
+    let mut moved: HashMap<usize, (usize, TranscriptRow)> = HashMap::new();
+    let mut merged_in_place = Vec::new();
+    // Lowest older page position of a held row that stays.
+    let mut anchor = usize::MAX;
+    for (idx, prev) in rows.iter().enumerate() {
+        let Some(&pos) = page_pos.get(&prev.id) else {
+            continue;
+        };
+        if !held.insert(prev.id.clone()) {
+            continue;
+        }
+        let (TranscriptRowKind::ToolStart, Some(prev_tool), Some(start)) =
+            (&prev.kind, prev.tool.as_ref(), older[pos].tool.as_ref())
+        else {
+            anchor = anchor.min(pos);
+            continue;
+        };
+        let stays = anchor < pos
+            || (prev_tool.started_at == start.started_at
+                && prev_tool.name != PLACEHOLDER_TOOL_NAME);
+        // The placeholder carries the completion time, which would zero the duration.
+        let mut merged = merge_tool_start(prev_tool, start);
+        merged.started_at = start.started_at;
+        let mut row = prev.clone();
+        row.text = merged.name.clone();
+        row.at = merged.started_at;
+        row.tool = Some(merged);
+        if stays {
+            merged_in_place.push((idx, row));
+        } else {
+            moved.insert(pos, (idx, row));
+        }
+    }
+    for (idx, row) in merged_in_place {
+        rows[idx] = row;
+    }
+    let front: Vec<_> = older
+        .into_iter()
+        .enumerate()
+        .filter_map(|(pos, row)| match moved.remove(&pos) {
+            Some((idx, merged)) => Some((Some(idx), merged)),
+            None => (!held.contains(&row.id)).then_some((None, row)),
+        })
+        .collect();
+    let gone: HashSet<usize> = front.iter().filter_map(|(idx, _)| *idx).collect();
+    let mut idx = 0;
+    rows.retain(|_| {
+        idx += 1;
+        !gone.contains(&(idx - 1))
+    });
+    rows.splice(0..0, front.into_iter().map(|(_, row)| row));
+}
+
 /// The row to store for `incoming`: itself, or an existing row updated from a
 /// repeated tool start, which carries richer data than the repeat does.
 fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
     if prev.kind == TranscriptRowKind::ToolStart && incoming.kind == TranscriptRowKind::ToolStart {
         if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
-            let merged = merge_tool_start(prev_tool, inc_tool);
+            // A synthesized start has neither the name nor the start time.
+            let mut inc_tool = inc_tool.clone();
+            if inc_tool.name == PLACEHOLDER_TOOL_NAME {
+                inc_tool.name.clear();
+                inc_tool.started_at = prev_tool.started_at;
+            }
+            let merged = merge_tool_start(prev_tool, &inc_tool);
             let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
@@ -491,6 +656,263 @@ mod tests {
             m.apply_event(i as u64 + 1, &e);
         }
         m
+    }
+
+    /// Wall-clock row times dropped, so two folds of one log compare equal.
+    fn masked(value: impl Serialize) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("at");
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(value).unwrap();
+        strip(&mut value);
+        value
+    }
+
+    /// Observing `(from, since]` and applying `(since, end]` of `log`.
+    fn resume(
+        mut model: TranscriptModel,
+        log: &[Event],
+        from: usize,
+        since: usize,
+    ) -> (TranscriptModel, Vec<TranscriptDelta>) {
+        let mut deltas = Vec::new();
+        for (seq, event) in (1..).zip(log).skip(from) {
+            if seq <= since as u64 {
+                model.observe_prior(seq, event);
+            } else {
+                deltas.extend(model.apply_event(seq, event));
+            }
+        }
+        (model, deltas)
+    }
+
+    /// A model restored from a stored prefix at any `c <= since` renders the
+    /// rest of the log exactly as one that observed everything up to `since`.
+    #[test]
+    fn a_restored_prefix_resumes_every_split_like_a_fold_from_the_start() {
+        let mut link = elicitation_requested("oauth");
+        let Event::ElicitationRequested { elicitation } = &mut link else {
+            unreachable!()
+        };
+        elicitation.nonce = Nonce("e-2".into());
+        elicitation.kind = ElicitationKind::Url {
+            url: "https://example.com/auth".into(),
+            elicitation_id: "el-2".into(),
+        };
+        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let log = [
+            prompt("one"),
+            message("hi", Some("m-1")),
+            Event::AgentThoughtChunk {
+                text: "hmm".into(),
+                message_id: Some("th-1".into()),
+            },
+            started(tool("span", "Bash")),
+            content("span", "partial"),
+            started(tool("reuse", "Read")),
+            completed("reuse", false, "first"),
+            content("orphan", "orphan text"),
+            elicitation_requested("ask"),
+            started(tool("ask", "AskUserQuestion")),
+            link,
+            started(tool("oauth", "Authorize")),
+            stopped("end_turn"),
+            prompt("two"),
+            Event::ElicitationResolved {
+                nonce: Nonce("e-1".into()),
+                outcome: ElicitationOutcome::Accepted,
+                answers: Vec::new(),
+            },
+            completed("ask", false, ""),
+            started(tool("reuse", "Read")),
+            content("span", "late"),
+            completed("span", false, "done"),
+            message("again", Some("m-2")),
+            Event::AgentSwitched {
+                from: "claude".into(),
+                to: "codex".into(),
+                reason: "rate_limit".into(),
+            },
+            prompt("three"),
+            completed("reuse", true, "second"),
+            message("x", None),
+            stopped("end_turn"),
+        ];
+        for since in 0..=log.len() {
+            let (expected, expected_deltas) = resume(TranscriptModel::new(), &log, 0, since);
+            for c in 0..=since {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let state = prefix.prefix_state();
+                let stored: TranscriptPrefixState =
+                    serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+                assert_eq!(stored, state, "c {c}: round trip");
+                let restored = TranscriptModel::from_prefix(stored);
+                assert_eq!(restored.prefix_state(), state, "c {c}: restore");
+                let (model, deltas) = resume(restored, &log, c, since);
+                let case = format!("c {c}, since {since}");
+                assert_eq!(masked(&deltas), masked(&expected_deltas), "{case}");
+                assert_eq!(masked(model.rows()), masked(expected.rows()), "{case}");
+                assert_eq!(model.prefix_state(), expected.prefix_state(), "{case}");
+            }
+        }
+    }
+
+    /// A row has the group and start a full fold gives it in a model seeded at
+    /// any rung, so rows stitched across the rung neither split a message or
+    /// thought nor merge two.
+    #[test]
+    fn a_seeded_model_keeps_the_group_ids_of_a_full_fold() {
+        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let (a, b) = (Some("m-a"), Some("m-b"));
+        let logs = [
+            vec![
+                prompt("go"),
+                message("x", a),
+                message("y", a),
+                message("z", a),
+            ],
+            vec![message("x", None), message("y", None), message("z", None)],
+            // Two messages back to back, the first a fold's first group.
+            vec![
+                message("w", a),
+                message("x", a),
+                message("y", b),
+                message("z", b),
+            ],
+            vec![
+                message("x", None),
+                Event::ThinkingStarted,
+                message("y", None),
+            ],
+            vec![
+                prompt("go"),
+                thought("w", Some("t-a")),
+                thought("x", Some("t-a")),
+                thought(" ", Some("t-b")),
+                thought("y", Some("t-b")),
+                thought("z", Some("t-b")),
+                message("m", None),
+            ],
+        ];
+        for log in logs {
+            let full = fold(log.clone());
+            let groups = |rows: &[TranscriptRow]| -> Vec<(String, String, bool)> {
+                rows.iter()
+                    .map(|r| (r.id.clone(), r.group_id.clone(), r.message_start))
+                    .collect()
+            };
+            for c in 0..=log.len() {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let seeded = TranscriptModel::from_prefix(prefix.prefix_state());
+                let (seeded, _) = resume(seeded, &log, c, c);
+                let below = fold(log[..c].to_vec());
+                let stitched: Vec<_> = below.rows().iter().chain(seeded.rows()).cloned().collect();
+                assert_eq!(groups(&stitched), groups(full.rows()), "c {c}: {log:?}");
+            }
+        }
+    }
+
+    /// A model seeded at any rung renders the rows after it as a full fold from seq 0 does,
+    /// including the empty-output notice around a steered prompt.
+    #[test]
+    fn a_seeded_model_renders_the_rows_after_its_rung_like_a_full_fold() {
+        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let caps = Event::PromptCapabilities {
+            image: false,
+            audio: false,
+            embedded_context: false,
+            load_session: None,
+            steering: true,
+        };
+        let steered = |output: Event| {
+            vec![
+                caps.clone(),
+                prompt("read src/acp"),
+                output,
+                prompt("just acp_client.rs"),
+                stopped("prompt_complete"),
+            ]
+        };
+        let logs = [
+            steered(chunk("on it")),
+            steered(started(tool("t", "Bash"))),
+            steered(Event::ThinkingStarted),
+            steered(Event::ConversationCompacted),
+            steered(Event::ToolCallUpdated {
+                tool_call_id: "t".into(),
+                title: None,
+                args_preview: None,
+                prompt: None,
+                started_at: None,
+                diffs: None,
+            }),
+            vec![
+                caps.clone(),
+                prompt("/usage"),
+                prompt("/cost"),
+                stopped("prompt_complete"),
+            ],
+            vec![prompt("/usage"), stopped("prompt_complete")],
+            vec![
+                prompt("think"),
+                thought("x", Some("t-a")),
+                thought(" ", Some("t-b")),
+                thought("y", Some("t-b")),
+                stopped("prompt_complete"),
+            ],
+        ];
+        let kinds = |rows: &[TranscriptRow]| -> Vec<(String, TranscriptRowKind, bool)> {
+            rows.iter()
+                .map(|r| (r.id.clone(), r.kind, r.message_start))
+                .collect()
+        };
+        for (l, log) in logs.iter().enumerate() {
+            let mut full = TranscriptModel::new();
+            let mut row_seq = std::collections::HashMap::new();
+            for (seq, event) in (1..).zip(log) {
+                for delta in full.apply_event(seq, event) {
+                    if let TranscriptDelta::Append(row) = delta {
+                        row_seq.insert(row.id, seq);
+                    }
+                }
+            }
+            for c in 0..=log.len() {
+                let (prefix, _) = resume(TranscriptModel::new(), &log[..c], 0, c);
+                let (seeded, _) = resume(
+                    TranscriptModel::from_prefix(prefix.prefix_state()),
+                    log,
+                    c,
+                    c,
+                );
+                let after: Vec<_> = full
+                    .rows()
+                    .iter()
+                    .filter(|r| row_seq[&r.id] > c as u64)
+                    .cloned()
+                    .collect();
+                assert_eq!(kinds(seeded.rows()), kinds(&after), "log {l}, rung {c}");
+            }
+        }
     }
 
     fn kinds(m: &TranscriptModel) -> Vec<TranscriptRowKind> {
@@ -1911,5 +2333,143 @@ mod tests {
             "a steered prompt keeps the turn's output"
         );
         assert_eq!(count(&m, TranscriptRowKind::UserPrompt), 2);
+    }
+
+    /// Folds `events` as the replay endpoint does: a fresh model per page.
+    fn page(events: impl IntoIterator<Item = (u64, Event)>) -> Vec<TranscriptRow> {
+        let mut m = TranscriptModel::new();
+        for (seq, event) in events {
+            m.apply_event(seq, &event);
+        }
+        m.rows().to_vec()
+    }
+
+    fn ids(rows: &[TranscriptRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    fn chunk_at(seq: u64) -> (u64, Event) {
+        (
+            seq,
+            Event::AgentMessageChunk {
+                text: format!("m{seq}"),
+                message_id: None,
+            },
+        )
+    }
+
+    #[test]
+    fn prepending_pages_keeps_seq_order_and_drops_repeated_ids() {
+        let mut rows = page([chunk_at(7), chunk_at(8)]);
+        let tail = rows.clone();
+        prepend_transcript_rows(&mut rows, page([chunk_at(5), chunk_at(6)]));
+        assert_eq!(ids(&rows), ["msg-5", "msg-6", "msg-7", "msg-8"]);
+
+        // An overlapping older page and a repeat inside it add nothing twice.
+        let mut older = page([chunk_at(4), chunk_at(5)]);
+        older.push(older[0].clone());
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(
+            ids(&rows),
+            ["msg-4", "msg-5", "msg-6", "msg-7", "msg-8"],
+            "a held row is not replaced or moved"
+        );
+        assert_eq!(&rows[3..], &tail[..], "the newer rows are untouched");
+
+        prepend_transcript_rows(&mut rows, Vec::new());
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn a_tool_straddling_pages_keeps_one_card_with_the_real_start() {
+        let mut started_tool = tool("t", "Bash");
+        started_tool.started_at = at(100);
+        started_tool.args_preview = r#"{"command":"ls"}"#.into();
+        let older = page([chunk_at(1), (2, started(started_tool))]);
+        // The newer page holds only the completion, so it synthesizes the start.
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        assert_eq!(tool_of_rows(&rows, "start-t").name, "tool call");
+        assert!(tool_of_rows(&rows, "start-t").started_at > at(100));
+
+        prepend_transcript_rows(&mut rows, older);
+
+        assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"]);
+        let card = tool_of_rows(&rows, "start-t");
+        assert_eq!(
+            (card.name.as_str(), card.args_preview.as_str()),
+            ("Bash", r#"{"command":"ls"}"#)
+        );
+        assert_eq!(card.started_at, at(100), "the real start time wins");
+        assert_eq!(rows[1].at, at(100));
+    }
+
+    /// A row between the real start and the page seam stays after the merged start.
+    #[test]
+    fn a_merged_tool_start_takes_the_older_page_position() {
+        let older = page([(1, started(tool("t", "Bash"))), chunk_at(2)]);
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
+        assert_eq!(tool_of_rows(&rows, "start-t").name, "Bash");
+    }
+
+    /// A start held only as a placeholder takes its older page position even
+    /// when no row new to `rows` follows it there.
+    #[test]
+    fn a_placeholder_start_moves_ahead_of_the_newer_page_rows() {
+        let start = |seq, id: &str| (seq, started(tool(id, "Bash")));
+        let done = |seq, id: &str| (seq, completed(id, false, "out"));
+        for (older, newer, want) in [
+            (
+                page([start(1, "t")]),
+                page([chunk_at(2), done(3, "t")]),
+                vec!["start-t", "msg-2", "done-t"],
+            ),
+            (
+                page([start(1, "a"), start(2, "b")]),
+                page([done(3, "b"), done(4, "a")]),
+                vec!["start-a", "start-b", "done-b", "done-a"],
+            ),
+        ] {
+            let mut rows = newer;
+            prepend_transcript_rows(&mut rows, older);
+            assert_eq!(ids(&rows), want);
+        }
+    }
+
+    /// A placeholder whose completion time equals the real start time still moves.
+    #[test]
+    fn a_placeholder_start_at_the_real_start_time_moves() {
+        let mut real = tool("t", "Bash");
+        real.started_at = at(200);
+        let older = page([(1, started(real)), chunk_at(2)]);
+        let mut rows = page([(3, completed("t", false, "out"))]);
+        assert_eq!(tool_of_rows(&rows, "start-t").started_at, at(200));
+        prepend_transcript_rows(&mut rows, older);
+        assert_eq!(ids(&rows), ["start-t", "msg-2", "done-t"]);
+    }
+
+    /// An older page that repeats the rows held moves none of them, including
+    /// one that starts at a held tool start.
+    #[test]
+    fn an_overlapping_older_page_keeps_a_held_tool_start_in_place() {
+        let events = [
+            chunk_at(1),
+            (2, started(tool("t", "Bash"))),
+            (3, completed("t", false, "out")),
+        ];
+        let held = page(events.clone());
+        for from in [0, 1] {
+            let mut rows = held.clone();
+            prepend_transcript_rows(&mut rows, page(events[from..].to_vec()));
+            assert_eq!(ids(&rows), ["msg-1", "start-t", "done-t"], "from {from}");
+        }
+    }
+
+    fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {
+        rows.iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.tool.as_ref())
+            .unwrap()
     }
 }
