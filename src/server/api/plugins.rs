@@ -370,10 +370,6 @@ fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
     response
 }
 
-fn plugin_page_response(bytes: Vec<u8>) -> Response {
-    plugin_page_response_with(bytes, PLUGIN_PAGE_CSP)
-}
-
 /// `GET /api/plugins/{id}/pages/{page_id}`: the declared `entry` HTML of an
 /// active plugin's page. Anything undeclared, missing or escaping 404s.
 pub async fn serve_plugin_page(
@@ -2652,7 +2648,9 @@ while not (p/'finish').exists():
         let app = axum::Router::new()
             .route(
                 "/page",
-                axum::routing::get(|| async { plugin_page_response(b"<p>hi</p>".to_vec()) }),
+                axum::routing::get(|| async {
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), PLUGIN_PAGE_CSP)
+                }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
             .layer(axum::middleware::from_fn(
