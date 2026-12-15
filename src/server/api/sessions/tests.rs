@@ -13693,6 +13693,7 @@ async fn a_link_records_whether_start_or_the_wizard_made_it() {
             auto_start: None,
             level_elevated: true,
             level_check: None,
+            sandbox_omitted: false,
         },
     )
     .await;
