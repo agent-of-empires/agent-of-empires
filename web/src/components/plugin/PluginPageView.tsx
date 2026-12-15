@@ -236,7 +236,8 @@ export function PluginPageView({
   // Keyed by session, so a pane closed while maximized opens the next session in the split.
   const [maximizedId, setMaximizedId] = useState<string | null>(null);
   const maximized = shown !== null && maximizedId === shown;
-  const shownRef = useRef(shown);
+  // `splitView` tells the page that openSession would fill the pane, which a null `sessionId` cannot.
+  const selectionRef = useRef({ sessionId: shown, splitView: split });
   const openSessionRef = useRef<(id: string) => void>(navigateToSession);
   useEffect(() => {
     openSessionRef.current = split ? onSelectSession : navigateToSession;
@@ -253,9 +254,9 @@ export function PluginPageView({
     return () => setSplitPaneSession(null);
   }, [shown]);
   useEffect(() => {
-    shownRef.current = shown;
-    port.current?.postMessage(bridgePush("selection", { sessionId: shown }));
-  }, [shown]);
+    selectionRef.current = { sessionId: shown, splitView: split };
+    port.current?.postMessage(bridgePush("selection", selectionRef.current));
+  }, [shown, split]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
     () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
@@ -360,7 +361,7 @@ export function PluginPageView({
       pushedModes.current = null;
       pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
-      channel.postMessage(bridgePush("selection", { sessionId: shownRef.current }));
+      channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);

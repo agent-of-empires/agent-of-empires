@@ -510,7 +510,7 @@ describe("PluginPageView", () => {
 
   it("navigates on openSession, or with split view on, shows the session below and pushes the selection", async () => {
     const { port, request } = await readyFrame();
-    expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
+    expect(pushes(port, "selection")).toEqual([{ sessionId: null, splitView: false }]);
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
     expect(h.openSession.mock.calls).toEqual([["s", "/session/s"]]);
 
@@ -521,7 +521,11 @@ describe("PluginPageView", () => {
     expect(screen.getByText("session s")).toBeTruthy();
     expect(screen.getByTestId("plugin-page-split-title").textContent).toBe("Title s");
     expect(h.openSession).toHaveBeenCalledTimes(1);
-    expect(pushes(port, "selection")).toEqual([{ sessionId: null }, { sessionId: "s" }]);
+    expect(pushes(port, "selection")).toEqual([
+      { sessionId: null, splitView: false },
+      { sessionId: null, splitView: true },
+      { sessionId: "s", splitView: true },
+    ]);
 
     // Maximized, the page hides but stays mounted, and the divider goes.
     const frame = screen.getByTestId("plugin-page-frame");
@@ -539,7 +543,7 @@ describe("PluginPageView", () => {
       ["s", "/session/s"],
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Close session" }));
-    expect(pushes(port, "selection").at(-1)).toEqual({ sessionId: null });
+    expect(pushes(port, "selection").at(-1)).toEqual({ sessionId: null, splitView: true });
 
     h.renderSession.mockReturnValue(null);
     await request({ aoeBridge: 1, id: 4, method: "openSession", params: { id: "gone" } });
@@ -597,7 +601,7 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "u/v" } });
     expect(h.openSession.mock.calls).toEqual([["u/v", "/session/u%2Fv"]]);
     expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
-    expect(pushes(port, "selection")).toEqual([{ sessionId: null }]);
+    expect(pushes(port, "selection")).toEqual([{ sessionId: null, splitView: false }]);
   });
 
   it("keeps a reloaded split's session while the first poll has not named the page yet", async () => {
@@ -674,6 +678,25 @@ describe("PluginPageView", () => {
     fireEvent.keyDown(divider, { key: "Home" });
     expect(pane.style.height).toBe("20%");
     expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.2");
+  });
+
+  it("tells the page when Split view starts and stops taking its sessions, with the pane empty", async () => {
+    const { port, rerender } = await readyFrame();
+    const toggle = () => fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    const off = { sessionId: null, splitView: false };
+    const on = { sessionId: null, splitView: true };
+    toggle();
+    expect(pushes(port, "selection")).toEqual([off, on]);
+    // Where the pane sits is the viewer's business.
+    fireEvent.click(screen.getByRole("button", { name: "Show session beside" }));
+    expect(pushes(port, "selection")).toEqual([off, on]);
+    h.wide = false;
+    rerender(<Host />);
+    expect(pushes(port, "selection")).toEqual([off, on, off]);
+    h.wide = true;
+    rerender(<Host />);
+    toggle();
+    expect(pushes(port, "selection")).toEqual([off, on, off, on, off]);
   });
 
   it("shows the session beside the page when chosen, remembered per page and sized apart from below", async () => {

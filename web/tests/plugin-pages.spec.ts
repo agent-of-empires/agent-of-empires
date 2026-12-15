@@ -501,11 +501,17 @@ test.describe("Plugin pages (#4460)", () => {
     await expect.poll(() => latestReport(page, "results")).toBeTruthy();
     const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
     const selections = () => frame.evaluate("pushes.filter((m) => m.event === 'selection').map((m) => m.data)");
-    await expect.poll(selections).toEqual([{ sessionId: null }]);
+    const [off, on] = [
+      { sessionId: null, splitView: false },
+      { sessionId: null, splitView: true },
+    ];
+    await expect.poll(selections).toEqual([off]);
 
     await page.getByRole("button", { name: "Split view" }).click();
     await expect(page.getByRole("button", { name: "Split view" })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByTestId("plugin-page-split-session")).toContainText("No session selected");
+
+    await expect.poll(selections).toEqual([off, on]);
 
     await frame.evaluate("call('openSession', { id: 'sess-a' })");
     const pane = page.getByTestId("plugin-page-split-session");
@@ -513,14 +519,14 @@ test.describe("Plugin pages (#4460)", () => {
     // The pane is the session's full view, docks included.
     await expect(pane.getByTestId("pane-tab-diff")).toBeVisible();
     await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
-    await expect.poll(selections).toEqual([{ sessionId: null }, { sessionId: "sess-a" }]);
+    await expect.poll(selections).toEqual([off, on, { sessionId: "sess-a", splitView: true }]);
 
     // Maximized, the page hides without reloading.
     await page.getByRole("button", { name: "Maximize session" }).click();
     await expect(page.getByTestId("plugin-page-frame")).toBeHidden();
     await page.getByRole("button", { name: "Restore split" }).click();
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    expect(await frame.evaluate("pushes.filter((m) => m.event === 'selection').length")).toBe(2);
+    expect(await frame.evaluate("pushes.filter((m) => m.event === 'selection').length")).toBe(3);
 
     await page.getByRole("button", { name: "Open full" }).click();
     await expect(page).toHaveURL("/session/sess-a");
