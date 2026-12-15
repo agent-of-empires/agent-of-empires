@@ -1079,6 +1079,7 @@ impl HomeView {
         self.tips_badge_rect = None;
         self.web_link_rect = None;
         self.telemetry_ask_targets.clear();
+        self.setting_notice_dismiss = None;
         self.update_bar_drawn = false;
         if !self.show_shortcut_bar {
             self.footer_hover = None;
@@ -1204,11 +1205,19 @@ impl HomeView {
         let has_update_bar = update_bar.is_some();
         // Live send relays `+` and `-` to the agent, so the question waits until it ends.
         let show_telemetry_ask = self.telemetry_ask && !self.is_live_send_capturing();
+        let setting_notice = if self.is_live_send_capturing() {
+            None
+        } else {
+            self.current_setting_notice_text()
+        };
         let mut constraints = vec![Constraint::Min(0)];
         if last_prompt.is_some() {
             constraints.push(Constraint::Length(1)); // last-prompt footer
         }
         if show_telemetry_ask {
+            constraints.push(Constraint::Length(1));
+        }
+        if setting_notice.is_some() {
             constraints.push(Constraint::Length(1));
         }
         if has_status_bar {
@@ -1229,6 +1238,11 @@ impl HomeView {
             i
         });
         let telemetry_ask_idx = show_telemetry_ask.then(|| {
+            let i = next_row;
+            next_row += 1;
+            i
+        });
+        let setting_notice_idx = setting_notice.as_ref().map(|_| {
             let i = next_row;
             next_row += 1;
             i
@@ -1340,6 +1354,9 @@ impl HomeView {
         }
         if let Some(idx) = telemetry_ask_idx {
             self.render_telemetry_ask(frame, main_chunks[idx], theme);
+        }
+        if let (Some(idx), Some(text)) = (setting_notice_idx, setting_notice.as_deref()) {
+            self.render_setting_notice(frame, main_chunks[idx], theme, text);
         }
         if let Some(idx) = status_idx {
             self.render_status_bar(frame, main_chunks[idx], theme);
@@ -5167,6 +5184,38 @@ impl HomeView {
         let bar = Paragraph::new(Line::from(Span::styled(text, update_style)))
             .style(Style::default().bg(theme.selection));
         frame.render_widget(bar, area);
+    }
+
+    fn render_setting_notice(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, text: &str) {
+        let key = Style::default().fg(theme.accent).bold();
+        let hint = Style::default().fg(theme.hint);
+        let dismiss = if self.home_takes_char('.') {
+            vec![Span::styled("dismiss", key)]
+        } else {
+            vec![Span::styled(".", key), Span::styled(" dismiss", hint)]
+        };
+        let dismiss_width = (dismiss.iter().map(Span::width).sum::<usize>() as u16).min(area.width);
+        let dismiss_x = area.right().saturating_sub(dismiss_width + 1).max(area.x);
+        let dismiss_rect = Rect::new(dismiss_x, area.y, dismiss_width, 1).intersection(area);
+        if !dismiss_rect.is_empty() {
+            self.setting_notice_dismiss = Some(dismiss_rect);
+        }
+
+        let text_width = (dismiss_x - area.x).saturating_sub(2) as usize;
+        let text = format!(
+            " {}",
+            crate::tui::components::text::truncate_to_width(text, text_width)
+        );
+        let gap = (dismiss_x - area.x) as usize - Span::raw(text.as_str()).width();
+        let mut spans = vec![
+            Span::styled(text, Style::default().fg(theme.text)),
+            Span::raw(" ".repeat(gap)),
+        ];
+        spans.extend(dismiss);
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.selection)),
+            area,
+        );
     }
 
     fn render_telemetry_ask(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {

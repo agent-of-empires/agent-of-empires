@@ -53,7 +53,33 @@ impl HomeView {
         self.telemetry_ask = true;
     }
 
-    pub fn show_setting_notices(&mut self, _notices: Vec<crate::session::config::SettingNotice>) {}
+    /// Show pending setting notices one at a time, oldest first. A key the schema lacks is
+    /// skipped here and left in `state.toml`.
+    pub fn show_setting_notices(&mut self, notices: Vec<crate::session::config::SettingNotice>) {
+        self.setting_notices = notices
+            .into_iter()
+            .filter(|notice| setting_notice_text(notice).is_some())
+            .collect();
+        if !self.setting_notices.is_empty() {
+            tracing::info!(target: "tui.dialog", dialog = "setting_notice", "opening");
+        }
+    }
+
+    pub(super) fn current_setting_notice_text(&self) -> Option<String> {
+        setting_notice_text(self.setting_notices.first()?)
+    }
+
+    pub(super) fn dismiss_setting_notice(&mut self) {
+        if self.setting_notices.is_empty() {
+            return;
+        }
+        let key = self.setting_notices.remove(0).key;
+        if let Err(error) = crate::session::config::update_app_state(|state| {
+            state.setting_notices.retain(|notice| notice.key != key);
+        }) {
+            tracing::warn!(target: "tui.home", %key, %error, "could not clear a dismissed setting notice");
+        }
+    }
 
     /// Record the answer, unless Settings or the dashboard already gave one; the Daemon
     /// marks the question answered either way.
@@ -316,4 +342,27 @@ impl HomeView {
             },
         );
     }
+}
+
+fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
+    use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    let (section, field) = notice.key.split_once('.')?;
+    let descriptor = descriptor(section, field)?;
+    let shown = |value: &str| match &descriptor.widget {
+        WidgetKind::Select { options } => options
+            .iter()
+            .find(|option| option.value == value)
+            .map_or(value, |option| option.label.as_str())
+            .to_string(),
+        _ => value.to_string(),
+    };
+    Some(format!(
+        "{} ({}) changed from {} to {} in {}. Set it back in Settings, {}.",
+        descriptor.label,
+        notice.key,
+        shown(&notice.from),
+        shown(&notice.to),
+        notice.version,
+        descriptor.category,
+    ))
 }

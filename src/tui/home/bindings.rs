@@ -380,6 +380,17 @@ pub fn resolve(key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     keybinds::with_active(|km| resolve_in(km, key, strict, ctx))
 }
 
+/// Whether any Home binding uses this chord in some state, so a bare-key offer can't
+/// collide with a context-guarded binding that is not active yet.
+pub(super) fn binds_chord_in_any_context(key: &KeyEvent, strict: bool) -> bool {
+    keybinds::with_active(|km| {
+        BINDINGS.iter().any(|b| {
+            b.context != Context::AppOnly
+                && km.chords(b, strict).iter().any(|c| chord_matches(c, key))
+        })
+    })
+}
+
 pub(super) fn resolve_in(km: &Keymap, key: &KeyEvent, strict: bool, ctx: &Ctx) -> Option<ActionId> {
     BINDINGS
         .iter()

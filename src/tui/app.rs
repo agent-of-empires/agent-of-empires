@@ -507,6 +507,8 @@ impl App {
             if !app_state.has_responded_to_telemetry && !crate::telemetry::do_not_track() {
                 self.home.ask_telemetry();
             }
+            self.home
+                .show_setting_notices(app_state.setting_notices.clone());
         }
         // The welcome is marked seen in the local state file once answered, so quitting
         // it brings it back next launch.
@@ -1001,6 +1003,8 @@ impl App {
                                                             || self.home.handle_diagnostics_click(mouse.column, mouse.row)
                                                             || self.home.handle_suggestions_pane_click(mouse.column, mouse.row)
                                                             || self.home.handle_telemetry_ask_click(mouse.column, mouse.row)
+                                    || self.home.handle_setting_notice_click(mouse.column, mouse.row)
+                                                            || self.home.handle_setting_notice_click(mouse.column, mouse.row)
                                                         {
                                                         } else if self.home.handle_tips_badge_click(mouse.column, mouse.row)
                                                             || self.home.handle_web_link_click(mouse.column, mouse.row)
