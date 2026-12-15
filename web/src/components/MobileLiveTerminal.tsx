@@ -31,6 +31,7 @@ import { rowHeight } from "./live-terminal/rowHeight";
 import { DEFAULT_TERMINAL_FONT_NAME, terminalFontStack, terminalLineRatio } from "../lib/terminalFonts";
 import { LIVE_WINDOW_SCREENS, useLiveEdgeScroll } from "./live-terminal/useLiveEdgeScroll";
 import { useTerminalInput } from "./live-terminal/useTerminalInput";
+import { selectedTerminalText, useShiftSelection } from "./live-terminal/useShiftSelection";
 import { InputTraceOverlay } from "./live-terminal/InputTraceOverlay";
 import { StrokeIcon } from "./icons";
 
@@ -194,7 +195,14 @@ export function MobileLiveTerminal({
     },
     [reading],
   );
-  const { value: frame, held: selectionHeld } = useSelectionHold(streamFrame, scrollerRef, absorbExposedHistory);
+  const shiftSelect = useShiftSelection(scrollerRef);
+  // Held from a Shift press, so no repaint moves the pressed text before the drag reaches it.
+  const { value: frame, held: selectionHeld } = useSelectionHold(
+    streamFrame,
+    scrollerRef,
+    absorbExposedHistory,
+    shiftSelect.pressing,
+  );
 
   const lineH = rowHeight(fontSize, terminalLineRatio(settings.terminalFontFamily));
   // Glyph advance measured in the scroller after fonts load, so cols sent to tmux match the real font.
@@ -764,16 +772,24 @@ export function MobileLiveTerminal({
   const { blocks, bottomPadLines } = mountedBlocks(visibleRowCount, effectiveSpacerLines, view, lineH);
 
   return (
-    <div className="absolute inset-0" data-live-terminal>
+    <div
+      className="absolute inset-0"
+      data-live-terminal
+      onDragOver={(e) => input.onDragOver(e.nativeEvent)}
+      onDrop={(e) => {
+        // Like click-to-type, a touch device keeps its keyboard closed.
+        if (input.onDrop(e.nativeEvent) && !coarse) inputRef.current?.focus();
+      }}
+    >
       <div
         ref={scrollerRef}
         onScroll={onScrollerScroll}
         onWheel={forward.onWheel}
         onClick={focusInputOnTap}
-        onPointerDown={forward.onPointerDown}
-        onPointerMove={forward.onPointerMove}
-        onPointerUp={forward.endPointerForward}
-        onPointerCancel={forward.endPointerForward}
+        onPointerDown={(e) => shiftSelect.onPointerDown(e) || forward.onPointerDown(e)}
+        onPointerMove={(e) => shiftSelect.onPointerMove(e) || forward.onPointerMove(e)}
+        onPointerUp={(e) => shiftSelect.onPointerUp(e) || forward.endPointerForward(e)}
+        onPointerCancel={(e) => shiftSelect.onPointerCancel(e) || forward.endPointerForward(e)}
         onContextMenu={(e) => {
           if (forwardModeRef.current) e.preventDefault();
         }}
@@ -912,6 +928,20 @@ export function MobileLiveTerminal({
         onKeyDownCapture={(e) => input.onKeyDownCapture(e.nativeEvent)}
         onKeyDown={(e) => input.onKeyDown(e.nativeEvent)}
         onPaste={(e) => input.onPaste(e.nativeEvent)}
+        // The textarea holds focus but never a selection, so a native copy takes the rendered one.
+        onCopy={(e) => {
+          const ta = e.currentTarget;
+          const selection = document.getSelection();
+          const scroller = scrollerRef.current;
+          // Only a selection wholly inside the terminal; one reaching into the page keeps the browser's copy.
+          const inside = (node: Node | null | undefined) => !!node && !!scroller?.contains(node);
+          if (ta.selectionStart !== ta.selectionEnd || !inside(selection?.anchorNode) || !inside(selection?.focusNode))
+            return;
+          const text = selectedTerminalText(selection);
+          if (!text.trim()) return;
+          e.preventDefault();
+          e.clipboardData.setData("text/plain", text);
+        }}
         onCompositionStart={() => input.onCompositionStart()}
         onCompositionEnd={() => input.onCompositionEnd()}
       />

@@ -239,7 +239,7 @@ mod tests {
         use crate::hooks::HookInstallTarget::Sandbox;
 
         type Install = fn(&Path) -> Result<()>;
-        let cases: [(&str, &str, Install); 7] = [
+        let cases: [(&str, &str, Install); 6] = [
             ("settings.json", "claude", |p| {
                 crate::hooks::install_hooks(p, agent_events("claude", &[]), Sandbox)
             }),
@@ -268,13 +268,6 @@ mod tests {
                     &p.with_file_name("config.yaml"),
                     Sandbox,
                     &agent_events("hermes", &[]),
-                )
-            }),
-            ("config.toml", "settl", |p| {
-                crate::hooks::install_settl_hooks_with_events(
-                    p,
-                    Sandbox,
-                    &agent_events("settl", &[]),
                 )
             }),
         ];

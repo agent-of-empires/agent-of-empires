@@ -1335,6 +1335,7 @@ done
             },
             Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             },
         ];
         for (i, ev) in events.iter().enumerate() {

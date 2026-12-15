@@ -67,6 +67,9 @@ pub struct AcpDeclaration {
     pub proxy: AcpProxy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AcpAdapter>,
+    /// Requires API 42: the adapter command's arguments, passed verbatim with no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapter_args: Vec<String>,
     #[serde(default, skip_serializing_if = "AcpEnv::is_empty")]
     pub env: AcpEnv,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -468,6 +471,18 @@ pub struct AgentLaunchDeclaration {
     pub model_flag: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_env: BTreeMap<String, String>,
+    /// Environment this provider's launch adds on the host and in a container.
+    /// Values are templates over [`LAUNCH_ENV_VARIABLES`]: another name fails
+    /// validation at install, and one whose value no launch can resolve refuses
+    /// that launch. `container_env` is applied after this one, so in a sandbox
+    /// it wins a shared key.
+    ///
+    /// Validated but not applied by this host version: hosts that predate the
+    /// field reject the manifest at this `api_version`, and one that accepts it
+    /// renders nothing yet, so a plugin must not rely on it until a host release
+    /// says it applies `launch.env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
     #[serde(default)]
@@ -563,12 +578,56 @@ pub struct AgentCaptureDeclaration {
 #[serde(deny_unknown_fields)]
 pub struct AgentDetectionDeclaration {
     pub mode: AgentDetectionMode,
+    /// Pane rules the host applies when no report describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<Vec<AgentPaneRuleDeclaration>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentDetectionMode {
+    /// The integration owns status: no report means `Unknown`.
     NativeOnly,
+    /// A report decides status when it describes the session, otherwise the
+    /// declared pane rules do.
+    NativeOrPane,
+}
+
+impl AgentDetectionMode {
+    pub fn reads_pane(self) -> bool {
+        matches!(self, Self::NativeOrPane)
+    }
+}
+
+/// One declared pane rule, matched against the whole ANSI-stripped capture in
+/// declaration order. The first match wins; no match reads `idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPaneRuleDeclaration {
+    pub status: AgentIntegrationStatus,
+    /// Case-insensitive substring of the pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
+    /// Rust regex syntax, matched against the pane as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+}
+
+impl AgentPaneRuleDeclaration {
+    /// The one matcher a rule carries, or a reason it carries none.
+    pub fn matcher(&self) -> Result<PaneRuleMatcher<'_>, &'static str> {
+        match (&self.contains, &self.regex) {
+            (Some(contains), None) => Ok(PaneRuleMatcher::Contains(contains)),
+            (None, Some(regex)) => Ok(PaneRuleMatcher::Regex(regex)),
+            (Some(_), Some(_)) => Err("must set exactly one of contains or regex"),
+            (None, None) => Err("must set contains or regex"),
+        }
+    }
+}
+
+pub enum PaneRuleMatcher<'a> {
+    Contains(&'a str),
+    Regex(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -845,9 +904,52 @@ pub(crate) fn valid_env_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The closed set of variables a launch declaration interpolates into
+/// [`AgentLaunchDeclaration::env`].
+///
+/// Values a provider needs at launch that a literal declaration cannot state
+/// come from here instead of from a worker call, so a launch has no plugin
+/// round trip to time out. Install rejects any other name, and a name in this
+/// set whose value cannot be resolved refuses that launch rather than starting
+/// the agent unwrapped.
+pub const LAUNCH_ENV_VARIABLES: [&str; 5] =
+    ["cwd", "home", "instance_dir", "instance_id", "launch_id"];
+
+/// The diagnostic names the rejected placeholder as well as the template, both
+/// escaped: the name comes from the manifest unchecked, and this text reaches
+/// install errors and the consent preview, so a control or format character in
+/// it must not be printed raw.
+fn unknown_launch_variable(name: &str, template: &str) -> String {
+    format!(
+        "unknown launch template variable {name:?} in {template:?}; expected one of {}",
+        LAUNCH_ENV_VARIABLES.join(", ")
+    )
+}
+
+/// Whether `template` names only [`LAUNCH_ENV_VARIABLES`], for manifest
+/// validation. A manifest carrying any other name is rejected at install rather
+/// than left for a launch to resolve.
+pub fn validate_launch_template(template: &str) -> Result<(), String> {
+    let mut rest = template;
+    loop {
+        let Some(open) = rest.find('{') else {
+            return Ok(());
+        };
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("unclosed `{{` in launch template {template:?}"));
+        };
+        let name = &after_open[..close];
+        if !LAUNCH_ENV_VARIABLES.contains(&name) {
+            return Err(unknown_launch_variable(name, template));
+        }
+        rest = &after_open[close + 1..];
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{direct_launch_words, launch_prefix};
+    use super::{direct_launch_words, launch_prefix, validate_launch_template};
 
     #[test]
     fn launch_prefix_stops_at_the_executable() {
@@ -936,5 +1038,47 @@ mod tests {
             launch_prefix("PATH=/opt/agents/bin\tacmebot  --flag"),
             Some((vec!["PATH=/opt/agents/bin", "acmebot"], 1))
         );
+    }
+
+    #[test]
+    fn launch_templates_accept_only_declared_variables() {
+        for template in [
+            "{cwd}",
+            "{home}/.agent/store",
+            "{instance_dir}/store",
+            "{instance_id}-{launch_id}",
+            "literal",
+            "",
+        ] {
+            assert_eq!(validate_launch_template(template), Ok(()), "{template:?}");
+        }
+        for template in ["{store}", "{cwd}{nope}", "{cwd", "{cwd}/{launch_id", "{}"] {
+            let error = validate_launch_template(template).unwrap_err();
+            assert!(
+                error.contains("unknown launch template variable")
+                    || error.contains("unclosed `{`"),
+                "{template:?}: {error}"
+            );
+        }
+    }
+
+    /// The rejected name reaches install errors and the consent preview, so it
+    /// is escaped like the template rather than printed raw.
+    #[test]
+    fn a_rejected_launch_variable_name_is_escaped_in_the_diagnostic() {
+        for hostile in ["store\u{202e}", "\u{1b}]8;;http://example.invalid\u{7}"] {
+            let template = format!("{{{hostile}}}");
+            let error = validate_launch_template(&template).unwrap_err();
+            assert!(
+                error.contains(&format!("{hostile:?}")),
+                "{template:?}: {error}"
+            );
+            assert!(
+                !error
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
+                "{template:?}: {error}"
+            );
+        }
     }
 }

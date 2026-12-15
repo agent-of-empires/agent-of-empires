@@ -31,6 +31,7 @@ fn seed_log(store: &EventStore, id: &str) {
     }
     let stopped = Event::Stopped {
         reason: "end_turn".into(),
+        initiator: None,
     };
     store.record(id, EVENTS, &stopped).unwrap();
 }

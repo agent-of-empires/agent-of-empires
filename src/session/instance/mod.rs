@@ -5,7 +5,7 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,7 @@ pub(crate) use container::{
     DestinationContainerDeferred, Releasing,
 };
 mod execution;
-pub(crate) use capture_slot::{Handoff, Held, Unserved};
+pub(crate) use capture_slot::{Held, Unserved};
 pub(crate) use execution::{
     ActiveExecution, CaptureContext, ConversationKey, ConversationState, SandboxLaunch,
 };
@@ -95,14 +95,16 @@ pub use lifecycle::{LifecycleOperation, LifecycleReservation, LifecycleReservati
 
 #[cfg(test)]
 pub(crate) use identity_sidecar::FAIL_PI_PATH_WRITES;
+pub(crate) use kill::RevivalStateChangedBeforeRemoval;
 pub use last_error::LastError;
 pub(crate) use last_error::TmuxAbsence;
 pub use polling::PollerStart;
 pub use ready::{EnsureReadyError, EnsureReadyOutcome, SessionGone};
-pub use resume::ManagedResumeCause;
 pub(crate) use resume::{
-    LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy, ResumeLaunchOptions,
+    LaunchFinalizationPending, LaunchReservation, ManagedResumeRefused, ResumeAttemptPolicy,
+    ResumeLaunchOptions,
 };
+pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub(crate) use sid_persist::{
     persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
     SidWrite,
@@ -223,10 +225,7 @@ pub struct HookStamp {
 /// session (#3642).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetectionState {
-    /// tmux's last-output timestamp for the pane at the last capture. A pane
-    /// that has drawn nothing since cannot have changed, so the capture is
-    /// skipped and the previous verdict stands: a parked session costs one
-    /// batched format read per poll rather than a subprocess.
+    /// tmux's last-output timestamp at the last capture.
     pub activity: Option<i64>,
     /// The wall-clock second in which the last capture was taken, stamped
     /// before it rather than after. `activity` has one-second granularity, so
@@ -236,6 +235,8 @@ pub struct DetectionState {
     /// end of that second. A clock that never satisfies that degrades to
     /// capturing every poll, which is the pre-gate behavior.
     pub captured_at: Option<i64>,
+    /// Whether the pane was dead at the last capture.
+    pub pane_dead: bool,
     /// The manifest rule that decided the last detection, for the
     /// status-change log. Names why a session is in the state it is in, which
     /// is what a wrong-state report needs and what a fingerprint of pane
@@ -376,6 +377,22 @@ pub(crate) struct TerminalHandoffLaunch {
     pub(crate) capture_started_at: Option<SystemTime>,
     pub(crate) omp_capture_metadata: Option<OmpCaptureMetadata>,
     pub(crate) confirm_desired_conversation: bool,
+    pub(crate) receipt: Option<std::sync::Arc<LegacyToolObservation>>,
+    /// Negative evidence only; never substitutes for the launch's birth receipt.
+    #[serde(default)]
+    pub(crate) birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct NativeBirthCheckpoint {
+    generation: u64,
+    session_name: String,
+    receipt: std::sync::Arc<LegacyToolObservation>,
+    prior: ConversationState,
+    launched: ConversationState,
+    capture_started_at: Option<SystemTime>,
+    launch_executable: Option<std::path::PathBuf>,
+    omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,6 +601,10 @@ pub struct Instance {
         skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
     )]
     pub mcp_access: aoe_daemon_client::McpAccess,
+    /// Sessions the user linked to this one, so `tree` reach covers them without a shared
+    /// parent. Both sides hold the link; either side dropping it ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -616,6 +637,10 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
+    /// The latest transition into `Idle`, kept after the session leaves Idle. Only moves
+    /// forward; the Last activity sort reads it where `idle_entered_at` would reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_idle_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -789,6 +814,10 @@ pub struct Instance {
     /// even after rows drain or are removed. Never reused within a session.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
+
+    /// Digests of submission IDs that left the queue or began a worker handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
 
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking
@@ -1154,6 +1183,13 @@ pub struct Instance {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) capture_started_at: Option<std::time::SystemTime>,
+
+    /// A pane launch was dispatched but its birth has not been proved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unproven_native_birth_generation: Option<u64>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_birth_checkpoint: Option<Box<NativeBirthCheckpoint>>,
 
     /// Set when this pane's launch line carried the Pi session-id extension.
     /// After reload, the recorded Pi capture context admits its scoped publisher.

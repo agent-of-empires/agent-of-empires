@@ -62,12 +62,20 @@ export function VolumeIgnoresGlobDialog({ globs, onConfirm, onCancel }: Props) {
         <span
           aria-hidden="true"
           className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-brand-500 ${
-            dontShowAgain ? "bg-brand-600 border-brand-600" : "border-surface-600 group-hover:border-surface-500"
+            dontShowAgain
+              ? "bg-brand-600 border-brand-600 text-text-on-brand"
+              : "border-surface-600 group-hover:border-surface-500"
           }`}
         >
           {dontShowAgain && (
             <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-              <path d="M2 5L4 7L8 3" stroke="white" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              <path
+                d="M2 5L4 7L8 3"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
             </svg>
           )}
         </span>

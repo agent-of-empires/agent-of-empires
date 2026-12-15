@@ -331,16 +331,49 @@ mod tests {
     }
 
     #[test]
-    fn web_tab_fields_are_web_fields_on_a_relocating_tab() {
-        // SettingsView relocates only `web` fields, and only to the Panels and Terminal tabs.
+    fn worktree_folds_its_bare_repository_workspace_and_submodule_rows() {
+        // The Worktrees page draws the rest above its Advanced fold.
+        let folded: Vec<&str> = schema_ref()
+            .iter()
+            .filter(|d| d.section == "worktree" && d.advanced)
+            .map(|d| d.field.as_str())
+            .collect();
+        assert_eq!(
+            folded,
+            [
+                "bare_repo_path_template",
+                "delete_branch_on_cleanup",
+                "workspace_path_template",
+                "workspace_by_default",
+                "init_submodules",
+                "default_base_branch",
+            ]
+        );
+    }
+
+    #[test]
+    fn web_tab_fields_land_on_a_page_that_renders_their_section() {
+        // Panels and Terminal render `web` fields; Worktrees, two `session` ones.
         let tabbed = paths_where(|d| d.web_tab.is_some());
         assert!(!tabbed.is_empty(), "no field carries web_tab");
         for d in schema_ref().iter().filter(|d| d.web_tab.is_some()) {
-            assert_eq!(d.section, "web", "{}", d.path());
             assert!(
-                matches!(d.web_tab.as_deref(), Some("panels" | "terminal")),
+                matches!(
+                    (d.section.as_str(), d.web_tab.as_deref()),
+                    ("web", Some("panels" | "terminal")) | ("session", Some("worktrees"))
+                ),
                 "{}",
                 d.path()
+            );
+        }
+        for path in [
+            "session.tie_workdir_to_name",
+            "session.pre_trust_agent_folders",
+        ] {
+            assert_eq!(
+                served_row(path)["web_tab"],
+                "worktrees",
+                "{path} renders on Worktrees"
             );
         }
         assert!(served_row("web.notify_on_wake_fire")

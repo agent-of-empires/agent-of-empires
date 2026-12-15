@@ -5,8 +5,7 @@ import { BUTTON_INLINE, CARD } from "../../lib/surfaces";
 // Copy explains what a tab is for and never states a setting's current value.
 const INTROS: Record<SettingsIntroId, { summary: ReactNode; details: string }> = {
   worktree: {
-    summary:
-      "Worktrees give each session its own copy of the branch, so two agents in the same repository never overwrite each other's files.",
+    summary: "Give each Session its own copy of the branch, so two Agents never overwrite each other's files.",
     details:
       "One git worktree per session. The path template expands {repo-name}, {branch} and {session-id}. The bare-repo template is under Advanced.",
   },

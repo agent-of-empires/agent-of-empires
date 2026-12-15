@@ -289,6 +289,24 @@ describe("linkifyWrappedRuns", () => {
         [1, "dddd/end"],
       ],
     ],
+    [
+      "a next row that opens on an accented letter",
+      ["\u25cf https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc", "  éclair/x", "$"],
+      "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/ccccéclair/x",
+      [
+        [0, "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc"],
+        [1, "éclair/x"],
+      ],
+    ],
+    [
+      "a next row that opens on a CJK character",
+      ["\u25cf https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc", "  日本/x", "$"],
+      "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc日本/x",
+      [
+        [0, "https://ex.com/aaaaaaaaaa/bbbbbbbbbb/cccc"],
+        [1, "日本/x"],
+      ],
+    ],
   ] as const)("links every row of a URL the app broke at the edge: %s", (_name, lines, href, pieces) => {
     const out = linkifyWrappedRuns(rows(...lines), [], undefined, 44);
     expect(links(out).filter(([, l]) => l.length > 0)).toEqual(pieces.map(([i, text]) => [i, [[text, href]]]));

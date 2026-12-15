@@ -11,12 +11,12 @@ impl HomeView {
         let Some(mut view) = self.structured_preview.take() else {
             return false;
         };
-        let held = view.take_held_text();
-        if !held.trim().is_empty() {
+        let held = view.take_held_draft();
+        if !held.text.trim().is_empty() {
             self.pending_paste_for_structured_view
                 .entry(view.session_id().to_owned())
                 .or_default()
-                .push_str(&held);
+                .push_draft(held);
         }
         true
     }
@@ -124,6 +124,7 @@ impl HomeView {
             sort_order,
             group_by,
             row_tag_mode: resolved.session.row_tag,
+            one_letter_profile_tags: false,
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,

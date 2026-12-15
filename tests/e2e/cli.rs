@@ -1302,6 +1302,93 @@ fn cli_stop_trap_redirects_and_capture_reports_a_stopped_session() {
         .is_empty());
 }
 
+#[tokio::test]
+#[parallel]
+async fn cli_terminal_stop_requires_a_daemon_that_advertises_support() {
+    use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
+    use axum::{
+        extract::Request,
+        http::{Method, StatusCode},
+        middleware::{self, Next},
+        routing::get,
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let posted = Arc::new(AtomicBool::new(false));
+    let observed_post = posted.clone();
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { StatusCode::OK }))
+        .route(
+            "/api/runtime",
+            get(|| async {
+                Json(json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION,
+                    "epoch": "epoch",
+                    "namespace": "fixture",
+                    "local_owner": false,
+                    "profiles": ["default"],
+                    "read_only": false,
+                    "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                }))
+            }),
+        )
+        .route(
+            "/api/runtime/snapshot",
+            get(|| async {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1},
+                    "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "sessions": [{
+                        "id": "session-id", "title": "Running session", "profile": "default",
+                        "view": "terminal", "status": "Running",
+                    }],
+                    "profiles": [{"name": "default", "groups": [], "projects": []}],
+                    "workspace_ordering": [],
+                    "global_projects": [],
+                }))
+            }),
+        )
+        .fallback(get(|| async { StatusCode::OK }))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let posted = observed_post.clone();
+            async move {
+                if request.method() == Method::POST {
+                    posted.store(true, Ordering::Relaxed);
+                }
+                next.run(request).await
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let error = tokio::task::spawn_blocking(move || {
+        TuiTestHarness::new_in_tmp("cli_terminal_stop_old_daemon").run_cli_err(&[
+            "--daemon-url",
+            &url,
+            "session",
+            "stop",
+            "session-id",
+        ])
+    })
+    .await
+    .unwrap();
+    server.abort();
+
+    assert!(
+        error.contains("Daemon does not support CLI Terminal stop; upgrade the Daemon"),
+        "{error}"
+    );
+    assert!(!posted.load(Ordering::Relaxed), "CLI sent a POST: {error}");
+}
+
 #[test]
 #[parallel]
 fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
@@ -1809,40 +1896,52 @@ fn cli_set_worktree_name_edits_the_selected_profiles_moved_checkout() {
     );
 }
 
-#[tokio::test]
-#[parallel]
-async fn cli_set_worktree_name_sanitizes_remote_bootstrap_and_snapshot_errors() {
+/// A healthy stub Daemon's `/api/runtime` reply, advertising only `capability`.
+fn stub_runtime_info(capability: &str) -> axum::response::Response {
     use agent_of_empires::daemon::{
         RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
     };
-    use axum::{http::StatusCode, routing::get, Json, Router};
+    use axum::response::IntoResponse;
+    (
+        [
+            (RUNTIME_EPOCH_HEADER, "epoch"),
+            (RUNTIME_REVISION_HEADER, "1"),
+        ],
+        axum::Json(json!({
+            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
+            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+            (capability): true,
+            "interaction_capabilities": {"mutations": true, "native_interaction": false},
+        })),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+#[parallel]
+async fn cli_set_worktree_name_sanitizes_remote_bootstrap_and_snapshot_errors() {
+    use axum::{http::StatusCode, routing::get, Router};
 
     for snapshot in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
-            .route("/api/runtime", get(move || async move {
-                if snapshot {
-                    use axum::response::IntoResponse;
-                    (
-                        [(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")],
-                        Json(json!({
-                            "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
-                            "namespace": "fixture", "local_owner": false, "profiles": ["default"],
-                            "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
-                            "cli_set_worktree_name": true,
-                            "interaction_capabilities": {"mutations": true, "native_interaction": false},
-                        })),
-                    )
-                        .into_response()
-                } else {
-                    use axum::response::IntoResponse;
-                    (StatusCode::BAD_REQUEST, "bootstrap\u{1b}diagnostic").into_response()
-                }
-            }))
-            .route("/api/runtime/snapshot", get(|| async {
-                (StatusCode::BAD_REQUEST, "snapshot\u{1b}diagnostic")
-            }));
+            .route(
+                "/api/runtime",
+                get(move || async move {
+                    if snapshot {
+                        stub_runtime_info("cli_set_worktree_name")
+                    } else {
+                        use axum::response::IntoResponse;
+                        (StatusCode::BAD_REQUEST, "bootstrap\u{1b}diagnostic").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/runtime/snapshot",
+                get(|| async { (StatusCode::BAD_REQUEST, "snapshot\u{1b}diagnostic") }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let error = tokio::task::spawn_blocking(move || {
             TuiTestHarness::new_in_tmp("cli_worktree_remote_error").run_cli_err(&[
@@ -2945,7 +3044,12 @@ fn cli_sandbox_images_preserve_normalization_and_default_fallback() {
 #[test]
 #[parallel]
 fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
-    for (default_sandbox, create_hook) in [(false, false), (true, false), (false, true)] {
+    for (default_sandbox, create_hook, no_sandbox) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let mut h = TuiTestHarness::new_in_tmp("cli_deferred_sandbox");
         h.use_claude_agent();
         h.stop_daemon_on_drop();
@@ -2996,11 +3100,34 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         if !default_sandbox {
             args.push("--sandbox");
         }
+        if no_sandbox {
+            args.push("--no-sandbox");
+        }
         if create_hook {
             h.run_cli_err(&args);
             if h.sessions_path().exists() {
                 assert_eq!(h.read_sessions(), json!([]));
             }
+        } else if no_sandbox {
+            h.run_cli_ok(&args);
+            let rows = h.read_sessions();
+            let row = crate::harness::session_by_title(&rows, "deferred-sandbox");
+            assert!(row["sandbox_info"].is_null(), "{row}");
+
+            let path = project.to_str().unwrap();
+            h.run_cli_ok(&["add", path, "-t", "boxed"]);
+            let before = h.read_sessions();
+            let error = h.run_cli_err(&[
+                "add",
+                path,
+                "-t",
+                "child",
+                "--no-sandbox",
+                "--parent",
+                "boxed",
+            ]);
+            assert!(error.contains("'boxed' is sandboxed"), "{error}");
+            assert_eq!(h.read_sessions(), before);
         } else {
             h.run_cli_ok(&args);
             let rows = h.read_sessions();
@@ -3023,6 +3150,192 @@ fn cli_deferred_sandbox_preserves_offline_creation_and_runtime_guards() {
         assert!(!launch_effect.exists());
         assert!(!container_effect.exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn cli_fork_from_inherits_source_session_sandbox_in_both_directions() {
+    let parent_id = "11111111-2222-3333-4444-555555555555";
+    for (default_sandbox, parent_flag, fork_title, expected_image) in [
+        (true, "--no-sandbox", "host-fork", None),
+        (
+            false,
+            "--sandbox",
+            "sandboxed-fork",
+            Some("custom-fork-img:1"),
+        ),
+    ] {
+        let mut h = TuiTestHarness::new_in_tmp("cli_fork_sandbox_inherit");
+        h.use_claude_agent();
+        h.stop_daemon_on_drop();
+        std::fs::create_dir_all(h.home_path().join(".claude")).unwrap();
+        let bin = h.install_path_command("docker");
+        write_executable(
+            &bin.join("docker"),
+            "#!/bin/sh\ncase \"$1\" in\n--version|version|info) exit 0;;\nesac\nexit 1\n",
+        );
+        h.append_config(&format!(
+            "[sandbox]\ncontainer_runtime = \"docker\"\nenabled_by_default = {default_sandbox}\ndefault_image = \"ubuntu:latest\"\n"
+        ));
+        h.run_cli_ok(&["serve", "--core-only"]);
+        let project = h.project_path();
+        let path = project.to_str().unwrap();
+        let mut parent_args = vec![
+            "--no-autostart",
+            "add",
+            path,
+            "--tool",
+            "claude",
+            "-t",
+            "parent",
+        ];
+        parent_args.push(parent_flag);
+        if let Some(image) = expected_image {
+            parent_args.extend([
+                "--sandbox-image",
+                image,
+                "--hook-env",
+                "HOOK_VAR=from_parent",
+            ]);
+        }
+        h.run_cli_ok(&parent_args);
+        h.run_cli_ok(&["serve", "--stop"]);
+        let mut sessions = h.read_sessions();
+        let parent = sessions
+            .as_array_mut()
+            .expect("sessions array")
+            .iter_mut()
+            .find(|s| s["title"].as_str() == Some("parent"))
+            .expect("parent session present");
+        if expected_image.is_some() {
+            parent["sandbox_info"]["extra_env"] = serde_json::json!(["EXTRA_VAR=from_parent"]);
+        }
+        parent["agent_session_id"] = serde_json::json!(parent_id);
+        parent["agent_session_binding"] = serde_json::json!({
+            "session_id": parent_id,
+            "execution": null,
+            "provenance": "unknown",
+        });
+        std::fs::write(
+            h.sessions_path(),
+            serde_json::to_string_pretty(&sessions).unwrap(),
+        )
+        .unwrap();
+        h.run_cli_ok(&["serve", "--core-only"]);
+
+        let refused = h.run_cli_err(&[
+            "add",
+            path,
+            "-t",
+            "refused-fork",
+            "--no-sandbox",
+            "--fork-from",
+            "parent",
+        ]);
+        assert!(
+            refused
+                .contains("--fork-from cannot use scratch, worktrees, sandbox or --cmd-override"),
+            "{refused}"
+        );
+
+        let out = h.run_cli_ok(&[
+            "--no-autostart",
+            "add",
+            path,
+            "-t",
+            fork_title,
+            "--fork-from",
+            "parent",
+        ]);
+        let rows = h.read_sessions();
+        let fork = crate::harness::session_by_title(&rows, fork_title);
+        if let Some(image) = expected_image {
+            assert_eq!(fork["sandbox_info"]["enabled"], true, "{fork}");
+            assert_eq!(fork["sandbox_info"]["image"], image, "{fork}");
+            assert_eq!(
+                fork["sandbox_info"]["extra_env"],
+                serde_json::json!(["EXTRA_VAR=from_parent"]),
+                "{fork}"
+            );
+            assert_eq!(
+                fork["sandbox_info"]["before_start_hook_env"],
+                serde_json::json!(["HOOK_VAR=from_parent"]),
+                "{fork}"
+            );
+        } else {
+            assert!(!out.contains("Sandbox: enabled"), "{out}");
+            assert!(fork["sandbox_info"].is_null(), "{fork}");
+        }
+    }
+}
+
+#[tokio::test]
+#[parallel]
+async fn cli_add_no_sandbox_refuses_a_daemon_without_support_before_creating() {
+    use axum::{extract::Request, response::IntoResponse, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = posts.clone();
+    let app = Router::new()
+        .route(
+            "/api/runtime",
+            get(|| async { stub_runtime_info("cli_creation") }),
+        )
+        .fallback(move |request: Request| {
+            let recorded = recorded.clone();
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/sessions"
+                {
+                    return Json(json!({"sessions": []})).into_response();
+                }
+                if request.method() == axum::http::Method::POST {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_string());
+                }
+                (axum::http::StatusCode::BAD_REQUEST, "fixture refusal").into_response()
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for no_sandbox in [false, true] {
+        posts.lock().unwrap().clear();
+        let url = url.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            let h = TuiTestHarness::new_in_tmp("cli_add_no_sandbox_old_daemon");
+            let project = h.project_path();
+            let mut args = vec![
+                "--daemon-url",
+                &url,
+                "-p",
+                "default",
+                "add",
+                project.to_str().unwrap(),
+            ];
+            if no_sandbox {
+                args.push("--no-sandbox");
+            }
+            h.run_cli_err(&args)
+        })
+        .await
+        .unwrap();
+        let refusal = "Daemon does not support --no-sandbox; upgrade the Daemon";
+        let requests = posts.lock().unwrap().clone();
+        if no_sandbox {
+            assert!(error.contains(refusal), "{error:?}");
+            assert!(requests.is_empty(), "{requests:?}");
+        } else {
+            assert!(!error.contains(refusal), "{error:?}");
+            assert_eq!(requests, ["/api/sessions/creation-trust"], "{error:?}");
+        }
+    }
+    server.abort();
 }
 
 #[cfg(unix)]

@@ -547,6 +547,7 @@ mod tests {
                 1,
                 &crate::acp::state::Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             )
             .unwrap();
