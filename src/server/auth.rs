@@ -1088,7 +1088,7 @@ pub async fn auth_middleware(
         let tokens = extract_tokens(&request);
         let presented_token =
             tokens.iter().any(|(value, _)| !value.is_empty()) || presents_ws_token(&request);
-        let locked = (presented_token || presented_session_id.is_some())
+        let locked = presented_token
             && state
                 .rate_limiter
                 .record_failure(client_ip, super::rate_limit::AuthBudget::Token)
@@ -1965,7 +1965,7 @@ mod tests {
                     "bogus login session",
                     API,
                     vec![("cookie", "aoe_session=bogus-session-id".to_string())],
-                    1,
+                    0,
                     None,
                 )
             },
