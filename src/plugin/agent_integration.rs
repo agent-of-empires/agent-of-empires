@@ -1253,6 +1253,25 @@ pub(crate) fn owns_status(
     }
 }
 
+/// Whether the session's declared agent reports its status through hooks.
+pub(crate) fn declares_hook_status(instance: &Instance) -> bool {
+    if instance.is_structured() {
+        return false;
+    }
+    let Ok(config) = effective_config(instance) else {
+        return false;
+    };
+    instance
+        .declared_agent_in(&config.session)
+        .is_some_and(|agent| {
+            agent
+                .contribution()
+                .hooks
+                .as_ref()
+                .is_some_and(|hooks| hooks.events.iter().any(|event| event.status.is_some()))
+        })
+}
+
 pub fn configured(instance: &Instance) -> bool {
     configured_for(instance, false)
 }
