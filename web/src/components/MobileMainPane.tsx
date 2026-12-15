@@ -7,7 +7,7 @@ import type { FileRevision } from "../lib/diffSelection";
 import type { AgentFocus } from "./acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./acp/startupWait";
 import { recreateContainer } from "./sidebar/sessionActionTargets";
-import type { NewSessionLike } from "./acp/ContainerGoneBanner";
+import type { NewSessionLike } from "./acp/ContainerGoneCard";
 import { FilesPane } from "./FilesPane";
 import { DiffFileList } from "./diff/DiffFileList";
 import { FileContentViewer } from "./diff/FileContentViewer";
@@ -200,6 +200,7 @@ export function MobileMainPane({
                   active={active}
                   selected={selected}
                   feedOnly={session.view !== "structured"}
+                  paneApprovals={session.pending_approvals}
                   sessionId={session.id}
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}

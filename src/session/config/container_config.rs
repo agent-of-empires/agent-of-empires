@@ -1411,6 +1411,19 @@ fn seed_content_roles(
     Ok(carried)
 }
 
+/// Whether a sandboxed session for `tool` seeds and mounts an agent config
+/// directory, so a file AoE writes into the host one reaches the container.
+pub(crate) fn sandbox_mounts_agent_config(
+    tool: &str,
+    session_config: &super::SessionConfig,
+) -> bool {
+    resolve_active_agent(tool, None, session_config).is_some_and(|agent| {
+        AGENT_CONFIG_MOUNTS
+            .iter()
+            .any(|mount| mount.tool_name == agent.name)
+    })
+}
+
 /// Tool names with a config mount, deduplicated in table order.
 pub(crate) fn agent_config_mount_tools() -> Vec<&'static str> {
     let mut tools: Vec<&'static str> = Vec::new();
@@ -9583,6 +9596,29 @@ sandbox = "pane_scoped"
                 .any(|entry| entry.key() == INTEGRATION_DIR_ENV),
             "a declaration that cannot report gets no hook directory name: {:?}",
             config.environment
+        );
+    }
+
+    /// A sandbox seeds and mounts a config directory only for an agent the
+    /// table names, and a detection counts as naming one.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_reaches_a_config_directory_only_for_a_mounted_agent() {
+        let mut session = super::super::SessionConfig::default();
+        assert!(
+            sandbox_mounts_agent_config("claude", &session),
+            "the sandbox seeds the agent's config directory"
+        );
+        assert!(
+            !sandbox_mounts_agent_config("no-such-agent", &session),
+            "a tool the table does not name gets no config mount"
+        );
+        session
+            .agent_detect_as
+            .insert("wrapped-claude".into(), "claude".into());
+        assert!(
+            sandbox_mounts_agent_config("wrapped-claude", &session),
+            "a detection resolves to the agent whose directory is mounted"
         );
     }
 

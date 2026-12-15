@@ -20,6 +20,7 @@ mod attachments;
 mod config;
 mod history;
 mod install;
+mod pane;
 mod prompt;
 mod quickstart;
 mod view;
@@ -33,6 +34,9 @@ pub use history::{
 };
 pub(crate) use history::{importable_sessions, list_error_response, read_log_tail};
 pub use install::{agent_install_info, install_adapter, install_agent};
+pub(crate) use pane::{
+    published as pane_published_approval, resolve as pane_answer, PaneAnswer, PaneApprovals,
+};
 pub use prompt::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_force_end_turn,
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
@@ -1545,6 +1549,7 @@ mod tests {
             let mut seq = 0;
             for event in orphan.iter().chain([&Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             }]) {
                 seq += 1;
                 state.acp_event_store.record(&id, seq, event).unwrap();
@@ -1683,6 +1688,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (
@@ -1691,6 +1697,7 @@ mod tests {
                 false,
                 Event::Stopped {
                     reason: "end_turn".into(),
+                    initiator: None,
                 },
             ),
             (

@@ -215,7 +215,7 @@ async fn stopped(client: &mut AcpClient) -> String {
     timeout(Duration::from_secs(5), async {
         loop {
             match client.next_event().await.unwrap() {
-                Event::Stopped { reason } => return reason,
+                Event::Stopped { reason, .. } => return reason,
                 Event::AgentStartupError { message, .. } => panic!("{message}"),
                 _ => {}
             }
@@ -819,7 +819,7 @@ async fn recovered_completion_orders_updates_and_applies_rate_limit_parking() {
                     limited = true;
                     assert_eq!(info.resets_at.unwrap().as_unix_secs(), resets_at);
                 }
-                Event::Stopped { reason } => {
+                Event::Stopped { reason, .. } => {
                     assert_eq!(
                         reason,
                         if parked {
@@ -927,7 +927,7 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
                     Event::PromptRejected {
                         text, attachments, ..
                     } => returned = Some((text, attachments)),
-                    Event::Stopped { reason } => return reason,
+                    Event::Stopped { reason, .. } => return reason,
                     _ => {}
                 }
             }

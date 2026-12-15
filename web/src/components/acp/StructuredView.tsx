@@ -25,6 +25,8 @@ import type { AccessRequest, McpAccessChoice } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { ApprovalCard } from "./ApprovalCard";
+import { PaneApprovals } from "./PaneApprovals";
+import type { PendingApprovalSummary } from "../../lib/types";
 import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 import { AttentionChime } from "./AttentionChime";
@@ -34,14 +36,19 @@ import { Composer } from "./Composer";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
-import type { NewSessionLike } from "./ContainerGoneBanner";
+import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
-import { composerReason } from "./composerReason";
+import { sessionState, type SessionState } from "./sessionState";
+import { StartFailedLine, StoppedCard } from "./StateCard";
+import { useRespawnSession } from "../../hooks/useRespawnSession";
+import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
-import { StartupErrorScreen } from "./StartupErrorScreen";
+import { AdapterCard } from "./AdapterCard";
+import { adapterFix } from "./adapterProtocol";
+import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
@@ -114,6 +121,13 @@ interface Props {
    * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
    */
   feedOnly?: boolean;
+  /**
+   * A pane Session's approval, which the Daemon publishes on the row and answers
+   * through the agent's plugin. A pane has no control stream, so only its own fed
+   * surface draws the card; a worker's row carries the same list for the cards the
+   * stream answers.
+   */
+  paneApprovals?: PendingApprovalSummary[];
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
@@ -257,6 +271,39 @@ function AcpChrome({
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
   const serverDown = useServerDown();
+  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
+  const workerDown =
+    (state.workerStopped || acpWorkerState === "absent") &&
+    !state.workerRestarting &&
+    !state.workerIdleStopped &&
+    !state.rateLimitParked;
+  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
+  // clears it.
+  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}`);
+  const session = sessionState({
+    agent: agentName(state.agent ?? acpAgent),
+    incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
+    // A send would start the Session, which rebuilds the container without Recreate's warning.
+    containerGone:
+      state.startupError && state.startupCause?.kind === "container_missing"
+        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
+        : null,
+    readOnly: !!view.serverReadOnly,
+    serverDown,
+    waitingFor: startingAgent,
+    workerStarting,
+    workerDown,
+    stopped:
+      pickWorkerStoppedVariant({
+        workerStopped: state.workerStopped,
+        startupError: state.startupError,
+        trashedAt: view.trashedAt,
+        archivedAt: view.archivedAt,
+        snoozedUntil: view.snoozedUntil,
+        workerStopping: acpWorkerState === "stopping",
+      }) === "generic",
+  });
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const {
     viewportRef,
@@ -277,20 +324,6 @@ function AcpChrome({
     localInflight: state.inflightPromptIds.length > 0,
   });
 
-  // An adapter that failed the compatibility check never runs, so no chat surface.
-  if (state.incompatibleAgent) {
-    return (
-      <div className="flex h-full flex-col bg-surface-900 text-text-primary">
-        <StartupErrorScreen
-          detail={state.incompatibleAgent}
-          sessionId={sessionId}
-          isSandboxed={view.isSandboxed}
-          recreateContainer={view.recreateContainer}
-          onSwitchToTerminal={view.onSwitchToTerminal}
-        />
-      </div>
-    );
-  }
   return (
     <StructuredViewRoot active={view.active}>
       {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
@@ -332,11 +365,8 @@ function AcpChrome({
           dismissError={ctx.dismissError}
           startingAgent={startingAgent}
           canRestart={!!view.canRestartAgent}
-          canSend={!view.serverReadOnly && !serverDown}
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
-          recreateContainer={view.recreateContainer}
-          newSession={view.newSessionLike}
         />
       </div>
 
@@ -410,6 +440,17 @@ function AcpChrome({
                 ) : null}
               </ThreadPrimitive.If>
 
+              {/* A pane's own fed surface draws its published approval; a worker's row
+                  carries the same list for the cards the control stream answers. Kept
+                  mounted with nothing pending so the last card can hand focus on. */}
+              {feedOnly ? (
+                <PaneApprovals
+                  sessionId={view.sessionId}
+                  approvals={view.paneApprovals ?? []}
+                  readOnly={readOnly || !!view.serverReadOnly}
+                  focusFallback={viewportRef}
+                />
+              ) : null}
               {view.accessRequest && (
                 <AccessRequestCard
                   key={view.accessRequest.id}
@@ -448,6 +489,46 @@ function AcpChrome({
                     );
                 }
               })}
+
+              {start.state === "failed" && start.error && <StartFailedLine error={start.error} />}
+              {session.card === "adapter" && state.incompatibleAgent && (
+                <AdapterCard
+                  detail={state.incompatibleAgent}
+                  sessionId={sessionId}
+                  isSandboxed={view.isSandboxed}
+                  recreateContainer={view.recreateContainer}
+                  onSwitchToTerminal={view.onSwitchToTerminal}
+                  // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
+                  onLeaveWithFocus={() =>
+                    focusAfterCard(
+                      document.getElementById(`conversation-composer-${sessionId}`),
+                      viewportRef.current,
+                      isCoarse,
+                    )
+                  }
+                />
+              )}
+              {session.card === "container-gone" && state.startupError && (
+                <ContainerGoneCard
+                  sessionId={sessionId}
+                  message={state.startupError}
+                  canRestart={!!view.canRestartAgent}
+                  recreateContainer={view.recreateContainer}
+                  newSession={view.newSessionLike}
+                  onRestore={view.onRestore}
+                  // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
+                  onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
+                />
+              )}
+              {session.card === "stopped" && (
+                <StoppedCard
+                  start={start}
+                  agent={agentName(state.agent ?? acpAgent)}
+                  restartFailure={state.restartFailure}
+                  canRestart={!!view.canRestartAgent}
+                  canSend={!view.serverReadOnly && !serverDown}
+                />
+              )}
             </div>
           </ThreadPrimitive.Viewport>
           {isCoarse && !atBottom && (
@@ -479,6 +560,9 @@ function AcpChrome({
               onExpand={() => setComposerCollapsed(false)}
               startingAgent={startingAgent}
               agent={agentName(state.agent ?? acpAgent)}
+              session={session}
+              workerDown={workerDown}
+              workerStarting={workerStarting}
             />
           )}
         </div>
@@ -500,6 +584,9 @@ function ComposerDock({
   onExpand,
   startingAgent,
   agent,
+  session,
+  workerDown,
+  workerStarting,
 }: {
   view: Props;
   ctx: AcpContext;
@@ -513,6 +600,9 @@ function ComposerDock({
   startingAgent: string | null;
   /** The Session's Agent by display name. */
   agent: string;
+  session: SessionState;
+  workerDown: boolean;
+  workerStarting: boolean;
 }) {
   const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
   const { state, status } = ctx;
@@ -533,27 +623,8 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
-  // Idle-dormant and rate-limit-parked Workers wake on a send, so they aren't down.
-  const workerDown =
-    (state.workerStopped || acpWorkerState === "absent") &&
-    !state.workerRestarting &&
-    !state.workerIdleStopped &&
-    !state.rateLimitParked;
-  const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
   const serverDown = useServerDown();
-  const reason = composerReason({
-    agent,
-    // A send would start the Session, which rebuilds the container without Recreate's warning.
-    blocked:
-      state.startupError && state.startupCause?.kind === "container_missing"
-        ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
-        : null,
-    readOnly: !!view.serverReadOnly,
-    serverDown,
-    waitingFor: startingAgent,
-    workerStarting,
-    workerDown,
-  });
+  const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
   // rather than toggles: a late reply runs this from an older render, after the user may have opened it already.

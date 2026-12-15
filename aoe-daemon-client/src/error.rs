@@ -22,6 +22,8 @@ pub enum ApiErrorCode {
     PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
+    /// A companion extension decision named a changed plugin, or a target AoE did not install.
+    AgentExtensionRefused,
     LifecycleLocked,
     TrashIncomplete,
     LifecycleSuperseded,
@@ -30,11 +32,19 @@ pub enum ApiErrorCode {
     /// The caller selected its target under a profile the Daemon does not serve.
     ProfileMismatch,
     PendingTargetGone,
+    /// An approval the Daemon still holds could not take that answer.
+    ApprovalRefused,
+    /// The Daemon could not read the plugin's report, so nothing was written.
+    ApprovalUnverifiable,
+    /// The decision is recorded and written to the plugin, but the pane was not woken, so
+    /// the agent may still be waiting. Repeating the same decision retries the wake.
+    ApprovalWakeFailed,
     TlsRequired,
     /// A native client did not name the Daemon's runtime protocol version.
     ProtocolMismatch,
     RuntimeEpochMismatch,
     ResumeFailed,
+    LaunchIndeterminate,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxMigrationDeferred,
@@ -136,12 +146,16 @@ impl ApiErrorCode {
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::AgentExtensionRefused => "agent_extension_refused",
             Self::LifecycleLocked => "lifecycle_locked",
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
+            Self::ApprovalRefused => "approval_refused",
+            Self::ApprovalUnverifiable => "approval_unverifiable",
+            Self::ApprovalWakeFailed => "approval_wake_failed",
             Self::StartFailed => "start_failed",
             Self::SandboxMigrationDeferred => "sandbox_migration_deferred",
             Self::SandboxMigrationFailed => "sandbox_migration_failed",
@@ -150,6 +164,7 @@ impl ApiErrorCode {
             Self::ProtocolMismatch => "protocol_mismatch",
             Self::RuntimeEpochMismatch => "runtime_epoch_mismatch",
             Self::ResumeFailed => "resume_failed",
+            Self::LaunchIndeterminate => "launch_indeterminate",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -237,6 +252,7 @@ impl ApiErrorCode {
             | Self::RuntimeEpochMismatch
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
+            | Self::LaunchIndeterminate
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -248,6 +264,7 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::AgentExtensionRefused
             | Self::GroupNotEmpty
             | Self::SessionNotRunning
             | Self::SessionRunning
@@ -266,6 +283,10 @@ impl ApiErrorCode {
             | Self::PullReplaced
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
+            Self::ApprovalRefused => StatusCode::CONFLICT,
+            Self::ApprovalUnverifiable | Self::ApprovalWakeFailed => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::ProviderResponseTooLarge
@@ -357,12 +378,16 @@ impl ApiErrorCode {
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"lifecycle_locked" => Self::LifecycleLocked,
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
+            b"approval_refused" => Self::ApprovalRefused,
+            b"approval_unverifiable" => Self::ApprovalUnverifiable,
+            b"approval_wake_failed" => Self::ApprovalWakeFailed,
             b"tls_required" => Self::TlsRequired,
             b"protocol_mismatch" => Self::ProtocolMismatch,
             b"runtime_epoch_mismatch" => Self::RuntimeEpochMismatch,
@@ -372,6 +397,7 @@ impl ApiErrorCode {
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
+            b"launch_indeterminate" => Self::LaunchIndeterminate,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
@@ -753,6 +779,18 @@ mod tests {
                 Some(ApiErrorCode::DiffBaseSuperseded),
             ),
             (StatusCode::FORBIDDEN, "session_archived", false, None),
+            (
+                StatusCode::CONFLICT,
+                "launch_indeterminate",
+                false,
+                Some(ApiErrorCode::LaunchIndeterminate),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "launch_indeterminate",
+                false,
+                None,
+            ),
             (
                 StatusCode::CONFLICT,
                 "managed_resume_refused",
@@ -1140,12 +1178,16 @@ mod tests {
             PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
+            AgentExtensionRefused,
             LifecycleLocked,
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
             ProfileMismatch,
             PendingTargetGone,
+            ApprovalRefused,
+            ApprovalUnverifiable,
+            ApprovalWakeFailed,
             StartFailed,
             SandboxMigrationDeferred,
             SandboxMigrationFailed,
@@ -1155,6 +1197,7 @@ mod tests {
             RuntimeEpochMismatch,
             ResumeFailed,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
+            LaunchIndeterminate,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,

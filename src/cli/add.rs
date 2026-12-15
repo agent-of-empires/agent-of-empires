@@ -145,7 +145,7 @@ pub struct AddArgs {
     sandbox_image: Option<String>,
 
     /// Create a host session even when `sandbox.enabled_by_default` is on. Also wins over the
-    /// project's own sandbox setting.
+    /// project's own sandbox setting. Cannot be combined with --fork-from.
     #[arg(long = "no-sandbox", conflicts_with_all = ["sandbox", "sandbox_image"])]
     no_sandbox: bool,
 
@@ -474,6 +474,15 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     } else {
         false
     };
+    if args.interactive {
+        let tool = args.tool.clone().unwrap_or_default();
+        let tool_name = if tool.is_empty() {
+            "claude".to_string()
+        } else {
+            tool
+        };
+        prompt_companion_extension(&client, &profile, &path, &tool_name, sandbox).await?;
+    }
     let key = uuid::Uuid::new_v4().to_string();
     let body = CreateSessionBody {
         title,
@@ -738,6 +747,61 @@ fn prompt_trust() -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Offer the agent's companion extension once and send the answer to the Daemon.
+async fn prompt_companion_extension(
+    client: &crate::daemon::DaemonClient,
+    profile: &str,
+    path: &str,
+    tool: &str,
+    sandbox: bool,
+) -> Result<()> {
+    use std::io::Write;
+    let query = crate::daemon::AgentExtensionOfferQuery {
+        tool: tool.to_string(),
+        profile: profile.to_string(),
+        path: path.to_string(),
+        sandbox,
+    };
+    let Some(offer) = client.agent_extension_offer(&query).await? else {
+        return Ok(());
+    };
+    eprintln!(
+        "The plugin for {} ships {} companion extension. Files AoE writes:",
+        offer.display_name,
+        if offer.is_update {
+            "a new version of its"
+        } else {
+            "an"
+        }
+    );
+    for target in &offer.targets {
+        eprintln!("  {target}");
+    }
+    eprint!(
+        "{} it for this machine? [y/N] ",
+        if offer.is_update { "Update" } else { "Install" }
+    );
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let decision = crate::daemon::AgentExtensionDecision {
+        plugin_id: offer.plugin_id,
+        plugin_version: offer.plugin_version,
+        tool: offer.tool,
+        profile: profile.to_string(),
+        path: path.to_string(),
+        action: if input.trim().eq_ignore_ascii_case("y") {
+            crate::daemon::AgentExtensionAction::Install
+        } else {
+            crate::daemon::AgentExtensionAction::Skip
+        },
+    };
+    if let Err(error) = client.decide_agent_extension(&decision).await {
+        eprintln!("warning: the companion extension was not installed: {error}");
+    }
+    Ok(())
 }
 
 fn explicit_hook_env(entries: &[String]) -> Vec<String> {

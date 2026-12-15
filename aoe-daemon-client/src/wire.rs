@@ -1786,6 +1786,17 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
+    /// The decision a pane approval already took when the pane could not be woken
+    /// to read it (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_decision: Option<String>,
+    /// True when only `accepted_decision` may be retried to wake the pane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2259,6 +2270,56 @@ pub struct SessionsEnvelope {
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,
+}
+
+/// The companion extension one active plugin offers a tool, as the Daemon answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOffer {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub display_name: String,
+    /// Absolute host paths AoE would write, in declaration order.
+    pub targets: Vec<String>,
+    /// True when AoE installed an earlier version and offers to replace it.
+    pub is_update: bool,
+}
+
+/// Body of `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionOfferResponse {
+    pub offer: Option<AgentExtensionOffer>,
+}
+
+/// Query params for `GET /api/plugins/agent-extensions/offer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentExtensionOfferQuery {
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+/// What the user answered for an offered companion extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExtensionAction {
+    Install,
+    Skip,
+}
+
+/// Body of `POST /api/plugins/agent-extensions/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExtensionDecision {
+    pub plugin_id: String,
+    pub plugin_version: String,
+    pub tool: String,
+    pub profile: String,
+    #[serde(default)]
+    pub path: String,
+    pub action: AgentExtensionAction,
 }
 
 /// Query params for `GET /api/sessions`. `state` shares its vocabulary with

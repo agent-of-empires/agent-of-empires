@@ -119,7 +119,6 @@ function numberInputByLabel(container: HTMLElement, label: string): HTMLInputEle
   return within(container).getByRole("spinbutton", { name: label }) as HTMLInputElement;
 }
 
-// NumberField only accepts typing while focused and commits on blur.
 function commit(input: HTMLInputElement, value: string) {
   fireEvent.focus(input);
   fireEvent.change(input, { target: { value } });

@@ -18,6 +18,21 @@ export type AgentLifecycleInfo =
       replacement: string | null;
     };
 
+/** Mirrors `PendingApproval` in aoe-daemon-client: what a Session row says is pending. */
+export interface PendingApprovalSummary {
+  nonce: string;
+  tool_name: string;
+  /** The tool call or action, as the Daemon summarized it. */
+  target: string;
+  destructive: boolean;
+  /** The options are answers rather than allow and deny, so a card must not answer them. */
+  choice: boolean;
+  /** The accepted decision when the pane could not be woken; absent otherwise. */
+  accepted_decision?: "Allow" | "AllowAlways" | "Deny";
+  /** True when only the accepted decision may be retried to wake the pane. */
+  retry?: boolean;
+}
+
 export interface SessionResponse {
   id: string;
   idempotency_key?: string | null;
@@ -110,6 +125,12 @@ export interface SessionResponse {
   notify_on_idle: boolean | null;
   notify_on_error: boolean | null;
   view?: "structured" | "terminal";
+  /**
+   * Approvals the Daemon published for this Session: a running worker's, or a pane
+   * Session's plugin approval, which `POST /api/sessions/{id}/acp/approvals/{nonce}`
+   * answers through the plugin.
+   */
+  pending_approvals?: PendingApprovalSummary[];
   /** Absent on older daemons. */
   context_resume?: ContextResumeAvailability;
   acp_worker_state?: AcpWorkerState;
@@ -463,6 +484,30 @@ export interface CreationTrustFingerprint {
   base_hooks_hash: string;
   hooks_hash: string | null;
   mcp_hash: string | null;
+}
+
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  action: AgentExtensionAction;
 }
 
 export interface CreateSessionRequest {
