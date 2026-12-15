@@ -452,6 +452,14 @@ impl DeclaredAgent {
     pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == capability)
+    }
 }
 
 /// Whether any active plugin declares a launch command for `tool`.
@@ -465,6 +473,20 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
                 && launch_declaration_applies(plugin, entry)
         })
     })
+}
+
+/// The plugin that provides `instance`'s agent for a pane transcript, when one does.
+///
+/// A `custom_agents` entry launches another program and owns nothing, while an
+/// `agent_command_override` or a stored command override wraps the plugin's own program,
+/// so it keeps plugin ownership.
+pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+    if instance.is_structured()
+        || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    declared_agent(super::registry(), &instance.tool, std::iter::empty())
 }
 
 /// Whether `plugin` may report a captured session id for `instance`.
@@ -1268,20 +1290,9 @@ pub fn replies_configured(instance: &Instance) -> bool {
 /// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
 /// another program, which feeds nothing.
 pub fn transcript_provided(instance: &Instance) -> bool {
-    !instance.is_structured()
-        && super::registry().active().any(|plugin| {
-            plugin
-                .manifest
-                .capabilities
-                .iter()
-                .any(|c| c.as_str() == super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
-                && plugin
-                    .manifest
-                    .agent_integrations
-                    .iter()
-                    .any(|entry| entry.tool == instance.tool)
-        })
-        && custom_ownership(instance, &instance.tool) == CustomOwnership::Plugin
+    transcript_provider(instance).is_some_and(|agent| {
+        agent.has_capability(super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+    })
 }
 
 /// Where the session's effective configuration leaves a tool name.
@@ -2150,6 +2161,60 @@ pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
     crate::tmux::Session::new(&instance.id, &instance.title)?.send_key_tokens(&tokens)
+}
+
+/// The choice a durable reply file already carries for this exact prompt.
+///
+/// The reply is written before the broker records the decision, so reading it
+/// recovers the accepted choice when that record was lost across a restart.
+pub(crate) fn published_reply_choice(
+    instance: &Instance,
+    snapshot: &AgentIntegrationSnapshot,
+    prompt: &AgentIntegrationPrompt,
+) -> Option<IntegrationApprovalChoice> {
+    if !eligible(instance) || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    let registry = super::registry();
+    let plugin = provider(&registry, &instance.tool).ok()??;
+    let dir = dir_guard::open_instance_dir_read_only(&instance.id).ok()??;
+    let leaf = format!("integration-{}.reply.json", plugin.id());
+    let (meta, bytes) =
+        dir_guard::read_file_with_metadata_at(dir.as_fd(), &leaf, MAX_REPORT_BYTES + 1).ok()??;
+    if bytes.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    check_file(&meta, instance.is_sandboxed()).ok()?;
+    let reply: StoredReply = serde_json::from_slice(&bytes).ok()?;
+    if reply.schema_version != 1
+        || reply.response_id.is_empty()
+        || reply.instance_id != snapshot.instance_id
+        || reply.provider_session_id != snapshot.provider_session_id
+        || reply.writer_pid != snapshot.writer_pid
+        || reply.revision != snapshot.revision
+        || reply.prompt_id != prompt.id()
+    {
+        return None;
+    }
+    validate_response(prompt, &reply.response).ok()?;
+    match reply.response {
+        AgentIntegrationResponse::Approval { choice } => Some(choice),
+        _ => None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReply {
+    schema_version: u32,
+    instance_id: String,
+    provider_session_id: String,
+    writer_pid: u32,
+    revision: u64,
+    prompt_id: String,
+    response_id: String,
+    response: AgentIntegrationResponse,
 }
 
 /// Prefix of the nonce a pane prompt is published and answered under.

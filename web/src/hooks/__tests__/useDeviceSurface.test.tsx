@@ -225,4 +225,41 @@ describe("useDeviceSurface", () => {
     act(() => {});
     expect([...result.current.cardSessions]).toEqual([pane.id]);
   });
+
+  it("does not re-expose remembered pane cards through a worker under auto", async () => {
+    // A on cards, open C, choose the terminal on C, open worker W, then tap A with A's read
+    // pending. The auto preference W resolves to structured must not revive A's remembered id
+    // and suppress the keyboard on the terminal A draws.
+    const other = {
+      id: "pane-2",
+      view: "terminal",
+      tool: "claude",
+    } as SessionResponse;
+    const worker = {
+      id: "worker-1",
+      view: "structured",
+      tool: "claude",
+    } as SessionResponse;
+    const workerDoc = { ...paneWithFeed, runtime: "worker", terminal: null };
+    surfaces.mockResolvedValue(paneWithFeed);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+
+    rerender({ session: other });
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+    act(() => result.current.choose("terminal"));
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+
+    surfaces.mockResolvedValue(workerDoc);
+    rerender({ session: worker });
+    await waitFor(() => expect(result.current.surface).toBe("structured"));
+    expect([...result.current.cardSessions]).toEqual([]);
+
+    surfaces.mockImplementation(() => new Promise(() => {}));
+    rerender({ session: pane });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    expect([...result.current.cardSessions]).toEqual([]);
+  });
 });

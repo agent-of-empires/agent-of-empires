@@ -1148,6 +1148,9 @@ pub async fn resolve_approval(
                         .into_response()
                 }
                 Ok(super::PaneAnswer::WakeFailed(message)) => {
+                    // The decision is accepted but the pane still awaits its keys, so
+                    // the row now carries the accepted choice and its retry state.
+                    state.runtime.bump_projection();
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
                         crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
@@ -1158,7 +1161,7 @@ pub async fn resolve_approval(
                             ),
                         })),
                     )
-                        .into_response()
+                        .into_response();
                 }
                 Ok(super::PaneAnswer::Refused(message)) => {
                     return (

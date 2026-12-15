@@ -22,6 +22,8 @@ fn pending_daemon_approvals() -> Vec<crate::daemon::PendingApproval> {
         target: "echo hi".to_string(),
         destructive: false,
         choice: false,
+        accepted_decision: None,
+        retry: false,
     }]
 }
 

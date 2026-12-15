@@ -126,6 +126,8 @@ pub(crate) async fn project_sessions(
                         tool_name: approval.tool_call.name,
                         destructive: approval.destructive,
                         choice: approval.choice,
+                        accepted_decision: None,
+                        retry: false,
                     })
                     .collect();
             } else if !inst.is_archived() && !inst.is_trashed() {

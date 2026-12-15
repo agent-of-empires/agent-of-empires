@@ -1448,11 +1448,15 @@ refuses a second one under the same nonce with `409 approval_refused`, naming th
 decision already taken, so two attached Clients cannot replace each other's reply
 before the provider reads it. That record is kept in the app directory
 (`pane_approvals.json`), so a Daemon restart while the provider still awaits its
-reply keeps the accepted decision instead of taking the opposite one. A wake that
-fails after the reply is written answers `503 approval_wake_failed`: the decision
-stands, and repeating the same decision re-sends the keys without accepting a
-different one. The Session row stops publishing an answered approval, whether or
-not the pane could be woken to read it.
+reply keeps the accepted decision instead of taking the opposite one; if saving
+that record failed, a restarted Daemon recovers the choice from the durable reply
+before admitting another answer. A wake that fails after the reply is written
+answers `503 approval_wake_failed`: the decision stands, and repeating the same
+decision re-sends the keys without accepting a different one. Until the wake
+succeeds, the Session row keeps publishing the prompt with `accepted_decision`
+set to the accepted decision and `retry` true, so a Client offers a retry for that
+choice only. Once the wake succeeds, the row stops publishing the answered
+approval.
 `keys` is false, because a structured surface carries no raw keys.
 
 **Responses**
