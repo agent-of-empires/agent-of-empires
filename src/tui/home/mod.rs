@@ -374,6 +374,7 @@ pub struct HomeView {
     pub(super) sort_order: SortOrder,
     pub(super) group_by: GroupByMode,
     pub(super) row_tag_mode: crate::session::config::RowTagMode,
+    pub(super) one_letter_profile_tags: bool,
     pub(super) show_activity_age: bool,
     pub(super) show_structured_badge: bool,
     /// Forward captured OSC 52 writes unless `[tmux] clipboard` is disabled.
