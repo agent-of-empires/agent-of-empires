@@ -27,6 +27,10 @@ export interface PendingApprovalSummary {
   destructive: boolean;
   /** The options are answers rather than allow and deny, so a card must not answer them. */
   choice: boolean;
+  /** The accepted decision when the pane could not be woken; absent otherwise. */
+  accepted_decision?: "Allow" | "AllowAlways" | "Deny";
+  /** True when only the accepted decision may be retried to wake the pane. */
+  retry?: boolean;
 }
 
 export interface SessionResponse {

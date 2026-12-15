@@ -111,6 +111,43 @@ describe("PaneApprovals", () => {
     expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Server is in read-only mode");
   });
 
+  it("turns a wake failure into a retry for that choice and preserves it across refresh", async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        503,
+        '{"error":"approval_wake_failed","message":"the decision is recorded but the pane was not woken"}',
+        { "AoE-Error-Code": "approval_wake_failed" },
+      ),
+    );
+    const { rerender } = render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toContain("not woken");
+    expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
+
+    // The broker's next row names the accepted decision and its retry state.
+    rerender(<PaneApprovals sessionId="s-1" approvals={[makeApproval({ accepted_decision: "Allow", retry: true })]} />);
+    expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(204));
+    fireEvent.click(screen.getByRole("button", { name: /Retry Allow/ }));
+
+    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ decision: "Allow" });
+  });
+
+  it("draws only a retry for a published accepted choice", () => {
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval({ accepted_decision: "Deny", retry: true })]} />);
+
+    expect(screen.getByRole("button", { name: /Retry Deny/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Allow$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Deny$/ })).toBeNull();
+  });
+
   it("re-enables the card when the answer is not confirmed", async () => {
     fetchMock.mockRejectedValue(new DOMException("The operation timed out.", "TimeoutError"));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);

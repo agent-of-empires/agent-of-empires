@@ -23,6 +23,11 @@ export class PaneApprovalError extends Error {
   get gone(): boolean {
     return this.code === "pending_target_gone" || this.status === 404;
   }
+
+  /** The decision was recorded but the pane was not woken, so only it can be retried. */
+  get wakeFailed(): boolean {
+    return this.code === "approval_wake_failed";
+  }
 }
 
 /** A refusal body is either a plain message or the API's `{error, message}` JSON. */
