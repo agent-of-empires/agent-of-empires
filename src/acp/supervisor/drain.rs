@@ -1703,7 +1703,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn an_absent_worker_without_retained_custody_cannot_publish() {
-        use crate::acp::state::{AcpState, AgentName};
+        use crate::acp::state::AgentName;
         let (_home, _temp) = isolate_home();
         for stopping in [false, true] {
             let id = if stopping {
@@ -1713,11 +1713,16 @@ mod tests {
             };
             let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
             let (sink, store, mut frames, _db) = channel_sink_with_cache(cache.clone());
-            cache.get_or_hydrate(id, || {
-                (
-                    AcpState::new(AcpSessionId(id.into()), AgentName("gemini".into()), None),
-                    0,
+            cache.get_or_hydrate(id, |gate| {
+                crate::acp::control_cache::hydrate(
+                    &store,
+                    id,
+                    AgentName("gemini".into()),
+                    None,
+                    None,
+                    gate,
                 )
+                .0
             });
             let supervisor = Supervisor::new(sink.clone());
             let lease = supervisor.test_install_stdio(id).await;
@@ -1761,7 +1766,7 @@ mod tests {
                 frames.try_recv(),
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty)
             ));
-            let state = cache.get_or_hydrate(id, || panic!("warm state must survive"));
+            let (state, _) = cache.get_or_hydrate(id, |_| panic!("warm state must survive"));
             assert_eq!(state.last_seq, 0);
         }
     }
@@ -1769,7 +1774,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn superseded_worker_errors_never_allocate_persist_or_fold() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
+        use crate::acp::state::AgentName;
         use crate::session::{
             ErrorEvidenceGeneration, ErrorEvidenceSource, ErrorOperation, OperationErrorEvidence,
             Status,
@@ -1778,11 +1783,16 @@ mod tests {
         let id = "s-evidence-fence";
         let cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
         let (sink, store, mut frames, _db) = channel_sink_with_cache(cache.clone());
-        cache.get_or_hydrate(id, || {
-            (
-                AcpState::new(AcpSessionId(id.into()), AgentName("gemini".into()), None),
-                0,
+        cache.get_or_hydrate(id, |gate| {
+            crate::acp::control_cache::hydrate(
+                &store,
+                id,
+                AgentName("gemini".into()),
+                None,
+                None,
+                gate,
             )
+            .0
         });
         let supervisor = Supervisor::new(sink.clone());
         let old = supervisor.test_install_stdio(id).await;
@@ -1831,7 +1841,7 @@ mod tests {
             frames.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-        let state = cache.get_or_hydrate(id, || panic!("the warm fold must survive"));
+        let (state, _) = cache.get_or_hydrate(id, |_| panic!("the warm fold must survive"));
         assert_eq!(state.last_seq, 0);
         assert_eq!(state.operation_error, None);
         assert_eq!(supervisor.worker_state(id).await, AcpWorkerState::Running);
@@ -1861,7 +1871,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let state = cache.get_or_hydrate(id, || panic!("fold remains warm"));
+        let (state, _) = cache.get_or_hydrate(id, |_| panic!("fold remains warm"));
         assert_eq!(state.sidebar_status(), Status::Error);
         assert!(!state.turn_active);
         assert_eq!(

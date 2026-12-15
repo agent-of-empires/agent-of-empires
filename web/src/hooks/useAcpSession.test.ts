@@ -2683,7 +2683,7 @@ describe("server queue", () => {
       expect(reopened.result.current.state).toMatchObject({
         optimisticRows: [],
         turnActive: true,
-        lastError: replay.error,
+        interactionError: replay.error === null ? null : { message: replay.error },
       });
     } finally {
       await finish();

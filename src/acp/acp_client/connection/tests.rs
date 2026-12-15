@@ -2776,7 +2776,8 @@ async fn agent_update_after_failed_reset_starts_a_new_turn() {
         }
     }
 
-    let mut fake = spawn_fake_connection(SESSION_ID, |_| panic!("unexpected prompt")).await;
+    let mut fake =
+        spawn_fake_connection(SESSION_ID, None, false, |_| panic!("unexpected prompt")).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     tokio::time::timeout_at(deadline, async {
         while !matches!(
@@ -3378,7 +3379,8 @@ async fn closing_the_transport_after_a_hello_loses_the_integration() {
 async fn a_failed_task_outcome_flows_through_the_primitive_into_state() {
     use crate::acp::state::{AcpState, BackgroundTaskStatus};
     let (ready, mut fake) =
-        spawn_fake_connection_raw("s-h", GOOD_HELLO, None, None, None, |_| vec![]).await;
+        spawn_fake_connection_raw("s-h", None, false, GOOD_HELLO, None, None, None, |_| vec![])
+            .await;
     ready.expect("valid hello accepted");
     let frames = [
         tool_call_frame(

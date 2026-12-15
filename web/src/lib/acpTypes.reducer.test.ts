@@ -1042,11 +1042,12 @@ describe("operation failure evidence", () => {
     state = applyReducedState(
       { ...state, lastErrorEvidence: null },
       reducedState({ operation_error: evidence, turn_active: false }),
+      [],
       2,
     );
     expect(state.lastError).toBe("request failed");
     expect(state.lastErrorEvidence).toEqual(evidence);
-    expect(applyReducedState(state, reducedState({ turn_active: false }), 1).lastErrorEvidence).toEqual(evidence);
+    expect(applyReducedState(state, reducedState({ turn_active: false }), [], 1).lastErrorEvidence).toEqual(evidence);
     state = ev(state, 3, { AcpSessionAssigned: { acp_session_id: "same-native-history" } });
     expect(state.lastError).toBe("request failed");
     expect(state.lastErrorEvidence).toEqual(evidence);
@@ -1058,7 +1059,7 @@ describe("operation failure evidence", () => {
     expect(state.lastError).toBeNull();
     expect(state.lastErrorEvidence).toBeNull();
     expect(state.turnActive).toBe(true);
-    expect(applyReducedState(state, reducedState({ operation_error: evidence }), 2).lastErrorEvidence).toBeNull();
+    expect(applyReducedState(state, reducedState({ operation_error: evidence }), [], 2).lastErrorEvidence).toBeNull();
   });
 
   it("does not reopen a failed turn on unowned thinking in raw replay", () => {

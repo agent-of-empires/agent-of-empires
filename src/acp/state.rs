@@ -877,6 +877,7 @@ impl AcpState {
             last_agent_switch: _,
             startup_error: _,
             integration_lost: _,
+            operation_error: _,
             config_options: _,
             config_option_switch_failed: _,
             session_notices: _,
@@ -2248,7 +2249,9 @@ mod tests {
             title: None,
             description: None,
             tool_call_id: None,
-            questions: Vec::new(),
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: Vec::new(),
+            },
             requested_at: crate::time::Timestamp::now(),
             resolved: None,
         });

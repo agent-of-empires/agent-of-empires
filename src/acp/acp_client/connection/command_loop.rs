@@ -884,7 +884,7 @@ mod tests {
                         None,
                         ingress.clone(),
                         None,
-                        Arc::new(super::PreAssignment::new(false)),
+                        Arc::new(super::super::PreAssignment::new(false)),
                     ));
                     let initial = connection.send_request(NewSessionRequest::new(cwd.path().to_path_buf()))
                         .block_task().await?;

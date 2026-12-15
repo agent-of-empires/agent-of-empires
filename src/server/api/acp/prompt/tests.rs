@@ -2104,7 +2104,9 @@ async fn queued_explicit_work_follows_a_failed_prompt_but_not_a_failed_runtime()
                             title: None,
                             description: None,
                             tool_call_id: None,
-                            questions: Vec::new(),
+                            kind: crate::acp::elicitations::ElicitationKind::Form {
+                                questions: Vec::new(),
+                            },
                             requested_at: crate::time::Timestamp::now(),
                             resolved: None,
                         },
