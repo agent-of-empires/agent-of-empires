@@ -2387,7 +2387,7 @@ contains = "working"
             ("working (5s)", crate::session::Status::Running),
             ("plain command output", crate::session::Status::Idle),
         ] {
-            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None));
             assert_eq!(detection.status, Some(expected), "{screen}");
         }
         assert_eq!(
@@ -4183,7 +4183,7 @@ oneshot_flag = "-p"
         assert_eq!(
             plan.detect(
                 "working (3s)",
-                &crate::tmux::Observation::new("", None, true)
+                &crate::tmux::Observation::new("", None)
             )
             .status,
             Some(crate::session::Status::Running)
