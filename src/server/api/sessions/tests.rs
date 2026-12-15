@@ -3540,6 +3540,7 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
         },
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         },
     ];
     assert!(
@@ -3596,6 +3597,7 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
         },
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
+            initiator: None,
         },
     ];
     assert!(
