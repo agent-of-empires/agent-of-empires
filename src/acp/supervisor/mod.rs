@@ -402,6 +402,7 @@ impl Drop for SwitchRequestGuard {
 struct StopCarry<'a> {
     carry_to: Option<&'a crate::acp::acp_client::CarriedPrompts>,
     terminal: StopTerminal,
+    initiator: Option<&'a str>,
 }
 
 /// Retains admission exclusion across purge preparation and committed stop requests.
@@ -815,6 +816,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         latest_seq_in(&self.next_seqs, session_id)
     }
 
+    /// Exclude sequence allocation while committing a decision based on the log.
+    pub(crate) fn with_sequence_lock<T>(&self, session_id: &str, f: impl FnOnce(u64) -> T) -> T {
+        let counter = session_seq(&self.next_seqs, session_id);
+        let last = lock_recover(&counter.next);
+        f(*last)
+    }
+
     /// Whether a publish holds the session's seq counter.
     #[cfg(test)]
     pub(crate) fn test_seq_counter_held(&self, session_id: &str) -> bool {
@@ -953,6 +961,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             expected_lease,
             captured,
             StopTerminal::Publish,
+            None,
         )
         .await
     }
@@ -964,6 +973,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         terminal: StopTerminal,
+        initiator: Option<&str>,
     ) -> StopRequestGuard {
         self.begin_stop_request_with_pending_cancellation(
             session_id,
@@ -974,6 +984,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: None,
                 terminal,
+                initiator,
             },
         )
         .await
@@ -995,6 +1006,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: Some(restart.carried()),
                 terminal: StopTerminal::Publish,
+                initiator: None,
             },
         )
         .await
@@ -1016,6 +1028,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             StopCarry {
                 carry_to: None,
                 terminal: StopTerminal::Publish,
+                initiator: None,
             },
         )
         .await
@@ -1074,7 +1087,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         expected_lease: Option<&Lease>,
         captured: bool,
         cancel_pending: bool,
-        StopCarry { carry_to, terminal }: StopCarry<'_>,
+        StopCarry {
+            carry_to,
+            terminal,
+            initiator,
+        }: StopCarry<'_>,
     ) -> StopRequestGuard {
         let mut stop_request = self.acquire_spawn_fence(session_id, true, cancel_pending);
         stop_request.cancelled_pending = {
@@ -1114,7 +1131,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 } else {
                     terminal
                 };
-                let cancelled = lifecycle.request_stop(session_id, reason, terminal);
+                let cancelled = lifecycle.request_stop(session_id, reason, initiator, terminal);
                 #[cfg(test)]
                 if let Some(hook) = self.carrier_snapshot_hook.lock().unwrap().take() {
                     hook();
@@ -1123,7 +1140,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let moved = carried.take();
                     if moved.is_empty() {
                         // The worker drained the carrier first: nothing ends the turn.
-                        lifecycle.request_stop(session_id, reason, original_terminal);
+                        lifecycle.request_stop(session_id, reason, initiator, original_terminal);
                     } else {
                         stop_request.terminal = StopTerminal::Handoff;
                     }

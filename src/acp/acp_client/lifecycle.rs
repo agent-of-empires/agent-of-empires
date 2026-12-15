@@ -673,6 +673,7 @@ mod tests {
             || {
                 old_permit.send(Event::Stopped {
                     reason: "reattach_idle".into(),
+                    initiator: None,
                 });
             }
         ));
@@ -685,11 +686,12 @@ mod tests {
             || {
                 permit.send(Event::Stopped {
                     reason: "prompt_failed".into(),
+                    initiator: None,
                 });
             }
         ));
         assert!(
-            matches!(received.try_recv(), Ok(Event::Stopped { reason }) if reason == "prompt_failed")
+            matches!(received.try_recv(), Ok(Event::Stopped { reason, .. }) if reason == "prompt_failed")
         );
         assert!(matches!(
             received.try_recv(),

@@ -506,7 +506,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
     let stopped: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Stopped { reason } => Some(reason.as_str()),
+            Event::Stopped { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();
@@ -973,7 +973,7 @@ async fn rate_limit_on_an_agent_initiated_turn_ends_the_connection() {
         });
         let stopped = seen
             .iter()
-            .position(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
+            .position(|e| matches!(e, Event::Stopped { reason, .. } if reason == "rate_limited"));
         assert!(
             limit.is_some() && limit < stopped,
             "{name}: RateLimit then Stopped(rate_limited) expected: {seen:?}"
@@ -1156,7 +1156,7 @@ async fn adapter_started_idle_compaction_ends_without_a_prompt() {
         .position(|e| matches!(e, Event::ConversationCompacted));
     let stopped = seen
         .iter()
-        .position(|e| matches!(e, Event::Stopped { reason } if reason == "agent_idle"));
+        .position(|e| matches!(e, Event::Stopped { reason, .. } if reason == "agent_idle"));
     assert!(
         matches!((started, completed, stopped), (Some(a), Some(b), Some(c)) if a < b && b < c),
         "compaction start, completion, then Stopped(agent_idle) expected: {seen:?}"
@@ -1227,7 +1227,7 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
         });
         let stopped_reason = match seen.last() {
-            Some(Event::Stopped { reason }) => reason.as_str(),
+            Some(Event::Stopped { reason, .. }) => reason.as_str(),
             other => panic!("expected a terminal Stopped: {other:?}"),
         };
         if parks {
@@ -1311,7 +1311,7 @@ async fn request_errors_fail_the_turn_without_replacing_the_connection() {
                 .iter()
                 .any(|event| matches!(event, Event::RateLimit { .. })));
             assert!(
-                matches!(events.last(), Some(Event::Stopped { reason }) if reason == "rate_limited")
+                matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "rate_limited")
             );
             tokio::time::timeout(Duration::from_secs(10), fake.connection)
                 .await
@@ -1335,7 +1335,7 @@ async fn request_errors_fail_the_turn_without_replacing_the_connection() {
             assert_eq!(evidence.blocking_scope, Some(ErrorBlockingScope::Operation));
             assert_eq!(evidence.reported_code, Some(-32603));
             assert!(
-                matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_rejected")
+                matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_rejected")
             );
             assert!(!fake.connection.is_finished());
             fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
@@ -1345,7 +1345,7 @@ async fn request_errors_fail_the_turn_without_replacing_the_connection() {
                 .unwrap();
             let next = collect_terminal(&mut fake).await;
             assert!(
-                matches!(next.last(), Some(Event::Stopped { reason }) if reason == "prompt_complete")
+                matches!(next.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete")
             );
             events.extend(next);
             assert_eq!(
@@ -1445,9 +1445,9 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
                     .count(),
                 1
             );
-            assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_rejected")).count(), 1);
+            assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_rejected")).count(), 1);
             assert!(!events.iter().any(
-                |event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete")
+                |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete")
             ));
         } else {
             assert!(
@@ -1494,7 +1494,7 @@ async fn resumed_session_rejection_keeps_its_distinct_terminal() {
         .iter()
         .any(|event| matches!(event, Event::SessionContextReset { .. })));
     assert!(
-        matches!(events.last(), Some(Event::Stopped { reason }) if reason == "stored_session_rejected")
+        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "stored_session_rejected")
     );
     assert!(!events
         .iter()
@@ -1597,7 +1597,7 @@ async fn request_failure_keeps_the_pending_permission_responder_usable() {
         assert!(progress < diagnostic);
         assert!(fake.pending_responders.lock().await.contains_key(&nonce));
         assert!(
-            matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_rejected")
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_rejected")
         );
         assert!(!events.iter().any(|event| matches!(
             event,
@@ -1704,7 +1704,7 @@ async fn request_failure_keeps_the_pending_permission_responder_usable() {
             .unwrap();
         let next = collect_terminal(&mut fake).await;
         assert!(
-            matches!(next.last(), Some(Event::Stopped { reason }) if reason == "prompt_complete")
+            matches!(next.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete")
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         fake.connection.abort();
@@ -1769,7 +1769,9 @@ async fn request_error_then_eof_survives_public_event_backpressure() {
         .unwrap();
     let terminal = events
         .iter()
-        .position(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_rejected"))
+        .position(
+            |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_rejected"),
+        )
         .unwrap();
     let closure = events
         .iter()
@@ -1819,7 +1821,7 @@ async fn malformed_json_retains_the_sdk_parse_error_policy_and_live_connection()
         .unwrap();
     let events = collect_terminal(&mut fake).await;
     assert!(
-        matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_complete")
+        matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_complete")
     );
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -1937,7 +1939,7 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
         Event::SessionCleared
         | Event::SessionContextReset { .. }
         | Event::AcpSessionAssigned { .. } => true,
-        Event::Stopped { reason } => reason == "session_reset",
+        Event::Stopped { reason, .. } => reason == "session_reset",
         _ => false,
     };
     for kind in ["permission", "elicitation"] {
@@ -2048,7 +2050,7 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
         collect_connection_events_until(
             &mut fake,
             &mut observed,
-            |event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete"),
+            |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete"),
         )
         .await;
         assert!(
@@ -2086,7 +2088,7 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
         collect_connection_events_until(
             &mut fake,
             &mut observed,
-            |event| matches!(event, Event::Stopped { reason } if reason == "session_reset"),
+            |event| matches!(event, Event::Stopped { reason, .. } if reason == "session_reset"),
         )
         .await;
         write_line(
@@ -2109,7 +2111,7 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
         collect_connection_events_until(
             &mut fake,
             &mut observed,
-            |event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete"),
+            |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete"),
         )
         .await;
         assert!(!observed.iter().any(|event| {
@@ -2122,7 +2124,7 @@ async fn parked_callback_refuses_clear_until_a_new_explicit_reset() {
                     Event::SessionCleared => Some(0),
                     Event::SessionContextReset { .. } => Some(1),
                     Event::AcpSessionAssigned { .. } => Some(2),
-                    Event::Stopped { reason } if reason == "session_reset" => Some(3),
+                    Event::Stopped { reason, .. } if reason == "session_reset" => Some(3),
                     _ => None,
                 })
                 .eq([0, 1, 2, 3]),
@@ -2204,7 +2206,7 @@ async fn transport_eof_cancels_unanswered_callbacks_after_intervening_progress()
             .iter()
             .any(|event| matches!(event, Event::AgentStartupError { .. })));
         assert!(!events.iter().any(
-            |event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete")
+            |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete")
         ));
         let pending = fake.pending_responders.lock().await;
         if let Some(pending) = pending.get(&nonce) {
@@ -2234,7 +2236,7 @@ async fn prompt_turn(fake: &mut FakeConnection, text: &str) -> (Vec<Event>, Stri
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match fake.event_rx.recv().await.expect("connection remains open") {
-                Event::Stopped { reason } => return (seen, reason),
+                Event::Stopped { reason, .. } => return (seen, reason),
                 event => seen.push(event),
             }
         }
@@ -2446,7 +2448,7 @@ async fn an_idle_cancel_is_stale_only_when_conditional() {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
             fake.event_rx.recv().await.expect("connection remains open"),
-            Event::Stopped { reason } if reason == "cancelled"
+            Event::Stopped { reason, .. } if reason == "cancelled"
         ) {}
     })
     .await
@@ -2823,7 +2825,7 @@ async fn agent_update_after_failed_reset_starts_a_new_turn() {
         loop {
             match fake.event_rx.recv().await.expect("connection remains open") {
                 Event::PromptRuntimeError { evidence, .. } => reset_evidence = evidence,
-                Event::Stopped { reason } if reason == "session_reset_failed" => break,
+                Event::Stopped { reason, .. } if reason == "session_reset_failed" => break,
                 _ => {}
             }
         }
@@ -4004,7 +4006,7 @@ async fn a_failed_connection_ends_unrun_carried_prompts_with_one_stopped() {
     let mut reasons = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = fx.event_rx.recv().await {
-            if let Event::Stopped { reason } = event {
+            if let Event::Stopped { reason, .. } = event {
                 reasons.push(reason);
             }
         }
@@ -4042,7 +4044,7 @@ async fn carried_prompt_stop_leaves_the_rate_limit_last() {
     let reasons: Vec<&str> = seen
         .iter()
         .filter_map(|event| match event {
-            Event::Stopped { reason } => Some(reason.as_str()),
+            Event::Stopped { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();
@@ -4249,7 +4251,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
         peer.await.unwrap();
         let user_stopped = events
             .iter()
-            .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+            .filter(|e| matches!(e, Event::Stopped { reason, .. } if reason == "user_stopped"))
             .count();
         assert_eq!(user_stopped, 0, "{name}: {events:?}");
         assert!(!carried.is_empty(), "{name}");
@@ -4407,7 +4409,7 @@ async fn an_established_reattach_ending_in_a_non_control_error_settles_the_carri
     peer.await.unwrap();
     let user_stopped = events
         .iter()
-        .filter(|e| matches!(e, Event::Stopped { reason } if reason == "user_stopped"))
+        .filter(|e| matches!(e, Event::Stopped { reason, .. } if reason == "user_stopped"))
         .count();
     assert_eq!(user_stopped, 1, "{events:?}");
     assert!(carried.is_empty());

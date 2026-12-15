@@ -110,6 +110,10 @@ pub(crate) struct NativeSessionStore {
     launch_identity: Option<(String, String, u64, Option<String>)>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("session history advanced before the stop committed")]
+pub(crate) struct StopHistoryAdvanced;
+
 impl NativeSessionStore {
     pub(crate) async fn open_for_launch<Exclusion: Send + 'static>(
         state: Arc<AppState>,
@@ -453,6 +457,7 @@ impl NativeSessionStore {
         &self,
         mutation: &mut SessionMutation<'_>,
         status: Option<super::reload::StatusCommit>,
+        highest_seq: Option<(&str, u64)>,
     ) -> Result<()> {
         self.check_source()?;
         let reload = self
@@ -469,15 +474,38 @@ impl NativeSessionStore {
             }
         };
         let mut rejected = false;
-        let result = transition.update_with_snapshot(&self.storage, |rows, groups| {
-            self.validate_launch_identity(rows)
-                .and_then(|()| mutation(rows, groups))
-                .inspect_err(|_| rejected = true)
-        });
+        let mut commit = || {
+            transition.update_with_snapshot(&self.storage, |rows, groups| {
+                self.validate_launch_identity(rows)
+                    .and_then(|()| mutation(rows, groups))
+                    .inspect_err(|_| rejected = true)
+            })
+        };
+        let result = match highest_seq {
+            Some((id, boundary)) => self
+                .state
+                .acp_supervisor
+                .with_sequence_lock(id, |allocated| {
+                    let highest = self
+                        .state
+                        .acp_event_store
+                        .highest_seq_checked(id)
+                        .context(NativeStoreUnavailable)?;
+                    anyhow::ensure!(
+                        highest == boundary && allocated <= boundary,
+                        StopHistoryAdvanced
+                    );
+                    commit()
+                }),
+            None => commit(),
+        };
         let ((), rows, groups) = match result {
             Ok(committed) => committed,
             Err(error) => {
-                if !rejected {
+                if !rejected
+                    && !error.is::<StopHistoryAdvanced>()
+                    && !error.is::<NativeStoreUnavailable>()
+                {
                     mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
                 }
                 #[cfg(test)]
@@ -509,6 +537,19 @@ impl NativeSessionStore {
             return Err(anyhow::Error::new(error).context(crate::session::SessionCommitApplied));
         }
         Ok(())
+    }
+
+    pub(crate) fn commit_stop_if_highest_seq(
+        &self,
+        id: &str,
+        boundary: u64,
+        mutation: &mut SessionMutation<'_>,
+    ) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            Some((id, boundary)),
+        )
     }
 
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
@@ -710,15 +751,19 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle))
+        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle), None)
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, Some(super::reload::StatusCommit::LaunchReady))
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::LaunchReady),
+            None,
+        )
     }
 
     fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, None)
+        self.commit_with_status(mutation, None, None)
     }
 
     fn migrate_sandbox_store(
@@ -1501,6 +1546,7 @@ mod tests {
                 );
                 let event = Event::Stopped {
                     reason: "prompt_complete".into(),
+                    initiator: None,
                 };
                 state.acp_event_store.record(&id, 2, &event).unwrap();
                 let sidebar_status = state.acp_control_cache.apply_if_cached(&id, 2, &event);

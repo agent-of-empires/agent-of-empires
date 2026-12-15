@@ -1307,7 +1307,7 @@ mod tests {
                 .unwrap()
                 .contains("privateTokenMarker"));
             assert!(
-                matches!(peer.events.try_recv(), Ok(Event::Stopped { reason }) if reason == "prompt_failed")
+                matches!(peer.events.try_recv(), Ok(Event::Stopped { reason, .. }) if reason == "prompt_failed")
             );
             assert!(peer.terminal.claimed());
             assert!(peer.terminal.failed());
@@ -1343,7 +1343,7 @@ mod tests {
             Ok(Event::PromptRuntimeError { .. })
         ));
         assert!(
-            matches!(peer.events.try_recv(), Ok(Event::Stopped { reason }) if reason == "prompt_failed")
+            matches!(peer.events.try_recv(), Ok(Event::Stopped { reason, .. }) if reason == "prompt_failed")
         );
         assert!(prompt_outcome_to_response(PromptOutcome::Aborted).is_err());
     }
@@ -1396,7 +1396,7 @@ mod tests {
         assert!(matches!(peer.events.recv().await,
             Some(Event::PromptRuntimeError { message, .. }) if message == "old failure"));
         assert!(matches!(peer.events.recv().await,
-            Some(Event::Stopped { reason }) if reason == "prompt_failed"));
+            Some(Event::Stopped { reason, .. }) if reason == "prompt_failed"));
         assert!(matches!(
             control_protocol::read_frame(&mut peer.peer).await.unwrap(),
             Some(ControlBody::Prompt { .. })
@@ -1415,7 +1415,7 @@ mod tests {
         peer.completed(9, "end_turn").await;
         peer.drain().await;
         assert!(matches!(peer.events.recv().await,
-            Some(Event::Stopped { reason }) if reason == "prompt_complete"));
+            Some(Event::Stopped { reason, .. }) if reason == "prompt_complete"));
         assert!(peer.events.try_recv().is_err());
         commands.send(ClientCmd::Shutdown).await.unwrap();
         running.await.unwrap().unwrap();
@@ -1451,7 +1451,7 @@ mod tests {
             Some(Event::PromptRuntimeError { .. })
         ));
         assert!(matches!(peer.events.recv().await,
-            Some(Event::Stopped { reason }) if reason == "prompt_failed"));
+            Some(Event::Stopped { reason, .. }) if reason == "prompt_failed"));
         assert!(
             !delivery.await,
             "operation failure does not park connection"
@@ -1936,16 +1936,16 @@ mod tests {
                 while let Some(event) = client.next_event().await {
                     match event {
                         Event::SessionContextReset { .. } => recovery.push("reset"),
-                        Event::Stopped { reason } if reason == "stored_session_rejected" => {
+                        Event::Stopped { reason, .. } if reason == "stored_session_rejected" => {
                             recovery.push("stopped");
                             break;
                         }
                         // Any other rejection ends only the turn (#5662).
-                        Event::Stopped { reason } if reason == "prompt_rejected" => {
+                        Event::Stopped { reason, .. } if reason == "prompt_rejected" => {
                             recovery.push("rejected");
                             break;
                         }
-                        Event::Stopped { reason } => panic!("{message}: stopped as {reason}"),
+                        Event::Stopped { reason, .. } => panic!("{message}: stopped as {reason}"),
                         Event::AgentStartupError { message: error, .. } => {
                             assert!(error.contains(message), "{error}");
                             recovery.push("startup_error");
@@ -2377,7 +2377,7 @@ mod tests {
             while let Ok(event) = peer.events.try_recv() {
                 got.push(match event {
                     Event::RateLimit { .. } => "rate_limit".to_string(),
-                    Event::Stopped { reason } => format!("stopped:{reason}"),
+                    Event::Stopped { reason, .. } => format!("stopped:{reason}"),
                     other => panic!("unexpected event {other:?}"),
                 });
             }
@@ -2889,7 +2889,7 @@ mod tests {
                 1
             );
             assert!(
-                matches!(events.last(), Some(Event::Stopped { reason }) if reason == "prompt_failed")
+                matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "prompt_failed")
             );
             assert_eq!(
                 peer.terminal.current_turn(),
@@ -2916,9 +2916,9 @@ mod tests {
                         .count(),
                     1
                 );
-                assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_failed")).count(), 1);
-                assert!(!events.iter().any(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_complete")));
-                let failed = events.iter().position(|event| matches!(event, Event::Stopped { reason } if reason == "prompt_failed")).unwrap();
+                assert_eq!(events.iter().filter(|event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_failed")).count(), 1);
+                assert!(!events.iter().any(|event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_complete")));
+                let failed = events.iter().position(|event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_failed")).unwrap();
                 assert!(diagnostic < failed);
                 assert!(!events
                     .iter()
@@ -2986,7 +2986,7 @@ mod tests {
             peer.completed(9, "end_turn").await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if let Event::Stopped { reason } = peer.events.recv().await.unwrap() {
+                    if let Event::Stopped { reason, .. } = peer.events.recv().await.unwrap() {
                         assert_eq!(reason, "prompt_complete");
                         break;
                     }

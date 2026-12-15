@@ -67,6 +67,7 @@ import {
   pageForTabId,
   pageShownOn,
   settingsPage,
+  profileScopedPages,
   tabOf,
   type TabId,
 } from "./settings/settingsRoutes";
@@ -175,6 +176,8 @@ interface Props {
   presetFocus?: PresetFocus;
   /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
   historyKey?: string;
+  /** A sub-page a section opened on a phone: the header titles it, and its back returns to the section. */
+  subPage?: { label: string; back: string } | null;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -227,6 +230,7 @@ export function SettingsView({
   onOpenSuggestions,
   presetFocus,
   historyKey,
+  subPage,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
@@ -329,17 +333,7 @@ export function SettingsView({
   // Search indexes the curated schema in CityHall mode, so it cannot offer a
   // field whose tab is hidden (the jump would clamp back to Theme).
   const searchSchema = useMemo(() => (cityhall ? curateCityhallSchema(schema) : schema), [cityhall, schema]);
-  // Tabs holding a profile-overridable field; only these show the profile picker.
-  const profileScopedTabs = useMemo(
-    () =>
-      new Set(
-        schema
-          .filter((d) => d.profile_overridable && d.web_write.policy !== "local_only")
-          .map((d) => tabOf(d))
-          .filter(Boolean),
-      ),
-    [schema],
-  );
+  const profileScopedTabs = useMemo(() => profileScopedPages(schema), [schema]);
   // Set when a settings-search hit is chosen: switch to the hit's tab and ask
   // the matching SchemaSection to scroll the field into view and highlight it.
   // The nonce bumps on every jump so re-selecting the same field (or jumping to
@@ -582,7 +576,14 @@ export function SettingsView({
 
     switch (activeTab) {
       case "profiles":
-        return <ProfilesSection readOnly={readOnly} onRenamed={onServerAboutRefresh} />;
+        return (
+          <ProfilesSection
+            readOnly={readOnly}
+            onRenamed={onServerAboutRefresh}
+            editTabs={profileScopedTabs}
+            editTabsError={schemaError ? { message: schemaError, retry: () => void loadSchema() } : null}
+          />
+        );
 
       case "defaults": {
         const acp = settings?.acp ?? {};
@@ -971,7 +972,7 @@ export function SettingsView({
   const introCandidate = introTab ?? activeTab;
   const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
-  const showProfilePicker = !cityhall && profileScopedTabs.has(activeTab);
+  const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
 
   return (
     // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
@@ -985,7 +986,8 @@ export function SettingsView({
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : onShowList}
-        sectionLabel={currentTabLabel}
+        sectionLabel={(!showList && subPage?.label) || currentTabLabel}
+        backLabel={!showList && subPage ? `Back to ${subPage.back}` : undefined}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
 

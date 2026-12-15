@@ -477,7 +477,7 @@ impl App {
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
-        if !self.home.available_tools.any_available() && structured_off {
+        if structured_off && !self.home.available_tools.any_in_profiles() {
             self.home.show_no_agents();
             return true;
         }
@@ -559,7 +559,7 @@ impl App {
             match rx.try_recv() {
                 Ok(DetectedTools { tools, detection }) => {
                     if self.home.no_agents_dialog.is_some() {
-                        if tools.any_available() {
+                        if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
                         } else {
                             self.startup_dialogs_pending = false;
@@ -6956,6 +6956,51 @@ mod tests {
                 "no spurious onboarding write may rewrite saved state"
             );
             assert!(!app.poll_tool_detection(), "startup completes only once");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_declared_in_another_profile_keeps_the_no_agents_message_closed() {
+        for (agents, already_open, open_after) in [
+            (&["elsewhere-agent"][..], false, false),
+            (&["elsewhere-agent"], true, false),
+            (&[], false, true),
+            (&[], true, true),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::session::get_profile_dir("test").unwrap();
+            crate::session::test_support::declare_profile_agents("elsewhere", agents, None);
+            crate::session::config::update_config(|config| {
+                config.acp.structured_view = crate::session::config::StructuredView::Off;
+            })
+            .unwrap();
+            let mut app = App::new(
+                "test",
+                AvailableTools::with_tools(&[]),
+                true,
+                false,
+                crate::file_watch::FileWatchService::noop(),
+            )
+            .unwrap();
+            if already_open {
+                app.home.show_no_agents();
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.available_tools_rx = Some(rx);
+            tx.send(DetectedTools {
+                tools: AvailableTools::with_tools(&[]),
+                detection: Default::default(),
+            })
+            .unwrap();
+
+            assert!(app.poll_tool_detection());
+
+            assert_eq!(
+                app.home.no_agents_dialog.is_some(),
+                open_after,
+                "agents {agents:?}, already open before: {already_open}"
+            );
         }
     }
 

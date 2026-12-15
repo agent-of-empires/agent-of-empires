@@ -13,6 +13,7 @@ vi.mock("../../../lib/api", () => ({
 }));
 
 import { createProfile, deleteProfile, fetchProfiles, renameProfile } from "../../../lib/api";
+import { forgetDeletedProfile, wasDeleted } from "../../profiles/refusedDrafts";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -87,6 +88,16 @@ describe("ProfileSelector create", () => {
     submit("duplicate");
     await waitFor(() => expect(container.textContent).toContain("Failed to create profile"));
   });
+});
+
+it.each([
+  ["+ New", "work-2"],
+  ["Rename", "clients"],
+] as const)("after %s, the Profiles page keeps refusals for %s again", async (action, name) => {
+  forgetDeletedProfile(name);
+  const { submit } = await openPanel(action);
+  submit(name);
+  await waitFor(() => expect(wasDeleted(name)).toBe(false));
 });
 
 describe("ProfileSelector rename", () => {

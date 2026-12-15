@@ -174,6 +174,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let submission_held = state.session_service.prompt_submission(&row.id).await;
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
+            initiator: None,
         };
         state.acp_event_store.record(&row.id, 17, &sentinel)?;
         let replacement_commands = if recovered_with_replacement_worker {
@@ -233,7 +234,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
             "original purge erased replacement event counter"
         );
         assert!(state.acp_event_store.replay_from(&row.id, 0).iter().any(|(_, event)| {
-        matches!(event, crate::acp::Event::Stopped { reason } if reason == "replacement transcript sentinel")
+        matches!(event, crate::acp::Event::Stopped { reason, .. } if reason == "replacement transcript sentinel")
     }));
         assert_eq!(storage.load()?[0].title, replacement.title);
         assert!(scratch.exists());
@@ -18404,6 +18405,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     };
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
+        initiator: None,
     };
     for id in ["parked", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
@@ -18792,6 +18794,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18862,6 +18865,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -18968,6 +18972,7 @@ async fn failing_failover_swap_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -19254,6 +19259,7 @@ async fn failover_pool_fixture(
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ]
     .iter()
@@ -19513,6 +19519,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
         },
         Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         },
     ];
     let mut head = state.acp_event_store.highest_seq(&row.id);
@@ -19837,6 +19844,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             };
             let stopped = Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             };
             state.acp_event_store.record(id, 2, &limit).unwrap();
             state.acp_event_store.record(id, 3, &stopped).unwrap();
@@ -21512,4 +21520,134 @@ async fn surfaces_follow_the_runtime_and_refuse_an_unknown_id() -> anyhow::Resul
     let (status, _) = surfaces_body(&state, "missing".into()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn stop_session_if_highest_seq_and_initiator() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut inst = Instance::new("stop-if-6765", "/tmp/stop-if-6765");
+    inst.view = crate::session::View::Structured;
+    inst.status = Status::Idle;
+    inst.source_profile = "stop-if-6765".into();
+    let id = inst.id.clone();
+    let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
+    let storage = Storage::new("stop-if-6765", state.file_watch.clone()).expect("storage");
+    storage
+        .update(|rows, _| {
+            rows.push(inst);
+            Ok(())
+        })
+        .expect("seed committed row");
+    *state.canonical_metadata.write().await =
+        crate::server::reload::load_all_profiles(&state.file_watch)
+            .expect("load profiles")
+            .metadata;
+    state
+        .runtime
+        .publish(&state)
+        .await
+        .expect("publish runtime");
+    // Seed two events so highest_seq == 2.
+    state
+        .acp_event_store
+        .record(&id, 1, &crate::acp::state::test_support::prompt("hello"))
+        .expect("record 1");
+    state
+        .acp_event_store
+        .record(
+            &id,
+            2,
+            &crate::acp::Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        )
+        .expect("record 2");
+    state
+        .acp_supervisor
+        .hydrate_seqs(state.acp_event_store.all_session_seqs());
+
+    // 1. Both if_turn_seq and if_highest_seq -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_turn_seq":1,"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Empty initiator -> 400 invalid_body.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"initiator":"   "}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Stale if_highest_seq -> 409 stale_target, session unchanged.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":1}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read stale body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse stale json");
+    assert_eq!(json["error"], "stale_target");
+    assert_eq!(json["highest_seq"], 2);
+
+    // A seq allocated but not persisted must also refuse the stop.
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 3)]);
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2}"#),
+    )
+    .await
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(storage.load().unwrap()[0].status, Status::Idle);
+    state.acp_supervisor.hydrate_seqs([(id.clone(), 2)]);
+    state
+        .acp_supervisor
+        .test_install_attached_without_runner(&id)
+        .await;
+
+    // Matching if_highest_seq + initiator -> 200 with outcome.stopped_at_seq == 2.
+    let resp = stop_session(
+        State(std::sync::Arc::clone(&state)),
+        Path(id.clone()),
+        axum::body::Bytes::from_static(br#"{"if_highest_seq":2,"initiator":"cos-reaper"}"#),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read ok body");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse ok json");
+    assert_eq!(json["outcome"]["stopped_at_seq"], 2);
+
+    let events = state.acp_event_store.replay_from(&id, 2);
+    assert!(
+        events.iter().any(|(_, event)| {
+            matches!(event, crate::acp::Event::Stopped { reason, initiator }
+            if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
+        }),
+        "{events:?}"
+    );
 }

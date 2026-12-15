@@ -4028,6 +4028,7 @@ mod tests {
             sentinel,
             &crate::acp::Event::Stopped {
                 reason: "projection sentinel".into(),
+                initiator: None,
             },
         )?;
         let response = terminal_handoff_request(
@@ -4454,6 +4455,7 @@ mod tests {
                     events.highest_seq_checked(id)? + 1,
                     &crate::acp::Event::Stopped {
                         reason: "projection sentinel".into(),
+                        initiator: None,
                     },
                 )?;
                 db.execute("INSERT INTO acp_attachments (session_id, seq, attachment_id, kind, mime_type, name, data, created_at) VALUES (?1,1,'kept','image','image/png',NULL,X'01',0)", [id])?;

@@ -792,7 +792,7 @@ done
             )));
             assert!(matches!(
                 events.last(),
-                Some(Event::Stopped { reason }) if reason == "session_reset_failed"
+                Some(Event::Stopped { reason, .. }) if reason == "session_reset_failed"
             ));
             let owner = owner_before_reset
                 .or_else(|| {
@@ -1611,7 +1611,7 @@ done
         );
         assert!(cleared < reset && reset < assigned, "{events:?}");
         assert!(
-            matches!(events.last(), Some(Event::Stopped { reason }) if reason == "session_reset")
+            matches!(events.last(), Some(Event::Stopped { reason, .. }) if reason == "session_reset")
         );
 
         client.send_prompt("hello", &[]).await.unwrap();

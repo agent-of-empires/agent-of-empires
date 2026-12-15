@@ -428,6 +428,7 @@ fn spawn_resume_idle_watchdog(
                         );
                         let event = Event::Stopped {
                             reason: "reattach_idle".into(),
+                            initiator: None,
                         };
                         shared.turns.end(Some(owner));
                         shared.observe_turn_text(&event);

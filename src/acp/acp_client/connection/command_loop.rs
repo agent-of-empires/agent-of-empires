@@ -643,6 +643,7 @@ impl Session {
                 self.shared
                     .emit(Event::Stopped {
                         reason: "session_reset".into(),
+                        initiator: None,
                     })
                     .await;
                 let _ = respond_to.send(ResetSessionOutcome::Reset {
@@ -990,7 +991,7 @@ mod tests {
                         Event::SessionCleared,
                         Event::SessionContextReset { .. },
                         Event::AcpSessionAssigned { acp_session_id },
-                        Event::Stopped { reason },
+                        Event::Stopped { reason, .. },
                     ] if acp_session_id == "s-fence-reset-reset-1" && reason == "session_reset"), "{events:?}");
                     let received = received.lock().await;
                     assert_eq!(received.len(), 2);
