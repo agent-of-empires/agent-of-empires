@@ -209,6 +209,7 @@ pub struct FileWatchService {
     #[cfg(any(test, debug_assertions))]
     kernel_observers: Mutex<HashMap<PathBuf, Vec<tokio::sync::oneshot::Sender<()>>>>,
     dispatcher_dead: AtomicBool,
+    shutdown: tokio_util::sync::CancellationToken,
     tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
     last_kernel_warn_unix_ms: AtomicI64,
     dropped_kernel_err_count: AtomicU64,
@@ -235,8 +236,21 @@ impl FileWatchService {
         watcher: Option<std::sync::mpsc::Sender<WatchRequest>>,
         tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
     ) -> Arc<Self> {
+        Self::build_with_shutdown(
+            watcher,
+            tokio_tx,
+            tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    fn build_with_shutdown(
+        watcher: Option<std::sync::mpsc::Sender<WatchRequest>>,
+        tokio_tx: mpsc::UnboundedSender<DispatchMsg>,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(FileWatchService {
             dispatcher_dead: AtomicBool::new(watcher.is_none()),
+            shutdown,
             inner: Mutex::new(Inner {
                 watcher,
                 subscriptions: HashMap::new(),
@@ -301,7 +315,7 @@ impl FileWatchService {
                 message: format!("could not spawn file_watch_backend thread: {e}"),
                 source: None,
             })?;
-        let svc = Self::build(Some(watch_tx), tokio_tx.clone());
+        let svc = Self::build_with_shutdown(Some(watch_tx), tokio_tx.clone(), shutdown.clone());
 
         // The drain thread holds the only kernel sender and a `Weak` service, so dropping the
         // last `Arc` shuts it down.
@@ -314,7 +328,10 @@ impl FileWatchService {
                         if tokio_tx.send(DispatchMsg::Kernel(res)).is_ok() {
                             continue;
                         }
-                        ("dispatcher_channel_closed", None)
+                        if let Some(svc) = svc_weak_for_drain.upgrade() {
+                            on_dispatcher_channel_closed(&svc, "dispatcher_channel_closed", None);
+                        }
+                        return;
                     }
                     Err(e) => ("notify_channel_closed", Some(e)),
                 };
@@ -359,7 +376,7 @@ impl FileWatchService {
         // Canonicalize so the debounce key matches the kernel echo (`/private/var/...` on macOS).
         let final_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         if self.tokio_tx.send(DispatchMsg::Local(final_path)).is_err() {
-            log_dispatcher_dead_once(self, "local_send_failed", Some(&"channel closed"));
+            on_dispatcher_channel_closed(self, "local_send_failed", Some(&"channel closed"));
         }
     }
 
@@ -599,6 +616,18 @@ fn classify_io_err_kind(k: std::io::ErrorKind) -> WatchErrorKind {
         std::io::ErrorKind::PermissionDenied => WatchErrorKind::Permission,
         _ => WatchErrorKind::Backend,
     }
+}
+
+/// A closed dispatcher channel after shutdown is the receiver going away on purpose.
+fn on_dispatcher_channel_closed(
+    svc: &FileWatchService,
+    reason: &'static str,
+    err: Option<&dyn std::fmt::Display>,
+) {
+    if svc.shutdown.is_cancelled() {
+        return;
+    }
+    log_dispatcher_dead_once(svc, reason, err);
 }
 
 fn log_dispatcher_dead_once(
@@ -1422,6 +1451,35 @@ mod tests {
         assert!(
             !svc.dispatcher_dead.load(Ordering::Acquire),
             "shutdown must not latch the dispatcher dead"
+        );
+    }
+
+    fn closed_dispatch(shutdown: tokio_util::sync::CancellationToken) -> Arc<FileWatchService> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let (watch_tx, _watch_rx) = std::sync::mpsc::channel();
+        FileWatchService::build_with_shutdown(Some(watch_tx), tx, shutdown)
+    }
+
+    #[test]
+    fn shutdown_cancel_then_local_notify_does_not_latch() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let svc = closed_dispatch(shutdown);
+        svc.notify_local_change(Path::new("missing-shutdown-notify"));
+        assert!(
+            !svc.dispatcher_dead.load(Ordering::Acquire),
+            "a closed send after shutdown must not latch"
+        );
+    }
+
+    #[test]
+    fn closed_channel_without_shutdown_latches() {
+        let svc = closed_dispatch(tokio_util::sync::CancellationToken::new());
+        svc.notify_local_change(Path::new("missing-closed-notify"));
+        assert!(
+            svc.dispatcher_dead.load(Ordering::Acquire),
+            "a closed send without shutdown must latch"
         );
     }
 
