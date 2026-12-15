@@ -1037,10 +1037,10 @@ impl<'a> AgentDef<'a> {
         }
     }
 
-    /// Value-binding `-p` (copilot, gemini, kimi, vibe) takes the prompt as its value, so model
-    /// args must trail the prompt.
+    /// Value-binding `-p` (copilot, gemini, grok, kimi, vibe) takes the prompt as its value, so model
+    /// args must trail the prompt. Grok is declared by its plugin, whose contract has no field for this.
     pub fn oneshot_flag_binds_prompt(&self) -> bool {
-        matches!(self.name, "copilot" | "gemini" | "kimi" | "vibe")
+        matches!(self.name, "copilot" | "gemini" | "grok" | "kimi" | "vibe")
     }
 
     /// Documented flag naming the agent's own session at launch. Gated by

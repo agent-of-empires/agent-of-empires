@@ -2488,6 +2488,56 @@ deny = [{ kind = "literal", value = "n" }]
             ]
         );
     }
+
+    /// #7057: Grok's `-p` takes the prompt as its value, so a title model must come after it. Another
+    /// declared agent keeps the model first.
+    #[test]
+    fn a_declared_grok_title_model_follows_the_prompt() {
+        for (tool, want) in [
+            ("grok", "exec env grok -p 'name this' --model grok-4-fast"),
+            (
+                "example-helper",
+                "exec env example-helper -p --model grok-4-fast 'name this'",
+            ),
+        ] {
+            let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+                r#"
+id = "acme.oneshot"
+name = "Oneshot"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+[agent_integrations.launch]
+oneshot_flag = "-p"
+model_flag = "--model"
+"#
+            ))
+            .unwrap();
+            let registry =
+                std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+                    super::super::LoadedPlugin {
+                        manifest,
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: super::super::registry::ValidationState::Local,
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    },
+                ]));
+            let agent = declared_agent(registry, tool, std::iter::empty()).unwrap();
+            let models =
+                std::collections::HashMap::from([(tool.to_owned(), "grok-4-fast".to_owned())]);
+            let argv = crate::session::smart_rename::OneshotAgent::Declared(agent)
+                .argv("name this", Some(&models))
+                .unwrap();
+            assert_eq!(argv, ["/bin/sh", "-c", want], "{tool}");
+        }
+    }
+
     #[test]
     fn declared_shell_tail_is_not_a_oneshot_candidate() {
         let manifest: aoe_plugin_api::PluginManifest = toml::from_str(

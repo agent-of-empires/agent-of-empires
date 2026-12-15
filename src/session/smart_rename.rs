@@ -424,7 +424,7 @@ pub fn resolve_title_model_args(
 /// agent has no known one-shot mode. Shape is `[binary, oneshot_token, model..,
 /// extra.., prompt, trailing..]`, where `model..` (for a `Title`) sits before
 /// the prompt for a positional-prompt flag but AFTER the prompt for a
-/// value-binding flag (copilot, gemini, kimi `-p`, whose value is the prompt),
+/// value-binding flag (copilot, gemini, grok, kimi `-p`, whose value is the prompt),
 /// so the flag can never bind the model selector as the prompt. The prompt is a
 /// single argv element passed straight to the process, never interpolated into
 /// a shell string, so untrusted user text cannot inject arguments.
