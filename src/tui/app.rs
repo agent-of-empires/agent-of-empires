@@ -7342,6 +7342,19 @@ mod tests {
         draw_at(app, 200)
     }
 
+    fn seed_pending_notice(last_seen_version: &str) -> crate::session::test_support::AppDirGuard {
+        let home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| {
+            state.has_seen_welcome = true;
+            state.has_responded_to_telemetry = true;
+            state.last_seen_version = Some(last_seen_version.to_string());
+            state.setting_notices = vec![pending_attach_mode_notice()];
+        })
+        .unwrap();
+        home
+    }
+
     fn pending_attach_mode_notice() -> crate::session::config::SettingNotice {
         crate::session::config::SettingNotice {
             key: "session.default_attach_mode".to_string(),
@@ -7354,15 +7367,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn startup_shows_a_pending_setting_notice_beside_the_changelog_until_dismissed() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        update_app_state(|state| {
-            state.has_seen_welcome = true;
-            state.has_responded_to_telemetry = true;
-            state.last_seen_version = Some("0.0.1".to_string());
-            state.setting_notices = vec![pending_attach_mode_notice()];
-        })
-        .unwrap();
+        let _home = seed_pending_notice("0.0.1");
 
         let mut app = start_app_with_claude();
         assert!(
@@ -7386,15 +7391,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn clicking_dismiss_on_a_setting_notice_clears_it_from_the_screen_and_state() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        crate::session::get_profile_dir("test").unwrap();
-        update_app_state(|state| {
-            state.has_seen_welcome = true;
-            state.has_responded_to_telemetry = true;
-            state.last_seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
-            state.setting_notices = vec![pending_attach_mode_notice()];
-        })
-        .unwrap();
+        let _home = seed_pending_notice(env!("CARGO_PKG_VERSION"));
 
         let mut app = start_app_with_claude();
         assert!(draw_wide(&mut app).contains("Open a Session with"));

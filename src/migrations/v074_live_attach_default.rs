@@ -32,11 +32,10 @@ pub(crate) fn run_in(path: &Path, state: &Path) -> Result<()> {
             to: "live_send".into(),
             version: "1.28.0".into(),
         };
-        registered = register(state, notice);
-        if registered.is_ok() {
+        registered = register(state, notice).inspect(|()| {
             session.insert("default_attach_mode".into(), "live_send".into());
             info!(target: "migrations.v074", path = %path.display(), "moved session.default_attach_mode to live_send");
-        }
+        });
         registered.is_ok()
     })?;
     registered

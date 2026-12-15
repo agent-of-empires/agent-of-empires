@@ -1984,6 +1984,7 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert!(!first.contains("Sidebar position"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);
+    env.view.handle_key(key(KeyCode::Char('.')), None);
     assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
     let second = render_home_to_string(&mut env.view, 200, 24);
     assert!(second.contains("Sidebar position"), "{second}");
@@ -2021,21 +2022,6 @@ fn setting_notice_renders_on_rows_too_narrow_for_its_dismiss_control() {
         show_pending_notices(&mut env, vec![attach_mode_notice()]);
         render_home_to_string(&mut env.view, width, 24);
     }
-}
-
-#[test]
-#[serial]
-fn a_second_dot_before_the_next_render_leaves_the_next_notice_pending() {
-    let mut env = create_test_env_with_sessions(1);
-    let sidebar = setting_notice("session.sidebar_position", "left", "right");
-    show_pending_notices(&mut env, vec![attach_mode_notice(), sidebar]);
-    render_home_to_string(&mut env.view, 200, 24);
-
-    env.view.handle_key(key(KeyCode::Char('.')), None);
-    env.view.handle_key(key(KeyCode::Char('.')), None);
-    assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
-    let shown = render_home_to_string(&mut env.view, 200, 24);
-    assert!(shown.contains("Sidebar position"), "{shown}");
 }
 
 #[test]
