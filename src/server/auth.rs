@@ -1822,6 +1822,191 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_a_presented_credential_spends_the_token_budget() {
+        use crate::server::login::LoginManager;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use tower::ServiceExt;
+
+        struct Row {
+            label: &'static str,
+            uri: &'static str,
+            headers: Vec<(&'static str, String)>,
+            passphrase: bool,
+            behind_tunnel: bool,
+            failures: u32,
+            token_cookie: Option<&'static str>,
+        }
+
+        const CLEARED: &str = "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+        const CLEARED_SECURE: &str =
+            "aoe_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure";
+        const API: &str = "/api/login/status";
+        const WS: &str = "/api/sessions/status/ws";
+
+        let device_secret = URL_SAFE_NO_PAD.encode([0xAB; 32]);
+        let device_protocol = format!("aoe-device.{device_secret}");
+        let upgrade = |protocols: &str| {
+            vec![
+                ("connection", "upgrade".to_string()),
+                ("upgrade", "websocket".to_string()),
+                ("sec-websocket-version", "13".to_string()),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".to_string()),
+                ("sec-websocket-protocol", protocols.to_string()),
+            ]
+        };
+        let row = |label, uri, headers: Vec<(&'static str, String)>, failures, token_cookie| Row {
+            label,
+            uri,
+            headers,
+            passphrase: false,
+            behind_tunnel: false,
+            failures,
+            token_cookie,
+        };
+
+        let rows = vec![
+            row("no credential", API, vec![], 0, None),
+            row(
+                "empty token query",
+                "/api/login/status?token=",
+                vec![],
+                0,
+                None,
+            ),
+            row(
+                "empty token cookie",
+                API,
+                vec![("cookie", "aoe_token=".to_string())],
+                0,
+                Some(CLEARED),
+            ),
+            row(
+                "ws auth and device protocols only",
+                WS,
+                upgrade(&format!("aoe-auth, {device_protocol}")),
+                0,
+                None,
+            ),
+            row(
+                "wrong bearer",
+                API,
+                vec![("authorization", "Bearer wrong-token".to_string())],
+                1,
+                None,
+            ),
+            row(
+                "wrong token query",
+                "/api/login/status?token=wrong-token",
+                vec![],
+                1,
+                None,
+            ),
+            row(
+                "wrong token cookie",
+                API,
+                vec![("cookie", "aoe_token=wrong-token".to_string())],
+                1,
+                Some(CLEARED),
+            ),
+            row(
+                "wrong ws protocol token",
+                WS,
+                upgrade(&format!("aoe-auth, wrong-token, {device_protocol}")),
+                1,
+                None,
+            ),
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session",
+                    API,
+                    vec![("cookie", "aoe_session=bogus-session-id".to_string())],
+                    1,
+                    None,
+                )
+            },
+            Row {
+                behind_tunnel: true,
+                ..row(
+                    "empty token cookie behind tunnel",
+                    API,
+                    vec![("cookie", "aoe_token=".to_string())],
+                    0,
+                    Some(CLEARED_SECURE),
+                )
+            },
+        ];
+
+        let mut mismatches = Vec::new();
+        for row in rows {
+            let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+                Vec::new(),
+                vec!["localhost".to_string()],
+                Vec::new(),
+                Some("secret-token".to_string()),
+                |state| {
+                    if row.passphrase {
+                        state.login_manager = Arc::new(LoginManager::new(Some("passphrase")));
+                    }
+                    state.behind_tunnel = row.behind_tunnel;
+                },
+            );
+            let mut builder = Request::builder().uri(row.uri).header("host", "localhost");
+            for (name, value) in &row.headers {
+                builder = builder.header(*name, value);
+            }
+            let mut request = builder.body(axum::body::Body::empty()).unwrap();
+            let peer = "203.0.113.7:5555".parse::<SocketAddr>().unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+
+            let response = crate::server::test_support::build_router_for_test(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let token_cookies: Vec<String> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .filter(|value| value.starts_with("aoe_token="))
+                .map(str::to_string)
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| json["error"].as_str().map(str::to_string));
+            let failures =
+                crate::server::test_support::token_auth_failures_for_test(&state, peer.ip()).await;
+
+            if status != StatusCode::UNAUTHORIZED || error.as_deref() != Some("unauthorized") {
+                mismatches.push(format!(
+                    "{}: expected 401 unauthorized, got {status} {error:?}",
+                    row.label
+                ));
+            }
+            if failures != row.failures {
+                mismatches.push(format!(
+                    "{}: expected {} token failures, got {failures}",
+                    row.label, row.failures
+                ));
+            }
+            let expected_cookies: Vec<String> =
+                row.token_cookie.map(str::to_string).into_iter().collect();
+            if token_cookies != expected_cookies {
+                mismatches.push(format!(
+                    "{}: expected aoe_token Set-Cookie {expected_cookies:?}, got {token_cookies:?}",
+                    row.label
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
     /// A native client steps up on the `AoE-Error-Code` header alone, so both elevation 403s
     /// (passphrase wall and token + session) must carry it.
     #[tokio::test]
