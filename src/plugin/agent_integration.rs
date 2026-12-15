@@ -1795,15 +1795,17 @@ impl std::fmt::Display for ReportFailure {
 
 impl std::error::Error for ReportFailure {}
 
-/// Owner and liveness rules for a report.
+/// Owner, mode and size rules for a report or a durable reply.
 ///
 /// A sandboxed provider runs inside the container, where the writing uid is the
 /// container's (root in the AoE images), and on rootful Linux the host sees
 /// that uid unchanged. Only root can create a root-owned file, and root can
 /// already write any session's status, so this admits no writer that could not
-/// spoof one already. The report's pid is a container-namespace (or VM) pid, so
-/// the freshness bound is what proves it is live there.
-fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+/// spoof one already.
+fn check_file_shape(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
     let owner = meta.uid();
     if owner != nix::unistd::geteuid().as_raw() && !(sandboxed && owner == 0) {
         return Err(ReportFailure::rejected(
@@ -1823,11 +1825,29 @@ fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<
             "integration report exceeds size limit",
         ));
     }
+    Ok(())
+}
+
+/// Owner, mode, size and freshness rules for a report.
+///
+/// The report's pid is a container-namespace (or VM) pid, so the freshness
+/// bound is what proves it is live there.
+fn check_file(meta: &std::fs::Metadata, sandboxed: bool) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)?;
     let modified = meta.modified().map_err(ReportFailure::rejected)?;
     if !modified.elapsed().is_ok_and(|age| age <= REPORT_MAX_AGE) {
         return Err(ReportFailure::stale("integration report expired"));
     }
     Ok(())
+}
+
+/// Durable replies outlive the report window so recovery after a restart still
+/// finds them; only the owner, mode and size checks apply.
+fn check_reply_file(
+    meta: &std::fs::Metadata,
+    sandboxed: bool,
+) -> std::result::Result<(), ReportFailure> {
+    check_file_shape(meta, sandboxed)
 }
 
 /// One read of an integration report.
@@ -2209,7 +2229,7 @@ pub(crate) fn published_reply_choice(
     if bytes.len() > MAX_REPORT_BYTES {
         return None;
     }
-    check_file(&meta, instance.is_sandboxed()).ok()?;
+    check_reply_file(&meta, instance.is_sandboxed()).ok()?;
     let reply: StoredReply = serde_json::from_slice(&bytes).ok()?;
     if reply.schema_version != 1
         || reply.response_id.is_empty()
@@ -2767,6 +2787,29 @@ oneshot_flag = "-p"
             .unwrap_err()
             .to_string()
             .contains("size limit"));
+    }
+
+    #[test]
+    fn check_reply_file_ignores_age_and_keeps_shape_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("reply.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false).is_ok());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_reply_file(&std::fs::metadata(&path).unwrap(), false)
+            .unwrap_err()
+            .to_string()
+            .contains("mode 0600"));
     }
 
     #[cfg(target_os = "linux")]

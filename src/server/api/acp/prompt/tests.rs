@@ -4812,6 +4812,12 @@ async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure()
         super::super::PaneAnswer::Answered
     ));
     assert!(fixture.reply_path.exists());
+    std::fs::File::options()
+        .write(true)
+        .open(&fixture.reply_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
 
     let revived = super::super::PaneApprovals::with_store(store);
     let published = super::super::pane_published_approval(&instance, &revived)
