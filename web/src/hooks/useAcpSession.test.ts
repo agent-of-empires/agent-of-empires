@@ -3183,6 +3183,59 @@ describe("server queue", () => {
     expect(hook.result.current.state.queuedPrompts.find((q) => q.id === "A")?.pending).toBe(false);
   });
 
+  it("replays a skipped row on reconnect when the other tab's Clear was refused while closed", async () => {
+    const id = "sess-clear-refused-offline";
+    cacheSet(id, {
+      ...emptyAcpState(),
+      queuedPrompts: [{ id: "A", text: "A", queuedAt: "2026-01-01T00:00:00.000Z", pending: true }],
+    });
+    const key = `${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${id}:other-tab`;
+    const pause = JSON.stringify({ savedAt: Date.now(), ids: ["A"] });
+    localStorage.setItem(key, pause);
+    const hook = await openSession(id);
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(1));
+    expect(posts("/queue")).toHaveLength(0);
+
+    act(() => lastSocket().drop());
+    localStorage.removeItem(key);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue: pause, storageArea: localStorage }));
+    });
+    expect(posts("/queue")).toHaveLength(0);
+
+    act(() => hook.result.current.manualReconnect());
+    await flushAsync();
+    lastSocket().open();
+    await waitFor(() => expect(posts("/queue").map((call) => JSON.parse(call.body!).id)).toEqual(["A"]));
+  });
+
+  it("keeps a skipped row eligible when another Clear pauses it before the replay starts", async () => {
+    const id = "sess-clear-repaused";
+    cacheSet(id, {
+      ...emptyAcpState(),
+      queuedPrompts: [{ id: "A", text: "A", queuedAt: "2026-01-01T00:00:00.000Z", pending: true }],
+    });
+    const first = `${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${id}:first`;
+    const second = `${QUEUE_CLEAR_PAUSE_KEY_PREFIX}${id}:second`;
+    const pause = JSON.stringify({ savedAt: Date.now(), ids: ["A"] });
+    localStorage.setItem(first, pause);
+    const release = (key: string) => {
+      localStorage.removeItem(key);
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue: pause, storageArea: localStorage }));
+    };
+    await openSession(id);
+    await waitFor(() => expect(getLiveQueueCount(id)).toBe(1));
+    await act(async () => {
+      release(first);
+      localStorage.setItem(second, pause);
+    });
+    await flushAsync();
+    expect(posts("/queue")).toHaveLength(0);
+
+    await act(async () => release(second));
+    await waitFor(() => expect(posts("/queue").map((call) => JSON.parse(call.body!).id)).toEqual(["A"]));
+  });
+
   it("keeps the queue intact when a selected pending pause cannot be stored", async () => {
     const sessionId = "sess-clear-quota";
     const queuedPrompts = ["A", "B", "C"].map((id) => ({
