@@ -622,9 +622,10 @@ impl SessionService {
         telemetry_session_creates: Arc<std::sync::atomic::AtomicU32>,
         mutation_epoch: Arc<std::sync::atomic::AtomicU64>,
         acp: AcpDeps,
+        shutdown: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
-            work: Arc::new(super::runtime::RuntimeWork::default()),
+            work: Arc::new(super::runtime::RuntimeWork::with_shutdown(shutdown)),
             native_state: std::sync::OnceLock::new(),
             creations_by_profile: std::sync::Mutex::new(HashMap::new()),
             active_creations: std::sync::Mutex::new(HashMap::new()),

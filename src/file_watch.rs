@@ -256,6 +256,16 @@ impl FileWatchService {
     /// Falls back to `noop()` when the backend fails or `AOE_FILE_WATCH=off`.
     #[track_caller]
     pub fn new() -> Result<Arc<Self>, WatchError> {
+        Self::new_with_shutdown(tokio_util::sync::CancellationToken::new())
+    }
+
+    /// `shutdown` is the daemon's token. Cancelling it returns the dispatcher
+    /// without latching `dispatcher_dead`. A runtime drop with the token still
+    /// open still latches.
+    #[track_caller]
+    pub(crate) fn new_with_shutdown(
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<Self>, WatchError> {
         if std::env::var("AOE_FILE_WATCH").as_deref() == Ok("off") {
             tracing::info!(
                 target: "file_watch.service",
@@ -330,6 +340,7 @@ impl FileWatchService {
                 Arc::downgrade(&svc),
                 tokio_rx,
                 std::panic::Location::caller(),
+                shutdown,
             ),
         );
 
@@ -658,6 +669,7 @@ async fn dispatcher_loop(
     svc: Weak<FileWatchService>,
     mut rx: mpsc::UnboundedReceiver<DispatchMsg>,
     origin: &'static std::panic::Location<'static>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     tracing::debug!(
         target: "file_watch.service",
@@ -665,8 +677,8 @@ async fn dispatcher_loop(
         thread = ?std::thread::current().name(),
         "file watch dispatcher started"
     );
-    // Flips `dispatcher_dead` on every exit path of `run_dispatcher`, including panic and
-    // the future being dropped (runtime shutdown or task abort).
+    // Panic, abort, and a runtime drop latch the service dead. A daemon
+    // shutdown returns from `run_dispatcher` and does not.
     struct ExitLatch<'a> {
         svc: &'a Weak<FileWatchService>,
         origin: &'static std::panic::Location<'static>,
@@ -674,16 +686,17 @@ async fn dispatcher_loop(
     }
     impl Drop for ExitLatch<'_> {
         fn drop(&mut self) {
-            if !self.returned {
-                tracing::error!(
-                    target: "file_watch.service",
-                    origin = %self.origin,
-                    thread = ?std::thread::current().name(),
-                    panicking = std::thread::panicking(),
-                    in_runtime = tokio::runtime::Handle::try_current().is_ok(),
-                    "file watch dispatcher future dropped before run_dispatcher returned"
-                );
+            if self.returned {
+                return;
             }
+            tracing::error!(
+                target: "file_watch.service",
+                origin = %self.origin,
+                thread = ?std::thread::current().name(),
+                panicking = std::thread::panicking(),
+                in_runtime = tokio::runtime::Handle::try_current().is_ok(),
+                "file watch dispatcher future dropped before run_dispatcher returned"
+            );
             if let Some(arc) = self.svc.upgrade() {
                 log_dispatcher_dead_once(&arc, "dispatcher_loop_exit", None);
             }
@@ -694,16 +707,21 @@ async fn dispatcher_loop(
         origin,
         returned: false,
     };
-    let exit_reason = run_dispatcher(svc.clone(), &mut rx).await;
+    let exit_reason = run_dispatcher(svc.clone(), &mut rx, &shutdown).await;
     guard.returned = true;
-    if let Some(arc) = svc.upgrade() {
-        log_dispatcher_dead_once(&arc, exit_reason, None);
+    if exit_reason == "shutdown" {
+        return;
     }
+    let Some(arc) = svc.upgrade() else {
+        return;
+    };
+    log_dispatcher_dead_once(&arc, exit_reason, None);
 }
 
 async fn run_dispatcher(
     svc: Weak<FileWatchService>,
     rx: &mut mpsc::UnboundedReceiver<DispatchMsg>,
+    shutdown: &tokio_util::sync::CancellationToken,
 ) -> &'static str {
     loop {
         let Some(arc) = svc.upgrade() else {
@@ -720,6 +738,7 @@ async fn run_dispatcher(
         drop(arc);
         tokio::select! {
             biased;
+            _ = shutdown.cancelled() => return "shutdown",
             msg = rx.recv() => {
                 let Some(msg) = msg else { return "channel_closed" };
                 let Some(arc) = svc.upgrade() else { return "service_dropped" };
@@ -1377,6 +1396,33 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancel_returns_without_dispatcher_error() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let svc = FileWatchService::new_with_shutdown(shutdown.clone()).expect("init");
+        timeout(Duration::from_secs(5), test_support::dispatch_barrier(&svc))
+            .await
+            .expect("dispatcher acknowledges the barrier");
+        shutdown.cancel();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if svc.tokio_tx.send(DispatchMsg::Barrier(tx)).is_err() {
+                    break;
+                }
+                if rx.await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("dispatcher returns on shutdown");
+        assert!(
+            !svc.dispatcher_dead.load(Ordering::Acquire),
+            "shutdown must not latch the dispatcher dead"
+        );
     }
 
     #[test]
