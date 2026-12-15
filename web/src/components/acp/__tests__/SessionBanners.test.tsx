@@ -7,6 +7,9 @@ import { useReducer } from "react";
 import { emptyAcpState, type AcpEvent } from "../../../lib/acpTypes";
 import { reducer, type Action } from "../../../hooks/acpSession/reducer";
 import { isNewSessionStarting } from "../startupWait";
+import { sessionState } from "../sessionState";
+import { StoppedCard } from "../StateCard";
+import { pickWorkerStoppedVariant } from "../workerStoppedBanner";
 import {
   ScheduledWakeupBanner,
   SessionBanners,
@@ -83,6 +86,47 @@ describe("WorkerRestartingBanner", () => {
     );
     for (const copy of [GENERIC, UNRESPONSIVE, ORPHANED]) {
       expect(container.textContent?.includes(copy)).toBe(copy === expected);
+    }
+  });
+});
+
+describe("SessionBanners startup error beside an incompatible adapter", () => {
+  it("leaves a refused adapter's paired startup error to its card, and shows any other startup error", () => {
+    const refusal: AcpEvent[] = [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
+    ];
+    const cases: Array<[string, AcpEvent[], boolean]> = [
+      ["adapter refused, as the Daemon sends it", refusal, false],
+      ["a startup error alone", [{ AgentStartupError: { message: "spawn failed: claude-agent-acp exited 1" } }], true],
+    ];
+    for (const [label, events, banner] of cases) {
+      const state = events.reduce(
+        (s, event, i): ReturnType<typeof emptyAcpState> =>
+          reducer(s, { kind: "frame", frame: { session_id: "s-1", seq: i + 1, event } }),
+        emptyAcpState(),
+      );
+      render(
+        <SessionBanners
+          sessionId="s-1"
+          state={state}
+          acpWorkerState="absent"
+          trashedAt={null}
+          archivedAt={null}
+          snoozedUntil={null}
+          dismissError={() => {}}
+        />,
+      );
+      expect(screen.queryByTestId("startup-error-banner") !== null, label).toBe(banner);
+      cleanup();
     }
   });
 });
@@ -316,7 +360,8 @@ describe("StartupWaitLine", () => {
     kind: "frame",
     frame: { session_id: "s1", seq, event },
   });
-  /** The owner StructuredView gives SessionBanners, with a sent prompt waiting on the start and the restart held. */
+  /** What StructuredView gives SessionBanners and the Stopped card, with a sent prompt waiting on the start and the
+   *  restart held. */
   function renderOwner() {
     vi.useFakeTimers();
     reducedMotion(true);
@@ -342,20 +387,50 @@ describe("StartupWaitLine", () => {
         retryCount: 0,
         maxRetries: 7,
       } as const;
+      const startingAgent = isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null;
+      const { card } = sessionState({
+        agent: "Claude Code",
+        incompatible: false,
+        containerGone: null,
+        readOnly: false,
+        serverDown: false,
+        waitingFor: startingAgent,
+        workerStarting: state.workerRestarting,
+        workerDown: state.workerStopped,
+        stopped:
+          pickWorkerStoppedVariant({
+            workerStopped: state.workerStopped,
+            startupError: state.startupError,
+            trashedAt: null,
+            archivedAt: null,
+            snoozedUntil: null,
+          }) === "generic",
+      });
       return (
-        <SessionBanners
-          sessionId="s1"
-          state={state}
-          startingAgent={isNewSessionStarting(state, connection, "resuming", false) ? "Claude Code" : null}
-          canRestart
-          onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
-          onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
-          acpWorkerState="resuming"
-          trashedAt={null}
-          archivedAt={null}
-          snoozedUntil={null}
-          dismissError={vi.fn()}
-        />
+        <>
+          <SessionBanners
+            sessionId="s1"
+            state={state}
+            startingAgent={startingAgent}
+            canRestart
+            onRestarted={(epoch) => send({ kind: "restart_started", epoch })}
+            onRestartFailed={(epoch, message) => send({ kind: "restart_failed", epoch, message })}
+            acpWorkerState="resuming"
+            trashedAt={null}
+            archivedAt={null}
+            snoozedUntil={null}
+            dismissError={vi.fn()}
+          />
+          {card === "stopped" && (
+            <StoppedCard
+              start={{ state: "idle", respawn: async () => true }}
+              agent="Claude Code"
+              restartFailure={state.restartFailure}
+              canRestart
+              canSend
+            />
+          )}
+        </>
       );
     }
     render(<Owner />);
@@ -373,14 +448,14 @@ describe("StartupWaitLine", () => {
     [500, "restart spawn failed: boom"],
     // A 4xx can follow the stop too; the unmounted line is what says so.
     [409, "session changed during restart preflight; retry the restart"],
-  ])("names a restart that failed with %i after its stop on the stopped banner", async (status, body) => {
+  ])("names a restart that failed with %i after its stop on the Stopped card", async (status, body) => {
     const owner = renderOwner();
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
     await owner.respond(status, body);
     expect(screen.queryByTestId("startup-wait-line")).toBeNull();
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
     expect(restartFailure()).toBe(
-      `Restart failed: Server returned ${status}. ${body} Any message you sent was stopped. Send it again once you reconnect.`,
+      `Restart failed: Server returned ${status}. ${body} Any message you sent was stopped. Send it again once Claude Code starts.`,
     );
   });
 
@@ -397,13 +472,13 @@ describe("StartupWaitLine", () => {
     expect(restartFailure()).toBeNull();
   });
 
-  it("leaves a refusal before the stop on the line, not on a later stop's banner", async () => {
+  it("leaves a refusal before the stop on the line, not on a later stop's card", async () => {
     const owner = renderOwner();
     await owner.respond(409, "worker_not_stopped: the previous worker has not finished stopping");
     expect(screen.getByTestId("startup-wait-restart-error").textContent).toContain("worker_not_stopped");
     // The user then stops the start themselves.
     owner.dispatch(frame(2, { Stopped: { reason: "user_stopped" } }));
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
     expect(restartFailure()).toBeNull();
   });
 
@@ -559,40 +634,5 @@ describe("SessionBanners startup line", () => {
     expect(screen.getByTestId("startup-wait-elapsed").textContent).toBe("0:31");
     expect(screen.queryByTestId("startup-wait-restart") !== null).toBe(canRestart);
     expect(screen.queryByTestId("startup-wait-restart-cost") !== null).toBe(canRestart);
-  });
-});
-
-describe("SessionBanners stopped Worker", () => {
-  it.each([
-    ["offers a send and Reconnect where the server allows a restart", true, true],
-    ["offers a send but not Reconnect on a writable CityHall, which takes prompts but refuses a restart", false, true],
-    ["offers neither on a read-only Daemon, which refuses both", false, false],
-  ])("%s", (_label, canRestart, canSend) => {
-    render(
-      <SessionBanners
-        sessionId="s1"
-        state={{ ...emptyAcpState(), workerStopped: true }}
-        startingAgent={null}
-        canRestart={canRestart}
-        canSend={canSend}
-        acpWorkerState="running"
-        trashedAt={null}
-        archivedAt={null}
-        snoozedUntil={null}
-        dismissError={vi.fn()}
-      />,
-    );
-    expect(screen.getByText("Structured view worker stopped")).toBeTruthy();
-    expect([
-      screen.queryByText(/Sending a message starts it again/)?.textContent?.match(/Sending a message.*$/)?.[0] ?? null,
-      screen.queryByRole("button", { name: "Reconnect" }) !== null,
-    ]).toEqual([
-      canSend
-        ? canRestart
-          ? "Sending a message starts it again, or press Reconnect."
-          : "Sending a message starts it again."
-        : null,
-      canRestart,
-    ]);
   });
 });

@@ -1401,7 +1401,7 @@ mod serve {
     ) -> bool {
         let is_clean_stop = matches!(
             event,
-            crate::acp::state::Event::Stopped { reason } if reason == "prompt_complete"
+            crate::acp::state::Event::Stopped { reason, .. } if reason == "prompt_complete"
         );
         is_clean_stop && !attempted.contains(session_id) && !inflight.contains(session_id)
     }
@@ -2190,6 +2190,7 @@ mod serve {
 
             let clean = Event::Stopped {
                 reason: "prompt_complete".into(),
+                initiator: None,
             };
             assert!(should_trigger_smart_rename(&clean, id, &empty, &empty));
 
@@ -2205,6 +2206,7 @@ mod serve {
             ] {
                 let ev = Event::Stopped {
                     reason: reason.into(),
+                    initiator: None,
                 };
                 assert!(
                     !should_trigger_smart_rename(&ev, id, &empty, &empty),

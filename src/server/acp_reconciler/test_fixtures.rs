@@ -175,6 +175,7 @@ pub(super) fn log_rate_limit_park(state: &AppState, id: &str, container_gone: bo
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ])
         .collect();

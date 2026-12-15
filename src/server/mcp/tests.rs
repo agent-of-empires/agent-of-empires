@@ -2534,6 +2534,7 @@ async fn wait_for_after_seq_waits_for_that_turn_and_returns_its_messages() {
         },
         crate::acp::Event::Stopped {
             reason: "end_turn".into(),
+            initiator: None,
         },
     ];
     for (seq, event) in (2..).zip(&rest) {
@@ -3711,6 +3712,62 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
     }
     let after = state.instances.read().await.len();
     assert_eq!(after, before + 1, "only the host parent took a child");
+}
+
+/// An omitted `sandbox` follows the project, then the configured default; a given one wins. A
+/// sandboxed choice reaches the container runtime; the sandboxed parent refuses a host one.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_default() {
+    let home = crate::session::test_support::isolate_app_dir();
+    let (_runtime, calls) = crate::session::test_support::probing_container_runtime(home.path());
+    let runtime_calls = || std::fs::read_to_string(&calls).map_or(0, |log| log.lines().count());
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    let repo = tempfile::tempdir().unwrap();
+    let scope = crate::session::ProjectScope::Global;
+    let project = crate::session::Project::new("repo", repo.path().to_string_lossy(), scope);
+    crate::session::projects::add("default", scope, project, false).unwrap();
+    let mut parent = structured_session("mcp-boxed");
+    parent.sandbox_info = Some(
+        serde_json::from_value(json!({"enabled": true, "image": "img", "container_name": "boxed"}))
+            .unwrap(),
+    );
+    let (app, _state) = seeded_app(vec![parent], false).await;
+
+    // (project setting, configured default, requested, sandboxed)
+    for (project, default, requested, sandboxed) in [
+        (Some(true), false, None, true),
+        (Some(false), true, None, false),
+        (None, true, None, true),
+        (Some(true), true, Some(false), false),
+    ] {
+        crate::session::update_config(|c| c.sandbox.enabled_by_default = default).unwrap();
+        crate::session::projects::update_overrides("default", scope, "repo", |overrides| {
+            overrides.sandbox_enabled = project
+        })
+        .unwrap();
+        let mut arguments = json!({
+            "path": repo.path(), "tool": "claude", "view": "structured",
+            "profile": "default", "parent_session_id": "mcp-boxed",
+        });
+        if let Some(requested) = requested {
+            arguments["sandbox"] = json!(requested);
+        }
+        let before = runtime_calls();
+        let result = call_result(&app, "create_session", arguments).await;
+        let refused = error_code(&result) == Some("parent_sandboxed");
+        assert_eq!(
+            (refused, runtime_calls() > before),
+            (!sandboxed, sandboxed),
+            "project {project:?}, default {default}, requested {requested:?}: {result}"
+        );
+    }
 }
 
 /// The admission check a queued create asks reads the committed level and the caller's row: a
