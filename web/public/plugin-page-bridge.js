@@ -126,6 +126,13 @@
     },
   };
 
+  // A pen may press with no touchstart. Its claim must not outlive the press and drop a later touch.
+  function disarm() {
+    arm = false;
+  }
+  window.addEventListener("pointerup", disarm, true);
+  window.addEventListener("pointercancel", disarm, true);
+
   function elementOf(target) {
     if (!target) return null;
     if (target.nodeType === 1) return target;

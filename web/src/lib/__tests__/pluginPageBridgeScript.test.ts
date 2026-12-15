@@ -276,6 +276,21 @@ describe("plugin-page-bridge.js", () => {
     expect(posts.some((message) => message.method === "input.key")).toBe(false);
   });
 
+  it.each(["pointerup", "pointercancel"])(
+    "a pen claim with no touch ends at %s, and the next swipe is sent",
+    async (end) => {
+      const { win, doc } = openPage();
+      const { posts } = await connect(win);
+      const pen = new win.Event("pointerdown");
+      Object.defineProperty(pen, "pointerType", { value: "pen" });
+      win.aoeGesture.claim(pen);
+      doc.body.dispatchEvent(new win.Event(end, { bubbles: true }));
+      touch(win, "touchstart", doc.body, 5, 5);
+      await flush();
+      expect(posts.filter((p) => p.method === "input.touch").map((p) => p.params?.phase)).toEqual(["start"]);
+    },
+  );
+
   it("a mouse pointer claim leaves the next touch, and a touch pointer claim drops it", async () => {
     const { win, doc } = openPage();
     const { posts } = await connect(win);
