@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::bindings::{self, ActionId};
-use super::{HomeView, SessionFilterDialog};
+use super::{HomeView, SessionFilterDialog, ViewMode};
 use crate::session::projects::{canonical_key, repo_label};
 use crate::session::{Instance, Status};
 
@@ -202,15 +202,27 @@ impl HomeView {
     /// Close the dialog, keeping the picks, and say what stayed on.
     pub(super) fn close_session_filter(&mut self) {
         self.session_filter_dialog = None;
-        if self.sessions_filter.is_active() {
-            let change = bindings::label(ActionId::SessionFilter, self.strict_hotkeys);
-            let clear = bindings::label(ActionId::ClearSessionFilter, self.strict_hotkeys);
-            self.flash_status(format!(
-                "Filters kept; {change} to change, {clear} to clear"
-            ));
-        } else {
-            self.flash_status("Showing every session");
+        self.flash_status(self.filter_kept_hint());
+    }
+
+    fn filter_kept_hint(&self) -> String {
+        if !self.sessions_filter.is_active() {
+            return "Showing every session".to_string();
         }
+        let change = bindings::label(ActionId::SessionFilter, self.strict_hotkeys);
+        let clear = bindings::label(ActionId::ClearSessionFilter, self.strict_hotkeys);
+        let mut hint = String::from("Filters kept");
+        if change.is_empty() {
+            hint.push_str("; open Filter from the command palette to change or clear");
+        } else {
+            hint.push_str(&format!("; {change} to change"));
+            if matches!(self.view_mode, ViewMode::Terminal) || clear.is_empty() {
+                hint.push_str("; c in the dialog to clear");
+            } else {
+                hint.push_str(&format!("; {clear} to clear"));
+            }
+        }
+        hint
     }
 }
 

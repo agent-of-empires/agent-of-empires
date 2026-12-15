@@ -197,6 +197,7 @@ impl HomeView {
         if hidden_by_sessions_filter {
             self.sessions_filter.clear();
             self.sessions_filter_kept = None;
+            self.session_filter_dialog = None;
         }
         if hidden_by_needs_you || hidden_by_sessions_filter {
             self.flash_status("Showing every session");

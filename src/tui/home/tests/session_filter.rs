@@ -432,3 +432,84 @@ fn revealing_a_session_the_filter_hides_clears_the_picks() {
         "the new session can attach"
     );
 }
+
+/// A reveal that clears the picks while the dialog is open closes it, so closing the
+/// dialog cannot bring the old picks back.
+#[test]
+#[serial]
+fn revealing_while_the_dialog_is_open_closes_it() {
+    let instances = [
+        with_status(Instance::new("one", "/tmp/a"), Status::Running),
+        with_status(Instance::new("two", "/tmp/b"), Status::Waiting),
+    ];
+    let mut env = seeded_env(test_home(), &instances, true);
+    let one = id_of(&env, "one");
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    assert!(env.view.session_filter_dialog.is_some());
+
+    assert!(env.view.reveal_session(&one, true).unwrap());
+    assert!(!env.view.sessions_filter.is_active());
+    assert!(
+        env.view.session_filter_dialog.is_none(),
+        "the dialog closes with the picks"
+    );
+}
+
+/// In Terminal view `c` is the container toggle, so the hint points at the dialog's clear
+/// key instead of the list shortcut.
+#[test]
+#[serial]
+fn the_kept_filter_hint_is_context_aware() {
+    let mut env = env_with_mixed_rows();
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(
+        env.view.status_flash_text(),
+        Some("Filters kept; F to change; c to clear")
+    );
+
+    env.view.view_mode = ViewMode::Terminal;
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(
+        env.view.status_flash_text(),
+        Some("Filters kept; F to change; c in the dialog to clear")
+    );
+}
+
+/// Clearing a filter restores a committed search match that the filter had hidden, and the
+/// next `n` lands on that first match rather than skipping it.
+#[test]
+#[serial]
+fn clearing_a_filter_rescores_the_committed_search() {
+    let mut env = env_with_mixed_rows();
+    env.view.handle_key(key(KeyCode::Char('/')), None);
+    for c in "session1".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert_eq!(env.view.search_matches.len(), 1);
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    // Waiting (0), Running (1); session1 is Waiting.
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    assert!(
+        env.view.search_matches.is_empty(),
+        "the pick hides the match"
+    );
+    env.view.handle_key(key(KeyCode::Esc), None);
+
+    env.view.handle_key(key(KeyCode::Char('c')), None);
+    assert_eq!(
+        env.view.search_matches.len(),
+        1,
+        "clearing the pick restores the match"
+    );
+    env.view.handle_key(key(KeyCode::Char('n')), None);
+    assert_eq!(env.view.cursor, env.view.search_matches[0]);
+}

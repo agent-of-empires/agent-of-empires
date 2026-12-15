@@ -3775,7 +3775,18 @@ impl HomeView {
                 if self.search_matches.is_empty() {
                     return None;
                 }
-                self.search_match_index = (self.search_match_index + 1) % self.search_matches.len();
+                let on_match = self
+                    .search_matches
+                    .get(self.search_match_index)
+                    .is_some_and(|&row| row == self.cursor);
+                if on_match {
+                    self.search_match_index =
+                        (self.search_match_index + 1) % self.search_matches.len();
+                } else {
+                    // The cursor left the match, or rescoring after a filter change restored
+                    // matches: start at the first one instead of skipping it.
+                    self.search_match_index = 0;
+                }
                 self.cursor = self.search_matches[self.search_match_index];
                 self.update_selected();
             }
