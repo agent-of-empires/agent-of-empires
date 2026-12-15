@@ -914,7 +914,7 @@ id = "my_pane"
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
-| `split_view` | bool | no | Page only; requires `api_version >= 43`. Gives the page a Split view toggle on a wide screen; with it on, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses. See [Page bridge](#page-bridge). |
+| `split_view` | bool | no | Page only; requires `api_version >= 43`. Gives the page a Split view toggle on a wide screen, on until the viewer turns it off; with it on, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses. See [Page bridge](#page-bridge). |
 | `lazy` | bool | no | Pane only; requires `api_version >= 29`. The pane's content is rendered by the worker when the pane is opened instead of being pushed. See [Lazy panes](#lazy-panes). |
 
 | Slot | Scope | Renders |
@@ -976,7 +976,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 
 - `context`, after `ready`, and again whenever `readOnly` or `cityhall` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pluginId", "pageId", "bridgeVersion", "link" }`. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
-- `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while Split view is on, so `openSession` fills the pane, and `false` when it navigates instead: the toggle is off, the window is too narrow, or the page does not declare `split_view`. It does not say whether the pane is below or beside. An older host omits `splitView`.
+- `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while Split view is on, so `openSession` fills the pane, and `false` when it navigates instead: the toggle is off, the window is too narrow, or the page does not declare `split_view`. Split view starts on, so a page with a session to show can open it as soon as it hears `true` with a `null` `sessionId`. It does not say whether the pane is below or beside. An older host omits `splitView`.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 
 When the frame loads a second document, because the page reloaded or navigated itself, the dashboard removes the frame and offers to reopen it. A minimal client:

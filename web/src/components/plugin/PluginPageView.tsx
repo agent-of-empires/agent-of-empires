@@ -233,7 +233,7 @@ export function PluginPageView({
   // Split view, for a page that declares it: the page's openSession fills a second pane instead of leaving the page.
   const wide = useIsWideViewport();
   const splittable = wide && !!page?.split_view;
-  const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, false);
+  const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, true);
   const splitOn = splittable && splitPref;
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);

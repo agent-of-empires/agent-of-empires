@@ -508,7 +508,23 @@ describe("PluginPageView", () => {
     expect(h.action).not.toHaveBeenCalled();
   });
 
+  it("starts with split view on, its pane empty for the page to fill, and remembers it switched off", async () => {
+    const { port, request, unmount } = await readyFrame();
+    expect(pushes(port, "selection")).toEqual([{ sessionId: null, splitView: true }]);
+    expect(screen.getByText("No session selected")).toBeTruthy();
+    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
+    expect(screen.getByText("session s")).toBeTruthy();
+    expect(h.openSession).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    unmount();
+    const again = await readyFrame();
+    expect(pushes(again.port, "selection")).toEqual([{ sessionId: null, splitView: false }]);
+    expect(screen.queryByTestId("plugin-page-split-session")).toBeNull();
+  });
+
   it("navigates on openSession, or with split view on, shows the session below and pushes the selection", async () => {
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "false");
     const { port, request } = await readyFrame();
     expect(pushes(port, "selection")).toEqual([{ sessionId: null, splitView: false }]);
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
@@ -556,6 +572,7 @@ describe("PluginPageView", () => {
   });
 
   it("opens the session page in a new tab on newTab, also in split view, leaving the split alone", async () => {
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "false");
     const { request } = await readyFrame();
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s", newTab: true } });
     expect(h.openTab.mock.calls).toEqual([["s"]]);
@@ -616,7 +633,6 @@ describe("PluginPageView", () => {
 
   it("drops the split's session when a narrowed viewport turns the split off", async () => {
     const { request, rerender } = await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
     expect(screen.getByText("session s")).toBeTruthy();
     h.wide = false;
@@ -629,7 +645,6 @@ describe("PluginPageView", () => {
   it("drops the split's session when the frame reloads itself and takes the pane with it", async () => {
     const { frame, request } = await readyFrame();
     fireEvent.load(frame);
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
     expect(screen.getByText("session s")).toBeTruthy();
     fireEvent.load(frame);
@@ -642,7 +657,6 @@ describe("PluginPageView", () => {
 
   it("saves the split height a divider drag settles on, clamped", async () => {
     await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     const pane = screen.getByTestId("plugin-page-split-session");
     const container = pane.parentElement!;
     container.getBoundingClientRect = () => ({ bottom: 1000, height: 1000 }) as DOMRect;
@@ -659,7 +673,6 @@ describe("PluginPageView", () => {
 
   it("resizes the split from the keyboard within its bounds, saving each step", async () => {
     await readyFrame();
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     const divider = screen.getByRole("separator", { name: "Resize split" });
     const pane = screen.getByTestId("plugin-page-split-session");
     expect(divider.tabIndex).toBe(0);
@@ -681,6 +694,7 @@ describe("PluginPageView", () => {
   });
 
   it("tells the page when Split view starts and stops taking its sessions, with the pane empty", async () => {
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "false");
     const { port, rerender } = await readyFrame();
     const toggle = () => fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     const off = { sessionId: null, splitView: false };
@@ -701,6 +715,7 @@ describe("PluginPageView", () => {
 
   it("shows the session beside the page when chosen, remembered per page and sized apart from below", async () => {
     const { frame, request, rerender } = await readyFrame();
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     expect(screen.queryByRole("button", { name: "Show session beside" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
