@@ -217,6 +217,19 @@ describe("plugin-page-bridge.js", () => {
     await flush();
     expect(escape.defaultPrevented).toBe(false);
     expect(posts.length).toBe(beforeEscape);
+
+    // An Escape the page handled stays there; one it left alone goes to the host.
+    const dialog = doc.createElement("div");
+    doc.body.appendChild(dialog);
+    const handle = (event: Event) => event.preventDefault();
+    win.addEventListener("keydown", handle);
+    key(win, dialog, { key: "Escape", code: "Escape" });
+    await flush();
+    expect(posts.length).toBe(beforeEscape);
+    win.removeEventListener("keydown", handle);
+    key(win, dialog, { key: "Escape", code: "Escape" });
+    await flush();
+    expect(posts.length).toBe(beforeEscape + 1);
   });
 
   it("leaves Tab alone, posts focus, and blurs on a blur push", async () => {

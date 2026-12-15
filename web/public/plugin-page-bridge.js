@@ -29,7 +29,7 @@
     { code: "Backquote", mod: true, shift: false, alt: false, prevent: true },
     { code: "Backquote", mod: true, shift: true, alt: false, prevent: true },
     { code: "KeyN", mod: true, shift: true, alt: false, prevent: true },
-    { key: "Escape", prevent: false },
+    { key: "Escape", prevent: false, bare: true },
   ];
   var TEXTLESS = ["n", "a", "D", "s", "?"];
 

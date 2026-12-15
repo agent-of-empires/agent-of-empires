@@ -241,9 +241,13 @@ fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
             i = start + 4 + end + 3;
             continue;
         }
-        let Some(tag) = open_tag(html, start) else {
+        if !html[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
             i = start + 1;
             continue;
+        }
+        // A tag with no end runs to the end of the page, so nothing after it is a tag.
+        let Some(tag) = open_tag(html, start) else {
+            break;
         };
         i = tag.end;
         // Markup inside these is text, not tags.
@@ -278,7 +282,8 @@ struct OpenTag<'a> {
     end: usize,
 }
 
-/// Reads the start tag at `start`, following HTML's attribute rules: a quoted value may hold `>`.
+/// Reads the start tag at `start`, a `<` with a letter after it, following HTML's attribute rules: a
+/// quoted value may hold `>`. None when the page ends inside it.
 fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
     let bytes = html.as_bytes();
     let until = |from: usize, stop: &dyn Fn(u8) -> bool| {
@@ -287,9 +292,6 @@ fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
             .unwrap_or(bytes.len())
     };
     let space = |b: u8| b.is_ascii_whitespace();
-    if !bytes.get(start + 1)?.is_ascii_alphabetic() {
-        return None;
-    }
     let mut i = until(start + 1, &|b| space(b) || matches!(b, b'/' | b'>'));
     let name = &html[start + 1..i];
     let mut src = None;
@@ -2713,6 +2715,7 @@ while not (p/'finish').exists():
             b"<script src=\"/a.js\" src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             b"<script>const tag = '<script src=\"/plugin-page-bridge.js\">';</script>".to_vec(),
             b"<p title='<script src=\"/plugin-page-bridge.js\"></script>'>keep</p>".to_vec(),
+            b"<p title='<script src=\"/plugin-page-bridge.js\"></script>".to_vec(),
             "<p>\u{e9}<é</p><script src=\"/plugin-page-bridge.js"
                 .as_bytes()
                 .to_vec(),
