@@ -8271,7 +8271,7 @@ impl HomeView {
     /// (#2676).
     pub(super) fn rebuild_flat_items(&mut self) {
         self.refresh_flat_items();
-        if !self.search_matches.is_empty() {
+        if !self.search_query.value().is_empty() {
             self.refresh_search_matches();
         }
     }

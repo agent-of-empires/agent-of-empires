@@ -205,7 +205,7 @@ impl HomeView {
         if self.sessions_filter.is_active() {
             let change = bindings::label(ActionId::SessionFilter, self.strict_hotkeys);
             let clear = bindings::label(ActionId::ClearSessionFilter, self.strict_hotkeys);
-            self.flash_status(&format!(
+            self.flash_status(format!(
                 "Filters kept; {change} to change, {clear} to clear"
             ));
         } else {
