@@ -252,7 +252,7 @@ impl DrainWrites<'_> {
                 persisted: done,
                 life: None,
             })));
-        wait.map(Persisted::pending)
+        wait.map(|wait| Persisted(Receipt::Pending(wait)))
     }
 }
 
