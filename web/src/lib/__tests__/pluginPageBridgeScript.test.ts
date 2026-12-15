@@ -35,7 +35,9 @@ function macOf(win: Window) {
   return /Mac|iPhone|iPad|iPod/.test(win.navigator.platform || "");
 }
 
+// The bridge posts a key on a later task. The port may deliver that on the task after.
 async function flush() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 

@@ -311,11 +311,11 @@
       var typing = typingTarget(path);
       var match = matchedKey(e, typing);
       if (!match) return;
-      // Registered first. A bare key is forwarded after the page's listeners.
-      // A chord is cancelled now; preventDefault after dispatch does not stick.
+      // A native key checkpoints microtasks between listeners, so this waits a task.
+      // A chord is cancelled now; preventDefault after the event does not stick.
       if (match.bare && e.defaultPrevented) return;
       if (!match.bare && match.prevent) e.preventDefault();
-      queueMicrotask(function () {
+      setTimeout(function () {
         if (match.bare && e.defaultPrevented) return;
         post("input.key", {
           key: e.key,

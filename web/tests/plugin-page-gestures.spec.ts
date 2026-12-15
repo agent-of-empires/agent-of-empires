@@ -170,6 +170,43 @@ test("typing in a shadow input does not fire a bare shortcut", async ({ page }) 
   await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
 });
 
+test("a real n stays with a document or window handler and opens New session otherwise", async ({ page }) => {
+  const heading = page.getByRole("heading", { name: "New session" });
+
+  await open(page, "sidebar");
+  await page.frameLocator("[data-testid=plugin-page-frame]").locator("#last").focus();
+  await page.keyboard.press("n");
+  await expect(heading).toBeVisible();
+
+  for (const which of ["document", "window"] as const) {
+    await open(page, "sidebar");
+    const frame = page.frameLocator("[data-testid=plugin-page-frame]");
+    await frame.locator("#last").evaluate((el, target) => {
+      const node = target === "document" ? document : window;
+      node.addEventListener("keydown", (event) => {
+        if (event.key === "n") {
+          event.preventDefault();
+          (window as { __handled?: boolean }).__handled = true;
+        }
+      });
+      (el as HTMLButtonElement).focus();
+    }, which);
+    await page.keyboard.press("n");
+    await expect
+      .poll(() => frame.locator("body").evaluate(() => (window as { __handled?: boolean }).__handled))
+      .toBe(true);
+    // A forwarded n opens the dialog. Wait that long, then require it to still be absent.
+    const opened = await heading
+      .waitFor({ state: "visible", timeout: 1000 })
+      .then(() => true)
+      .catch((error: unknown) => {
+        if (error instanceof Error && error.name === "TimeoutError") return false;
+        throw error;
+      });
+    expect(opened, which).toBe(false);
+  }
+});
+
 test("a host chord in the frame opens the palette, including from a text field", async ({ page }) => {
   await open(page, "sidebar");
   const frame = page.frameLocator("[data-testid=plugin-page-frame]");
