@@ -2,7 +2,7 @@
 
 import type { ComponentProps, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
@@ -13,6 +13,7 @@ import { JOYSTICK_FIRST_REPEAT_MS } from "../../lib/arrowJoystick";
 import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
+import { useTerminalInput } from "../live-terminal/useTerminalInput";
 
 const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown, sent: [] as string[] }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
@@ -798,22 +799,48 @@ describe("LiveTerminalView Ctrl while typing", () => {
     expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("latches Ctrl with Enter and with Space after Tab from the terminal into the key row", async () => {
+  it("sends Tab and Shift+Tab from the terminal input and leaves focus there", async () => {
     render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
     fireEvent.click(await screen.findByRole("button", { name: TYPE }));
-    const input = screen.getByRole<HTMLElement>("textbox", { name: "Live terminal input" });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Live terminal input" });
     expect(document.activeElement).toBe(input);
-    for (const key of ["Enter", " "] as const) {
-      act(() => input.focus());
-      const ctrl = tabToCtrl();
-      expect(ctrl.getAttribute("aria-pressed"), key).toBe("false");
-      fireEvent.keyDown(ctrl, { key });
-      if (key === " ") fireEvent.keyUp(ctrl, { key });
-      // jsdom does not run a button's Enter or Space default action.
-      expect(document.activeElement, key).toBe(ctrl);
-      fireEvent.click(ctrl);
-      expect(ctrl.getAttribute("aria-pressed"), key).toBe("true");
-      fireEvent.click(ctrl);
+    const ctrl = screen.getByRole("button", { name: "Ctrl" });
+    // Same handler MobileLiveTerminal attaches. Both chords are sent, so focus stays on the input.
+    const sent: string[] = [];
+    const { result, unmount } = renderHook(() =>
+      useTerminalInput({
+        active: true,
+        inputRef: { current: input },
+        ctrlActiveRef: { current: false },
+        clearCtrl: () => {},
+        sendData: (data) => {
+          sent.push(data);
+          return true;
+        },
+        sendPaste: () => true,
+        uploadPastedImage: async () => null,
+        captureWriteAdmission: () => () => true,
+        onTabEscape: () => false,
+      }),
+    );
+    const onKeyDown = (event: Event) => result.current.onKeyDown(event as KeyboardEvent);
+    input.addEventListener("keydown", onKeyDown);
+    try {
+      for (const [shiftKey, data] of [
+        [false, "\t"],
+        [true, "\x1b[Z"],
+      ] as const) {
+        const event = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+        input.dispatchEvent(event);
+        expect(event.defaultPrevented, shiftKey ? "Shift+Tab" : "Tab").toBe(true);
+        expect(document.activeElement, shiftKey ? "Shift+Tab" : "Tab").toBe(input);
+        expect(sent.at(-1), shiftKey ? "Shift+Tab" : "Tab").toBe(data);
+        expect(ctrl.isConnected, shiftKey ? "Shift+Tab" : "Tab").toBe(true);
+      }
+      expect(document.activeElement).not.toBe(ctrl);
+    } finally {
+      input.removeEventListener("keydown", onKeyDown);
+      unmount();
     }
   });
 
@@ -839,28 +866,3 @@ describe("LiveTerminalView Ctrl while typing", () => {
     }
   });
 });
-
-/** The next tab stop after `from`, in DOM order, skipping disabled controls. */
-function nextTabStop(from: HTMLElement): HTMLElement {
-  const stops = [...document.querySelectorAll<HTMLElement>("button, textarea")].filter(
-    (el) => !el.disabled && el.tabIndex >= 0,
-  );
-  const next = stops[stops.indexOf(from) + 1];
-  if (!next) throw new Error("no further tab stop");
-  return next;
-}
-
-/** Tab from the terminal until Ctrl is focused. Ctrl must stay mounted on the way. */
-function tabToCtrl(): HTMLElement {
-  for (let i = 0; i < 20; i++) {
-    const ctrl = screen.queryByRole("button", { name: "Ctrl" });
-    expect(ctrl, `before tab ${i + 1}`).not.toBeNull();
-    const current = document.activeElement;
-    if (current === ctrl) return ctrl!;
-    if (!(current instanceof HTMLElement)) throw new Error("nothing focused");
-    const next = nextTabStop(current);
-    fireEvent.keyDown(current, { key: "Tab" });
-    act(() => next.focus());
-  }
-  throw new Error("Ctrl was not reached");
-}

@@ -176,17 +176,10 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   if (seen !== keyboardSeen) setKeyboardSeen(seen);
   // iOS can drop the keyboard and keep the focus, as after an app switch.
   const typingInTerminal = terminalFocused && (keyboardOpen || !keyboardSeen);
-  // Tab from the terminal crosses the typing bar before the key row. That focus still counts as typing, so Ctrl
-  // stays mounted until the key is reached.
-  const [keyBarFromTyping, setKeyBarFromTyping] = useState(false);
   const showKeyBar = mobileKeyBar === "always" || keyboardOpen || (terminalFocused && !keyboardSeen);
   // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
   // left the toolbar renders nothing, so the bar keeps the bottom edge. Always mode keeps a saved Ctrl.
-  const toolbarKeys = visibleToolbarKeys(
-    webSettings.mobileToolbarKeys,
-    typingInTerminal || keyBarFromTyping,
-    mobileKeyBar === "always",
-  );
+  const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal, mobileKeyBar === "always");
   // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
   const toolbarHasCompose = toolbarKeys.includes("compose");
   const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
@@ -599,7 +592,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     input?.focus();
   }, []);
   const closeKeyboard = useCallback(() => {
-    setKeyBarFromTyping(false);
     inputRef.current?.blur();
     const focused = document.activeElement;
     if (focused instanceof HTMLElement && focused.matches("[data-keyboard-proxy]")) focused.blur();
@@ -640,20 +632,6 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       style={rootStyle}
       data-term={dataTerm}
       data-pane-focused={inputFocused || undefined}
-      onFocus={(e) => {
-        const target = e.target;
-        const inRow =
-          target instanceof Element && !!target.closest("[data-terminal-toolbar], [data-terminal-typing-bar]");
-        if (inRow) {
-          const from = e.relatedTarget;
-          const fromTerminal =
-            from instanceof HTMLTextAreaElement &&
-            (from.getAttribute("aria-label") === "Live terminal input" || from.hasAttribute("data-keyboard-proxy"));
-          if (!keyBarFromTyping && typingInTerminal && fromTerminal) setKeyBarFromTyping(true);
-          return;
-        }
-        if (keyBarFromTyping) setKeyBarFromTyping(false);
-      }}
     >
       {/* Frame the pane like the TUI does: a faint always-on border marks the box edges and brightens to the teal
          `terminal-active` color when this pane is selected (its input has focus), so on a multi-pane desktop it
@@ -758,7 +736,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           title={session.title}
           disabled={!live.state.connected}
           waiting={surface === "agent" && session.status === "Waiting"}
-          keyboardOpen={typingInTerminal || keyBarFromTyping}
+          keyboardOpen={typingInTerminal}
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
