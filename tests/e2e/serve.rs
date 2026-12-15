@@ -4559,7 +4559,6 @@ fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
     for (replacement_succeeds, reconnect_fails) in [(true, false), (false, false), (true, true)] {
         let mut h = TuiTestHarness::new_in_tmp("serve_new_passphrase_outcome");
         h.remove_env("AOE_DAEMON_URL");
-        h.remove_env("AOE_SERVE_PORT");
         h.stop_daemon_on_drop();
         let bin = h.home_path().join("fake-bin");
         std::fs::create_dir_all(&bin).unwrap();
