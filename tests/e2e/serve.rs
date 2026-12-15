@@ -1,13 +1,14 @@
 //! Real daemon lifecycle and serve-dialog flows.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, pick_free_port, pid_alive, require_node, require_tmux, wait_for_port, wait_until,
-    TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
+    wait_for_port, wait_until, TuiTestHarness,
 };
 
 /// Resolve the daemon's PID file inside the harness's isolated home.
@@ -4558,6 +4559,7 @@ fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
     for (replacement_succeeds, reconnect_fails) in [(true, false), (false, false), (true, true)] {
         let mut h = TuiTestHarness::new_in_tmp("serve_new_passphrase_outcome");
         h.remove_env("AOE_DAEMON_URL");
+        h.remove_env("AOE_SERVE_PORT");
         h.stop_daemon_on_drop();
         let bin = h.home_path().join("fake-bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -4628,11 +4630,9 @@ exit 0
         let saved = app.join("serve.saved_passphrase");
         std::fs::write(&saved, original).unwrap();
         std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
-        // Otherwise the successor binds a random port another test may hold (#6362).
-        let successor_port = crate::harness::bind_saved_port(std::net::Ipv4Addr::LOCALHOST)
-            .local_addr()
-            .unwrap()
-            .port();
+        // Unset, the TUI restart binds a random port nothing checked was free (#6362).
+        let successor_port_hold = bind_saved_port(Ipv4Addr::LOCALHOST);
+        let successor_port = successor_port_hold.local_addr().unwrap().port();
         std::fs::write(app.join("serve.last_port"), successor_port.to_string()).unwrap();
         let predecessor = daemon_pid(&h).unwrap();
         if reconnect_fails {
@@ -4655,6 +4655,7 @@ exit 0
         }
         h.send_keys_unfenced("G");
         h.wait_for("Press Enter for a new passphrase.");
+        drop(successor_port_hold);
         h.send_keys_unfenced("Enter");
         if replacement_succeeds {
             let (successor, running) =
@@ -4668,7 +4669,9 @@ exit 0
                         && running != original
                     {
                         let (port, token) = loopback_serve_endpoint(&h)?;
-                        assert_eq!(port, successor_port, "successor ignored serve.last_port");
+                        if port != successor_port {
+                            return Err(format!("serve.url on port {port}, want {successor_port}"));
+                        }
                         if !login_status_required(port, &token)? {
                             return Err("successor passphrase gate is not ready".to_owned());
                         }
