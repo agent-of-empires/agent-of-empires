@@ -58,6 +58,8 @@ const updateTheme = vi.fn((_patch: Record<string, unknown>) =>
 const updateSettings = vi.fn(() => Promise.resolve("committed" as const));
 
 vi.mock("../../lib/api", () => ({
+  fetchDevices: vi.fn(() => Promise.resolve(null)),
+  fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve(PROFILES)),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),

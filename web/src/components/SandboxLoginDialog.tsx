@@ -1,7 +1,7 @@
 // Logs the sandboxes in from the dashboard: the sign-in link, then the code the login client shows after signing in.
 // The code lives only in component state, is cleared on submit and close, and never reaches a URL, storage or log.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BUTTON_INLINE, BUTTON_PRIMARY } from "../lib/surfaces";
 import { createPortal } from "react-dom";
 
@@ -175,7 +175,7 @@ export function SandboxLoginDialog({
     return () => opener?.focus();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (otherModalHasFocus()) return;
       if (event.key === "Escape") dismiss();

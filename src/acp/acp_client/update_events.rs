@@ -542,7 +542,7 @@ pub(super) fn map_update_to_events(
                         ),
                 });
             }
-            if is_destructive(&tc.title, &args_preview) {
+            if is_destructive(&tc.title, &tool_kind_str(&tc.kind), &args_preview) {
                 debug!(target: "acp.protocol", "tool {} flagged destructive on tool_call ingest", tc.title);
             }
             if let Some(plan) = aoe

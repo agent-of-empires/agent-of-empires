@@ -25,6 +25,7 @@ impl Instance {
             group_path: String::new(),
             parent_session_id: None,
             mcp_access: aoe_daemon_client::McpAccess::Inherit,
+            mcp_links: Vec::new(),
             command: String::new(),
             extra_args: String::new(),
             tool: "claude".to_string(),
@@ -34,6 +35,7 @@ impl Instance {
             created_at: Timestamp::now(),
             last_accessed_at: None,
             idle_entered_at: None,
+            last_idle_at: None,
             archived_at: None,
             ignored_at: None,
             snoozed_until: None,
@@ -54,6 +56,7 @@ impl Instance {
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
+            prompt_receipts: None,
             acp_mode_id: None,
             prior_tool_session_ids: HashMap::new(),
             scratch: false,
@@ -78,9 +81,9 @@ impl Instance {
             resume_probe_failed_sid: None,
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
-            extra_args_replaced: false,
+            extra_args_delivered_turns: None,
             replaced_extra_args: None,
-            command_replaced: false,
+            command_delivered_turns: None,
             replaced_command: None,
             launch_created_pane: false,
             recovered_fork_child: None,
@@ -445,7 +448,7 @@ impl Instance {
             return true;
         }
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
-            return self.command == agent.binary;
+            return agent.matches_binary(&self.command);
         }
         declared().is_some_and(|agent| {
             agent.contribution().command.as_deref() == Some(self.command.as_str())
@@ -575,7 +578,7 @@ impl Instance {
         }
         words
             .first()
-            .is_some_and(|executable| executable == agent.binary)
+            .is_some_and(|executable| agent.matches_binary(executable))
             && !words.iter().any(|word| word == "--")
     }
 
@@ -588,6 +591,17 @@ impl Instance {
     /// `AOE_INSTANCE_ID` because [`super::hooks::host_launch_env_prefix`]
     /// injects the marker on hook presence alone.
     pub(crate) fn launch_executable_token(&self) -> Option<String> {
+        if self.is_sandboxed()
+            && self.command.is_empty()
+            && self.declared_agent().is_none()
+            && crate::agents::get_agent(&self.tool)
+                .or_else(|| {
+                    crate::plugin::bundled_agents::definitions().find(|a| a.name == self.tool)
+                })
+                .is_some_and(|a| !a.fallback_binaries.is_empty())
+        {
+            return None;
+        }
         let words = parse_launch_command(&self.get_tool_command())?.words;
         Path::new(words.first()?)
             .file_name()?
@@ -803,7 +817,7 @@ impl Instance {
             return None;
         }
         if crate::agents::native_agents()
-            .any(|other| other.binary == program && other.name != agent.name)
+            .any(|other| other.matches_binary(program) && other.name != agent.name)
         {
             return None;
         }

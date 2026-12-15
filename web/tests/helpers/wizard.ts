@@ -48,7 +48,7 @@ export type WizardPanel = "Profile" | "Project" | "Extra repos" | "Agent" | "Wor
 /** Open a row's sub-panel; Worktree and Sandbox open from their switch row's summary. */
 export async function openPanel(page: Page, panel: WizardPanel) {
   const w = wizard(page);
-  if (panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
+  if (panel !== "Profile" && panel !== "Project" && panel !== "Agent") await showMoreOptions(page);
   if (panel === "Project" || panel === "Agent") {
     await w.getByTestId(`wizard-${panel.toLowerCase()}-row`).click();
   } else if (panel === "Worktree" || panel === "Sandbox") {

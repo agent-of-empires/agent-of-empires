@@ -904,11 +904,6 @@ pub struct AppStateConfig {
     #[serde(default)]
     pub has_seen_non_git_project_warning: bool,
 
-    /// The TUI Projects add form's More options was left open. Missing means folded, so older
-    /// state files need no rewrite.
-    #[serde(default)]
-    pub projects_more_options_open: bool,
-
     #[serde(default)]
     pub has_acknowledged_agent_hooks: bool,
 
@@ -951,6 +946,10 @@ pub struct AppStateConfig {
     /// Whether the TUI New Session dialog opens with More options unfolded. Absent means folded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_session_more_options: Option<bool>,
+
+    /// Whether the TUI Projects add form opens with More options unfolded. Absent means folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects_more_options: Option<bool>,
 
     /// The agent last launched from the TUI New Session dialog, which it preselects next time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1124,6 +1123,7 @@ pub struct SessionConfig {
         widget = "toggle",
         category = "Agents",
         web = "elevation:lets a repo's own hooks run unprompted on the host",
+        web_tab = "worktrees",
         summary = "Pre-trusts each host Session's folder when it starts, worktree or not. This also turns on the repository's own Agent settings file."
     )]
     pub pre_trust_agent_folders: bool,
@@ -1947,6 +1947,7 @@ pub struct SessionConfig {
         label = "Name the worktree folder after the Session title",
         widget = "toggle",
         category = "Worktree",
+        web_tab = "worktrees",
         summary = "Renaming a Session renames its worktree folder too. Stop the Session first."
     )]
     pub tie_workdir_to_name: bool,
@@ -2456,7 +2457,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.binary.to_string())
+            .map(|agent| agent.resolved_binary().to_string())
             .unwrap_or_default()
     }
 
@@ -3340,6 +3341,7 @@ pub struct WorktreeConfig {
         label = "Workspace by Default",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
+        advanced,
         repo = "deny"
     )]
     pub workspace_by_default: bool,
@@ -3483,16 +3485,17 @@ pub struct SandboxConfig {
     )]
     pub auto_cleanup: bool,
 
-    /// Let the web dashboard pull a newer sandbox image. Off, it shows the Container runtime's
-    /// pull command to run instead. Read globally by the Daemon, so it can't be set per profile.
+    /// Let the web dashboard and the TUI pull a newer sandbox image through the Daemon. Off, they
+    /// show the Container runtime's pull command to run instead. Read globally by the Daemon, so
+    /// it can't be set per profile.
     #[serde(default = "default_true")]
     #[setting(
-        label = "Allow image pull from the Web dashboard",
+        label = "Allow image pull from the dashboard and TUI",
         widget = "toggle",
         web = "local_only:pulls images on the host as the daemon user",
         global_only,
         advanced,
-        summary = "Lets the Web dashboard download a newer image. Applies to every Profile. Off shows the command to run instead."
+        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Applies to every Profile. Off shows the command to run instead."
     )]
     pub allow_image_pull: bool,
 
@@ -6054,7 +6057,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6075,6 +6077,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request

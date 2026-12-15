@@ -179,7 +179,7 @@ interface ActionsProps {
   starting?: boolean;
   /** The ▾ menu; absent on a dismissed row. */
   menu?: Omit<StartMenuProps, "disabled">;
-  /** The repo has no Project yet: "Start in…" replaces Start, and picking a Project links the repo. */
+  /** The repo has no linked Project: "Start in…" replaces Start, and picking a Project links the repo. */
   startIn?: { onPick: (path: string) => void; disabled?: boolean; title?: string };
 }
 
@@ -316,7 +316,7 @@ export function SuggestionActions({
         <button
           type="button"
           onClick={started.onOpen}
-          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-500`}
+          className={`${TAP} inline-flex h-8 items-center rounded-md bg-brand-600 px-3 text-xs md:text-meta font-medium text-text-on-brand hover:bg-brand-hover`}
         >
           Open
         </button>

@@ -664,9 +664,35 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: where the desktop dashboard lists the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PagePlacement>,
+    /// `page` only: the page can show the session it opens in a pane below itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub split_view: bool,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
+}
+
+/// Where the desktop dashboard lists a page; a phone lists every page in its drawer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagePlacement {
+    /// An icon button in the top bar.
+    #[default]
+    Header,
+    /// A row in the sidebar (API v41).
+    Sidebar,
+}
+
+impl PagePlacement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PagePlacement::Header => "header",
+            PagePlacement::Sidebar => "sidebar",
+        }
+    }
 }
 
 /// An opaque page deep-link value: 1 to 128 URL-safe characters, so it never needs escaping.
@@ -843,7 +869,7 @@ fn declaration_env_name_ok(name: &str) -> bool {
 }
 
 fn declaration_value_ok(value: &str) -> bool {
-    value.len() <= 4096 && value.chars().all(declaration_character_ok)
+    value.len() <= DECLARATION_VALUE_MAX && value.chars().all(declaration_character_ok)
 }
 
 /// A worker RPC method name: dotted identifier segments, nothing else.
@@ -1342,6 +1368,9 @@ fn validate_agent_trust(
 
 const ACP_ID_MAX: usize = 64;
 const ACP_NAME_LIST_MAX: usize = 64;
+const ACP_ADAPTER_ARGS_MAX: usize = 32;
+/// Longest declaration value, in bytes.
+const DECLARATION_VALUE_MAX: usize = 4096;
 
 fn acp_id_ok(id: &str) -> bool {
     (1..=ACP_ID_MAX).contains(&id.len())
@@ -1429,6 +1458,16 @@ fn validate_acp_declaration(
     check(
         acp.proxy.primitive_schema_version == ACP_PRIMITIVE_SCHEMA_VERSION,
         format!("{at}.proxy.primitive_schema_version must be {ACP_PRIMITIVE_SCHEMA_VERSION}"),
+    );
+    check(
+        acp.adapter_args.len() <= ACP_ADAPTER_ARGS_MAX
+            && acp
+                .adapter_args
+                .iter()
+                .all(|arg| !arg.is_empty() && declaration_value_ok(arg)),
+        format!(
+            "{at}.adapter_args must hold at most {ACP_ADAPTER_ARGS_MAX} nonempty printable arguments of at most {DECLARATION_VALUE_MAX} bytes"
+        ),
     );
     if let Some(adapter) = &acp.adapter {
         check(
@@ -1639,6 +1678,22 @@ fn validate_agent_declaration(
                 format!("agent_integrations[{i}].launch.container_env[{key:?}] is invalid"),
             );
         }
+        for (key, value) in &launch.env {
+            let template_error = crate::agent_integration::validate_launch_template(value).err();
+            check(
+                declaration_env_name_ok(key)
+                    && declaration_value_ok(value)
+                    && template_error.is_none(),
+                format!(
+                    "agent_integrations[{i}].launch.env[{key:?}] must be an environment variable \
+                     name that is not the host's own, and a template over {}{}",
+                    crate::agent_integration::LAUNCH_ENV_VARIABLES.join(", "),
+                    template_error
+                        .map(|error| format!(": {error}"))
+                        .unwrap_or_default(),
+                ),
+            );
+        }
         // Ready and blocked markers are the same kind of value: on-screen text
         // compared case-insensitively against a capture. Both hold to one set
         // of rules.
@@ -1824,6 +1879,7 @@ fn validate_agent_pane_rules(
             Ok(PaneRuleMatcher::Regex(regex)) => check(
                 regex.len() <= AGENT_PANE_RULE_TEXT_MAX
                     && !regex.trim().is_empty()
+                    && regex.chars().all(declaration_character_ok)
                     && regex::Regex::new(regex).is_ok(),
                 format!("{at}.regex must be a regex of at most {AGENT_PANE_RULE_TEXT_MAX} bytes"),
             ),
@@ -2291,6 +2347,10 @@ impl PluginManifest {
                     format!("agent_integrations[{i}].acp requires api_version >= 37"),
                 );
                 check(
+                    self.api_version >= 42 || acp.adapter_args.is_empty(),
+                    format!("agent_integrations[{i}].acp.adapter_args requires api_version >= 42"),
+                );
+                check(
                     self.capabilities
                         .iter()
                         .any(|capability| capability.as_str() == "acp.agent.provide"),
@@ -2339,6 +2399,16 @@ impl PluginManifest {
                     format!(
                         "agent_integrations[{i}].launch.blocked_markers requires api_version >= 36"
                     ),
+                );
+            }
+            if integration
+                .launch
+                .as_ref()
+                .is_some_and(|launch| !launch.env.is_empty())
+            {
+                check(
+                    self.api_version >= 40,
+                    format!("agent_integrations[{i}].launch.env requires api_version >= 40"),
                 );
             }
             check(
@@ -2574,10 +2644,25 @@ impl PluginManifest {
                 "the session.transcript.read capability requires api_version >= 32".into(),
             );
         }
+        if self.api_version < 44 {
+            check(
+                !self
+                    .capabilities
+                    .iter()
+                    .any(|c| c.as_str() == "session.transcript.provide"),
+                "the session.transcript.provide capability requires api_version >= 44".into(),
+            );
+        }
         if self.api_version < 20 {
             check(
                 self.ui.iter().all(|u| !u.deep_link),
                 "deep_link requires api_version >= 20".into(),
+            );
+        }
+        if self.api_version < 43 {
+            check(
+                self.ui.iter().all(|u| !u.split_view),
+                "split_view requires api_version >= 43".into(),
             );
         }
         if let Some(suggestions) = &self.suggestions {
@@ -2739,13 +2824,22 @@ impl PluginManifest {
             );
             if u.slot != UiSlot::Page {
                 check(
-                    u.title.is_none() && u.icon.is_none() && u.entry.is_none() && !u.deep_link,
+                    u.title.is_none()
+                        && u.icon.is_none()
+                        && u.entry.is_none()
+                        && !u.deep_link
+                        && u.placement.is_none()
+                        && !u.split_view,
                     format!(
-                        "ui[{i}]: title, icon, entry and deep_link are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement and split_view are only valid on a page slot"
                     ),
                 );
                 continue;
             }
+            check(
+                self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
+                format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
+            );
             // The id is a URL path segment of the page route.
             check(
                 u.id.bytes()
@@ -2863,6 +2957,16 @@ mod tests {
             (
                 "native_or_pane",
                 "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"(unclosed\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u202eb\"\n",
+                "regex must be a regex",
+            ),
+            (
+                "native_or_pane",
+                "[[agent_integrations.detection.pane]]\nstatus = \"idle\"\nregex = \"a\\u001bb\"\n",
                 "regex must be a regex",
             ),
         ] {
@@ -3408,6 +3512,74 @@ mod tests {
         ] {
             assert!(!deep_link_value_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn page_placement_is_page_only_and_sidebar_needs_api_41() {
+        let page = |api: u32, extra: &str| {
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        for (extra, want) in [
+            ("", None),
+            ("placement = \"header\"\n", Some(PagePlacement::Header)),
+            ("placement = \"sidebar\"\n", Some(PagePlacement::Sidebar)),
+        ] {
+            let m = PluginManifest::from_toml_str(&page(41, extra)).expect("parses");
+            assert_eq!(m.ui[0].placement, want, "{extra:?}");
+        }
+        rejects(&[
+            (
+                "sidebar before api_version 41",
+                page(40, "placement = \"sidebar\"\n"),
+                "placement = \"sidebar\" requires api_version >= 41",
+            ),
+            (
+                "placement on another slot",
+                format!(
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"sidebar\"\n"
+                ),
+                "only valid on a page slot",
+            ),
+            (
+                "the default placement on another slot",
+                format!(
+                    "{HEAD}41\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nplacement = \"header\"\n"
+                ),
+                "only valid on a page slot",
+            ),
+            (
+                "unknown placement",
+                page(41, "placement = \"footer\"\n"),
+                "unknown variant",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_split_view_is_a_page_only_opt_in_from_api_43() {
+        let page = |api: u32, extra: &str| {
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        for (extra, want) in [("split_view = true\n", true), ("", false)] {
+            let m = PluginManifest::from_toml_str(&page(43, extra)).expect("parses");
+            assert_eq!(m.ui[0].split_view, want, "{extra:?}");
+        }
+        rejects(&[
+            (
+                "split_view before api_version 43",
+                page(42, "split_view = true\n"),
+                "split_view requires api_version >= 43",
+            ),
+            (
+                "split_view on another slot",
+                format!("{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nsplit_view = true\n"),
+                "only valid on a page slot",
+            ),
+        ]);
     }
 
     #[test]

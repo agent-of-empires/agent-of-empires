@@ -1,7 +1,7 @@
 //! Moving rows by hand. A row moves within its header by rewriting the shared Custom
 //! order (`PUT /api/workspace-ordering`), the order the web dashboard's drag writes too.
 //! Under Groups a row at the edge of its group crosses into the next one. A move under
-//! Name or Newest first switches to Custom, which can be undone once from the command
+//! any sort but Custom switches to Custom, which can be undone once from the command
 //! palette.
 
 use super::*;
@@ -45,7 +45,7 @@ pub(super) struct SortRestore {
 /// An order write whose outcome the list acts on once it commits.
 #[derive(Debug)]
 pub(in crate::tui) enum OrderChange {
-    /// A move under Name or Newest first; the sort becomes Custom. `expected` holds the
+    /// A move under any sort but Custom; the sort becomes Custom. `expected` holds the
     /// stored row and header orders the write leaves, so a receipt that already holds a
     /// peer's change keeps no Undo.
     SwitchToCustom {
@@ -59,8 +59,8 @@ pub(in crate::tui) enum OrderChange {
 }
 
 impl HomeView {
-    /// Move the cursor's row one slot in `delta` (-1 up, 1 down). Under Name or Newest
-    /// first the list switches to Custom, starting from the order on screen.
+    /// Move the cursor's row one slot in `delta` (-1 up, 1 down). Under any sort but
+    /// Custom the list switches to Custom, starting from the order on screen.
     pub(super) fn move_row_at_cursor(&mut self, delta: isize) -> anyhow::Result<()> {
         anyhow::ensure!(delta == -1 || delta == 1, "Invalid row direction");
         // Each move is built from the applied order, so wait until the last one shows.
@@ -627,7 +627,7 @@ impl HomeView {
         Ok(())
     }
 
-    /// The order a move under Name or Newest first commits with the move, and the switch to
+    /// The order a move under any sort but Custom commits with the move, and the switch to
     /// Custom that follows it. `profile`'s stored group order goes with it, since the move
     /// replaces that too, and `repositories`, the Repository header order it commits.
     fn frozen_order(
@@ -892,7 +892,7 @@ impl HomeView {
             self.flash_status("This repository's path is too long for the Custom order");
             return Ok(());
         }
-        // From Name or Newest first the nested Groups freeze with the rows, as a row move's do.
+        // From any sort but Custom the nested Groups freeze with the rows, as a row move's do.
         if let Some(rows) = rows {
             match self.nested_header_profiles().as_slice() {
                 [] => {}
@@ -1521,7 +1521,7 @@ mod tests {
     }
 
     /// Two repositories sharing a label resolve to the one the renderer seeds the header
-    /// from: the newest session's under Name or Newest first, an unplaced one's under Custom.
+    /// from: the newest session's under Name, Newest first or Last activity, an unplaced one's under Custom.
     #[test]
     #[serial_test::serial]
     fn a_shared_label_names_the_repository_the_sort_shows() {
@@ -1542,6 +1542,7 @@ mod tests {
         for (sort, expected) in [
             (SortOrder::Name, "/a/app"),
             (SortOrder::Newest, "/a/app"),
+            (SortOrder::LastActivity, "/a/app"),
             (SortOrder::Custom, "/b/app"),
         ] {
             view.sort_order = sort;
@@ -2013,7 +2014,7 @@ mod tests {
     }
 
     /// A workspace whose rows Name splits apart lands on the side it moved to, before the
-    /// neighbour moving up and after it moving down, under Name and Newest first alike.
+    /// neighbour moving up and after it moving down, under every sort but Custom alike.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_split_workspace_moves_past_its_neighbour() {
@@ -2047,7 +2048,7 @@ mod tests {
             })
             .unwrap();
         let state = native_state(&["reorder"]).await;
-        for sort in [SortOrder::Name, SortOrder::Newest] {
+        for sort in [SortOrder::Name, SortOrder::Newest, SortOrder::LastActivity] {
             for (title, delta, expected) in [("charlie", -1, [&x, &y]), ("alpha", 1, [&y, &x])] {
                 let mut view = HomeView::new_for_test(
                     Some("reorder".into()),

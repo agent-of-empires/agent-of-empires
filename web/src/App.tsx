@@ -35,13 +35,16 @@ import {
 } from "./lib/fileEditGuard";
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useSearchParams } from "react-router-dom";
+import { SettingsRedirect } from "./components/settings/SettingsRedirect";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
+import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
 import { lazyView, withOpener } from "./lib/lazyView";
 import { CloseOnEscape } from "./components/diff/comments/CloseOnEscape";
 import { useSessions } from "./hooks/useSessions";
 import { useNeedsYouCount } from "./hooks/useNeedsYouCount";
 import { useStatusSounds } from "./hooks/useStatusSounds";
+import { shownModals } from "./hooks/useFocusTrap";
 import { onSoundBlocked } from "./lib/soundPlayer";
 import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
@@ -62,6 +65,7 @@ import { recreateContainer, sessionActionEligible } from "./components/sidebar/s
 import { isAutomatedSession } from "./lib/onboarding";
 import { useWorkspaces } from "./hooks/useWorkspaces";
 import { useLastSessionRestore } from "./hooks/useLastSessionRestore";
+import { useSplitPaneSession } from "./lib/splitPaneSession";
 import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
@@ -74,6 +78,8 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
+import { useDeviceSurface } from "./hooks/useSessionSurfaces";
+import { selectionRaisesKeyboard, structuredCandidates, unopenedSurface, type Surface } from "./lib/sessionSurface";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -571,8 +577,9 @@ function AppContent({
   const focusMode = focusSessionId !== null;
   useDashboardPresence(focusSessionId);
   const suggestionsMatch = useMatch("/suggestions");
-  // A plugin page's split pane shows `?session=` as the routed session, docks and all.
-  const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? searchParams.get("session") : null);
+  // A plugin page's split pane shows its session, docks and all, as the routed one; `?session=` alone does not.
+  const splitPaneSessionId = useSplitPaneSession();
+  const activeSessionId = sessionMatch?.params.sessionId ?? (pluginPageMatch ? splitPaneSessionId : null);
   // Subscribed, so a create that ends before the list has its row re-renders the main pane.
   const activeCreating = useCreatingSession(activeSessionId ?? "");
   const selectPluginPageSession = useCallback(
@@ -1019,6 +1026,40 @@ function AppContent({
   const activeSessionIdRef = useLatestRef(activeSessionId);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
+  // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
+  // terminal and, where its plugin feeds one, a structured surface.
+  const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const surface = deviceSurface.surface;
+  // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
+  // drawn as cards, so another Session becoming active does not unmount their feeds.
+  const structuredSessions = useMemo(
+    () => structuredCandidates(sessions, deviceSurface.cardSessions),
+    [sessions, deviceSurface.cardSessions],
+  );
+  // Offered only where the runtime serves both, so the choice has something to change.
+  const surfaceChoice = useMemo(
+    () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
+    [deviceSurface.canChoose, deviceSurface.choose, surface],
+  );
+  // The surface this device draws for a Session: the resolved one for the open Session, whose
+  // document this dashboard reads, and for one it has not opened the surface it will actually
+  // draw. The preference cannot stand in for the document here: a pane draws cards only where
+  // its plugin feeds them, so a tap that predicted cards for one has already spent the gesture
+  // that raises a phone's keyboard on a terminal it then draws.
+  const drawnSurface = useCallback(
+    (session: SessionResponse | undefined): Surface =>
+      session && session.id === activeSessionId
+        ? surface
+        : session
+          ? unopenedSurface(session, deviceSurface.cardSessions)
+          : "terminal",
+    [activeSessionId, surface, deviceSurface.cardSessions],
+  );
+  // Whether this device draws that Session as cards, which its own runtime does not decide.
+  const drawsCards = useCallback(
+    (session: SessionResponse | undefined) => !!session && drawnSurface(session) === "structured",
+    [drawnSurface],
+  );
   // The panes beside the agent: the right dock's review panes in its tab order, then plugin panes. The mobile
   // picker lists the same ones, so its views can't drift from desktop's capability and session gating.
   const dockPaneIds = useMemo(
@@ -1199,20 +1240,35 @@ function AppContent({
   };
 
   // Preserve the gesture-authorized proxy, but never carry its edits across
-  // sessions or mobile surfaces. Reselecting the same target keeps its receiver.
+  // sessions or mobile surfaces. The drawn surface is part of the target: keys buffered for
+  // a terminal must not drain into the agent once this device shows the same Session's cards.
+  // Only the agent panel draws that surface, so a panel that hides it leaves the target alone:
+  // the paired shell's receiver is registered once and is not re-registered by this clear.
+  // Reselecting the same target keeps its receiver.
   const keyboardProxySessionIdRef = useRef(activeSessionId);
   const keyboardProxyViewRef = useRef<RightPanelView>(singlePane ? rightPanelView : "agent");
-  const transitionKeyboardProxy = useCallback((nextSessionId: string | null, nextView: RightPanelView) => {
-    if (keyboardProxySessionIdRef.current === nextSessionId && keyboardProxyViewRef.current === nextView) return;
-    keyboardProxySessionIdRef.current = nextSessionId;
-    keyboardProxyViewRef.current = nextView;
-    clearMobileKeyboardProxyInput();
-  }, []);
+  const keyboardProxySurfaceRef = useRef<Surface>(surface);
+  const transitionKeyboardProxy = useCallback(
+    (nextSessionId: string | null, nextView: RightPanelView, nextSurface: Surface) => {
+      const drawsAgentSurface = nextView === "agent";
+      if (
+        keyboardProxySessionIdRef.current === nextSessionId &&
+        keyboardProxyViewRef.current === nextView &&
+        (!drawsAgentSurface || keyboardProxySurfaceRef.current === nextSurface)
+      )
+        return;
+      keyboardProxySessionIdRef.current = nextSessionId;
+      keyboardProxyViewRef.current = nextView;
+      keyboardProxySurfaceRef.current = nextSurface;
+      clearMobileKeyboardProxyInput();
+    },
+    [],
+  );
 
   // Cover history and programmatic switches before the next input event.
   useLayoutEffect(() => {
-    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent");
-  }, [activeSessionId, singlePane, rightPanelView, transitionKeyboardProxy]);
+    transitionKeyboardProxy(activeSessionId, singlePane ? rightPanelView : "agent", surface);
+  }, [activeSessionId, singlePane, rightPanelView, surface, transitionKeyboardProxy]);
 
   useEffect(() => {
     const proxy = keyboardProxy;
@@ -1244,7 +1300,11 @@ function AppContent({
       const ws = workspaces.find((w) => w.sessions.some((s) => s.id === sessionId));
       if (ws) {
         const picked = ws.sessions.find((s) => s.id === sessionId);
-        transitionKeyboardProxy(sessionId, sessionId === activeSessionId && singlePane ? rightPanelView : "agent");
+        transitionKeyboardProxy(
+          sessionId,
+          sessionId === activeSessionId && singlePane ? rightPanelView : "agent",
+          drawsCards(picked) ? "structured" : "terminal",
+        );
         if (route) navigate(route);
         // iOS does not permit a session's asynchronously mounted terminal
         // input to inherit this sidebar tap's keyboard authorization. The
@@ -1256,9 +1316,12 @@ function AppContent({
           // input on iOS (#3285). Start it as a monitoring view until that
           // separate transport race is fixed; other terminal agents remain
           // safe to auto-open.
-          if (picked && usableAgentProfile(picked.agent_profile).mobile_monitor_only && picked.view !== "structured") {
+          if (picked && usableAgentProfile(picked.agent_profile).mobile_monitor_only && !drawsCards(picked)) {
             closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard) {
+          } else if (
+            webSettings.autoOpenKeyboard &&
+            (!picked || selectionRaisesKeyboard(picked, drawnSurface(picked)))
+          ) {
             focusKeyboardProxy();
             if (picked?.view === "structured") setPendingTerminalFocus("composer");
           }
@@ -1286,6 +1349,8 @@ function AppContent({
       singlePane,
       rightPanelView,
       focusSessionId,
+      drawsCards,
+      drawnSurface,
     ],
   );
 
@@ -1294,14 +1359,18 @@ function AppContent({
     if (ws) {
       const picked = ws.sessions.find((s) => s.id === sessionId);
       if (picked) {
-        transitionKeyboardProxy(picked.id, picked.id === activeSessionId && singlePane ? rightPanelView : "agent");
+        transitionKeyboardProxy(
+          picked.id,
+          picked.id === activeSessionId && singlePane ? rightPanelView : "agent",
+          drawsCards(picked) ? "structured" : "terminal",
+        );
         navigate(`/session/${encodeURIComponent(picked.id)}`);
         // See handleSelectSession: keep focus on the persistent keyboard input
         // until the selected surface can receive it.
         if (isCoarse) {
-          if (usableAgentProfile(picked.agent_profile).mobile_monitor_only && picked.view !== "structured") {
+          if (usableAgentProfile(picked.agent_profile).mobile_monitor_only && !drawsCards(picked)) {
             closeKeyboardProxy();
-          } else if (webSettings.autoOpenKeyboard) {
+          } else if (webSettings.autoOpenKeyboard && selectionRaisesKeyboard(picked, drawnSurface(picked))) {
             focusKeyboardProxy();
             if (picked.view === "structured") setPendingTerminalFocus("composer");
           }
@@ -1310,7 +1379,7 @@ function AppContent({
           focusAgentInput(picked);
         }
       } else {
-        transitionKeyboardProxy(null, "agent");
+        transitionKeyboardProxy(null, "agent", "terminal");
         navigate("/");
       }
     }
@@ -1697,7 +1766,6 @@ function AppContent({
         yoloMode: latest?.yolo_mode,
         sandboxEnabled: latest?.is_sandboxed,
         profile,
-        group: latest?.group_path || undefined,
         worktreeEnabled: registered?.overrides?.worktree_enabled,
       });
       setShowSessionWizard(true);
@@ -1705,7 +1773,7 @@ function AppContent({
     [sessions, projects, requireProjectProfile],
   );
 
-  // A Session like `session` in its Project: same Agent and Group in Structured view, other fields from the defaults.
+  // A Session like `session` in its Project: same Agent in Structured view, other fields from the defaults.
   const newSessionLike = useCallback(
     (session: SessionResponse): NewSessionLike | undefined => {
       if (caps.readOnly) return undefined;
@@ -1723,7 +1791,6 @@ function AppContent({
             path: repoPath,
             tool: session.tool,
             profile,
-            group: session.group_path || undefined,
             worktreeEnabled: registered?.overrides?.worktree_enabled,
             useStructuredView: true,
           });
@@ -1814,8 +1881,9 @@ function AppContent({
         toastBus.handler?.error(result.error ?? "Failed to register project");
         return;
       }
+      const created = result.project;
       await refreshProjects();
-      setProjectForm({ editProject: result.project, profile });
+      setProjectForm((current) => current ?? { editProject: created, profile });
     },
     [projects, refreshProjects, requireProjectProfile],
   );
@@ -1863,13 +1931,13 @@ function AppContent({
       if (view !== rightPanelView && !confirmFileEditPanes([null])) return;
       if (view === "files") reportFeatureUse("files_pane");
       if (view === "agents") reportFeatureUse("agents_pane");
-      transitionKeyboardProxy(activeSessionId, view);
+      transitionKeyboardProxy(activeSessionId, view, surface);
       // The picker's Paired terminal entry is the active Session's primary shell.
       if (view === "paired") setMobileShell(null);
       setRightPanelView(view);
       setPickerOpen(false);
     },
-    [activeSessionId, rightPanelView, transitionKeyboardProxy],
+    [activeSessionId, rightPanelView, transitionKeyboardProxy, surface],
   );
 
   // On a phone the Diff tab toggles with the Agent.
@@ -2238,7 +2306,7 @@ function AppContent({
           setShowSessionWizard(false);
           setShowHelp(false);
           // Settings dialogs handle Escape after this capture-phase shortcut.
-          if (showSettings && !document.querySelector('[aria-modal="true"]')) handleCloseSettings();
+          if (showSettings && shownModals().length === 0) handleCloseSettings();
           setShowAbout(false);
           if (!isFileEditorOpen()) setSelectedFile(null);
         },
@@ -2422,6 +2490,7 @@ function AppContent({
     // An installed dashboard on a phone cannot open a second window.
     onOpenFocusWindow: isCoarse ? undefined : openFocusWindow,
     onExitFocusMode: exitFocusMode,
+    deviceSurface: surfaceChoice,
   });
 
   const openSettings = useCallback(
@@ -2436,6 +2505,7 @@ function AppContent({
   const settingsCommands = useSettingsCommands({
     open: showPalette,
     readOnly: caps.readOnly,
+    daemonPlatform: serverAbout?.platform,
     onOpenSettingsTab: openSettingsTab,
   });
   const { actions: pluginCommandActions, overlay: pluginLinkPicker } = usePluginCommands(
@@ -2571,22 +2641,27 @@ function AppContent({
                     ? { id: MAIN_VIEW_IDS.agentPanel, role: "tabpanel", "aria-labelledby": MAIN_VIEW_IDS.agentTab }
                     : {})}
                 >
-                  {activeSession?.view === "structured" ? (
+                  {surface === "structured" ? (
                     <StructuredSessionStack
                       onDeleteCreating={caps.readOnly ? undefined : handleDeleteSession}
                       active={!fileShown}
                       activeSessionId={activeSessionId!}
-                      sessions={sessions.filter((session) => session.view === "structured")}
+                      sessions={structuredSessions}
                       persistent={webSettings.persistentStructuredViews}
                       maxPersistentViews={webSettings.maxPersistentStructuredViews}
                       renderSession={(session, active, selected) => (
                         <StructuredView
                           active={active}
                           selected={selected}
+                          feedOnly={session.view !== "structured"}
                           sessionId={session.id}
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          accessRequest={session.access_request}
+                          accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
+                          accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
+                          onSessionMutation={applySessionMutation}
                           settingsHref={autoResumeSettingsHref(session.profile, serverAbout)}
                           agentDefaultsHref={agentDefaultsHref(session.profile, serverAbout)}
                           onOpenSettings={openSettings}
@@ -2743,7 +2818,7 @@ function AppContent({
           cityhall={caps.cityhall}
           theme={resolvedTheme}
           link={searchParams.get("link")}
-          selectedSessionId={activeSessionId}
+          selectedSessionId={searchParams.get("session")}
           onSelectSession={selectPluginPageSession}
           renderSession={() => {
             if (!sessionsLoaded) return { title: "", view: <MainPaneSkeleton /> };
@@ -2789,50 +2864,53 @@ function AppContent({
     }
     if (showSettings) {
       return (
-        <SettingsView
-          banner={singlePane ? bannerStack : undefined}
-          tab={settingsTab}
-          onClose={handleCloseSettings}
-          onSelectTab={(t) => {
-            const p = searchParams.get("profile");
-            // Marks a tab opened from the mobile section list, so its Back pops to it.
-            navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
-              state: { fromSettingsList: settingsTab === null },
-            });
-          }}
-          onShowList={() => {
-            if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
-              navigate(-1);
-              return;
+        <SettingsRedirect tab={settingsTab} cityhall={caps.cityhall}>
+          <SettingsView
+            banner={singlePane ? bannerStack : undefined}
+            tab={settingsTab}
+            onClose={handleCloseSettings}
+            onSelectTab={(t) => {
+              const p = searchParams.get("profile");
+              // Marks a tab opened from the mobile section list, so its Back pops to it.
+              navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
+                state: { fromSettingsList: settingsTab === null },
+              });
+            }}
+            onShowList={() => {
+              if ((location.state as { fromSettingsList?: boolean } | null)?.fromSettingsList) {
+                navigate(-1);
+                return;
+              }
+              const p = searchParams.get("profile");
+              navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
+            }}
+            onServerAboutRefresh={async () => {
+              await refreshServerAbout();
+              await refreshProjects();
+            }}
+            profile={searchParams.get("profile")}
+            historyKey={location.key}
+            onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
+            presetFocus={
+              searchParams.get("preset_provider") && searchParams.get("preset_criterion")
+                ? {
+                    providerId: searchParams.get("preset_provider")!,
+                    criterion: searchParams.get("preset_criterion")!,
+                    returnToSuggestions: searchParams.get("from") === "suggestions",
+                  }
+                : undefined
             }
-            const p = searchParams.get("profile");
-            navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
-          }}
-          onServerAboutRefresh={async () => {
-            await refreshServerAbout();
-            await refreshProjects();
-          }}
-          profile={searchParams.get("profile")}
-          historyKey={location.key}
-          onOpenSuggestions={(dismissed) => navigate(dismissed ? "/suggestions?dismissed=1" : "/suggestions")}
-          presetFocus={
-            searchParams.get("preset_provider") && searchParams.get("preset_criterion")
-              ? {
-                  providerId: searchParams.get("preset_provider")!,
-                  criterion: searchParams.get("preset_criterion")!,
-                  returnToSuggestions: searchParams.get("from") === "suggestions",
-                }
-              : undefined
-          }
-          field={searchParams.get("field")}
-          onSelectProfile={(p) => {
-            const next = new URLSearchParams(searchParams);
-            next.set("profile", p);
-            setSearchParams(next, { replace: true });
-          }}
-          readOnly={caps.readOnly}
-          cityhall={caps.cityhall}
-        />
+            field={searchParams.get("field")}
+            onSelectProfile={(p) => {
+              const next = new URLSearchParams(searchParams);
+              next.set("profile", p);
+              setSearchParams(next, { replace: true });
+            }}
+            readOnly={caps.readOnly}
+            cityhall={caps.cityhall}
+            daemonPlatform={serverAbout?.platform}
+          />
+        </SettingsRedirect>
       );
     }
 
@@ -2907,6 +2985,7 @@ function AppContent({
           onStartSession={(id) => void handleStartSession(id)}
           onDeleteSession={caps.readOnly ? undefined : handleDeleteSession}
           onRestoreTrashed={(id) => handleRestoreSession(trashedWorkspaceRestoreIds(workspaces, id))}
+          onSessionMutation={applySessionMutation}
           readOnly={caps.readOnly}
           view={rightPanelView}
           pluginPanes={pluginPanes}
@@ -2929,6 +3008,8 @@ function AppContent({
             mobileShellShown && setShellMode(mobileShellShown.sessionId, mobileShellShown.index, mode)
           }
           pairedMounted={pairedMounted}
+          surface={surface}
+          cardSessions={deviceSurface.cardSessions}
           activeSession={activeSession ?? null}
           activeSessionId={activeSessionId}
           sessions={sessions}
@@ -3239,7 +3320,9 @@ function AppContent({
                     onToggleRepo={sidebar.toggleRepoCollapsed}
                     onToggleGroup={sidebar.toggleGroupCollapsed}
                     onNew={(prefill) => {
-                      setWizardPrefill(prefill?.group ? { group: prefill.group } : undefined);
+                      setWizardPrefill(
+                        prefill?.scratch ? { scratch: true } : prefill?.group ? { group: prefill.group } : undefined,
+                      );
                       setShowSessionWizard(true);
                     }}
                     onGroupCreated={refreshSessions}

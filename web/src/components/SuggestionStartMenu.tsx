@@ -276,7 +276,7 @@ export function StartMenu({
   );
 }
 
-/** "Start in… ▾" for a repo with no Project yet: picking one links the repo and starts. */
+/** "Start in… ▾" for a repo with no linked Project: picking one links the repo and starts. */
 export function StartInMenu({
   disabled,
   title,

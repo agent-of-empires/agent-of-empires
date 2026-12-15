@@ -105,7 +105,7 @@ mod tests {
         let declared = detector("declared-agent").expect("declared agent has a detector");
         let detect = |screen: &str| {
             declared
-                .detect(screen, &super::super::Observation::new("", None))
+                .detect(screen, &super::super::Observation::new("", None, true))
                 .status
         };
         assert_eq!(detect("Working…\nproceed?"), Some(Status::Waiting));
@@ -136,9 +136,34 @@ mod tests {
         }
         assert_eq!(
             declared
-                .detect(&screen, &super::super::Observation::new("", None))
+                .detect(&screen, &super::super::Observation::new("", None, true))
                 .status,
             Some(Status::Waiting)
+        );
+        install(Vec::new());
+    }
+
+    /// A whole-capture match may be scrollback an agent that has exited left
+    /// behind, so a declared rule must not claim the agent's live chrome: a
+    /// `waiting` rule that did would skip the shell check in `status_update` and
+    /// publish Waiting while a live shell owns the pane.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_declared_rule_does_not_claim_the_live_chrome() {
+        install(vec![(
+            "declared-not-chrome".to_string(),
+            vec![contains(Status::Waiting, "proceed?")],
+        )]);
+        let declared = detector("declared-not-chrome").expect("detector");
+        let mut screen = String::from("proceed?\n");
+        for line in 0..40 {
+            screen.push_str(&format!("log line {line}\n"));
+        }
+        let detection = declared.detect(&screen, &super::super::Observation::new("", None, true));
+        assert_eq!(detection.status, Some(Status::Waiting));
+        assert!(
+            !detection.visible,
+            "scrollback evidence is not the agent's live chrome"
         );
         install(Vec::new());
     }
@@ -197,7 +222,7 @@ mod tests {
     fn replacing_rules_changes_the_observation_key() {
         let key = |agent: &str| {
             detector(agent).map(|detector| {
-                detector.observation_key(&super::super::Observation::new("π", None))
+                detector.observation_key(&super::super::Observation::new("π", None, true))
             })
         };
         install(vec![(

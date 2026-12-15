@@ -14,6 +14,7 @@ const PAGE = {
   icon: "kanban",
   url: "/api/plugins/acme.kit/pages/board",
   capabilities: ["session.read"],
+  split_view: true,
 };
 
 const WRITE_PAGE = { ...PAGE, capabilities: ["session.read", "session.write"] };
@@ -220,6 +221,54 @@ test.describe("Plugin pages (#4460)", () => {
     await page.goBack();
     await expect(page).toHaveURL("/session/sess-a");
     await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
+  });
+
+  test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
+    page,
+  }) => {
+    const SIDEBAR_PAGE = {
+      ...PAGE,
+      id: "stats",
+      title: "Stats",
+      icon: "chart-line",
+      url: "/api/plugins/acme.kit/pages/stats",
+      placement: "sidebar",
+    };
+    await mockApis(page, [{ ...PAGE, placement: "header" }, SIDEBAR_PAGE]);
+    await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+    await page.route(`**${SIDEBAR_PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: FIXTURE }),
+    );
+    await page.goto("/session/sess-a");
+    const banner = page.getByRole("banner");
+    const sidebarRow = page.getByRole("navigation", { name: "Sidebar actions" }).getByRole("button", { name: "Stats" });
+    await expect(sidebarRow).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
+
+    // The open page hides the sidebar, so the header lists it as the current page, and keyboard focus moves there
+    // from the row that unmounted.
+    await sidebarRow.focus();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL("/plugins/acme.kit/stats");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
+    await expect(headerStats).toHaveAttribute("aria-current", "page");
+    await expect(headerStats).toBeFocused();
+
+    // Back brings the row back and removes the focused header button, so focus returns to the row.
+    await page.goBack();
+    await expect(sidebarRow).toBeVisible();
+    await expect(sidebarRow).toBeFocused();
+    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(sidebarRow).toBeHidden();
+    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("topbar-menu").click();
+    const drawer = page.getByRole("navigation", { name: "Plugin pages" });
+    await expect(drawer.getByRole("button")).toHaveText(["Board", "Stats"]);
+    await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
   });
 
   test("the palette lists the page; an unknown page shows an empty state", async ({ page }) => {
@@ -429,6 +478,73 @@ test.describe("Plugin pages (#4460)", () => {
     trashFails = false;
     await failed.getByRole("button", { name: "Retry" }).click();
     await expect(failed).toHaveCount(0, { timeout: 10_000 });
+  });
+
+  test("a page without split_view has no toggle, and openSession opens even an unloaded session's route", async ({
+    page,
+  }) => {
+    await mockApis(page, [{ ...PAGE, split_view: false }]);
+    const headers = { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" };
+    await page.route(/\/api\/sessions\?state=untrashed$/, (r) =>
+      r.fulfill({ headers, json: { sessions: [], workspace_ordering: [], trashed_count: 1 } }),
+    );
+    // Failing the Trash read shows that the route ran its own lookup for the session.
+    await page.route(/\/api\/sessions\?state=trashed$/, (r) => r.fulfill({ status: 500, body: "boom" }));
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+    await page.route("**/api/plugins/*/action", (r) => r.fulfill({ status: 202, json: { ok: true } }));
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    await expect(page.getByRole("button", { name: "Split view" })).toHaveCount(0);
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    // Not awaiting the reply: navigating away detaches the frame first.
+    await frame.evaluate("void call('openSession', { id: 'sess-trashed' })");
+    await expect(page).toHaveURL("/session/sess-trashed");
+    await expect(page.getByTestId("trash-read-failed")).toBeVisible({ timeout: 10_000 });
+  });
+
+  test("an old split bookmark on a page without split_view never opens its session or marks it read", async ({
+    page,
+  }) => {
+    const plain = { ...PAGE, split_view: false };
+    await mockApis(page, [plain]);
+    await page.route(/\/api\/sessions(\?.*)?$/, (r) => {
+      if (r.request().method() !== "GET") return r.fallback();
+      const unread = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", unread: true };
+      return r.fulfill({
+        headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
+        json: { sessions: [sessionResponse(unread)], workspace_ordering: [] },
+      });
+    });
+    // Pages land after the list: the order in which `?session=` alone used to mark the session read.
+    let releasePages!: () => void;
+    const pagesReleased = new Promise<void>((resolve) => (releasePages = resolve));
+    await page.route("**/api/plugins/ui-state", async (r) => {
+      await pagesReleased;
+      await r.fulfill({ json: { entries: [], notifications: [], pages: [plain] } });
+    });
+    const writes: string[] = [];
+    page.on("request", (req) => {
+      if (req.method() !== "GET" && new URL(req.url()).pathname.startsWith("/api/sessions/sess-a")) {
+        writes.push(`${req.method()} ${new URL(req.url()).pathname}`);
+      }
+    });
+    // Not in the sandboxed page frame, which has no storage.
+    await page.addInitScript(() => {
+      if (window === window.top) localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    });
+
+    await page.goto("/plugins/acme.kit/board?session=sess-a");
+    // The unread session counts as needing you once the list has rendered.
+    await expect(page.getByTestId("topbar-attention-live-region")).toHaveText("1 needs you");
+    releasePages();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
+    expect(writes).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {

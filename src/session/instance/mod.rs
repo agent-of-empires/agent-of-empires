@@ -5,7 +5,7 @@
 //! and adds its own `impl Instance` block.
 
 use crate::session::CaptureStorage;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
@@ -223,10 +223,7 @@ pub struct HookStamp {
 /// session (#3642).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DetectionState {
-    /// tmux's last-output timestamp for the pane at the last capture. A pane
-    /// that has drawn nothing since cannot have changed, so the capture is
-    /// skipped and the previous verdict stands: a parked session costs one
-    /// batched format read per poll rather than a subprocess.
+    /// tmux's last-output timestamp at the last capture.
     pub activity: Option<i64>,
     /// The wall-clock second in which the last capture was taken, stamped
     /// before it rather than after. `activity` has one-second granularity, so
@@ -236,6 +233,8 @@ pub struct DetectionState {
     /// end of that second. A clock that never satisfies that degrades to
     /// capturing every poll, which is the pre-gate behavior.
     pub captured_at: Option<i64>,
+    /// Whether the pane was dead at the last capture.
+    pub pane_dead: bool,
     /// The manifest rule that decided the last detection, for the
     /// status-change log. Names why a session is in the state it is in, which
     /// is what a wrong-state report needs and what a fingerprint of pane
@@ -294,6 +293,9 @@ pub struct PendingInitialTurn {
         skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
     )]
     pub origin: crate::daemon::PromptOrigin,
+    /// The session that created this one over MCP, recorded as the turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
 }
 
 impl PendingInitialTurn {
@@ -581,6 +583,10 @@ pub struct Instance {
         skip_serializing_if = "aoe_daemon_client::McpAccess::is_inherit"
     )]
     pub mcp_access: aoe_daemon_client::McpAccess,
+    /// Sessions the user linked to this one, so `tree` reach covers them without a shared
+    /// parent. Both sides hold the link; either side dropping it ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
     #[serde(default)]
     pub command: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -613,6 +619,10 @@ pub struct Instance {
     /// different concept with a different type and lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_entered_at: Option<Timestamp>,
+    /// The latest transition into `Idle`, kept after the session leaves Idle. Only moves
+    /// forward; the Last activity sort reads it where `idle_entered_at` would reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_idle_at: Option<Timestamp>,
     /// The absolute agent program the last host launch ran, when native launch resolved it. It is
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -787,6 +797,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub queued_prompt_next_seq: u64,
 
+    /// Digests of submission IDs that left the queue or began a worker handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_receipts: Option<BTreeMap<String, crate::acp::dispatch::PromptReceipt>>,
+
     /// Explicit ACP approval-mode id this session should run under (#2897),
     /// applied via `session/set_mode` after every worker (re)spawn, taking
     /// precedence over the legacy `yolo_mode` bool (which stays authoritative
@@ -905,22 +919,21 @@ pub struct Instance {
     #[serde(skip)]
     pub(crate) force_fresh_next_launch: bool,
 
-    /// Runtime-only, launch-scoped: a restart replaced `extra_args`, so their
-    /// positional words are input this launch still has to deliver, not a replay
-    /// of the startup prompt the conversation already received. Only the
-    /// restart handler sets it, on the row it launches; never serialized.
+    /// Runtime-only, launch-scoped: the leading positional words of `extra_args` the
+    /// outgoing launch already delivered. `None` strips every positional word;
+    /// `Some(words)` drops only those. Set by the restart handler; never serialized.
     #[serde(skip)]
-    pub(crate) extra_args_replaced: bool,
+    pub(crate) extra_args_delivered_turns: Option<Vec<String>>,
 
     /// Runtime-only, launch-scoped: the `extra_args` the restart replaced, so a launch
     /// that never started can put them back and keep the prompt undelivered.
     #[serde(skip)]
     pub(crate) replaced_extra_args: Option<String>,
 
-    /// Runtime-only, launch-scoped: a restart replaced the stored command, whose positional
-    /// words are input this launch still has to deliver.
+    /// Runtime-only, launch-scoped: the same as `extra_args_delivered_turns`, for the
+    /// stored command.
     #[serde(skip)]
-    pub(crate) command_replaced: bool,
+    pub(crate) command_delivered_turns: Option<Vec<String>>,
 
     /// Runtime-only, launch-scoped: the command the restart replaced, kept for the same
     /// reason as `replaced_extra_args`.

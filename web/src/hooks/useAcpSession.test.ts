@@ -3,12 +3,19 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { emptyAcpState } from "../lib/acpTypes";
+import { emptyAcpState, type PromptAttachmentInput } from "../lib/acpTypes";
 import { STATE_TTL_MS, STORAGE_KEY_PREFIX, getLiveQueueCount } from "../lib/acpStateStorage";
-import { listServerQueue, reportAcpInteraction, type ServerQueuedPrompt } from "../lib/api";
+import {
+  listServerQueue,
+  reportAcpInteraction,
+  setSessionSnooze,
+  WRITE_RECEIPT_DEADLINE_MS,
+  type ServerQueuedPrompt,
+} from "../lib/api";
 import { RUNTIME_PROTOCOL_VERSION } from "../lib/generated/runtimeProtocol";
+import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
-import { cacheGet, cacheSet } from "./acpSession/stateCache";
+import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
 import {
   FakeWebSocket,
@@ -26,8 +33,14 @@ import { clearAcpCache, pendingRowIds, pendingRowsChanged, useAcpSession } from 
 
 vi.mock("../lib/api", async (importActual) => {
   const actual = await importActual<typeof import("../lib/api")>();
-  return { ...actual, reportAcpInteraction: vi.fn(), listServerQueue: vi.fn(actual.listServerQueue) };
+  return {
+    ...actual,
+    reportAcpInteraction: vi.fn(),
+    listServerQueue: vi.fn(actual.listServerQueue),
+    setSessionSnooze: vi.fn(actual.setSessionSnooze),
+  };
 });
+vi.mock("../lib/toastBus", { spy: true });
 
 type HookArgs = Parameters<typeof useAcpSession>;
 
@@ -172,6 +185,8 @@ describe("reconnect (#1130)", () => {
     lastSocket().message({
       kind: "transcript_snapshot",
       rows: [{ id: "r1", kind: "user_prompt", at: "t", text: "hi" }],
+      base_seq: 0,
+      has_more_history: false,
     });
     expect(result.current.state.activity).toMatchObject([{ id: "r1", text: "hi" }]);
   });
@@ -328,7 +343,7 @@ describe("reconnect (#1130)", () => {
     expect(sockets).toHaveLength(2);
     for (const socket of sockets) {
       const params = new URL(socket.url).searchParams;
-      expect(params.get("projection")).toBe("web");
+      expect(params.has("projection")).toBe(false);
       expect(params.has("frames")).toBe(false);
     }
     expect(calls.some((c) => new URL(c.url, "http://x").searchParams.has("since"))).toBe(true);
@@ -395,7 +410,7 @@ describe("persisted state hydration", () => {
     expect(sockets).toHaveLength(1);
     const params = new URL(sockets[0]!.url).searchParams;
     expect(params.get("since")).toBe(String(since));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
   });
 
@@ -460,7 +475,7 @@ describe("persisted state hydration", () => {
   });
 });
 
-describe("lightweight control projection", () => {
+describe("background agents in reduced_state", () => {
   it("keeps full background-agent details through reconnect without replayed agent events", async () => {
     const sid = "sess-web-agents";
     let highestSeq = 0;
@@ -470,7 +485,7 @@ describe("lightweight control projection", () => {
         : undefined,
     );
     const { result } = await openSession(sid);
-    expect(new URL(lastSocket().url).searchParams.get("projection")).toBe("web");
+    expect(new URL(lastSocket().url).searchParams.has("projection")).toBe(false);
     lastSocket().message({
       session_id: sid,
       seq: 10,
@@ -540,6 +555,21 @@ describe("lightweight control projection", () => {
         turn_active: false,
         cancelling: false,
         compacting: false,
+        background_agents: [
+          {
+            agent_id: "agent-1",
+            tool_call_id: "tool-1",
+            description: "inspect code",
+            prompt: "complete original instructions",
+            model: "test-model",
+            status: "completed",
+            started_at: "2026-01-01T00:00:00Z",
+            ended_at: "2026-01-01T00:00:01Z",
+            tool_count: 1,
+            tools,
+            result: "complete final report",
+          },
+        ],
       },
     };
     lastSocket().message(webSnapshot);
@@ -562,7 +592,7 @@ describe("lightweight control projection", () => {
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     const params = new URL(lastSocket().url).searchParams;
     expect(params.get("since")).toBe(String(highestSeq));
-    expect(params.get("projection")).toBe("web");
+    expect(params.has("projection")).toBe(false);
     expect(params.has("frames")).toBe(false);
     expect(calls.filter((call) => call.url.includes("/acp/replay")).length).toBeGreaterThan(replayCount);
 
@@ -572,6 +602,210 @@ describe("lightweight control projection", () => {
     expect(result.current.status).toBe("open");
     expect(result.current.state.lastSeq).toBe(highestSeq);
     expect(result.current.state.backgroundAgents).toEqual(agentsBeforeReconnect);
+  });
+});
+
+describe("bounded reset snapshot (#6787)", () => {
+  const row = (id: string) => ({ id, kind: "user_prompt" as const, at: "t", text: id });
+  const ids = (r: { current: { state: { activity: { id: string }[] } } }) => r.current.state.activity.map((a) => a.id);
+  const cached = (sid: string, lastSeq: number, activity: ReturnType<typeof row>[]) =>
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${sid}`,
+      JSON.stringify({
+        savedAt: Date.now(),
+        state: { ...emptyAcpState(), lastSeq, oldestSeq: 1, activity: activity.map((r) => ({ ...r })) },
+      }),
+    );
+  const snapshot = (rows: string[], seq: number, baseSeq: number, hasMoreHistory: boolean) => ({
+    kind: "transcript_snapshot",
+    rows: rows.map(row),
+    seq,
+    base_seq: baseSeq,
+    has_more_history: hasMoreHistory,
+  });
+  // The tail request is the only `before=` rows read on a dial that starts from a cached cursor.
+  const tailFake = (tailIds: string[], failTail: boolean | "reject" = false) => {
+    const tailCalls: string[] = [];
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const rows = params.get("view") === "rows";
+      if (params.has("before")) {
+        tailCalls.push(url);
+        if (failTail === "reject") throw new TypeError("network down");
+        if (failTail) return new Response("boom", { status: 500 });
+      }
+      return json({
+        frames: [],
+        rows: rows && params.has("before") ? tailIds.map(row) : [],
+        lost: false,
+        highest_seq: params.has("before") ? 2000 : 100,
+        next_cursor: params.has("before") ? 1500 : 100,
+        has_more: params.has("before"),
+      });
+    });
+    return tailCalls;
+  };
+
+  it("drops the stale cached rows and reloads the tail when history is bounded", async () => {
+    cached("sess-bounded", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1", "snap-1"]);
+    const { result } = await openSession("sess-bounded");
+    expect(ids(result)).toEqual(["old-1", "old-2"]);
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1", "snap-2"]);
+    });
+    expect(tailCalls.length).toBeGreaterThan(0);
+    expect(result.current.state.oldestSeq).toBe(1500);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps only the snapshot, with base_seq as the older-page hint, when the tail fails", async () => {
+    cached("sess-bounded-fail", 100, [row("old-1"), row("old-2")]);
+    tailFake([], true);
+    const { result } = await openSession("sess-bounded-fail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("keeps the snapshot, with base_seq as the older-page hint, when the tail request rejects", async () => {
+    cached("sess-bounded-reject", 100, [row("old-1")]);
+    tailFake([], "reject");
+    const { result } = await openSession("sess-bounded-reject");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["snap-1", "snap-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1901);
+    expect(result.current.hasMoreOlder).toBe(true);
+  });
+
+  it("drops a snapshot that lies wholly below the reloaded tail", async () => {
+    cached("sess-below-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 5000 : 100,
+        next_cursor: tail ? 4001 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-below-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(4001);
+  });
+
+  it("drops a snapshot whose head sits right below the reloaded tail", async () => {
+    cached("sess-adjacent-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2501 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-adjacent-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2501);
+  });
+
+  it("leaves sparse snapshot rows to paging when the tail scan began below the snapshot head", async () => {
+    cached("sess-sparse-tail", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      return json({
+        frames: [],
+        rows: tail && params.get("view") === "rows" ? [row("tail-1"), row("tail-2")] : [],
+        lost: false,
+        highest_seq: tail ? 2600 : 100,
+        next_cursor: tail ? 2401 : 100,
+        has_more: tail,
+      });
+    });
+    const { result } = await openSession("sess-sparse-tail");
+
+    lastSocket().message(snapshot(["snap-1", "snap-2"], 2500, 2000, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "tail-2"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(2401);
+  });
+
+  it("takes the older cursor and has_more from the rows response, not the frames response", async () => {
+    cached("sess-split-cursor", 100, [row("old-1")]);
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const params = new URL(url, "http://x").searchParams;
+      const tail = params.has("before");
+      const rows = params.get("view") === "rows";
+      return json({
+        frames: [],
+        rows: tail && rows ? [row("tail-1")] : [],
+        lost: false,
+        highest_seq: tail ? 2000 : 100,
+        next_cursor: tail ? (rows ? 1800 : 1500) : 100,
+        has_more: tail && !rows,
+      });
+    });
+    const { result } = await openSession("sess-split-cursor");
+
+    lastSocket().message(snapshot(["tail-1", "snap-1"], 2000, 1900, true));
+    await vi.waitFor(async () => {
+      await flushAsync();
+      expect(ids(result)).toEqual(["tail-1", "snap-1"]);
+    });
+    expect(result.current.state.oldestSeq).toBe(1800);
+    expect(result.current.hasMoreOlder).toBe(false);
+  });
+
+  it("keeps the rows held when the snapshot is not a bounded reset", async () => {
+    cached("sess-resume", 100, [row("old-1"), row("old-2")]);
+    const tailCalls = tailFake(["tail-1"]);
+    const { result } = await openSession("sess-resume");
+    expect(new URL(lastSocket().url).searchParams.get("since")).toBe("100");
+    tailCalls.length = 0;
+
+    lastSocket().message(snapshot(["old-2", "new-1"], 110, 100, false));
+    await flushAsync();
+    expect(ids(result)).toEqual(["old-1", "old-2", "new-1"]);
+    expect(tailCalls).toHaveLength(0);
+    expect(result.current.state.oldestSeq).toBe(1);
   });
 });
 
@@ -624,7 +858,7 @@ describe("mid-turn cache recovery (#4530)", () => {
     await waitFor(() => expect(reads).toBe(4), { timeout: 2000 });
     await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 2000 });
     lastSocket().open();
-    lastSocket().message({ kind: "transcript_snapshot", rows: [] });
+    lastSocket().message({ kind: "transcript_snapshot", rows: [], base_seq: 0, has_more_history: false });
     expect(firstSocket.readyState).toBe(FakeWebSocket.CLOSED);
     expect(result.current.state.activity.map((row) => row.id)).toEqual(rows.map((row) => row.id));
     expect(result.current.state.oldestSeq).toBe(1);
@@ -1250,21 +1484,141 @@ describe("sendPrompt outcomes", () => {
   });
 
   it.each([
-    ["a 500", () => new Response("boom", { status: 500 })],
+    ["a 500", 1, () => new Response("boom", { status: 500 })],
     [
       "a network exception",
+      2,
       () => {
         throw new TypeError("Failed to fetch");
       },
     ],
-  ])("%s does not leave the spinner latched (#3417)", async (_label, respond) => {
+  ])("%s does not leave the spinner latched (#3417)", async (_label, attempts, respond) => {
     calls = installAcpFakes(({ url }) => (url.includes("/acp/prompt") ? respond() : undefined));
     const { result, unmount } = await openSession("s-1");
     await act(() => result.current.sendPrompt("hello"));
-    expect(posts("/acp/prompt")).toHaveLength(1);
+    expect(posts("/acp/prompt")).toHaveLength(attempts);
     expect(result.current.state.turnActive).toBe(false);
     unmount();
     expect(sockets.every((s) => s.readyState === FakeWebSocket.CLOSED)).toBe(true);
+  });
+
+  it("keeps a queued reset visible when a fresh submission replays an uncertain handoff", async () => {
+    const reply = Promise.withResolvers<Response>();
+    const rows: ServerQueuedPrompt[] = [];
+    calls = installAcpFakes(({ url, method, body }) => {
+      if (method === "GET" && url.endsWith("/queue")) return json(rows);
+      if (method === "DELETE" && url.includes("/queue/")) {
+        return new Response("the queue change could not be saved; try again", { status: 500 });
+      }
+      if (url.includes("/acp/prompt")) {
+        if (rows.length) return reply.promise;
+        const { prompt_id: id, text } = JSON.parse(body!) as { prompt_id: string; text: string };
+        rows.push({ id, text, seq: 1, created_at: "2026-01-01T00:00:00.000Z" });
+        throw new TypeError("queue response lost");
+      }
+      return undefined;
+    });
+    const { result } = await openSession("sess-held-reset-replay");
+    let sending = Promise.resolve();
+    act(() => {
+      sending = result.current.sendPrompt("/clear");
+    });
+    await waitFor(() => {
+      expect(posts("/acp/prompt")).toHaveLength(2);
+      expect(result.current.state.turnActive).toBe(false);
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear" }]);
+    });
+    await flushAsync();
+    const lists = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
+    const listed = lists();
+    rows[0]!.held = true;
+    await act(async () => {
+      reply.resolve(json({ disposition: "replayed", outcome: "delivery_unknown" }, 202));
+      await sending;
+    });
+    await waitFor(() => {
+      expect(lists()).toBeGreaterThan(listed);
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, text: "/clear", held: true }]);
+      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+    });
+    act(() => result.current.removeQueuedPrompt(rows[0]!.id));
+    expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
+    await waitFor(() => expect(result.current.state.lastError).toMatch(/could not remove/i));
+  });
+
+  it.each([204, 403, 500])("keeps the held row visible until Clear all settles with %i", async (status) => {
+    const reply = Promise.withResolvers<Response>();
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const rows: ServerQueuedPrompt[] = [
+      { id: "reset", text: "/clear", held: true, seq: 0, created_at: createdAt },
+      { id: "after", text: "follow-up", seq: 1, created_at: createdAt },
+    ];
+    calls = installAcpFakes(({ url, method }) => {
+      if (!url.endsWith("/queue")) return;
+      if (method === "GET") return json(rows);
+      if (method === "DELETE") return reply.promise;
+    });
+    const { result } = await openSession(`sess-held-clear-${status}`);
+    const queue = () => result.current.state.queuedPrompts;
+    const expected = [{ id: "reset", held: true }, { id: "after" }];
+    await waitFor(() => expect(queue()).toMatchObject(expected));
+
+    act(() => result.current.clearQueue());
+    await waitFor(() => expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/queue"))).toBe(true));
+    const pending = queue();
+
+    const listed = vi.mocked(listServerQueue).mock.calls.length;
+    if (status === 204) rows.splice(0);
+    await act(async () => reply.resolve(new Response(null, { status })));
+    expect(pending).toMatchObject([{ id: "reset", held: true }]);
+    if (status === 204) {
+      await waitFor(() => expect(queue()).toEqual([]));
+    } else {
+      if (status === 500) {
+        await waitFor(() => expect(result.current.queueClearState).toBe("resumable"));
+        expect(queue()).toMatchObject([{ id: "reset", held: true }]);
+        act(() => result.current.resumeAfterClear());
+      } else {
+        expect(reportError).toHaveBeenCalledWith("Could not clear queued messages. Try again.");
+      }
+      await waitFor(() => {
+        expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed);
+        expect(queue()).toMatchObject(expected);
+      });
+    }
+  });
+
+  it.each(["cleared", "delivery_unknown"])("reuses the ID through retry and a %s queue receipt", async (outcome) => {
+    let attempts = 0;
+    calls = installAcpFakes(({ url, method, body }) => {
+      if (url.includes("/acp/prompt")) {
+        if (attempts++ === 0) throw new TypeError("response lost");
+        return new Response("worker_not_ready", { status: 503 });
+      }
+      if (url.endsWith("/queue") && method === "POST") return json({ id: JSON.parse(body!).id, [outcome]: true });
+      return undefined;
+    });
+    const { result } = await openSession("s-1");
+    await act(() => result.current.sendPrompt("same content"));
+    await flushAsync();
+    const [first, retry] = posts("/acp/prompt");
+    const id = JSON.parse(first!.body!).prompt_id;
+    expect(id).toBeTruthy();
+    expect(retry?.body).toEqual(first!.body);
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([{ id, text: "same content" }]);
+    expect(result.current.state.queuedPrompts).toEqual([]);
+    if (outcome === "delivery_unknown") {
+      expect(result.current.state.lastError).toMatch(/could not confirm delivery/i);
+    } else {
+      expect(result.current.state.lastError).toBeNull();
+    }
+
+    await act(() => result.current.sendPrompt("same content"));
+    await flushAsync();
+    const nextId = JSON.parse(posts("/acp/prompt")[2]!.body!).prompt_id;
+    expect(nextId).toBeTruthy();
+    expect(nextId).not.toBe(id);
+    expect(JSON.parse(posts("/queue")[1]!.body!)).toMatchObject({ id: nextId, text: "same content" });
   });
 
   describe("auto-wake (#1581)", () => {
@@ -1494,8 +1848,13 @@ describe("sendPrompt outcomes", () => {
 
 describe("server queue", () => {
   let serverQueue: Map<string, ServerQueuedPrompt>;
+  let otherQueues: Map<string, Map<string, ServerQueuedPrompt>>;
   let serverBusy: boolean;
   let workerDown: boolean;
+  let promptPostHeld: Promise<void> | null;
+  let promptFailures: Map<string, number | "network">;
+  // Outcomes of prompt ids the Daemon already has.
+  let admitted: Map<string, string>;
   // Set to hold the queue list's response until it resolves.
   let queueListHeld: Promise<void> | null;
   let queueListStarted: (() => void) | null;
@@ -1507,10 +1866,13 @@ describe("server queue", () => {
   let deliveredOnPost: Set<string>;
   // Holds a POST before it commits, so a DELETE meanwhile finds nothing.
   let queuePostUncommitted: Promise<void> | null;
+  let dropQueuePostReply: boolean;
   // Holds a DELETE before it is applied.
   let queueDeleteHeld: Promise<void> | null;
+  let queueClearError: number | "network" | null;
   // Holds a PATCH before it is applied.
   let queuePatchHeld: Promise<void> | null;
+  let queuePatchRefusal: { status: number; message: string } | null;
   const row = (id: string, text: string, extra: Partial<ServerQueuedPrompt> = {}): ServerQueuedPrompt => ({
     id,
     seq: serverQueue.size,
@@ -1521,8 +1883,12 @@ describe("server queue", () => {
 
   beforeEach(() => {
     serverQueue = new Map();
+    otherQueues = new Map();
     serverBusy = false;
     workerDown = false;
+    promptPostHeld = null;
+    promptFailures = new Map();
+    admitted = new Map();
     queueListHeld = null;
     queueListStarted = null;
     queueListFails = false;
@@ -1530,17 +1896,23 @@ describe("server queue", () => {
     queuePostStarted = null;
     deliveredOnPost = new Set();
     queuePostUncommitted = null;
+    dropQueuePostReply = false;
     queueDeleteHeld = null;
+    queueClearError = null;
     queuePatchHeld = null;
+    queuePatchRefusal = null;
     vi.mocked(reportAcpInteraction).mockClear();
     vi.mocked(listServerQueue).mockClear();
+    vi.mocked(reportError).mockClear();
     calls = installAcpFakes(({ url, method, body }) => {
+      const sessionId = url.split("/")[3] ?? "";
+      const queue = otherQueues.get(sessionId) ?? serverQueue;
       if (url.includes("/queue")) {
         const item = url.match(/\/queue\/([^/?]+)/)?.[1];
         if (method === "GET") {
           queueListStarted?.();
           if (queueListFails) return new Response("unavailable", { status: 503 });
-          const list = () => json([...serverQueue.values()].sort((a, b) => a.seq - b.seq));
+          const list = () => json([...queue.values()].sort((a, b) => a.seq - b.seq));
           return queueListHeld ? queueListHeld.then(list) : list();
         }
         if (method === "POST" && queuePostUncommitted) {
@@ -1548,61 +1920,829 @@ describe("server queue", () => {
           const held = queuePostUncommitted;
           queuePostStarted?.();
           return held.then(() => {
-            serverQueue.set(parsed.id, row(parsed.id, parsed.text));
-            return json(serverQueue.get(parsed.id));
+            const saved = queue.get(parsed.id) ?? row(parsed.id, parsed.text);
+            queue.set(parsed.id, saved);
+            if (dropQueuePostReply) {
+              dropQueuePostReply = false;
+              throw new TypeError("enqueue reply lost");
+            }
+            return json(saved);
           });
         }
         if (method === "POST") {
           const parsed = JSON.parse(body!) as { id: string; text: string };
-          serverQueue.set(parsed.id, row(parsed.id, parsed.text));
+          const saved = queue.get(parsed.id) ?? row(parsed.id, parsed.text);
+          queue.set(parsed.id, saved);
           queuePostStarted?.();
-          const saved = serverQueue.get(parsed.id);
-          if (deliveredOnPost.delete(parsed.id)) serverQueue.delete(parsed.id);
+          if (deliveredOnPost.delete(parsed.id)) queue.delete(parsed.id);
           return queuePostHeld ? queuePostHeld.then(() => json(saved)) : json(saved);
         }
         if (method === "PATCH" && item) {
           const apply = () => {
-            const existing = serverQueue.get(decodeURIComponent(item));
+            const existing = queue.get(decodeURIComponent(item));
             if (!existing) return new Response("queued prompt not found", { status: 404 });
+            if (queuePatchRefusal) return new Response(queuePatchRefusal.message, { status: queuePatchRefusal.status });
             existing.text = (JSON.parse(body!) as { text: string }).text;
             return new Response(null, { status: 204 });
           };
           return queuePatchHeld ? queuePatchHeld.then(apply) : apply();
         }
-        if (method === "DELETE" && queueDeleteHeld) {
-          const held = queueDeleteHeld;
-          if (!item) {
-            return held.then(() => {
-              serverQueue.clear();
-              return new Response(null, { status: 204 });
-            });
-          }
-          return held.then(() =>
-            serverQueue.delete(decodeURIComponent(item))
-              ? new Response(null, { status: 204 })
-              : new Response("queued prompt not found", { status: 404 }),
-          );
+        if (method === "DELETE") {
+          const apply = () => {
+            if (!item) {
+              if (queueClearError === "network") throw new Error("connection lost");
+              if (queueClearError) return new Response("clear failed", { status: queueClearError });
+              queue.clear();
+            } else if (!queue.delete(decodeURIComponent(item))) {
+              return new Response("queued prompt not found", { status: 404 });
+            }
+            return new Response(null, { status: 204 });
+          };
+          return queueDeleteHeld ? queueDeleteHeld.then(apply) : apply();
         }
-        if (method === "DELETE" && item && !serverQueue.delete(decodeURIComponent(item))) {
-          return new Response("queued prompt not found", { status: 404 });
-        }
-        if (method === "DELETE" && !item) serverQueue.clear();
         return new Response(null, { status: 204 });
       }
-      if (url.includes("/acp/prompt") && workerDown) return new Response("worker_not_ready", { status: 503 });
+      const promptText = url.includes("/acp/prompt") && body ? (JSON.parse(body).text as string) : "";
+      const failure = promptFailures.get(promptText);
+      if (failure) {
+        if (failure !== "network") promptFailures.delete(promptText);
+        const fail = () => {
+          if (failure === "network") throw new TypeError("Failed to fetch");
+          return new Response("rejected", { status: failure });
+        };
+        return promptPostHeld ? promptPostHeld.then(fail) : fail();
+      }
+      const outcome = url.includes("/acp/prompt") && body ? admitted.get(JSON.parse(body).prompt_id) : undefined;
+      if (outcome) return json({ disposition: "replayed", outcome }, 202);
+      if (url.includes("/acp/prompt") && workerDown) {
+        const notReady = () => new Response("worker_not_ready", { status: 503 });
+        return promptPostHeld ? promptPostHeld.then(notReady) : notReady();
+      }
       if (url.includes("/acp/prompt") && body && JSON.parse(body).queued_prompt_id) {
         // The daemon consumes the named row, or reports it already delivered.
-        const consumed = serverQueue.delete(JSON.parse(body).queued_prompt_id);
+        const consumed = queue.delete(JSON.parse(body).queued_prompt_id);
         return consumed ? json({ disposition: "sent" }, 202) : new Response("queued_prompt_gone", { status: 409 });
       }
       if (url.includes("/acp/prompt") && serverBusy) {
         const parsed = JSON.parse(body!) as { prompt_id: string; text: string };
-        serverQueue.set(parsed.prompt_id, row(parsed.prompt_id, parsed.text));
-        return json({ disposition: "queued", queued_id: parsed.prompt_id }, 202);
+        const apply = () => {
+          queue.set(parsed.prompt_id, row(parsed.prompt_id, parsed.text, { seq: queue.size }));
+          return json({ disposition: "queued", queued_id: parsed.prompt_id }, 202);
+        };
+        return promptPostHeld ? promptPostHeld.then(apply) : apply();
       }
-      if (url.includes("/acp/prompt")) return json({ disposition: "sent" }, 202);
+      if (url.includes("/acp/prompt")) {
+        const sent = () => json({ disposition: "sent" }, 202);
+        return promptPostHeld ? promptPostHeld.then(sent) : sent();
+      }
       return undefined;
     });
+  });
+
+  const textsOnServer = (queue = serverQueue) => [...queue.values()].map((prompt) => prompt.text);
+  const clearRequests = (sessionId: string) =>
+    calls.filter((call) => call.method === "DELETE" && call.url === `/api/sessions/${sessionId}/queue`);
+
+  it.each([
+    { via: "/acp/prompt", fallback: false, clearFails: false, expected: ["after clear"] },
+    { via: "/queue fallback", fallback: true, clearFails: false, expected: ["after clear"] },
+    { via: "a refused Clear", fallback: false, clearFails: true, expected: ["in flight", "after clear"] },
+  ])("orders earlier and later sends through $via across a remount", async ({ fallback, clearFails, expected }) => {
+    const id = `sess-clear-admission-${fallback}-${clearFails}`;
+    serverBusy = true;
+    workerDown = fallback;
+    queueClearError = clearFails ? 403 : null;
+    const hook = await openSession(id);
+    const older = Promise.withResolvers<void>();
+    const clear = Promise.withResolvers<void>();
+    if (fallback) queuePostUncommitted = older.promise;
+    else promptPostHeld = older.promise;
+    queueDeleteHeld = clear.promise;
+    let next: Promise<void> | undefined;
+    let reopened: typeof hook;
+    const earlier = hook.result.current.sendPrompt("in flight");
+    try {
+      await waitFor(() => expect(posts(fallback ? "/queue" : "/acp/prompt")).toHaveLength(1));
+      act(() => hook.result.current.clearQueue());
+      hook.unmount();
+      reopened = await openSession(id);
+      next = reopened.result.current.sendPrompt("after clear");
+      await flushAsync();
+      expect(clearRequests(id)).toEqual([]);
+      expect(posts("/acp/prompt")).toHaveLength(1);
+
+      await act(async () => older.resolve());
+      await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
+      expect(textsOnServer()).toEqual(["in flight"]);
+      expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+      expect(posts("/acp/prompt")).toHaveLength(1);
+    } finally {
+      await act(async () => {
+        older.resolve();
+        clear.resolve();
+        await earlier;
+        await next;
+      });
+    }
+    expect(textsOnServer()).toEqual(expected);
+    expect(posts(fallback ? "/queue" : "/acp/prompt")).toHaveLength(2);
+    await waitFor(() =>
+      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(expected),
+    );
+  });
+
+  it.each([false, true])(
+    "cancels Clear before DELETE if an earlier admission stalls (fallback: %s)",
+    async (fallback) => {
+      vi.useFakeTimers();
+      const id = `sess-clear-admission-timeout-${fallback}`;
+      serverQueue.set("old", row("old", "already queued"));
+      serverBusy = true;
+      workerDown = fallback;
+      const hook = await openSession(id);
+      const earlier = Promise.withResolvers<void>();
+      if (fallback) queuePostUncommitted = earlier.promise;
+      else promptPostHeld = earlier.promise;
+      try {
+        act(() => void hook.result.current.sendPrompt("stalled"));
+        await flushAsync();
+        expect(posts(fallback ? "/queue" : "/acp/prompt")).toHaveLength(1);
+        expect(textsOnServer()).toEqual(["already queued"]);
+        queuePostUncommitted = null;
+        promptPostHeld = null;
+
+        act(() => hook.result.current.clearQueue());
+        act(() => void hook.result.current.sendPrompt("new draft"));
+        await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
+        expect(hook.result.current.queueClearState).toBe("pending");
+        expect(clearRequests(id)).toEqual([]);
+        expect(textsOnServer()).toEqual(["already queued"]);
+
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(hook.result.current.queueClearState).toBeNull();
+        expect(posts("/acp/prompt")).toHaveLength(2);
+        expect(textsOnServer()).toEqual(fallback ? ["already queued"] : ["already queued", "new draft"]);
+      } finally {
+        await act(async () => earlier.resolve());
+      }
+      expect(clearRequests(id)).toEqual([]);
+      expect(textsOnServer()).toEqual(
+        fallback ? ["already queued", "stalled", "new draft"] : ["already queued", "new draft", "stalled"],
+      );
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(textsOnServer());
+    },
+  );
+
+  it("ends the wait for an issued DELETE and requires a new submit after its late confirmation", async () => {
+    vi.useFakeTimers();
+    const id = "sess-clear-delete-timeout";
+    serverQueue.set("old", row("old", "already queued"));
+    serverBusy = true;
+    const hook = await openSession(id);
+    const release = Promise.withResolvers<void>();
+    queueDeleteHeld = release.promise;
+    try {
+      act(() => hook.result.current.clearQueue());
+      await flushAsync();
+      expect(clearRequests(id)).toHaveLength(1);
+      const sent = hook.result.current.sendPrompt("new draft");
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+      expect(hook.result.current.queueClearState).toBe("unconfirmed");
+      await sent;
+      await hook.result.current.sendPrompt("new draft");
+      expect(posts("/acp/prompt")).toEqual([]);
+    } finally {
+      await act(async () => release.resolve());
+    }
+    expect(hook.result.current.queueClearState).toBeNull();
+    expect(textsOnServer()).toEqual([]);
+    expect(posts("/acp/prompt")).toEqual([]);
+    await act(() => hook.result.current.sendPrompt("new draft"));
+    expect(textsOnServer()).toEqual(["new draft"]);
+  });
+
+  it("keeps an unconfirmed fallback draft in the queue after a canceled Clear and a failed POST", async () => {
+    vi.useFakeTimers();
+    workerDown = true;
+    const id = "sess-clear-stalled-fallback-refused";
+    const hook = await openSession(id);
+    const post = Promise.withResolvers<void>();
+    queuePostUncommitted = post.promise;
+    const sent = hook.result.current.sendPrompt("keep local fallback");
+    await flushAsync();
+    expect(posts("/queue")).toHaveLength(1);
+    expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "keep local fallback", pending: true }]);
+    act(() => hook.result.current.clearQueue());
+    expect(hook.result.current.state.queuedPrompts).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await act(async () => {
+      post.reject(new Error("disconnected"));
+      await sent;
+    });
+    expect(clearRequests(id)).toEqual([]);
+    expect(cacheGet(id)?.queuedPrompts).toMatchObject([{ text: "keep local fallback", pending: true }]);
+    expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "keep local fallback", pending: true }]);
+  });
+
+  it.each([408, 503, "network"] as const)("re-lists after resuming from an ambiguous %s result", async (error) => {
+    const id = `sess-clear-uncertain-${error}`;
+    serverQueue.set("old", row("old", "cached row"));
+    const hook = await openSession(id);
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["cached row"]),
+    );
+    queueClearError = error;
+    act(() => hook.result.current.clearQueue());
+    await waitFor(() => expect(hook.result.current.queueClearState).toBe("resumable"));
+    hook.unmount();
+    const reopened = await openSession(id);
+    expect(reopened.result.current.queueClearState).toBe("resumable");
+    await reopened.result.current.sendPrompt("/compact");
+    expect(reportError).toHaveBeenCalledWith("Clear all is unconfirmed. Your message was not sent.");
+
+    serverQueue.clear();
+    serverQueue.set("current", row("current", "current server row"));
+    act(() => reopened.result.current.resumeAfterClear());
+    expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+    await waitFor(() =>
+      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["current server row"]),
+    );
+    expect(clearRequests(id)).toHaveLength(1);
+    expect(posts("/acp/prompt")).toEqual([]);
+  });
+
+  it("offers manual recovery after a timed-out DELETE settles without a clear result", async () => {
+    vi.useFakeTimers();
+    const id = "sess-clear-late-failure";
+    const hook = await openSession(id);
+    const release = Promise.withResolvers<void>();
+    queueDeleteHeld = release.promise;
+    queueClearError = 503;
+    try {
+      act(() => hook.result.current.clearQueue());
+      await flushAsync();
+      expect(clearRequests(id)).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+      act(() => hook.result.current.resumeAfterClear());
+      expect(hook.result.current.queueClearState).toBe("unconfirmed");
+    } finally {
+      await act(async () => release.resolve());
+    }
+    expect(hook.result.current.queueClearState).toBe("resumable");
+    act(() => hook.result.current.resumeAfterClear());
+    expect(hook.result.current.queueClearState).toBeNull();
+  });
+
+  it("retires cached retries before issuing Clear so a page reload cannot replay them", async () => {
+    const id = "sess-clear-cached-retry";
+    const hook = await openSession(id);
+    workerDown = true;
+    const reply = Promise.withResolvers<void>();
+    const clear = Promise.withResolvers<void>();
+    queuePostHeld = reply.promise;
+    queueDeleteHeld = clear.promise;
+    const sent = hook.result.current.sendPrompt("old fallback");
+    try {
+      await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+      await act(async () => {
+        reply.reject(new TypeError("reply lost"));
+        await sent;
+      });
+      expect(textsOnServer()).toEqual(["old fallback"]);
+      expect(loadPersistedState(id)?.queuedPrompts).toMatchObject([{ text: "old fallback", pending: true }]);
+
+      act(() => hook.result.current.clearQueue());
+      await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
+      expect(loadPersistedState(id)?.queuedPrompts).toEqual([]);
+    } finally {
+      reply.resolve();
+      await act(async () => clear.resolve());
+    }
+  });
+
+  it("lists and admits another session's prompts while a clear is pending", async () => {
+    const a = await openSession("sess-clear-a");
+    const bQueue = new Map([["existing", row("existing", "already in B's queue")]]);
+    otherQueues.set("sess-clear-b", bQueue);
+    serverBusy = true;
+    const clear = Promise.withResolvers<void>();
+    queueDeleteHeld = clear.promise;
+    try {
+      act(() => a.result.current.clearQueue());
+      await waitFor(() => expect(clearRequests("sess-clear-a")).toHaveLength(1));
+      const b = await openSession("sess-clear-b");
+      await waitFor(() =>
+        expect(b.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["already in B's queue"]),
+      );
+      act(() => void b.result.current.sendPrompt("another session"));
+      await waitFor(() => expect(textsOnServer(bQueue)).toEqual(["already in B's queue", "another session"]));
+      await waitFor(() =>
+        expect(b.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(textsOnServer(bQueue)),
+      );
+    } finally {
+      await act(async () => clear.resolve());
+    }
+    expect(textsOnServer(bQueue)).toEqual(["already in B's queue", "another session"]);
+  });
+
+  const promptTexts = (sessionId?: string) =>
+    posts("/acp/prompt")
+      .filter((call) => !sessionId || call.url.includes(`/${sessionId}/`))
+      .map((call) => (JSON.parse(call.body!) as { text: string }).text);
+  const timesPosted = (text: string) =>
+    [...posts("/acp/prompt"), ...posts("/queue")].filter((call) => JSON.parse(call.body!).text === text).length;
+  const waitingTexts = (hook: Awaited<ReturnType<typeof openSession>>) =>
+    hook.result.current.state.queuedPrompts.filter((prompt) => prompt.waiting).map((prompt) => prompt.text);
+
+  function sendingFrom(hook: Awaited<ReturnType<typeof openSession>>) {
+    const sends: Promise<void>[] = [];
+    return {
+      send: (text: string, attachments?: PromptAttachmentInput[]) => {
+        act(() => {
+          const sent = hook.result.current.sendPrompt(text, attachments);
+          sent.catch(() => {});
+          sends.push(sent);
+        });
+      },
+      settled: () => Promise.allSettled(sends),
+    };
+  }
+
+  async function holdFirstWhileSecondWaits(hook: Awaited<ReturnType<typeof openSession>>) {
+    const first = Promise.withResolvers<void>();
+    const { send, settled } = sendingFrom(hook);
+    promptPostHeld = first.promise;
+    send("first");
+    await waitFor(() => expect(promptTexts()).toEqual(["first"]));
+    promptPostHeld = null;
+    send("second");
+    await flushAsync();
+    expect(promptTexts()).toEqual(["first"]);
+    expect(hook.result.current.state.queuedPrompts.filter((prompt) => prompt.waiting)).toMatchObject([
+      { text: "second", pending: true },
+    ]);
+    return {
+      send,
+      answerFirst: () => act(async () => first.resolve()),
+      finish: () =>
+        act(async () => {
+          first.resolve();
+          await settled();
+        }),
+    };
+  }
+
+  const imageOf = (characters: number): PromptAttachmentInput => ({
+    kind: "image",
+    mimeType: "image/png",
+    name: "shot.png",
+    dataB64: "A".repeat(characters),
+  });
+
+  it.each([
+    { answer: "accepted", setup: () => void (serverBusy = true), onServer: ["first", "second"], error: null },
+    { answer: "refused with a 4xx", setup: () => void promptFailures.set("first", 422), onServer: [], error: "422" },
+    { answer: "failed with a 5xx", setup: () => void promptFailures.set("first", 500), onServer: [], error: "500" },
+    {
+      answer: "lost to a network error",
+      setup: () => void promptFailures.set("first", "network"),
+      onServer: [],
+      error: "Network error",
+      posted: ["first", "first", "second"],
+    },
+  ])("holds the next prompt as a waiting row until the earlier one is $answer, and keeps its error", async (row) => {
+    row.setup();
+    const hook = await openSession(`sess-ordered-${row.answer.replace(/\W+/g, "-")}`);
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      await answerFirst();
+      await waitFor(() => expect(promptTexts()).toEqual(row.posted ?? ["first", "second"]));
+      expect(waitingTexts(hook)).toEqual([]);
+    } finally {
+      await finish();
+    }
+    expect(textsOnServer()).toEqual(row.onServer);
+    expect(hook.result.current.state.lastError).toEqual(row.error && expect.stringContaining(row.error));
+  });
+
+  it("holds the next prompt until the earlier one's /queue fallback commits", async () => {
+    workerDown = true;
+    const hook = await openSession("sess-ordered-fallback");
+    const fallback = Promise.withResolvers<void>();
+    queuePostUncommitted = fallback.promise;
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      await answerFirst();
+      await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+      await flushAsync();
+      expect(promptTexts()).toEqual(["first"]);
+      await act(async () => fallback.resolve());
+      await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
+    } finally {
+      fallback.resolve();
+      await finish();
+    }
+    expect(textsOnServer()).toEqual(["first", "second"]);
+  });
+
+  it("sends the next prompt and keeps the error when the earlier one can't wake a snoozed session", async () => {
+    serverBusy = true;
+    const wake = Promise.withResolvers<SessionResponse | null>();
+    vi.mocked(setSessionSnooze)
+      .mockReturnValueOnce(wake.promise)
+      .mockResolvedValueOnce({} as SessionResponse);
+    const hook = await openSession("sess-ordered-wake", "running", null, "2099-01-01T00:00:00Z");
+    const { send, settled } = sendingFrom(hook);
+    try {
+      send("first");
+      send("second");
+      await waitFor(() => expect(waitingTexts(hook)).toEqual(["second"]));
+      await act(async () => wake.resolve(null));
+      await waitFor(() => expect(promptTexts()).toEqual(["second"]));
+      expect(hook.result.current.state.lastError).toContain("Could not wake this session");
+    } finally {
+      await act(async () => {
+        wake.resolve(null);
+        await settled();
+      });
+    }
+  });
+
+  it("sends the next prompt when the earlier send throws", async () => {
+    serverBusy = true;
+    const hook = await openSession("sess-ordered-throw");
+    vi.mocked(reportAcpInteraction).mockImplementationOnce(() => {
+      throw new Error("interaction failed");
+    });
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      await answerFirst();
+      await waitFor(() => expect(textsOnServer()).toEqual(["first", "second"]));
+    } finally {
+      await finish();
+    }
+  });
+
+  it.each([
+    { name: "a text-only message", attachments: undefined, limit: WRITE_RECEIPT_DEADLINE_MS },
+    {
+      name: "a message with 25000 base64 characters of attachments",
+      attachments: [imageOf(10_000), imageOf(15_000)],
+      limit: WRITE_RECEIPT_DEADLINE_MS + 100,
+    },
+  ])(
+    "sends the next prompt $limit ms after $name starts, and shows a late answer once",
+    async ({ attachments, limit }) => {
+      vi.useFakeTimers();
+      serverBusy = true;
+      const hook = await openSession(`sess-limit-${limit}`);
+      const held = Promise.withResolvers<void>();
+      const { send, settled } = sendingFrom(hook);
+      promptPostHeld = held.promise;
+      try {
+        send("first", attachments);
+        await flushAsync();
+        expect(promptTexts()).toEqual(["first"]);
+        promptPostHeld = null;
+        send("second");
+        await act(() => vi.advanceTimersByTimeAsync(limit - 1));
+        expect(promptTexts()).toEqual(["first"]);
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(promptTexts()).toEqual(["first", "second"]);
+        send("third");
+        expect(promptTexts()).toEqual(["first", "second", "third"]);
+
+        await act(async () => held.resolve());
+        await act(async () => void (await settled()));
+        await flushAsync();
+        expect(promptTexts()).toEqual(["first", "second", "third"]);
+        expect(posts("/queue")).toEqual([]);
+        expect(textsOnServer().sort()).toEqual(["first", "second", "third"]);
+        expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text).sort()).toEqual([
+          "first",
+          "second",
+          "third",
+        ]);
+      } finally {
+        await act(async () => {
+          held.resolve();
+          await settled();
+        });
+      }
+    },
+  );
+
+  it("counts a third prompt's wait from when the second prompt starts sending", async () => {
+    vi.useFakeTimers();
+    serverBusy = true;
+    const hook = await openSession("sess-limit-chain");
+    const held = Promise.withResolvers<void>();
+    const { send, settled } = sendingFrom(hook);
+    promptPostHeld = held.promise;
+    try {
+      send("first");
+      send("second");
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+      expect(promptTexts()).toEqual(["first", "second"]);
+      send("third");
+      await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 1));
+      expect(promptTexts()).toEqual(["first", "second"]);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(promptTexts()).toEqual(["first", "second", "third"]);
+    } finally {
+      await act(async () => {
+        held.resolve();
+        await settled();
+      });
+    }
+  });
+
+  it.each([
+    {
+      change: "edits",
+      run: async (acp: ReturnType<typeof useAcpSession>, rowId: string) =>
+        expect(await acp.editQueuedPrompt(rowId, "second edited")).toBe(true),
+      shown: ["second edited"],
+      posted: ["first", "second edited", "third"],
+    },
+    {
+      change: "removes",
+      run: (acp: ReturnType<typeof useAcpSession>, rowId: string) => acp.removeQueuedPrompt(rowId),
+      shown: [],
+      posted: ["first", "third"],
+    },
+  ])(
+    "$change a waiting prompt without asking the Daemon, and a third prompt still waits",
+    async ({ change, run, shown, posted }) => {
+      serverBusy = true;
+      const hook = await openSession(`sess-waiting-${change}`);
+      const { send, answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      try {
+        const rowId = hook.result.current.state.queuedPrompts[0]!.id;
+        await act(async () => void (await run(hook.result.current, rowId)));
+        expect(waitingTexts(hook)).toEqual(shown);
+        send("third");
+        await flushAsync();
+        expect(waitingTexts(hook)).toEqual([...shown, "third"]);
+        expect(promptTexts()).toEqual(["first"]);
+
+        await answerFirst();
+        await waitFor(() => expect(promptTexts()).toEqual(posted));
+        const rowRequests = calls.filter(
+          (call) => (call.method === "PATCH" || call.method === "DELETE") && call.url.includes("/queue/"),
+        );
+        expect(rowRequests).toEqual([]);
+      } finally {
+        await finish();
+      }
+      expect(textsOnServer()).toEqual(posted);
+    },
+  );
+
+  it.each([
+    { outcome: "clears", error: null, onServer: ["next"] },
+    { outcome: "is refused", error: 403, onServer: ["first", "next"] },
+  ])("never sends a waiting prompt after Clear all $outcome, and sends the next one at once", async (row) => {
+    serverBusy = true;
+    const id = `sess-waiting-clear-${row.error}`;
+    queueClearError = row.error;
+    const hook = await openSession(id);
+    const { send, answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      act(() => hook.result.current.clearQueue());
+      await answerFirst();
+      await waitFor(() => expect(clearRequests(id)).toHaveLength(1));
+      await waitFor(() => expect(hook.result.current.queueClearState).toBeNull());
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).not.toContain("second");
+      send("next");
+      expect(promptTexts()).toEqual(["first", "next"]);
+    } finally {
+      await finish();
+    }
+    expect(textsOnServer()).toEqual(row.onServer);
+  });
+
+  it("sends the next prompt at once after an unconfirmed Clear refused one", async () => {
+    serverBusy = true;
+    queueClearError = 503;
+    const hook = await openSession("sess-refused-chain");
+    const { send, settled } = sendingFrom(hook);
+    act(() => hook.result.current.clearQueue());
+    send("refused");
+    await waitFor(() => expect(hook.result.current.queueClearState).toBe("resumable"));
+    await act(async () => void (await settled()));
+    act(() => hook.result.current.resumeAfterClear());
+    send("next");
+    expect(promptTexts()).toEqual(["next"]);
+    await act(async () => void (await settled()));
+  });
+
+  it.each([
+    { outcome: "sends it", failure: undefined },
+    { outcome: "shows its failure in the reopened view", failure: 500 },
+  ])("a waiting prompt posts once to /acp/prompt after a leave and reopen and $outcome", async ({ failure }) => {
+    serverBusy = true;
+    const id = `sess-waiting-reopen-${failure}`;
+    if (failure) promptFailures.set("second", failure);
+    const hook = await openSession(id);
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      hook.unmount();
+      const listed = vi.mocked(listServerQueue).mock.calls.length;
+      const reopened = await openSession(id);
+      await waitFor(() => expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed));
+      expect(waitingTexts(reopened)).toEqual(["second"]);
+
+      await answerFirst();
+      await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
+      expect(posts("/queue")).toEqual([]);
+      if (failure) {
+        await waitFor(() => expect(reopened.result.current.state.lastError).toContain(String(failure)));
+      } else {
+        expect(textsOnServer()).toEqual(["first", "second"]);
+      }
+    } finally {
+      await finish();
+    }
+  });
+
+  it("drops a sent prompt's stale waiting row when a reopened view still holds it, instead of re-sending it", async () => {
+    const id = "sess-waiting-stale-view";
+    const hook = await openSession(id);
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      hook.unmount();
+      const readWhileWaiting = cacheGet(id)!;
+      await answerFirst();
+      await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
+      cacheSet(id, readWhileWaiting);
+
+      const listed = vi.mocked(listServerQueue).mock.calls.length;
+      const reopened = await openSession(id);
+      await waitFor(() => expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed));
+      await flushAsync();
+      expect(posts("/queue")).toEqual([]);
+      expect(reopened.result.current.state.queuedPrompts).toEqual([]);
+    } finally {
+      await finish();
+    }
+  });
+
+  it("keeps a waiting text-only prompt across a page reload and sends it when the session opens", async () => {
+    serverBusy = true;
+    const id = "sess-waiting-reload";
+    const hook = await openSession(id);
+    const { finish } = await holdFirstWhileSecondWaits(hook);
+    let closeReloaded = () => {};
+    try {
+      hook.unmount();
+      vi.resetModules();
+      const reloadedPage = await import("./useAcpSession");
+      const reloaded = renderHook(() => reloadedPage.useAcpSession(id), { wrapper: profileWrapper });
+      closeReloaded = reloaded.unmount;
+      await flushAsync();
+      expect(reloaded.result.current.state.queuedPrompts).toMatchObject([{ text: "second", pending: true }]);
+      expect(reloaded.result.current.state.queuedPrompts[0]!.waiting).toBeFalsy();
+      expect(timesPosted("second")).toBe(0);
+
+      lastSocket().open();
+      await waitFor(() => expect(textsOnServer()).toEqual(["second"]));
+      expect(timesPosted("second")).toBe(1);
+    } finally {
+      closeReloaded();
+      await finish();
+    }
+  });
+
+  it.each(["page reload", "leave and reopen"])(
+    "re-sends an edited waiting prompt whose /queue fallback failed after a %s, under the same id",
+    async (how) => {
+      serverBusy = true;
+      const id = `sess-waiting-fallback-${how.replaceAll(" ", "-")}`;
+      const hook = await openSession(id);
+      const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+      const fallback = Promise.withResolvers<void>();
+      let closeReopened = () => {};
+      try {
+        const rowId = hook.result.current.state.queuedPrompts[0]!.id;
+        await act(async () => void (await hook.result.current.editQueuedPrompt(rowId, "second edited")));
+        workerDown = true;
+        queuePostUncommitted = fallback.promise;
+        await answerFirst();
+        await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+        await act(async () => fallback.reject(new TypeError("Failed to fetch")));
+        await finish();
+        expect(textsOnServer()).toEqual(["first"]);
+        queuePostUncommitted = null;
+
+        hook.unmount();
+        let useSession = useAcpSession;
+        if (how === "page reload") {
+          vi.resetModules();
+          useSession = (await import("./useAcpSession")).useAcpSession;
+        }
+        const reopened = renderHook(() => useSession(id), { wrapper: profileWrapper });
+        closeReopened = reopened.unmount;
+        await flushAsync();
+        lastSocket().open();
+        await waitFor(() => expect(textsOnServer()).toEqual(["first", "second edited"]));
+        const promptId = JSON.parse(posts("/acp/prompt")[1]!.body!).prompt_id;
+        expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+          { id: promptId, text: "second edited" },
+          { id: promptId, text: "second edited" },
+        ]);
+      } finally {
+        closeReopened();
+        await finish();
+      }
+    },
+  );
+
+  it.each([
+    { outcome: "queued", queued: ["first", "second"], error: null },
+    { outcome: "delivered", queued: ["first"], error: null },
+    { outcome: "delivery_unknown", queued: ["first"], error: expect.stringContaining("could not confirm delivery") },
+  ])("shows a waiting prompt the Daemon answers as already $outcome in the reopened view", async (replay) => {
+    serverBusy = true;
+    const id = `sess-waiting-replay-${replay.outcome}`;
+    const hook = await openSession(id);
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      hook.unmount();
+      const reopened = await openSession(id);
+      lastSocket().message({ session_id: id, seq: 1, event: { UserPromptSent: { text: "kick" } } });
+      await flushAsync();
+      const rowId = reopened.result.current.state.queuedPrompts.find((prompt) => prompt.waiting)!.id;
+      admitted.set(rowId, replay.outcome);
+      await answerFirst();
+      await finish();
+      expect(promptTexts()).toEqual(["first", "second"]);
+      expect(reopened.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(replay.queued);
+      expect(reopened.result.current.state).toMatchObject({
+        optimisticRows: [],
+        turnActive: true,
+        lastError: replay.error,
+      });
+    } finally {
+      await finish();
+    }
+  });
+
+  it("never re-sends a waiting prompt to /queue when the socket opens behind another row's slow re-send", async () => {
+    serverBusy = true;
+    const id = "sess-waiting-first-open";
+    const unconfirmed = { id: "u1", text: "unconfirmed", queuedAt: "2026-01-01T00:00:00.000Z", pending: true };
+    const state = { ...emptyAcpState(), queuedPrompts: [unconfirmed] };
+    localStorage.setItem(`${STORAGE_KEY_PREFIX}${id}`, JSON.stringify({ savedAt: Date.now(), state }));
+    const hook = render(id);
+    await flushAsync();
+    const resend = Promise.withResolvers<void>();
+    queuePostHeld = resend.promise;
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      lastSocket().open();
+      await waitFor(() => expect(posts("/queue")).toHaveLength(1));
+      await answerFirst();
+      await waitFor(() => expect(promptTexts()).toEqual(["first", "second"]));
+      const listed = vi.mocked(listServerQueue).mock.calls.length;
+      await act(async () => resend.resolve());
+      await waitFor(() => expect(vi.mocked(listServerQueue).mock.calls.length).toBeGreaterThan(listed));
+      expect(posts("/queue").map((call) => JSON.parse(call.body!).text)).toEqual(["unconfirmed"]);
+    } finally {
+      resend.resolve();
+      await finish();
+    }
+  });
+
+  it("still sends a Daemon-queued row now, and another session's prompt, while a prompt waits", async () => {
+    const id = "sess-waiting-sendnow";
+    const otherId = "sess-waiting-sendnow-other";
+    serverQueue.set("q1", row("q1", "already queued"));
+    otherQueues.set(otherId, new Map());
+    serverBusy = true;
+    const hook = await openSession(id);
+    const capabilities = { image: true, audio: false, embedded_context: true, steering: true };
+    act(() => lastSocket().message({ session_id: id, seq: 1, event: { PromptCapabilities: capabilities } }));
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts.map((prompt) => prompt.text)).toEqual(["already queued"]),
+    );
+    const { answerFirst, finish } = await holdFirstWhileSecondWaits(hook);
+    try {
+      const queued = hook.result.current.state.queuedPrompts.find((prompt) => prompt.id === "q1")!;
+      await act(() => hook.result.current.sendQueuedNow(queued));
+      expect(promptTexts(id)).toEqual(["first", "already queued"]);
+      expect(JSON.parse(posts("/acp/prompt").at(-1)!.body!)).toMatchObject({ queued_prompt_id: "q1" });
+
+      const other = await openSession(otherId);
+      await act(() => other.result.current.sendPrompt("other session"));
+      expect(promptTexts(otherId)).toEqual(["other session"]);
+      expect(promptTexts(id)).toEqual(["first", "already queued"]);
+
+      await answerFirst();
+      await waitFor(() => expect(promptTexts(id)).toEqual(["first", "already queued", "second"]));
+    } finally {
+      await finish();
+    }
   });
 
   async function openBusy(id: string) {
@@ -1716,7 +2856,7 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => void acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
     ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
   ])("keeps a local queue %s when a list issued before it resolves after it", async (_name, mutate, expected) => {
@@ -1751,10 +2891,10 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["edit", (acp: ReturnType<typeof useAcpSession>) => acp.editQueuedPrompt("q1", "edited"), ["edited"]],
+    ["edit", (acp: ReturnType<typeof useAcpSession>) => void acp.editQueuedPrompt("q1", "edited"), ["edited"]],
     ["removal", (acp: ReturnType<typeof useAcpSession>) => acp.removeQueuedPrompt("q1"), []],
     ["clear", (acp: ReturnType<typeof useAcpSession>) => acp.clearQueue(), []],
-  ])("re-lists after a pending %s commits when a list resolved before it", async (_name, mutate, expected) => {
+  ])("lists up-to-date rows after a pending %s commits", async (name, mutate, expected) => {
     const id = "sess-pending-write";
     serverQueue.set("q1", row("q1", "original"));
     const hook = renderHook(({ polled }: { polled: number }) => useAcpSession(id, "running", null, null, polled), {
@@ -1765,25 +2905,24 @@ describe("server queue", () => {
     lastSocket().open();
     await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["original"]));
 
-    // The write is held uncommitted while a list that started after its issue resolves with the old rows.
+    // An in-flight write must not let hydration display old rows.
     const commit = Promise.withResolvers<void>();
-    if (expected.length) queuePatchHeld = commit.promise;
+    if (name === "edit") queuePatchHeld = commit.promise;
     else queueDeleteHeld = commit.promise;
     act(() => mutate(hook.result.current));
     await waitFor(() => expect(calls.some((c) => c.method === (expected.length ? "PATCH" : "DELETE"))).toBe(true));
     const snapshot = [...serverQueue.values()].map((r) => ({ ...r }));
-    vi.mocked(listServerQueue).mockImplementationOnce(async () => snapshot);
+    if (name !== "clear") vi.mocked(listServerQueue).mockImplementationOnce(async () => snapshot);
     vi.mocked(listServerQueue).mockClear();
     hook.rerender({ polled: 1 });
-    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(1));
-    await flushAsync();
-
-    await act(async () => {
-      commit.resolve();
-      await commit.promise;
-    });
+    try {
+      await flushAsync();
+      expect(listServerQueue).toHaveBeenCalledTimes(name === "clear" ? 0 : 1);
+    } finally {
+      await act(async () => commit.resolve());
+    }
     await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(expected));
-    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listServerQueue).toHaveBeenCalledTimes(name === "clear" ? 1 : 2));
     hook.unmount();
   });
 
@@ -1796,7 +2935,7 @@ describe("server queue", () => {
 
     const commit = Promise.withResolvers<void>();
     queuePatchHeld = commit.promise;
-    act(() => a.result.current.editQueuedPrompt("q1", "edited"));
+    act(() => void a.result.current.editQueuedPrompt("q1", "edited"));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
 
     const b = renderHook(() => useAcpSession("sess-write-b", "running", null, null, 0), { wrapper: profileWrapper });
@@ -1987,11 +3126,16 @@ describe("server queue", () => {
     await flushAsync();
     const post = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
+    const list = Promise.withResolvers<void>();
     queuePostHeld = post.promise;
     queuePostStarted = started.resolve;
+    queueListHeld = list.promise;
     workerDown = true;
-    await act(() => first.result.current.sendPrompt("later"));
+    act(() => void first.result.current.sendPrompt("later"));
     await started.promise;
+    await waitFor(() =>
+      expect(first.result.current.state.queuedPrompts).toMatchObject([{ text: "later", pending: true }]),
+    );
     queuePostHeld = null;
     queuePostStarted = null;
     workerDown = false;
@@ -2000,6 +3144,8 @@ describe("server queue", () => {
     else first.unmount();
     await flushAsync();
     serverQueue.clear();
+    queueListHeld = null;
+    list.resolve();
     post.resolve();
     await waitFor(() => expect(cacheGet(a)?.queuedPrompts).toMatchObject([{ text: "later", pending: false }]));
     if (leave === "switch") first.unmount();
@@ -2018,35 +3164,41 @@ describe("server queue", () => {
   it.each([
     ["removes B", "remove", ["A", "C"]],
     ["clears the queue", "clear", []],
-  ] as const)("posts no row the user %s while an earlier re-send POST is held", async (_, action, kept) => {
-    const a = `sess-removed-${action}`;
-    const queuedAt = "2026-01-01T00:00:00.000Z";
-    const pending = ["A", "B", "C"].map((id) => ({ id, text: id, queuedAt, pending: true }));
-    localStorage.setItem(
-      `${STORAGE_KEY_PREFIX}${a}`,
-      JSON.stringify({ savedAt: Date.now(), state: { ...emptyAcpState(), queuedPrompts: pending } }),
-    );
-    const postIds = () => posts("/queue").map((c) => JSON.parse(c.body!).id as string);
-    const lists = () => calls.filter((c) => c.method === "GET" && c.url.includes("/queue") && c.url.includes(a)).length;
-    const hook = render(a);
-    await flushAsync();
-    const post = Promise.withResolvers<void>();
-    const started = Promise.withResolvers<void>();
-    queuePostHeld = post.promise;
-    queuePostStarted = started.resolve;
-    lastSocket().open();
-    await started.promise;
-    queuePostHeld = null;
-    queuePostStarted = null;
-    act(() => (action === "remove" ? hook.result.current.removeQueuedPrompt("B") : hook.result.current.clearQueue()));
-    const listed = lists();
-    post.resolve();
-    await waitFor(() => expect(lists()).toBeGreaterThan(listed));
-    await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(kept));
-    expect(postIds()).toEqual(["A", ...kept.filter((id) => id !== "A")]);
-    expect([...serverQueue.keys()]).toEqual(kept);
-    hook.unmount();
-  });
+    ["has Clear refused", "refuse", ["A"]],
+  ] as const)(
+    "reconciles the queue when the user %s while an earlier re-send POST is held",
+    async (_, action, kept) => {
+      const a = `sess-removed-${action}`;
+      const queuedAt = "2026-01-01T00:00:00.000Z";
+      const pending = ["A", "B", "C"].map((id) => ({ id, text: id, queuedAt, pending: true }));
+      localStorage.setItem(
+        `${STORAGE_KEY_PREFIX}${a}`,
+        JSON.stringify({ savedAt: Date.now(), state: { ...emptyAcpState(), queuedPrompts: pending } }),
+      );
+      const postIds = () => posts("/queue").map((c) => JSON.parse(c.body!).id as string);
+      const lists = () =>
+        calls.filter((c) => c.method === "GET" && c.url.includes("/queue") && c.url.includes(a)).length;
+      const hook = render(a);
+      await flushAsync();
+      const post = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      queuePostHeld = post.promise;
+      queuePostStarted = started.resolve;
+      lastSocket().open();
+      await started.promise;
+      queuePostHeld = null;
+      queuePostStarted = null;
+      if (action === "refuse") queueClearError = 403;
+      act(() => (action === "remove" ? hook.result.current.removeQueuedPrompt("B") : hook.result.current.clearQueue()));
+      const listed = lists();
+      post.resolve();
+      await waitFor(() => expect(lists()).toBeGreaterThan(listed));
+      await waitFor(() => expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(kept));
+      expect(postIds()).toEqual(action === "remove" ? kept : ["A"]);
+      expect([...serverQueue.keys()]).toEqual(kept);
+      hook.unmount();
+    },
+  );
 
   it("deletes a re-sent row again when the user removes it while its POST is in flight", async () => {
     const a = "sess-removed-in-flight";
@@ -2093,7 +3245,8 @@ describe("server queue", () => {
   it.each([
     ["before its POST runs", "before"],
     ["while its POST is in flight", "in-flight"],
-  ] as const)("re-sends the latest text of a row the user edits %s", async (_, when) => {
+    ["while its POST is in flight and the follow-up PATCH fails", "refused"],
+  ] as const)("confirms a pending edit only after the server saves it %s", async (_, when) => {
     const a = `sess-edited-${when}`;
     const queuedAt = "2026-01-01T00:00:00.000Z";
     const pending = ["A", "B"].map((id) => ({ id, text: id, queuedAt, pending: true }));
@@ -2122,17 +3275,220 @@ describe("server queue", () => {
     queuePostHeld = null;
     queuePostStarted = null;
     queuePostUncommitted = null;
-    act(() => hook.result.current.editQueuedPrompt("B", "B edited"));
+    if (when === "refused") queuePatchRefusal = { status: 500, message: "queue change could not be saved" };
+    const saved = vi.fn();
+    act(() => void hook.result.current.editQueuedPrompt("B", "B edited").then(saved));
     await waitFor(() => expect(calls.some((c) => c.method === "PATCH")).toBe(true));
+    await flushAsync();
     const listed = lists();
-    release.resolve();
+    try {
+      expect(saved).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    await waitFor(() => expect(saved).toHaveBeenCalledWith(when !== "refused"));
     await waitFor(() => expect(lists()).toBeGreaterThan(listed));
-    expect(serverQueue.get("B")?.text).toBe("B edited");
+    const expected = when === "refused" ? "B" : "B edited";
+    expect(serverQueue.get("B")?.text).toBe(expected);
     // An edit before the POST runs is posted as is; one in flight is patched after the save.
     const postedB = posts("/queue").filter((c) => JSON.parse(c.body!).id === "B");
     expect(postedB.map((c) => JSON.parse(c.body!).text)).toEqual([when === "before" ? "B edited" : "B"]);
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["A", "B edited"]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["A", expected]);
     hook.unmount();
+  });
+
+  it("retries an explicit edit made before a lost enqueue reply", async () => {
+    const sessionId = "sess-edit-before-lost-reply";
+    const hook = await openSession(sessionId);
+    const commit = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostUncommitted = commit.promise;
+    queuePostStarted = started.resolve;
+    dropQueuePostReply = true;
+    workerDown = true;
+    act(() => void hook.result.current.sendPrompt("original"));
+    await started.promise;
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "original", pending: true }]),
+    );
+    queuePostUncommitted = null;
+    queuePostStarted = null;
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    let editing = Promise.resolve(false);
+    act(() => {
+      editing = hook.result.current.editQueuedPrompt(id, "edited");
+    });
+    await flushAsync();
+    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(1);
+    expect(serverQueue.has(id)).toBe(false);
+    expect(hook.result.current.state.queuedPrompts[0]).toMatchObject({ pendingEdit: true, text: "edited" });
+
+    hook.unmount();
+    commit.resolve();
+    expect(await editing).toBe(false);
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("original"));
+    const reopened = await openSession(sessionId);
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("edited"));
+    expect(posts("/queue").map((call) => JSON.parse(call.body!))).toMatchObject([
+      { id, text: "original" },
+      { id, text: "edited" },
+    ]);
+    expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(2);
+    await waitFor(() => {
+      expect(reopened.result.current.state.queuedPrompts).toMatchObject([{ id, text: "edited" }]);
+      expect(reopened.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+    });
+  });
+
+  it("allows only one explicit save at a time for a queued row", async () => {
+    const id = "first";
+    serverQueue.set(id, row(id, "original"));
+    const { result } = await openSession("sess-edit-one-save");
+    await waitFor(() => expect(result.current.state.queuedPrompts).toMatchObject([{ text: "original" }]));
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    const patches = () => calls.filter((call) => call.method === "PATCH").map((call) => JSON.parse(call.body!).text);
+    let first = Promise.resolve(false);
+    try {
+      act(() => {
+        first = result.current.editQueuedPrompt(id, "first edit");
+      });
+      await waitFor(() => expect(patches()).toEqual(["first edit"]));
+      queuePatchHeld = null;
+      act(() => {
+        void result.current.editQueuedPrompt(id, "later edit");
+      });
+      expect(patches()).toEqual(["first edit"]);
+      expect(serverQueue.get(id)?.text).toBe("original");
+    } finally {
+      await act(async () => {
+        release.resolve();
+        await first;
+      });
+    }
+    await waitFor(() => expect(serverQueue.get(id)?.text).toBe("first edit"));
+    await act(async () => {
+      expect(await result.current.editQueuedPrompt(id, "later edit")).toBe(true);
+    });
+    expect(patches()).toEqual(["first edit", "later edit"]);
+    expect(serverQueue.get(id)?.text).toBe("later edit");
+  });
+
+  it("releases a pending edit after the POST succeeds but its reconciliation fails", async () => {
+    const sessionId = "sess-edit-reconcile-refused";
+    const { result } = await openSession(sessionId);
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    workerDown = true;
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    queueListHeld = post.promise;
+    queuePatchRefusal = { status: 500, message: "queue change could not be saved" };
+    act(() => void result.current.sendPrompt("original"));
+    await started.promise;
+    await waitFor(() =>
+      expect(result.current.state.queuedPrompts).toMatchObject([{ text: "original", pending: true }]),
+    );
+    const id = result.current.state.queuedPrompts[0]!.id;
+    try {
+      act(() => {
+        void result.current.editQueuedPrompt(id, "replacement");
+      });
+      await waitFor(() => expect(result.current.state.lastError).toMatch(/could not save/i));
+      expect(result.current.state.queuedPrompts[0]).toMatchObject({ text: "replacement", pendingEdit: true });
+    } finally {
+      post.resolve();
+    }
+    await waitFor(() => expect(calls.filter((call) => call.method === "PATCH")).toHaveLength(2));
+    await waitFor(() => {
+      expect(result.current.state.queuedPrompts).toMatchObject([{ id, text: "original" }]);
+      expect(result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+    });
+    serverQueue.delete(id);
+    act(() => {
+      lastSocket().message({ session_id: sessionId, seq: 1, event: { UserPromptSent: { text: "original" } } });
+    });
+    await waitFor(() => expect(result.current.state.queuedPrompts).toEqual([]));
+  });
+
+  it.each([
+    ["a held row", 409, "Remove the original row and submit the edit as a new prompt."],
+    ["a storage failure", 500, "The Daemon could not save the queued prompt edit."],
+    ["a drained row", 404, "The queued prompt has left the queue."],
+  ])("keeps the server's queue after an edit is rejected due to %s", async (_, status, message) => {
+    serverQueue.set("reset", row("reset", "/clear"));
+    const hook = await openSession("sess-held-edit");
+    await waitFor(() => expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "/clear" }]));
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    queuePatchRefusal = {
+      status,
+      message: status === 409 ? message : "the queue change could not be saved; try again",
+    };
+    let editing = Promise.resolve(false);
+    act(() => {
+      editing = hook.result.current.editQueuedPrompt("reset", "replacement");
+    });
+    expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "replacement" }]);
+    if (status === 404) serverQueue.delete("reset");
+    await act(async () => {
+      release.resolve();
+      expect(await editing).toBe(false);
+    });
+    await waitFor(() => {
+      expect(hook.result.current.state.queuedPrompts).toMatchObject(
+        status === 404 ? [] : [{ id: "reset", text: "/clear" }],
+      );
+      expect(hook.result.current.state.lastError).toBe(message);
+    });
+  });
+
+  it.each(["retired", "newer edit"])("reconciles an accepted queue POST with a %s", async (scenario) => {
+    const sessionId = `sess-reconcile-${scenario}`;
+    const saved = row("q", "original");
+    serverQueue.set(saved.id, saved);
+    localStorage.setItem(
+      `${STORAGE_KEY_PREFIX}${sessionId}`,
+      JSON.stringify({
+        savedAt: Date.now(),
+        state: {
+          ...emptyAcpState(),
+          queuedPrompts: [
+            { id: saved.id, text: "first edit", queuedAt: saved.created_at, pending: true, pendingEdit: true },
+          ],
+        },
+      }),
+    );
+    if (scenario === "retired") {
+      deliveredOnPost.add(saved.id);
+      const hook = await openSession(sessionId);
+      await waitFor(() => expect(calls.some((call) => call.method === "PATCH")).toBe(true));
+      await waitFor(() => expect(hook.result.current.state.queuedPrompts).toEqual([]));
+      expect(hook.result.current.state.lastError).toBeNull();
+      return;
+    }
+
+    const release = Promise.withResolvers<void>();
+    queuePatchHeld = release.promise;
+    const hook = await openSession(sessionId);
+    const patchTexts = () => calls.filter((call) => call.method === "PATCH").map((call) => JSON.parse(call.body!).text);
+    try {
+      await waitFor(() => expect(patchTexts()).toEqual(["first edit"]));
+      queuePatchHeld = null;
+      act(() => void hook.result.current.editQueuedPrompt(saved.id, "latest edit"));
+      await waitFor(() => expect(serverQueue.get(saved.id)?.text).toBe("latest edit"));
+      const listed = () => calls.filter((call) => call.method === "GET" && call.url.endsWith("/queue")).length;
+      const before = listed();
+      release.resolve();
+      await waitFor(() => expect(listed()).toBeGreaterThan(before));
+      expect(serverQueue.get(saved.id)?.text).toBe("latest edit");
+      await waitFor(() => {
+        expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "latest edit" }]);
+        expect(hook.result.current.state.queuedPrompts[0]?.pending).toBeFalsy();
+      });
+    } finally {
+      release.resolve();
+    }
   });
 
   it("deletes a prompt queued while open again when the user removes it before its POST commits", async () => {
@@ -2144,8 +3500,11 @@ describe("server queue", () => {
     queuePostUncommitted = commit.promise;
     queuePostStarted = started.resolve;
     workerDown = true;
-    await act(() => hook.result.current.sendPrompt("later"));
+    act(() => void hook.result.current.sendPrompt("later"));
     await started.promise;
+    await waitFor(() =>
+      expect(hook.result.current.state.queuedPrompts).toMatchObject([{ text: "later", pending: true }]),
+    );
     queuePostUncommitted = null;
     queuePostStarted = null;
     workerDown = false;
@@ -2212,7 +3571,7 @@ describe("server queue", () => {
   it("mirrors edit, remove, and clear to the server", async () => {
     const { result } = await openBusy("sess-mut");
     const id = result.current.state.queuedPrompts[0]!.id;
-    act(() => result.current.editQueuedPrompt(id, "row edited"));
+    act(() => void result.current.editQueuedPrompt(id, "row edited"));
     act(() => result.current.removeQueuedPrompt(id));
     await flushAsync();
     expect(calls.filter((c) => c.url.includes(`/queue/${encodeURIComponent(id)}`)).map((c) => c.method)).toEqual([

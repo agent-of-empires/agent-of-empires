@@ -142,9 +142,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/group",
             patch(api::update_session_group).layer(read_only.clone()),
         )
+        .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
         .route(
             "/api/sessions/{id}/mcp-access",
             patch(api::update_session_mcp_access).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/access-request",
+            post(api::resolve_access_request).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/mcp-links/{peer}",
+            delete(api::remove_session_link).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/diff/files",
@@ -244,6 +253,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/stop",
             post(api::stop_session).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/stop-terminal",
+            post(api::stop_terminal_session).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/smart-rename",

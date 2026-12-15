@@ -108,6 +108,7 @@ pub(super) fn session_response_from_instance_with_plan(
         created_at: row.created_at.to_rfc3339(),
         last_accessed_at: timestamp(row.last_accessed_at),
         idle_entered_at: timestamp(row.idle_entered_at),
+        last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
         initial_prompt_error: inst
             .pending_initial_turn
@@ -128,6 +129,8 @@ pub(super) fn session_response_from_instance_with_plan(
             .map(|w| w.created_at.to_rfc3339()),
         is_sandboxed: inst.is_sandboxed(),
         mcp_access: inst.mcp_access,
+        mcp_links: inst.mcp_links.clone(),
+        access_request: None,
         sandbox_container_name: inst.sandbox_info.as_ref().map(|s| s.container_name.clone()),
         // Worktree and workspace creation refuse a path that is not a Repository.
         outside_repository: inst.worktree_info.is_none()

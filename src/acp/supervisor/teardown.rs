@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
+use super::drain::{container_gone_error, probe_sandbox_container, ContainerState};
 use super::{
     lock_recover, BroadcastSink, RestartRequestGuard, Supervisor, SupervisorError, WorkerHandle,
     WorkerKind,
@@ -1316,20 +1317,53 @@ impl<S: BroadcastSink> Supervisor<S> {
         restart_pending
     }
 
+    /// Candidates with their containers probed, outside both locks and side by side.
     async fn reap_candidates(&self) -> Vec<ReapCandidate> {
+        let candidates = self.disowned_candidates().await;
+        let probed =
+            futures_util::future::join_all(candidates.iter().map(|(_, container)| async {
+                match container {
+                    Some(name) => Some(probe_sandbox_container(name.clone()).await),
+                    None => None,
+                }
+            }))
+            .await;
+        candidates
+            .into_iter()
+            .zip(probed)
+            .map(|((candidate, _), container_state)| ReapCandidate {
+                container_state,
+                ..candidate
+            })
+            .collect()
+    }
+
+    /// Each candidate with the container worth probing: none when a stop or a restart of its
+    /// runner was asked for, since the answer would be ignored.
+    async fn disowned_candidates(&self) -> Vec<(ReapCandidate, Option<String>)> {
         let workers = self.workers.lock().await;
         let table = lock_recover(&self.lifecycle);
         workers
             .iter()
             .filter(|(_, h)| !is_test_worker(h))
-            .filter_map(|(id, _)| {
-                table.running(id).map(|(lease, identity)| ReapCandidate {
+            .filter_map(|(id, handle)| {
+                let (lease, identity) = table.running(id)?;
+                if !registry_disowns(id, identity) {
+                    return None;
+                }
+                let generation = identity.map_or(0, |identity| identity.generation);
+                let container = handle.container.clone().filter(|_| {
+                    !worker_registry::stop_requested(id)
+                        && worker_registry::peek_restart_marker(id) != Some(generation)
+                });
+                let candidate = ReapCandidate {
                     id: id.clone(),
                     lease,
                     identity,
-                })
+                    container_state: None,
+                };
+                Some((candidate, container))
             })
-            .filter(|c| registry_disowns(&c.id, c.identity))
             .collect()
     }
 
@@ -1339,6 +1373,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             id,
             lease,
             identity,
+            container_state,
         } = candidate;
         let is_restart = {
             let mut workers = self.workers.lock().await;
@@ -1373,6 +1408,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         info!(target: "acp.supervisor", session = %id, reason,
                 "registry entry gone while worker handle live; tearing down");
+        if !is_restart
+            && container_state == Some(ContainerState::Gone)
+            && !worker_registry::stop_requested(&id)
+        {
+            super::publish_next_persisted(
+                &*self.sink,
+                &self.next_seqs,
+                &id,
+                &container_gone_error(),
+            );
+        }
         retire_registered_clients(&self.lifecycle, &lease).await;
         let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
         self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1402,6 +1448,7 @@ struct ReapCandidate {
     id: String,
     lease: Lease,
     identity: Option<RunnerIdentity>,
+    container_state: Option<ContainerState>,
 }
 
 fn registry_disowns(session_id: &str, identity: Option<RunnerIdentity>) -> bool {

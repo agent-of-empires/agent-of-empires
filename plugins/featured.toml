@@ -7,8 +7,8 @@
 #
 # The attestation is about the source; a `tree_hash` only records which tree an
 # install must match, so a pin is only vetted by reading the release it names.
-# The pin PR opened by the `Featured pins` workflow lists
-# `https://github.com/<plugin repo>/tree/<tag>` for each one in its commit body
+# Each pin PR opened by the `Featured pins` workflow covers one plugin and lists
+# `https://github.com/<plugin repo>/tree/<tag>` for every pin in its commit body
 # and its description. Review those trees, diffed against that plugin's
 # previously pinned release, before approving that PR.
 #
@@ -26,8 +26,9 @@
 # release-binary plugins cannot be featured yet). To pin a new release by hand,
 # run `aoe plugin hash` against the new tag and add a `"<version>" = "sha256:..."`
 # entry inside the `versions` map alongside the existing ones; the `Featured
-# pins` workflow runs `cargo run -p aoe-featured-pins` to do this for every
-# release above the newest pinned one (docs/development/releases.md).
+# pins` workflow runs `cargo run -p aoe-featured-pins -- --only <plugin id>` to
+# do this for every release above that plugin's newest pinned one
+# (docs/development/releases.md).
 #
 # Schema (one or more vetted releases per plugin id):
 #
@@ -151,3 +152,10 @@ versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412
 [plugins."agent-of-empires.reminders"]
 source = "gh:agent-of-empires/plugin-reminders"
 versions = {"0.1.1" = "sha256:ee58d2cd8b24b5fd3aa8ac7e3c385f3112ef7787f992e37050244ad53cf8b5c4"}
+
+# 0.1.0 declares `api_version = 36` and an `aoe_version` floor of `>=1.28.0`.
+#
+# plugin-grok v0.1.0 @ https://github.com/agent-of-empires/plugin-grok/tree/v0.1.0
+[plugins."agent-of-empires.grok"]
+source = "gh:agent-of-empires/plugin-grok"
+versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd666918ece4cba10a47"}

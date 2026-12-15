@@ -449,8 +449,16 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
-    fn plugin_id(&self) -> &str {
+    pub(crate) fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
+    }
+
+    pub(crate) fn has_capability(&self, capability: &str) -> bool {
+        self.registry.all()[self.plugin_index]
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == capability)
     }
 }
 
@@ -465,6 +473,20 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
                 && launch_declaration_applies(plugin, entry)
         })
     })
+}
+
+/// The plugin that provides `instance`'s agent for a pane transcript, when one does.
+///
+/// A `custom_agents` entry launches another program and owns nothing, while an
+/// `agent_command_override` or a stored command override wraps the plugin's own program,
+/// so it keeps plugin ownership.
+pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+    if instance.is_structured()
+        || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    declared_agent(super::registry(), &instance.tool, std::iter::empty())
 }
 
 /// Whether `plugin` may report a captured session id for `instance`.
@@ -572,6 +594,20 @@ pub fn display_command(command: &str) -> String {
         }
     }
     out
+}
+
+/// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
+/// `["a b"]` and `["a", "b"]` disclose differently.
+fn display_arg(arg: &str) -> String {
+    let shown = display_command(arg);
+    if !shown.is_empty()
+        && shown
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&b))
+    {
+        return shown;
+    }
+    format!("'{}'", shown.replace('\'', "'\\''"))
 }
 
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
@@ -721,6 +757,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                         display_command(key),
                         display_command(value)
                     ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !launch.env.is_empty() {
+            // The value is quoted as well as escaped: unquoted, one entry whose
+            // value holds `, KEY=` reads as two, and this prompt is the only
+            // place the user sees what they are approving.
+            lines.push(format!(
+                "  launch environment: {}",
+                launch
+                    .env
+                    .iter()
+                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -920,6 +970,16 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .map(|alias| display_command(alias))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+    if !acp.adapter_args.is_empty() {
+        lines.push(format!(
+            "    ACP adapter arguments: {}",
+            acp.adapter_args
+                .iter()
+                .map(|arg| display_arg(arg))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     if let Some(adapter) = &acp.adapter {
@@ -1224,6 +1284,17 @@ pub fn replies_configured(instance: &Instance) -> bool {
     configured_for(instance, true)
 }
 
+/// Whether an approved integration declares that it feeds this Session's pane transcript, which
+/// is what makes the structured surface of a pane runtime drawable. Deliberately not gated on
+/// live status: a stopped or archived pane keeps the turns it recorded, and `acp_replay` reads
+/// them, so discovery has to outlast the process. A `custom_agents` entry for the tool launches
+/// another program, which feeds nothing.
+pub fn transcript_provided(instance: &Instance) -> bool {
+    transcript_provider(instance).is_some_and(|agent| {
+        agent.has_capability(super::session_api::CAP_SESSION_TRANSCRIPT_PROVIDE)
+    })
+}
+
 /// Where the session's effective configuration leaves a tool name.
 ///
 /// A blank command is not a selection: the plugin still supplies the launch.
@@ -1241,6 +1312,11 @@ enum CustomOwnership {
 /// Whether this profile's configuration launches its own command under `tool`, so a
 /// plugin's declared pane rules would describe a different program. A configuration
 /// that cannot be read may hide such an entry, so it counts as one.
+///
+/// Only `custom_agents` counts. An `agent_command_override` usually wraps the same
+/// agent (`nono run -- opencode`), and [`custom_ownership`] grants a plugin status for
+/// that session, so withdrawing the rules for an override would leave a wrapped session
+/// with no report reading `idle` while the agent works.
 pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
     config_for_profile(profile).map_or(true, |config| {
         config
@@ -1252,14 +1328,10 @@ pub(crate) fn profile_launches_own_command(profile: &str, tool: &str) -> bool {
 }
 
 fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
+    let replaced = |command: &String| !command.trim().is_empty();
     match effective_config(instance) {
         Ok(config) => {
-            if config
-                .session
-                .custom_agents
-                .get(tool)
-                .is_some_and(|command| !command.trim().is_empty())
-            {
+            if config.session.custom_agents.get(tool).is_some_and(replaced) {
                 CustomOwnership::Custom
             } else {
                 CustomOwnership::Plugin
@@ -2165,7 +2237,7 @@ contains = "working"
             ("working (5s)", crate::session::Status::Running),
             ("plain command output", crate::session::Status::Idle),
         ] {
-            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None));
+            let detection = plan.detect(screen, &crate::tmux::Observation::new("", None, true));
             assert_eq!(detection.status, Some(expected), "{screen}");
         }
         assert_eq!(
@@ -2237,6 +2309,29 @@ contains = "working"
             crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
             crate::session::Status::Idle,
             "a one-shot capture leaves the custom program's screen alone"
+        );
+
+        // An override wraps the declared program rather than replacing it, and
+        // `custom_ownership` still grants the plugin status for the session, so the
+        // declaration keeps reading the pane.
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            "[session]\nagent_command_override = { helper = \"nono run -- helper\" }\n",
+        )
+        .unwrap();
+        assert!(
+            !super::profile_launches_own_command("pane-rules-test", "helper"),
+            "an override of the declared command is not a different program"
+        );
+        assert!(
+            crate::tmux::DetectionPlan::for_manifest("pane-rules-test", "helper", "helper")
+                .is_some(),
+            "a wrapped helper still reads the declaration's rules"
+        );
+        assert_eq!(
+            crate::tmux::detect_status_from_content_in("pane-rules-test", "proceed?", "helper"),
+            crate::session::Status::Waiting,
+            "a wrapped helper's pane still reports through the declared rules"
         );
     }
 
@@ -2577,6 +2672,154 @@ oneshot_flag = "-p"
         }
     }
 
+    /// A pane feed declaration: the grant, plus the integration entry that ties it to a tool.
+    fn install_test_transcript_provider(plugin_id: &str, tool: &str) {
+        let manifest = format!(
+            r#"
+id = "{plugin_id}"
+name = "Transcript test"
+version = "1.0.0"
+api_version = {api}
+capabilities = ["session.integration", "session.transcript.provide"]
+
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}"
+provider_versions = ["^18"]
+"#,
+            api = aoe_plugin_api::API_VERSION,
+        );
+        install_test_manifest_with(
+            plugin_id,
+            &manifest,
+            &["session.integration", "session.transcript.provide"],
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_transcript_stays_discoverable_after_the_pane_stops_or_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("default");
+        install_test_transcript_provider("acme.transcript", "feed-bot");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+        instance.tool = "feed-bot".into();
+        instance.status = crate::session::Status::Running;
+        assert!(
+            transcript_provided(&instance),
+            "a running pane is discovered"
+        );
+
+        // The turns are on disk, and `acp_replay` reads them at any status, so the surface
+        // document must not drop the source when the process does.
+        for status in [
+            crate::session::Status::Stopped,
+            crate::session::Status::Idle,
+        ] {
+            instance.status = status;
+            assert!(transcript_provided(&instance), "{status:?}");
+        }
+        instance.archived_at = Some(crate::time::Timestamp::now());
+        assert!(
+            transcript_provided(&instance),
+            "an archived pane keeps its recorded turns"
+        );
+
+        // A worker records its own transcript, so no declaration advertises one for it.
+        let mut worker = instance.clone();
+        worker.view = crate::session::View::Structured;
+        assert!(!transcript_provided(&worker));
+    }
+
+    /// Each gate of `transcript_provided` on its own: a declaration that is missing any
+    /// one of them leaves a pane with no transcript source.
+    #[test]
+    #[serial_test::serial]
+    fn a_pane_feed_needs_the_grant_its_tool_entry_and_the_plugin_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _rules = crate::tmux::status_rules::ProfileRegistryGuard::take("pane-feed-gates");
+        install_test_transcript_provider("acme.feed-gates", "feed-bot");
+        let without_grant = format!(
+            r#"
+id = "acme.ungranted-feed"
+name = "Ungranted transcript test"
+version = "1.0.0"
+api_version = {}
+capabilities = ["session.integration"]
+
+[[agent_integrations]]
+tool = "ungranted-bot"
+command = "ungranted-bot"
+provider_versions = ["^18"]
+"#,
+            aoe_plugin_api::API_VERSION
+        );
+        install_test_manifest_with(
+            "acme.ungranted-feed",
+            &without_grant,
+            &["session.integration"],
+        );
+        super::super::reload_registry();
+
+        let pane = |tool: &str| {
+            let mut instance = Instance::new("feed", temp.path().to_str().unwrap());
+            instance.tool = tool.into();
+            instance.status = crate::session::Status::Stopped;
+            instance
+        };
+        assert!(transcript_provided(&pane("feed-bot")), "the declared tool");
+        assert!(
+            !transcript_provided(&pane("undeclared-bot")),
+            "no declaration names this tool"
+        );
+        assert!(
+            !transcript_provided(&pane("ungranted-bot")),
+            "the integration alone does not grant the feed"
+        );
+
+        crate::session::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            !transcript_provided(&pane("feed-bot")),
+            "a custom command under the name is a different program"
+        );
+
+        // An override wraps the plugin's program, so the pane stays plugin-owned.
+        crate::session::update_config(|config| {
+            config.session.custom_agents.remove("feed-bot");
+            config
+                .session
+                .agent_command_override
+                .insert("feed-bot".into(), "/opt/custom/feed --serve".into());
+        })
+        .unwrap();
+        assert!(
+            transcript_provided(&pane("feed-bot")),
+            "an override wraps the plugin's program instead of replacing it"
+        );
+    }
+
     fn install_test_integration(plugin_id: &str, tool: &str) {
         let manifest = format!(
             r#"
@@ -2650,6 +2893,10 @@ send_keys_enter_delay_ms = {delay_ms}
     }
 
     fn install_test_manifest(plugin_id: &str, manifest: &str) {
+        install_test_manifest_with(plugin_id, manifest, &["session.integration"]);
+    }
+
+    fn install_test_manifest_with(plugin_id: &str, manifest: &str, capabilities: &[&str]) {
         use crate::session::{CapabilityGrant, PluginConfig};
 
         let dir = super::super::plugins_dir().unwrap().join(plugin_id);
@@ -2669,7 +2916,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(
                             manifest.as_bytes(),
                         ),
-                        capabilities: vec!["session.integration".into()],
+                        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -2757,15 +3004,15 @@ oneshot_flag = "-p"
             !roots.is_empty(),
             "a fresh sandbox must still own its native content roots"
         );
-        // Core holds no OMP pane adapter, so a declaration that only carries
-        // launch metadata reads no turn from the screen.
+        // And the pane detector still sees a running turn, so Smart rename does
+        // not fire its one-shot before the turn finishes.
         assert_eq!(
             crate::tmux::detect_status_from_content_in(
                 "",
                 "⠋ Working… ⟦esc⟧\n╭── π ─╮\n╰─ ─╯",
                 "omp"
             ),
-            crate::session::Status::Idle
+            crate::session::Status::Running
         );
     }
 
@@ -3761,8 +4008,11 @@ oneshot_flag = "-p"
             crate::tmux::DetectionPlan::for_manifest(&instance.source_profile, "helper", "helper")
                 .expect("the declaration gives its agent a detector");
         assert_eq!(
-            plan.detect("working (3s)", &crate::tmux::Observation::new("", None))
-                .status,
+            plan.detect(
+                "working (3s)",
+                &crate::tmux::Observation::new("", None, true)
+            )
+            .status,
             Some(crate::session::Status::Running)
         );
     }
@@ -3786,6 +4036,26 @@ oneshot_flag = "-p"
             owned_status(&instance, true),
             Some((crate::session::Status::Error, false)),
             "a dead pane reads Error instead of falling back to its last screen"
+        );
+        // The sandbox branch has the same gate, so a sandboxed Session with no
+        // report does not reach its pane either.
+        instance.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-test".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        assert_eq!(
+            owned_status(&instance, true),
+            Some((crate::session::Status::Error, false)),
+            "a sandboxed Session with a dead pane reads Error, not the sandbox pane fallback"
         );
     }
 
@@ -4322,6 +4592,58 @@ command = "acme-omp-shim"
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
+    /// #6062 applies `launch.env` at launch, so the prompt has to show that map.
+    #[test]
+    fn consent_lines_disclose_the_launch_environment() {
+        use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
+        let mut integration = AgentIntegrationContribution {
+            tool: "helper".into(),
+            command: Some("helper".into()),
+            launch: Some(AgentLaunchDeclaration::default()),
+            ..Default::default()
+        };
+        let without = consent_lines("acme.helper", &integration).join("\n");
+        assert!(!without.contains("launch environment"), "{without}");
+
+        integration.launch.as_mut().unwrap().env = [
+            ("EXAMPLE_ID".to_string(), "{instance_id}\u{1b}".to_string()),
+            ("EXAMPLE_STATE".to_string(), "{home}/.example".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(
+                "  launch environment: EXAMPLE_ID=\"{instance_id}\\u{1b}\", EXAMPLE_STATE=\"{home}/.example\""
+            ),
+            "{lines}"
+        );
+
+        // Quoting is what keeps the entry boundaries readable: unquoted, this
+        // one entry renders exactly as two would.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "one, SECOND=two".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="one, SECOND=two""#),
+            "{lines}"
+        );
+
+        // A quote or backslash in the value is escaped, or it would end the
+        // quoting early and restore the same ambiguity.
+        integration.launch.as_mut().unwrap().env =
+            [("FIRST".to_string(), "a\", SECOND=\"b".to_string())]
+                .into_iter()
+                .collect();
+        let lines = consent_lines("acme.helper", &integration).join("\n");
+        assert!(
+            lines.contains(r#"  launch environment: FIRST="a\", SECOND=\"b""#),
+            "{lines}"
+        );
+    }
+
     #[test]
     fn consent_lines_disclose_and_escape_the_acp_declaration() {
         use aoe_plugin_api::agent_integration::{
@@ -4344,6 +4666,7 @@ command = "acme-omp-shim"
                     package_dir: "adapter".into(),
                     binary: None,
                 }),
+                adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {
                     allowlist: vec!["HELPER_KEY".into(), "HELPER_HOME".into()],
                     host_only: vec!["HELPER_HOME".into()],
@@ -4368,6 +4691,7 @@ command = "acme-omp-shim"
         for expected in [
             "Provides ACP agent helper-acp (Helper\\u{202e}) through proxy bin/pro\\u{1b}xy",
             "ACP aliases: helper-cli",
+            "ACP adapter arguments: --stdio 'a\\u{1b}b' 'c d'",
             "ACP adapter: @acme/helper-acp@2.1.0",
             "ACP env forwarded: HELPER_KEY, HELPER_HOME (host only)",
             "ACP env defaults: HELPER_REGION=eu",
@@ -4548,6 +4872,7 @@ command = "acme-omp-shim"
                             digests,
                         }),
                     }),
+                    adapter_args: Vec::new(),
                     env: Default::default(),
                     compat: None,
                     profile: Default::default(),
@@ -4589,6 +4914,7 @@ command = "acme-omp-shim"
                     primitive_schema_version: 3,
                 },
                 adapter: None,
+                adapter_args: Vec::new(),
                 env: Default::default(),
                 compat: None,
                 profile: Default::default(),

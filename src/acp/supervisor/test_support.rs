@@ -102,6 +102,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind: WorkerKind::Attached,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container: None,
             },
         );
         drop(workers);
@@ -225,6 +226,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    pub(crate) async fn test_insert_worker_reset_error(
+        &self,
+        session_id: &str,
+        outcome: crate::acp::acp_client::ResetSessionOutcome,
+    ) {
+        let (client, _tx) = AcpClient::fake_for_test_reset_error(
+            AcpSessionId(format!("acp-{session_id}")),
+            outcome,
+        );
+        self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
+            .await;
+    }
+
     /// A fake worker whose command loop records every command it receives.
     pub(crate) async fn test_insert_worker_cmd_recording(
         &self,
@@ -298,6 +312,23 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    pub(super) async fn test_install_attached_in_container(
+        &self,
+        session_id: &str,
+        identity: RunnerIdentity,
+        container: &str,
+    ) -> Lease {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.install_test_handle(
+            session_id,
+            client,
+            WorkerKind::Attached,
+            Some(identity),
+            Some(container.to_string()),
+        )
+        .await
+    }
+
     pub(super) async fn test_install_stdio(&self, session_id: &str) -> Lease {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
@@ -325,6 +356,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         client: AcpClient,
         kind: WorkerKind,
         identity: Option<RunnerIdentity>,
+    ) -> Lease {
+        let container = match &kind {
+            WorkerKind::Runner { spawn_config } => {
+                super::launch::enabled_container(spawn_config.sandbox_info.as_ref())
+            }
+            _ => None,
+        };
+        self.install_test_handle(session_id, client, kind, identity, container)
+            .await
+    }
+
+    async fn install_test_handle(
+        &self,
+        session_id: &str,
+        client: AcpClient,
+        kind: WorkerKind,
+        identity: Option<RunnerIdentity>,
+        container: Option<String>,
     ) -> Lease {
         let mut workers = self.workers.lock().await;
         let lease = {
@@ -359,6 +408,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container,
             },
         );
         lease

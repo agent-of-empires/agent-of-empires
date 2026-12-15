@@ -321,6 +321,24 @@ describe("setup sheet", () => {
     expect(api.previewPluginInstall).toHaveBeenCalledWith("gh:agent-of-empires/plugin-linear");
   });
 
+  it("ignores Escape while an install preview runs, and closes as soon as the failure shows", async () => {
+    let finish!: (value: { kind: "error"; message: string }) => void;
+    api.previewPluginInstall.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    await openSheet();
+    fireEvent.click(screen.getByTestId("suggestions-setup-install"));
+    await waitFor(() => expect(screen.getByTestId("suggestions-setup-close")).toHaveProperty("disabled", true));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("suggestions-setup-sheet")).toBeTruthy();
+
+    finish({ kind: "error", message: "rate limit" });
+    await waitFor(() => {
+      expect(screen.getByTestId("suggestions-setup-error").textContent).toContain("rate limit");
+      expect(screen.getByTestId("suggestions-setup-close")).toHaveProperty("disabled", false);
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("suggestions-setup-sheet")).toBeNull();
+  });
+
   it("unlocks the sheet when an install preview fails", async () => {
     api.previewPluginInstall.mockResolvedValueOnce({ kind: "error", message: "rate limit" });
     await openSheet();

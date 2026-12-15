@@ -3204,7 +3204,7 @@ Final prose line.\n";
     }
     #[test]
     fn hook_only_registry_ignores_unrelated_live_spinner() {
-        for agent in ["kiro", "settl", "kimi"] {
+        for agent in ["kiro", "kimi"] {
             let Some(definition) = crate::agents::get_agent(agent) else {
                 continue;
             };

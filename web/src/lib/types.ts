@@ -45,6 +45,8 @@ export interface SessionResponse {
   last_accessed_at: string | null;
   /** Last transition into Idle; unlike `last_accessed_at`, viewing does not bump it. */
   idle_entered_at: string | null;
+  /** Latest transition into Idle, kept after leaving Idle; only moves forward. */
+  last_idle_at?: string | null;
   last_error: string | null;
   /** Why the initial prompt was not typed into this terminal session. */
   initial_prompt_error?: string | null;
@@ -61,6 +63,10 @@ export interface SessionResponse {
   is_sandboxed: boolean;
   /** The Session's own aoe tools reach; absent means it inherits from its project, profile or the global setting. */
   mcp_access?: Exclude<McpAccessChoice, "inherit">;
+  /** Sessions the user linked to this one, so its `tree` reach covers them without a shared parent. */
+  mcp_links?: string[];
+  /** What this Session asked its user for and still waits on. */
+  access_request?: AccessRequest;
   /** The Working directory is not a Repository, so Diff does not auto-open. */
   outside_repository?: boolean;
   /** Created with its `on_create` hooks skipped, so their setup never ran. */
@@ -412,6 +418,14 @@ export interface GroupInfo {
 
 /** How far a Session's `aoe` tools reach; `inherit` defers to the next layer up. */
 export type McpAccessChoice = "inherit" | "tree" | "profile" | "full";
+
+/** A Session's open ask: a wider aoe tools reach, a link to a Session outside its reach, adopting one as a child, or searching for one by title. */
+export type AccessRequest = { id: number; reason: string; created_at: string } & (
+  | { kind: "escalate"; level: Exclude<McpAccessChoice, "inherit"> }
+  | { kind: "link"; peer: string }
+  | { kind: "adopt"; child: string }
+  | { kind: "find"; keywords: string[] }
+);
 
 export interface ProjectOverrides {
   worktree_enabled?: boolean;

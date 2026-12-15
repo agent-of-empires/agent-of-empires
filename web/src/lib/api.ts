@@ -185,6 +185,29 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> 
 
 // --- Sessions ---
 
+/**
+ * `GET /api/sessions/{id}/surfaces`: what this Session's runtime can serve a Client.
+ * Each capability is `worker` where the Daemon carries it, `plugin` where the agent's
+ * integration observes or answers it, and `none` where nothing does.
+ */
+export interface SessionSurfaces {
+  runtime: "pane" | "worker";
+  /** Absent on a worker runtime, whose agent is a piped adapter with no terminal. */
+  terminal: { keys: boolean; live_send: string; attachment: string } | null;
+  structured: {
+    transcript: "worker" | "plugin" | "none";
+    prompt: "worker" | "plugin" | "none";
+    plan: "worker" | "plugin" | "none";
+    approvals: "control" | "plugin" | "none";
+    keys: boolean;
+  };
+}
+
+/** Read-only, so it also works under `--read-only`. Null when the read failed. */
+export function fetchSessionSurfaces(id: string, signal?: AbortSignal): Promise<SessionSurfaces | null> {
+  return fetchJson<SessionSurfaces>(`/api/sessions/${encodeURIComponent(id)}/surfaces`, { signal });
+}
+
 export interface RuntimeCursor {
   epoch: string;
   revision: bigint;
@@ -207,7 +230,7 @@ export type SessionSettingOutcome =
 /** The one grouping and sort every Client shows, owned by the Daemon. */
 export interface SidebarView {
   group_by: "project" | "group";
-  sort: "custom" | "newest" | "name";
+  sort: "custom" | "newest" | "last_activity" | "name";
   /** The Client kind that last changed the grouping or the sort. */
   changed_by?: "tui" | "web";
   /** The label of a plugin sort a web dashboard applies in place of `sort`. */
@@ -349,7 +372,7 @@ export type WriteResult =
 export const NOT_SENT: WriteResult = { receipt: null, failure: "rejected" };
 
 // A write that never answers would hold polls off its value forever; past this it counts as failed.
-const WRITE_RECEIPT_DEADLINE_MS = 15_000;
+export const WRITE_RECEIPT_DEADLINE_MS = 15_000;
 
 function writeResult(res: Response): WriteResult {
   if (res.ok) {
@@ -529,25 +552,41 @@ export async function loadStoredAttachment(a: AcpAttachment): Promise<PromptAtta
   }
 }
 
+const PASTE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+/** An image the Daemon did not store: over its size limit, not a format it accepts, or any other failure. */
+export class PasteImageError extends Error {
+  readonly reason: "too_large" | "unsupported" | "failed";
+  constructor(reason: PasteImageError["reason"]) {
+    super(`image upload ${reason}`);
+    this.reason = reason;
+  }
+}
+
 /**
- * Upload a clipboard image pasted into the live terminal. The host writes it
+ * Upload an image pasted or dropped into the live terminal. The host writes it
  * into the session worktree and returns the path the tmux pane can read, so
- * the CLI agent (e.g. Claude Code) attaches it. Returns null on any failure.
- * See #2678.
+ * the CLI agent (e.g. Claude Code) attaches it. Resolves to null when
+ * `canUpload` withdraws before the upload is sent; throws `PasteImageError`
+ * when it fails. See #2678.
  */
 export async function pasteImage(id: string, file: File, canUpload: () => boolean): Promise<string | null> {
+  if (!canUpload()) return null;
+  // Refused before it is read and encoded; the Daemon's MAX_PASTE_IMAGE_BYTES still decides.
+  if (file.size > PASTE_IMAGE_MAX_BYTES) throw new PasteImageError("too_large");
+  let reply: Reply;
   try {
-    if (!canUpload()) return null;
     const data = await fileToBase64(file);
     if (!canUpload()) return null;
-    const body = await fetchJson<Payload>(
-      `/api/sessions/${id}/paste-image`,
-      jsonInit("POST", { mime_type: file.type, data }),
-    );
-    return stringField(body, "path") ?? null;
+    reply = await send(`/api/sessions/${id}/paste-image`, jsonInit("POST", { mime_type: file.type, data }));
   } catch {
-    return null;
+    throw new PasteImageError("failed");
   }
+  const path = reply.ok ? stringField(reply.payload, "path") : undefined;
+  if (path !== undefined) return path;
+  if (reply.status === 413) throw new PasteImageError("too_large");
+  // The Daemon's 400s for an encoded file are an empty one or bytes that are not an accepted image.
+  throw new PasteImageError(reply.status === 400 ? "unsupported" : "failed");
 }
 
 /** Kill an extra terminal tab's host + container shells (index >= 1). Index 0
@@ -761,10 +800,20 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
     }).then((s) => {
       if (!s) schemaPromise = null;
+      else for (const listener of schemaListeners) listener(s);
       return s;
     });
   }
   return schemaPromise;
+}
+
+const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
+
+/** Calls `listener` when a schema fetch succeeds, so a caller whose own fetch failed hears about a later retry.
+ *  Returns the unsubscribe. */
+export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
+  schemaListeners.add(listener);
+  return () => schemaListeners.delete(listener);
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -986,6 +1035,9 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
+  /** Environment the launch adds on the host and in a sandbox, templated over
+   *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
+  env?: Record<string, string>;
   install_hint?: string;
   host_only?: boolean;
   send_keys_enter_delay_ms?: number;
@@ -1029,6 +1081,7 @@ export interface PluginAcpDeclaration {
     package_dir: string;
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
+  adapter_args?: string[];
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[] };
@@ -1323,6 +1376,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
+  placement?: "header" | "sidebar";
+  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  split_view?: boolean;
 }
 
 export interface PluginUiState {
@@ -2250,6 +2307,7 @@ export interface ServerQueuedPrompt {
   id: string;
   seq: number;
   text: string;
+  held?: boolean;
   attachments?: ServerQueuedAttachmentRef[];
   created_at: string;
   origin_device?: string | null;
@@ -2267,10 +2325,7 @@ export interface QueueAttachmentUpload {
 const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 /** Enqueue a prompt server-side (POST /queue). `id` is the client-minted stable
- *  id so an optimistic row reconciles against the returned entry; re-posting the
- *  same id updates it in place rather than duplicating. Returns the stored entry
- *  (with its assigned `seq`), `{ id, delivered: true }` when the daemon already
- *  delivered that id (nothing is queued), or null on non-2xx. */
+ *  id so a retry returns the existing row or its durable outcome. */
 export async function enqueueServerPrompt(
   sessionId: string,
   prompt: {
@@ -2279,8 +2334,8 @@ export async function enqueueServerPrompt(
     originDevice?: string;
     attachments?: QueueAttachmentUpload[];
   },
-): Promise<ServerQueuedPrompt | { id: string; delivered: true } | null> {
-  return fetchJson<ServerQueuedPrompt | { id: string; delivered: true }>(
+): Promise<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true } | null> {
+  return fetchJson(
     queuePath(sessionId),
     jsonInit(
       "POST",
@@ -2308,8 +2363,19 @@ export async function listServerQueue(sessionId: string): Promise<ServerQueuedPr
 }
 
 /** Replace a queued prompt's text (PATCH /queue/{id}). */
-export async function editServerQueuedPrompt(sessionId: string, promptId: string, text: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+export async function editServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  text: string,
+): Promise<"saved" | "gone" | "failed" | { conflict: string }> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), jsonInit("PATCH", { text }));
+    if (response.ok) return "saved";
+    if (response.status === 409) return { conflict: (await response.text()).slice(0, 200) };
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
@@ -2318,8 +2384,15 @@ export async function removeServerQueuedPrompt(sessionId: string, promptId: stri
 }
 
 /** Drop the whole server queue for a session (DELETE /queue). */
-export async function clearServerQueue(sessionId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId), { method: "DELETE" });
+export async function clearServerQueue(sessionId: string): Promise<"cleared" | "rejected" | "uncertain"> {
+  try {
+    const res = await fetch(queuePath(sessionId), { method: "DELETE" });
+    if (res.status === 204) return "cleared";
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) return "rejected";
+  } catch {
+    // The request may have reached the daemon.
+  }
+  return "uncertain";
 }
 
 // --- Acp install agent (Tier 2 of #2109) ---
@@ -3330,6 +3403,43 @@ export async function saveSessionMcpAccess(id: string, mcpAccess: McpAccessChoic
   return sessions && row && (row.mcp_access ?? "inherit") === mcpAccess
     ? { mutation: { session: row, cursor: sessions.cursor } }
     : null;
+}
+
+/** A refusal carries the Daemon's code and message, e.g. `request_changed` when the Session
+ *  replaced its request or `not_found` when none is pending. */
+export type AccessAnswerResult =
+  | { ok: true; mutation: SessionMutation | null }
+  | { ok: false; code?: string; message?: string };
+
+/** Answer a Session's pending aoe access request; `request_id` is the id of the request shown, so a
+ *  request the Session replaced meanwhile is refused (409) instead of answered. Accepting needs a recent passphrase: a 403
+ *  `elevation_required` pops the global prompt (handled by the fetch interceptor).
+ *  `level` lowers an accepted escalation. */
+export async function answerAccessRequest(
+  id: string,
+  answer: { request_id: number; accept: boolean; level?: Exclude<McpAccessChoice, "inherit"> },
+): Promise<AccessAnswerResult> {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/access-request`, jsonInit("POST", answer));
+    if (res.ok) return { ok: true, mutation: await sessionMutation(res) };
+    const body = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+    return { ok: false, code: res.headers.get("AoE-Error-Code") ?? body?.error, message: body?.message };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** End a link between two Sessions, from either side. */
+export async function removeSessionLink(id: string, peer: string): Promise<SessionMutation | null> {
+  try {
+    const res = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/mcp-links/${encodeURIComponent(peer)}`,
+      jsonInit("DELETE"),
+    );
+    return await sessionMutation(res);
+  } catch {
+    return null;
+  }
 }
 
 /** Three-preset helper for the sidebar context menu:
