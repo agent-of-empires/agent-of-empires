@@ -134,11 +134,8 @@ impl Instance {
             &self.tool,
             &self.detect_as,
         );
-        let detected = tool == "prime-agent"
-            || crate::tmux::detector_applies(&self.source_profile, &tool)
+        let detected = crate::tmux::has_pane_detector(&self.source_profile, &tool)
             || crate::tmux::status_rules::has_rules(&self.source_profile, &tool)
-            || crate::agents::get_agent(&tool).is_some()
-            || crate::plugin::bundled_agents::definition(&tool).is_some()
             || crate::plugin::agent_integration::owns_status(self, &tool, status)
             || crate::plugin::agent_integration::declares_hook_status(self);
         !detected

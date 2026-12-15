@@ -664,7 +664,8 @@ impl Instance {
             let stale_running = hook.status == Status::Running
                 && hook
                     .age
-                    .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE);
+                    .is_some_and(|age| age >= LEGACY_RUNNING_HOOK_MAX_AGE)
+                && tmux::has_pane_detector(&self.source_profile, &pane_tool);
             if !stale_running {
                 self.status = hook.status;
                 // An Error keeps its explanation, as the manifest path does.
