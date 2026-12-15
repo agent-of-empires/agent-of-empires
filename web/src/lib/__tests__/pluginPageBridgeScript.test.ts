@@ -26,8 +26,9 @@ function openPage() {
   // Vitest installs MessageChannel on the top window only. jsdom's postMessage
   // also drops the transfer list, so the harness keeps port2 itself.
   win.MessageChannel = window.MessageChannel;
+  const realParent = win.parent;
   win.eval(script);
-  return { iframe, win, doc };
+  return { iframe, win, doc, realParent };
 }
 
 function macOf(win: Window) {
@@ -69,7 +70,7 @@ function touch(win: Window, type: string, el: Element, x: number, y: number) {
 }
 
 function key(win: Window, target: EventTarget, init: KeyboardEventInit) {
-  const event = new win.KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  const event = new win.KeyboardEvent("keydown", { bubbles: true, cancelable: true, composed: true, ...init });
   target.dispatchEvent(event);
   return event;
 }
@@ -201,24 +202,13 @@ describe("plugin-page-bridge.js", () => {
     expect(posts.length).toBe(beforeEscape);
   });
 
-  it("posts tab at the end of the order, focus, and blurs on a blur push", async () => {
+  it("leaves Tab alone, posts focus, and blurs on a blur push", async () => {
     const { win, doc } = openPage();
     const { port, posts } = await connect(win);
     const tab = key(win, doc.body, { key: "Tab", code: "Tab" });
     await flush();
-    expect(tab.defaultPrevented).toBe(true);
-    expect(posts.at(-1)).toMatchObject({ method: "input.tab", params: { shift: false } });
-
-    const button = doc.createElement("button");
-    button.getClientRects = () => [{ width: 1, height: 1 }] as unknown as DOMRectList;
-    doc.body.appendChild(button);
-    button.focus();
-    const inside = key(win, button, { key: "Tab", code: "Tab" });
-    const back = key(win, button, { key: "Tab", code: "Tab", shiftKey: true });
-    await flush();
-    expect(inside.defaultPrevented).toBe(true);
-    expect(back.defaultPrevented).toBe(true);
-    expect(posts.filter((message) => message.method === "input.tab").at(-1)).toMatchObject({ params: { shift: true } });
+    expect(tab.defaultPrevented).toBe(false);
+    expect(posts.some((message) => message.method === "input.tab")).toBe(false);
 
     const field = doc.createElement("textarea");
     doc.body.appendChild(field);
@@ -237,5 +227,56 @@ describe("plugin-page-bridge.js", () => {
     port.postMessage({ aoeBridge: 1, event: "blur", data: {} });
     await flush();
     expect(doc.activeElement).not.toBe(field);
+  });
+
+  it("treats a shadow input as typing and still sees the real parent after ready", async () => {
+    const { win, doc, realParent } = openPage();
+    const { posts } = await connect(win);
+    const fromParent = new win.MessageEvent("message", { source: realParent });
+    expect(fromParent.source).toBe(win.parent);
+
+    const host = doc.createElement("div");
+    const root = host.attachShadow({ mode: "open" });
+    const input = doc.createElement("input");
+    root.appendChild(input);
+    doc.body.appendChild(host);
+    const typed = key(win, input, { key: "n", code: "KeyN" });
+    await flush();
+    expect(typed.defaultPrevented).toBe(false);
+    expect(posts.some((message) => message.method === "input.key")).toBe(false);
+  });
+
+  it("a pointer claim does not drop the next touch, and the page wins a bare key", async () => {
+    const { win, doc } = openPage();
+    const { posts } = await connect(win);
+    const el = doc.createElement("div");
+    doc.body.appendChild(el);
+    win.aoeGesture.claim(new win.Event("pointerdown", { bubbles: true }));
+    touch(win, "touchstart", el, 40, 10);
+    await flush();
+    expect(posts.at(-1)).toMatchObject({ method: "input.touch", params: { phase: "start" } });
+
+    el.addEventListener("keydown", (event) => event.preventDefault());
+    const bare = key(win, el, { key: "n", code: "KeyN" });
+    const chord = key(win, el, { key: "k", code: "KeyK", metaKey: true, ctrlKey: true });
+    await flush();
+    expect(bare.defaultPrevented).toBe(true);
+    expect(posts.filter((message) => message.method === "input.key")).toEqual([
+      expect.objectContaining({ params: expect.objectContaining({ key: "k" }) }),
+    ]);
+    expect(chord.defaultPrevented).toBe(true);
+  });
+
+  it("posts the touch end when the touched node is already gone", async () => {
+    const { win, doc } = openPage();
+    const { posts } = await connect(win);
+    const el = doc.createElement("div");
+    doc.body.appendChild(el);
+    touch(win, "touchstart", el, 40, 10);
+    touch(win, "touchmove", el, 160, 10);
+    el.remove();
+    touch(win, "touchend", el, 160, 10);
+    await flush();
+    expect(posts.map((message) => message.params?.phase)).toEqual(["start", "move", "end"]);
   });
 });

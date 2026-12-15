@@ -256,4 +256,72 @@ describe("useDrawerSwipe", () => {
     feedDrawerSwipe({ phase: "move", x: 300, y: 100, roomLeft: false, roomRight: false, selection: false });
     expect(onAction).toHaveBeenCalledOnce();
   });
+
+  it("a new accepted touch settles the drag it replaces", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    dispatchTouch("touchstart", [[150, 100]]);
+    dispatchTouch("touchmove", [[320, 100]]);
+    expect(onAction).not.toHaveBeenCalled();
+    dispatchTouch("touchstart", [[200, 100]]);
+    expect(onTrack).toHaveBeenCalledWith(null, false);
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+  });
+
+  it("a cancel snaps a live drag back without the action", () => {
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    dispatchTouch("touchstart", [[150, 100]]);
+    dispatchTouch("touchmove", [[320, 100]]);
+    feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
+    expect(onTrack).toHaveBeenCalledWith(null, false);
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it("reads scroll room on an accepted start and not again on the moves", () => {
+    const el = horizontalScroller(20);
+    const style = window.getComputedStyle.bind(window);
+    let calls = 0;
+    vi.spyOn(window, "getComputedStyle").mockImplementation((node) => {
+      calls += 1;
+      return style(node);
+    });
+    setWidth(1024);
+    const desktop = mount();
+    dispatchTouch("touchstart", [[150, 100]], el);
+    dispatchTouch("touchmove", [[300, 100]], el);
+    dispatchTouch("touchmove", [[400, 100]], el);
+    expect(calls).toBe(0);
+    desktop.unmount();
+
+    setWidth(400);
+    calls = 0;
+    const phone = mount();
+    dispatchTouch("touchstart", [[150, 100]], el);
+    const afterStart = calls;
+    expect(afterStart).toBeGreaterThan(0);
+    dispatchTouch("touchmove", [[220, 100]], el);
+    dispatchTouch("touchmove", [[300, 100]], el);
+    dispatchTouch("touchmove", [[380, 100]], el);
+    expect(calls).toBe(afterStart);
+    phone.unmount();
+    el.remove();
+  });
+
+  it("settles when touchend is delivered to a removed target", () => {
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const onAction = vi.fn();
+    const onTrack = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
+    dispatchTouch("touchstart", [[150, 100]], el);
+    dispatchTouch("touchmove", [[320, 100]], el);
+    expect(onTrack).toHaveBeenCalledWith(expect.any(Number), false);
+    el.remove();
+    dispatchTouch("touchend", [], el);
+    expect(onTrack).toHaveBeenCalledWith(null, false);
+    expect(onAction).toHaveBeenCalledWith("open-sidebar");
+  });
 });

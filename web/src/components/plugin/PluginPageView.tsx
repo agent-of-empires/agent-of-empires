@@ -108,6 +108,8 @@ function closePort(port: { current: MessagePort | null }) {
   port.current?.close();
   port.current = null;
   setPluginPageTextFocused(null);
+  // The frame is gone, so a finger still down will not deliver touchend.
+  feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
 }
 
 function newNonce(): string {
@@ -155,34 +157,12 @@ async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Prom
     case "input.touch":
     case "input.key":
     case "input.focus":
-    case "input.tab":
       return null;
   }
 }
 
-const TABBABLE = "a[href], button, input, select, textarea, [tabindex]";
-
 function clampTo(n: number, max: number) {
   return Math.min(Math.max(n, 0), Math.max(0, max));
-}
-
-function visibleTabbable(el: Element): el is HTMLElement {
-  if (!(el instanceof HTMLElement) || el.tabIndex < 0) return false;
-  if ("disabled" in el && (el as HTMLButtonElement).disabled) return false;
-  return el.getClientRects().length > 0;
-}
-
-/** Moves focus to the next dashboard control after the frame, or the previous one. */
-function focusPastFrame(frame: HTMLElement, shift: boolean) {
-  const before: HTMLElement[] = [];
-  const after: HTMLElement[] = [];
-  for (const el of document.querySelectorAll(TABBABLE)) {
-    if (!visibleTabbable(el) || el === frame) continue;
-    const pos = frame.compareDocumentPosition(el);
-    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) after.push(el);
-    else if (pos & Node.DOCUMENT_POSITION_PRECEDING) before.push(el);
-  }
-  (shift ? before.at(-1) : after[0])?.focus();
 }
 
 function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
@@ -201,6 +181,8 @@ function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
       return;
     }
     case "input.key":
+      // A page that is not the focused frame cannot type into the dashboard.
+      if (document.activeElement !== frame) return;
       window.dispatchEvent(
         new CustomEvent("aoe-page-key", {
           detail: {
@@ -218,9 +200,6 @@ function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
       return;
     case "input.focus":
       setPluginPageTextFocused(call.keyboard);
-      return;
-    case "input.tab":
-      if (frame) focusPastFrame(frame, call.shift);
       return;
     default:
       return;
@@ -391,7 +370,10 @@ export function PluginPageView({
         return;
       }
       if (resolved.call.method.startsWith("input.")) {
-        applyInput(resolved.call, frameRef.current);
+        // A header page has no session drawer. Feeding the swipe would still blur its field.
+        if (resolved.call.method !== "input.touch" || page.placement === "sidebar") {
+          applyInput(resolved.call, frameRef.current);
+        }
         channel.postMessage(bridgeReply(call.id, null));
         return;
       }

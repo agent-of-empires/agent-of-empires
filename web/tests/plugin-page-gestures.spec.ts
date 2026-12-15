@@ -30,6 +30,7 @@ const PAGE = {
 const HTML = `<!doctype html><html><head><script>${bridge}</script></head><body>
 <div id="board" data-aoe-gesture="off" style="height:220px">board</div>
 <input id="field" />
+<button id="last" type="button">Last</button>
 <script>
 const channel = new MessageChannel();
 channel.port1.onmessage = (event) => {
@@ -49,10 +50,9 @@ async function install(page: Page, placement: "sidebar" | "header") {
   );
   await page.route(`**${PAGE.url}/ticket`, (route) => route.fulfill({ status: 204 }));
   await page.route(`**${PAGE.url}`, (route) => {
-    const origin = new URL(route.request().url()).origin;
     const csp =
       "sandbox allow-scripts allow-downloads; default-src 'none'; " +
-      `script-src 'unsafe-inline' ${origin}/plugin-page-bridge.js; style-src 'unsafe-inline'; ` +
+      "script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
       "img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
     return route.fulfill({
       contentType: "text/html",
@@ -120,11 +120,54 @@ test("a swipe on an opted-out region does not open the drawer", async ({ page })
   await expect(scrim).toBeHidden();
 });
 
-test("a header page does not open the drawer", async ({ page }) => {
+test("a header page does not open the drawer or blur its field", async ({ page }) => {
   await open(page, "header");
-  const scrim = page.getByTestId("sidebar-drawer-scrim");
+  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
+  await frame.locator("#field").focus();
   await swipe(page, "body");
-  await expect(scrim).toBeHidden();
+  await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
+  await expect(frame.locator("#field")).toBeFocused();
+});
+
+test("Tab leaves the frame and is not captured", async ({ page }) => {
+  await open(page, "header");
+  await page.evaluate(() => {
+    const frame = document.querySelector("[data-testid=plugin-page-frame]");
+    const button = document.createElement("button");
+    button.id = "after-frame";
+    button.textContent = "After";
+    frame?.after(button);
+  });
+  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
+  await frame.locator("#last").evaluate((el) => {
+    (window as { __tabPrevented?: boolean | null }).__tabPrevented = null;
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Tab") (window as { __tabPrevented?: boolean }).__tabPrevented = event.defaultPrevented;
+    });
+    (el as HTMLButtonElement).focus();
+  });
+  await page.keyboard.press("Tab");
+  await expect(page.locator("#after-frame")).toBeFocused();
+  expect(
+    await frame.locator("body").evaluate(() => (window as { __tabPrevented?: boolean | null }).__tabPrevented),
+  ).toBe(false);
+});
+
+test("typing in a shadow input does not fire a bare shortcut", async ({ page }) => {
+  await open(page, "sidebar");
+  const frame = page.frameLocator("[data-testid=plugin-page-frame]");
+  await frame.locator("body").evaluate(() => {
+    const host = document.createElement("div");
+    const root = host.attachShadow({ mode: "open" });
+    const input = document.createElement("input");
+    input.id = "inner";
+    root.appendChild(input);
+    document.body.appendChild(host);
+  });
+  const inner = frame.locator("#inner");
+  await inner.focus();
+  await inner.press("n");
+  await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
 });
 
 test("a host chord in the frame opens the palette, including from a text field", async ({ page }) => {

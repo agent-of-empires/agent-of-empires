@@ -8,10 +8,12 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `45`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `44`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
+
+Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus`. A page loads them with the bridge script and does not have to raise `api_version` for that. Set `api_version` to 44 when the plugin requires a host that accepts those hints.
 
 ## Top-level fields
 
@@ -19,7 +21,7 @@ Each key below notes the `api_version` it needs. Target the newest schema your p
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 45
+api_version = 44
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -30,7 +32,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `45`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `44`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -947,7 +949,7 @@ entry = "dist/board.html"
 
 A page `id` uses only letters, digits, `-` and `_`, and is unique among the plugin's pages. `entry` follows the [screenshot path rules](#screenshots) with an `.html` extension and must resolve inside the plugin directory. A plugin may declare several pages.
 
-The entry must be one self-contained file: inline every script and style, and embed images as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, and blocks every other resource load, connection and form submission. The one exception is `script-src` naming `{scheme}://{host}/plugin-page-bridge.js`. `scheme` is `https` only when the connection is externally secure, and `host` is the request Host when it is a single host or host:port. A missing or rejected Host keeps the strict policy, so the script does not load and the page still runs. A script tag whose src is `/plugin-page-bridge.js` or that host URL is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Do not raise `api_version` only to load it; an older host blocks the URL. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
+The entry must be one self-contained file: inline every script and style, and embed images as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, and blocks every other resource load, connection and form submission. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
 The dashboard opens a page at `/plugins/{id}/{page_id}`, from its button beside the TopBar search, its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with `sandbox="allow-scripts allow-downloads"` and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. The page cannot read dashboard storage or cookies, call the API, submit forms, open windows or navigate the dashboard; its only data path is the bridge. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself more than 60 seconds after opening loses its authentication when device binding is on; reopen it from the dashboard instead.
 
@@ -969,10 +971,9 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `session.archive` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; archives the session and stops its pane |
 | `session.trash` | `{ "id" }` | `session.read` and `session.write`, not read-only or CityHall | `null`; moves the session to the trash and stops its pane |
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
-| `input.touch` | `{ "phase", "x", "y", "roomLeft", "roomRight", "selection" }` | none | `null`. A hint. `phase` is `start`, `move`, `end`, or `cancel`. `x` and `y` are finite CSS pixels in the iframe. The host clamps them to the frame and runs its drawer tracker. `roomLeft` and `roomRight` mean a horizontal scroller under the touch can still move that way. `selection` is true when the page has a range selection. A sample the tracker ignores still replies `null` |
-| `input.key` | `{ "key", "code", "meta", "ctrl", "alt", "shift", "repeat", "typing" }` | none | `null`. A hint for a chord the host already treats as a shortcut. The host matches it again and runs its own action. `typing` is true when the page target is an input, textarea, select, contenteditable, or inside `[data-no-bare-shortcuts]` |
+| `input.touch` | `{ "phase", "x", "y", "roomLeft", "roomRight", "selection" }` | none | `null`. A hint. `phase` is `start`, `move`, `end`, or `cancel`. `x` and `y` are finite CSS pixels in the iframe. The host clamps them to the frame. Only a sidebar page runs them through the drawer tracker. `roomLeft` and `roomRight` mean a horizontal scroller under the touch can still move that way. `selection` is true when the page has a range selection. A sample the tracker ignores still replies `null` |
+| `input.key` | `{ "key", "code", "meta", "ctrl", "alt", "shift", "repeat", "typing" }` | none | `null`. A hint for a chord the host already treats as a shortcut. The host ignores it unless this frame is focused, then matches it again and runs its own action. `typing` is true when the page target is an input, textarea, select, contenteditable, or inside `[data-no-bare-shortcuts]` |
 | `input.focus` | `{ "keyboard" }` | none | `null`. `keyboard` is true when the focused element would raise a soft keyboard |
-| `input.tab` | `{ "shift" }` | none | `null`. The host moves focus to the next dashboard control after the frame, or the previous one when `shift` is true |
 
 Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.list` does not return), `capability_denied` (the plugin does not declare the required capability), `read_only`, `cityhall_mode`, and `failed` (the dashboard's request failed). An `action` result only acknowledges delivery; its effect arrives in `plugins.uiState` once the worker updates its state.
 
@@ -984,7 +985,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 
-Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. The host replaces that tag with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or one passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. The script forwards only the host's shortcut chords, and it does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from an open `[data-owns-escape]` control.
+Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. An unquoted `src=/plugin-page-bridge.js` is the same tag. The host replaces it with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or a touch passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. Claiming a mouse or pointer event does not drop the next touch. The script forwards only the host's shortcut chords. A bare key the page has already handled stays with the page. It does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from an open `[data-owns-escape]` control. A sidebar page's touches open the phone session drawer. A header page keeps them.
 
 When the frame loads a second document, because the page reloaded or navigated itself, the dashboard removes the frame and offers to reopen it. A minimal client:
 

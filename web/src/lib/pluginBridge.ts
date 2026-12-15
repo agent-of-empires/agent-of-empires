@@ -48,8 +48,7 @@ export type BridgeCall =
       repeat: boolean;
       typing: boolean;
     }
-  | { method: "input.focus"; keyboard: boolean }
-  | { method: "input.tab"; shift: boolean };
+  | { method: "input.focus"; keyboard: boolean };
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -169,7 +168,6 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
     },
   ],
   ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
-  ["input.tab", { parse: ({ shift }) => (isBool(shift) ? { method: "input.tab", shift } : null) }],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */

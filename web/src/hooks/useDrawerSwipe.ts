@@ -115,13 +115,39 @@ export function useDrawerSwipe(
       notifyEngage();
     };
 
-    const onStart = (sample: TrackedSample) => {
+    const settleDrag = (commit: boolean) => {
       tracking = false;
+      if (!dragging) return;
+      const { open, dx, velocity } = dragging;
+      dragging = null;
+      latestOnTrack.current?.(null, open);
+      if (!commit) return;
+      // The drawer's width, as --aoe-drawer-w sets it.
+      const width = Math.min(window.innerWidth * 0.85, 400);
+      // Toward the open side is positive for a left drawer.
+      const settledOpen =
+        velocity > FLICK_PX_PER_MS
+          ? true
+          : velocity < -FLICK_PX_PER_MS
+            ? false
+            : (open ? width : 0) + dx > width * SETTLE_SHARE;
+      if (settledOpen !== open) latestOnAction.current(settledOpen ? "open-sidebar" : "close-sidebar");
+    };
+
+    const onStart = (sample: TrackedSample, path?: EventTarget[]) => {
+      tracking = false;
+      // A second finger still ends on touchend. Only a new accepted touch settles the drag it replaces.
       if (window.innerWidth >= MOBILE_BREAKPOINT || sample.touches !== 1 || sample.selection) return;
       if (sample.x <= SYSTEM_EDGE_GUARD_PX || sample.x >= window.innerWidth - SYSTEM_EDGE_GUARD_PX) return;
+      if (dragging) settleDrag(true);
       tracking = true;
       dragging = null;
-      room = { left: sample.roomLeft, right: sample.roomRight };
+      if (path) {
+        const scrolled = scrollRoom(path);
+        room = { left: scrolled.left, right: scrolled.right };
+      } else {
+        room = { left: sample.roomLeft, right: sample.roomRight };
+      }
       startX = sample.x;
       startY = sample.y;
       startTime = sample.now;
@@ -176,48 +202,37 @@ export function useDrawerSwipe(
       }
     };
 
-    const onEnd = () => {
-      tracking = false;
-      if (!dragging) return;
-      const { open, dx, velocity } = dragging;
-      dragging = null;
-      latestOnTrack.current?.(null, open);
-      // The drawer's width, as --aoe-drawer-w sets it.
-      const width = Math.min(window.innerWidth * 0.85, 400);
-      // Toward the open side is positive for a left drawer.
-      const settledOpen =
-        velocity > FLICK_PX_PER_MS
-          ? true
-          : velocity < -FLICK_PX_PER_MS
-            ? false
-            : (open ? width : 0) + dx > width * SETTLE_SHARE;
-      if (settledOpen !== open) latestOnAction.current(settledOpen ? "open-sidebar" : "close-sidebar");
-    };
+    const onEnd = () => settleDrag(true);
+    const onCancel = () => settleDrag(false);
 
-    const accept = (sample: TrackedSample) => {
-      if (sample.phase === "start") onStart(sample);
+    const accept = (sample: TrackedSample, path?: EventTarget[]) => {
+      if (sample.phase === "start") onStart(sample, path);
       else if (sample.phase === "move") onMove(sample);
+      else if (sample.phase === "cancel") onCancel();
       else onEnd();
     };
 
     const sampleFrom = (phase: DrawerPhase, e: TouchEvent): TrackedSample => {
       const t = e.touches[0];
-      const scrolled = scrollRoom(e.composedPath());
       return {
         phase,
         x: t?.clientX ?? 0,
         y: t?.clientY ?? 0,
-        roomLeft: scrolled.left,
-        roomRight: scrolled.right,
+        roomLeft: false,
+        roomRight: false,
         selection: document.getSelection()?.isCollapsed === false,
         touches: e.touches.length,
         now: performance.now(),
       };
     };
 
-    const onTouchStart = (e: TouchEvent) => accept(sampleFrom("start", e));
-    const onTouchMove = (e: TouchEvent) => accept(sampleFrom("move", e));
-    const onTouchEnd = () =>
+    let unwatchTarget: (() => void) | null = null;
+    const clearTargetWatch = () => {
+      unwatchTarget?.();
+      unwatchTarget = null;
+    };
+    const onTouchEnd = () => {
+      clearTargetWatch();
       accept({
         phase: "end",
         x: 0,
@@ -228,6 +243,21 @@ export function useDrawerSwipe(
         touches: 0,
         now: performance.now(),
       });
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      clearTargetWatch();
+      accept(sampleFrom("start", e), e.composedPath());
+      // Removing the touched node stops the event from reaching window.
+      const target = e.composedPath()[0];
+      if (!target || target === window) return;
+      target.addEventListener("touchend", onTouchEnd);
+      target.addEventListener("touchcancel", onTouchEnd);
+      unwatchTarget = () => {
+        target.removeEventListener("touchend", onTouchEnd);
+        target.removeEventListener("touchcancel", onTouchEnd);
+      };
+    };
+    const onTouchMove = (e: TouchEvent) => accept(sampleFrom("move", e));
 
     activeFeed = accept;
     window.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -236,6 +266,7 @@ export function useDrawerSwipe(
     window.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
       if (activeFeed === accept) activeFeed = null;
+      clearTargetWatch();
       window.removeEventListener("touchstart", onTouchStart);
       window.removeEventListener("touchmove", onTouchMove);
       window.removeEventListener("touchend", onTouchEnd);

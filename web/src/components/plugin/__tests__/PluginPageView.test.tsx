@@ -734,7 +734,8 @@ describe("PluginPageView", () => {
     expect(h.renderSessionMenu).not.toHaveBeenCalled();
   });
 
-  it("shifts a page touch into the frame, reports focus, moves tab, and blurs when the drawer engages", async () => {
+  it("shifts a sidebar touch into the frame, reports focus, and blurs when the drawer engages", async () => {
+    h.pages = [{ ...board, placement: "sidebar" }];
     const width = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
     const { frame, request, port } = await readyFrame();
@@ -772,9 +773,8 @@ describe("PluginPageView", () => {
     const seen: unknown[] = [];
     const onKey = (event: Event) => seen.push((event as CustomEvent).detail);
     window.addEventListener("aoe-page-key", onKey);
-    await request({
+    const key = {
       aoeBridge: 1,
-      id: 4,
       method: "input.key",
       params: {
         key: "k",
@@ -786,31 +786,89 @@ describe("PluginPageView", () => {
         repeat: false,
         typing: true,
       },
-    });
+    };
+    await request({ ...key, id: 4 });
+    expect(seen).toEqual([]);
+    frame.focus();
+    await request({ ...key, id: 5 });
     expect(seen[0]).toMatchObject({ key: "k", ctrlKey: true, typing: true });
     window.removeEventListener("aoe-page-key", onKey);
 
-    await request({ aoeBridge: 1, id: 5, method: "input.focus", params: { keyboard: false } });
+    await request({ aoeBridge: 1, id: 6, method: "input.focus", params: { keyboard: false } });
     expect(mayHaveSoftKeyboard(frame)).toBe(false);
-    await request({ aoeBridge: 1, id: 6, method: "input.focus", params: { keyboard: true } });
+    await request({ aoeBridge: 1, id: 7, method: "input.focus", params: { keyboard: true } });
     expect(mayHaveSoftKeyboard(frame)).toBe(true);
 
-    const before = document.createElement("button");
-    const after = document.createElement("button");
-    const rects = () => [{ width: 1, height: 1 }] as unknown as DOMRectList;
-    before.getClientRects = rects;
-    after.getClientRects = rects;
-    document.body.prepend(before);
-    frame.after(after);
-    await request({ aoeBridge: 1, id: 7, method: "input.tab", params: { shift: false } });
-    expect(document.activeElement).toBe(after);
-    await request({ aoeBridge: 1, id: 8, method: "input.tab", params: { shift: true } });
-    expect(document.activeElement).toBe(before);
-
     tracker.unmount();
-    before.remove();
-    after.remove();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
     feedDrawerSwipe({ phase: "end", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
+  });
+
+  it("a header page swipe does not open or blur, and closing the frame drops a live drag", async () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+    const header = await readyFrame();
+    const onAction = vi.fn();
+    const tracker = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, onAction),
+    );
+    const field = document.createElement("input");
+    document.body.appendChild(field);
+    field.focus();
+    await header.request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 50, roomLeft: false, roomRight: false, selection: false },
+    });
+    await header.request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 200, y: 50, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
+    expect(header.port.postMessage.mock.calls.some(([message]) => message.event === "blur")).toBe(false);
+    field.remove();
+    header.unmount();
+    tracker.unmount();
+
+    h.pages = [{ ...board, placement: "sidebar" }];
+    const sidebar = await readyFrame();
+    const track = vi.fn();
+    const action = vi.fn();
+    const drag = renderHook(() =>
+      useDrawerSwipe({ sidebarOpen: false, panelsOpen: false, panelsAvailable: false }, action, track),
+    );
+    vi.spyOn(sidebar.frame, "getBoundingClientRect").mockReturnValue({
+      left: 10,
+      top: 20,
+      width: 300,
+      height: 200,
+      right: 310,
+      bottom: 220,
+      x: 10,
+      y: 20,
+      toJSON: () => ({}),
+    });
+    await sidebar.request({
+      aoeBridge: 1,
+      id: 2,
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 40, roomLeft: false, roomRight: false, selection: false },
+    });
+    await sidebar.request({
+      aoeBridge: 1,
+      id: 3,
+      method: "input.touch",
+      params: { phase: "move", x: 220, y: 40, roomLeft: false, roomRight: false, selection: false },
+    });
+    expect(track).toHaveBeenCalledWith(expect.any(Number), false);
+    sidebar.unmount();
+    expect(track).toHaveBeenCalledWith(null, false);
+    expect(action).not.toHaveBeenCalled();
+    drag.unmount();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
   });
 });

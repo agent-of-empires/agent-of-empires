@@ -145,8 +145,7 @@ describe("resolveRequest", () => {
     },
     { method: "input.focus", params: { keyboard: false }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "input.focus", params: { keyboard: "yes" }, grants: {}, error: "invalid_params" },
-    { method: "input.tab", params: { shift: true }, grants: { capabilities: [] }, error: null },
-    { method: "input.tab", params: { shift: 1 }, grants: {}, error: "invalid_params" },
+    { method: "input.tab", params: { shift: true }, grants: { capabilities: [] }, error: "unknown_method" },
     { method: "sessions.archive", params: {}, grants: {}, error: "unknown_method" },
     { method: "toString", params: {}, grants: {}, error: "unknown_method" },
   ])("$method with $grants -> $error", ({ method, params, grants, error }) => {

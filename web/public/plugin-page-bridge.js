@@ -86,6 +86,15 @@
         ports = target.transfer;
       }
       capture(message, ports);
+      // Shadow only long enough to see the ready transfer. A lasting proxy is not
+      // window.parent, so event.source === window.parent would fail afterwards.
+      if (port) {
+        try {
+          window.parent = realParent;
+        } catch (e) {
+          // The page can still call aoePageBridge.attach.
+        }
+      }
       if (ports) return realParent.postMessage(message, origin, ports);
       return realParent.postMessage(message, origin);
     };
@@ -106,7 +115,10 @@
   window.aoeGesture = {
     claim: function (event) {
       if (event && claimed) claimed.add(event);
-      arm = true;
+      // A mouse or pointer claim must not swallow the next touch. Arm only a touch,
+      // or a bare claim() that names no event.
+      var type = event && event.type;
+      if (!event || String(type || "").indexOf("touch") === 0) arm = true;
     },
   };
 
@@ -116,23 +128,33 @@
     return target.parentElement || null;
   }
 
-  function optedOut(target) {
-    var el = elementOf(target);
-    return !!(el && el.closest && el.closest("[data-aoe-gesture=off]"));
+  // e.target stops at a shadow host. The composed path still names the inner node.
+  function pathOf(e) {
+    var path = e.composedPath && e.composedPath();
+    if (path && path.length) return path;
+    return e.target ? [e.target] : [];
   }
 
-  function scrollRoom(target) {
+  function optedOut(path) {
+    for (var i = 0; i < path.length; i++) {
+      var el = elementOf(path[i]);
+      if (!el) continue;
+      if (el.hasAttribute && el.getAttribute("data-aoe-gesture") === "off") return true;
+      if (el.closest && el.closest("[data-aoe-gesture=off]")) return true;
+    }
+    return false;
+  }
+
+  function scrollRoom(path) {
     var room = { left: false, right: false };
-    var node = elementOf(target);
-    while (node) {
-      if (node.scrollWidth > node.clientWidth) {
-        var overflow = getComputedStyle(node).overflowX;
-        if (overflow === "auto" || overflow === "scroll") {
-          if (node.scrollLeft + node.clientWidth < node.scrollWidth - 1) room.left = true;
-          if (node.scrollLeft > 0) room.right = true;
-        }
+    for (var i = 0; i < path.length; i++) {
+      var node = elementOf(path[i]);
+      if (!node || node.scrollWidth <= node.clientWidth) continue;
+      var overflow = getComputedStyle(node).overflowX;
+      if (overflow === "auto" || overflow === "scroll") {
+        if (node.scrollLeft + node.clientWidth < node.scrollWidth - 1) room.left = true;
+        if (node.scrollLeft > 0) room.right = true;
       }
-      node = node.parentElement;
     }
     return room;
   }
@@ -158,11 +180,25 @@
     });
   }
 
+  function watchTouchEnd(target) {
+    if (!target || !target.addEventListener) return;
+    var done = function (e) {
+      target.removeEventListener("touchend", done);
+      target.removeEventListener("touchcancel", done);
+      endTouch(e);
+    };
+    target.addEventListener("touchend", done);
+    target.addEventListener("touchcancel", done);
+  }
+
   document.addEventListener(
     "touchstart",
     function (e) {
-      var drop = (claimed && claimed.has(e)) || arm || optedOut(e.target);
+      var path = pathOf(e);
+      var drop = (claimed && claimed.has(e)) || arm || optedOut(path);
       arm = false;
+      // A removed node does not bubble touchend to document. Listen on the node too.
+      watchTouchEnd(elementOf(path[0]) || e.target);
       if (!e.touches || e.touches.length !== 1) {
         if (current && !current.ignore) postTouch("cancel", pointOf(e), false, false);
         current = null;
@@ -172,7 +208,7 @@
         current = { ignore: true, left: false, right: false };
         return;
       }
-      var room = scrollRoom(e.target);
+      var room = scrollRoom(path);
       current = { ignore: false, left: room.left, right: room.right };
       postTouch("start", pointOf(e), room.left, room.right);
     },
@@ -209,22 +245,25 @@
     return /Mac|iPhone|iPad|iPod/.test(navigator.platform || "");
   }
 
-  function typingTarget(target) {
-    var el = elementOf(target);
-    if (!el) return false;
-    var tag = el.tagName;
-    return (
-      tag === "INPUT" ||
-      tag === "TEXTAREA" ||
-      tag === "SELECT" ||
-      el.isContentEditable === true ||
-      !!(el.closest && el.closest("[data-no-bare-shortcuts]"))
-    );
+  function typingTarget(path) {
+    for (var i = 0; i < path.length; i++) {
+      var el = elementOf(path[i]);
+      if (!el) continue;
+      var tag = el.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true) return true;
+      if (el.getAttribute && el.getAttribute("data-no-bare-shortcuts") !== null) return true;
+      if (el.closest && el.closest("[data-no-bare-shortcuts]")) return true;
+    }
+    return false;
   }
 
-  function ownsEscape(target) {
-    var el = elementOf(target);
-    return !!(el && el.closest && el.closest('[data-owns-escape][aria-expanded="true"], [data-owns-escape="open"]'));
+  function ownsEscape(path) {
+    for (var i = 0; i < path.length; i++) {
+      var el = elementOf(path[i]);
+      if (!el || !el.closest) continue;
+      if (el.closest('[data-owns-escape][aria-expanded="true"], [data-owns-escape="open"]')) return true;
+    }
+    return false;
   }
 
   function globalMatch(e, spec, mod) {
@@ -245,51 +284,32 @@
     }
     if (typing || e.metaKey || e.ctrlKey || e.altKey) return null;
     for (var j = 0; j < TEXTLESS.length; j++) {
-      if (e.key === TEXTLESS[j]) return { prevent: true };
+      if (e.key === TEXTLESS[j]) return { prevent: true, bare: true };
     }
     return null;
   }
 
-  function raisesKeyboard(target) {
-    var el = elementOf(target);
-    if (!el) return false;
-    if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
-    if (el.tagName === "INPUT") return !NON_TEXT[el.type || "text"];
-    return el.isContentEditable === true;
-  }
-
-  function tabbable(el) {
-    if (!el || el.tabIndex < 0 || el.disabled) return false;
-    var tag = el.tagName;
-    var candidate =
-      (tag === "A" && el.hasAttribute("href")) ||
-      tag === "BUTTON" ||
-      tag === "INPUT" ||
-      tag === "SELECT" ||
-      tag === "TEXTAREA" ||
-      el.hasAttribute("tabindex");
-    return candidate && el.getClientRects().length > 0;
+  function raisesKeyboard(path) {
+    for (var i = 0; i < path.length; i++) {
+      var el = elementOf(path[i]);
+      if (!el) continue;
+      if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+      if (el.tagName === "INPUT") return !NON_TEXT[el.type || "text"];
+      if (el.isContentEditable === true) return true;
+    }
+    return false;
   }
 
   document.addEventListener(
     "keydown",
     function (e) {
-      if (e.key === "Tab") {
-        var nodes = document.querySelectorAll("a[href], button, input, select, textarea, [tabindex]");
-        var list = [];
-        for (var i = 0; i < nodes.length; i++) if (tabbable(nodes[i])) list.push(nodes[i]);
-        var index = list.indexOf(document.activeElement);
-        var leaving = e.shiftKey ? index <= 0 : index === -1 ? list.length === 0 : index >= list.length - 1;
-        if (leaving) {
-          e.preventDefault();
-          post("input.tab", { shift: e.shiftKey });
-        }
-        return;
-      }
-      if (e.key === "Escape" && ownsEscape(e.target)) return;
-      var typing = typingTarget(e.target);
+      var path = pathOf(e);
+      if (e.key === "Escape" && ownsEscape(path)) return;
+      var typing = typingTarget(path);
       var match = matchedKey(e, typing);
       if (!match) return;
+      // The page's own handler runs first. A bare key it already claimed stays there.
+      if (match.bare && e.defaultPrevented) return;
       if (match.prevent) e.preventDefault();
       post("input.key", {
         key: e.key,
@@ -302,14 +322,15 @@
         typing: typing,
       });
     },
-    true,
+    false,
   );
 
   document.addEventListener("focusin", function (e) {
-    post("input.focus", { keyboard: raisesKeyboard(e.target) });
+    post("input.focus", { keyboard: raisesKeyboard(pathOf(e)) });
   });
 
   document.addEventListener("focusout", function (e) {
-    post("input.focus", { keyboard: e.relatedTarget ? raisesKeyboard(e.relatedTarget) : false });
+    // relatedTarget is the node receiving focus. A retargeted host is corrected by the focusin that follows.
+    post("input.focus", { keyboard: e.relatedTarget ? raisesKeyboard([e.relatedTarget]) : false });
   });
 })();
