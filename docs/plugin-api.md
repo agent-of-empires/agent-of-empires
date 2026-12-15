@@ -775,7 +775,7 @@ A pane session's agent writes to its terminal, so the Daemon sees no ACP events 
 
 Only a **pane** session accepts an append. A worker's runtime records its own transcript from the agent's own events, and a call against one is refused with `worker_runtime` rather than mixed into that log.
 
-Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool, the same ownership that decides who reports the session's captured id. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
+Only the plugin that provides the session's agent may append: the one whose `[[agent_integrations]]` entry supplies the row's tool. A `custom_agents` entry launches another program and owns nothing; an `agent_command_override` wraps the plugin's program and keeps ownership. Another holder of `session.transcript.provide` is refused with `plugin_not_declaring`, so no plugin can take the turn id the integrating plugin's own turn would use.
 
 **Request.** `{ session_id, turn_id, entries }`.
 
@@ -796,7 +796,7 @@ An entry is one of:
 
 **Result.** `{ appended, last_seq }`. `appended` is false when the turn was already in the log, and `last_seq` is then 0; the call is safe to retry.
 
-A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. The recorded turn is what `sessions.last_turn.get` returns afterwards, and its committed events are published to every Client already streaming the session, so cards appear without a reconnect. A refused duplicate publishes nothing.
+A turn is recorded whole or not at all: one call appends its entries and the turn end in a single transaction, so a Client folding the log never sees half a turn. Retention can later prune part of that turn; `sessions.last_turn.get` reports that with `truncated: true`. The recorded turn is what `sessions.last_turn.get` returns afterwards, and its committed events are published to every Client already streaming the session, so cards appear without a reconnect. A refused duplicate publishes nothing.
 
 **Errors.** All carry a stable `data.kind`:
 

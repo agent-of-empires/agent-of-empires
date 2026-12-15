@@ -467,6 +467,20 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
     })
 }
 
+/// The plugin that provides `instance`'s agent for a pane transcript, when one does.
+///
+/// A `custom_agents` entry launches another program and owns nothing, while an
+/// `agent_command_override` or a stored command override wraps the plugin's own program,
+/// so it keeps plugin ownership.
+pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+    if instance.is_structured()
+        || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
+    {
+        return None;
+    }
+    declared_agent(super::registry(), &instance.tool, std::iter::empty())
+}
+
 /// Whether `plugin` may report a captured session id for `instance`.
 ///
 /// Ownership resolves through `declared_agent`, so builtin names, custom

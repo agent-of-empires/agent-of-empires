@@ -992,8 +992,9 @@ async fn send_message_once(
     .await
 }
 
-/// The text of a structured session's last cleanly completed agent turn. Terminal sessions
-/// have no turns to read, so they are refused rather than guessed from the pane.
+/// The text of a session's last cleanly completed agent turn. A terminal session has none
+/// until its plugin records one through `sessions.transcript.append`, so it is refused
+/// rather than guessed from the pane.
 async fn sessions_last_turn_get(
     deps: &Arc<SessionRpcDeps>,
     ctx: &PluginRpcContext,
@@ -1066,7 +1067,7 @@ async fn append_transcript(
             .ok_or_else(session_not_found)?;
         (
             !inst.is_structured(),
-            inst.declared_agent()
+            super::agent_integration::transcript_provider(inst)
                 .map(|agent| agent.plugin_id().to_string()),
         )
     };
@@ -1797,8 +1798,12 @@ mod tests {
     }
 
     fn ctx_with(caps: &[&str]) -> PluginRpcContext {
+        ctx_as("cron", caps)
+    }
+
+    fn ctx_as(plugin_id: &str, caps: &[&str]) -> PluginRpcContext {
         PluginRpcContext {
-            plugin_id: "cron".to_string(),
+            plugin_id: plugin_id.to_string(),
             granted_capabilities: caps.iter().map(|c| c.to_string()).collect(),
             ui_contributions: std::collections::HashSet::new(),
             deep_link_pages: Default::default(),
@@ -4133,8 +4138,9 @@ command = "pane-cli"
     /// must not take the turn id the integrating plugin's own turn would use.
     #[tokio::test]
     async fn transcript_append_refuses_a_plugin_that_does_not_provide_the_agent() {
+        let _registry = declaring_registry();
         let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
-        let ctx = ctx_with(&["session.transcript.provide"]);
+        let ctx = ctx_as("other", &["session.transcript.provide"]);
         let err = dispatch(
             &deps,
             &ctx,
@@ -4149,6 +4155,35 @@ command = "pane-cli"
         .expect_err("only the declaring plugin may append");
         assert_eq!(kind(&err), "plugin_not_declaring");
         assert_eq!(deps.session_service.acp_event_store.highest_seq("pane"), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn transcript_append_accepts_a_wrapped_agent_override() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_command_override
+                .insert("pane".into(), "nono run -- pane-cli".into());
+        })
+        .unwrap();
+        let _registry = declaring_registry();
+        let (deps, _state, _dir) = test_deps(vec![declared_pane("pane")]);
+        let ctx = ctx_with(&["session.transcript.provide"]);
+        let appended = dispatch(
+            &deps,
+            &ctx,
+            "sessions.transcript.append",
+            &append_params(
+                "pane",
+                "turn-1",
+                serde_json::json!([{"kind": "agent", "text": "hi"}]),
+            ),
+        )
+        .await
+        .expect("the wrapping override keeps plugin ownership");
+        assert_eq!(appended["appended"], true, "{appended}");
     }
 
     /// The prompt opens the turn, so a card pairs the question with its answer.
