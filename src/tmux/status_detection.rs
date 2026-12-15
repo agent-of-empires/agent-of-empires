@@ -30,6 +30,14 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     }
 }
 
+/// Whether `detect_status_from_content_in` has a detector for `tool`, rather than
+/// answering Idle for lack of one. Configured status rules are checked separately.
+pub(crate) fn has_pane_detector(profile: &str, tool: &str) -> bool {
+    crate::agents::get_agent(tool).is_some()
+        || crate::plugin::bundled_agents::definition(tool).is_some()
+        || detector_applies(profile, tool)
+}
+
 /// Whether a pane detector reads `agent` under `profile`'s configuration. A built-in
 /// manifest or agent always does; a plugin's declared rules stand aside when the profile
 /// launches its own command under that name, because they describe a different program.
