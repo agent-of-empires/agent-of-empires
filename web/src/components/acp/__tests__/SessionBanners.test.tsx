@@ -90,6 +90,47 @@ describe("WorkerRestartingBanner", () => {
   });
 });
 
+describe("SessionBanners startup error beside an incompatible adapter", () => {
+  it("leaves a refused adapter's paired startup error to its card, and shows any other startup error", () => {
+    const refusal: AcpEvent[] = [
+      {
+        IncompatibleAgent: {
+          detail: {
+            kind: "unsupported_protocol_version",
+            expected: "ProtocolVersion(1)",
+            received: "ProtocolVersion(2)",
+          },
+        },
+      },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
+    ];
+    const cases: Array<[string, AcpEvent[], boolean]> = [
+      ["adapter refused, as the Daemon sends it", refusal, false],
+      ["a startup error alone", [{ AgentStartupError: { message: "spawn failed: claude-agent-acp exited 1" } }], true],
+    ];
+    for (const [label, events, banner] of cases) {
+      const state = events.reduce(
+        (s, event, i): ReturnType<typeof emptyAcpState> =>
+          reducer(s, { kind: "frame", frame: { session_id: "s-1", seq: i + 1, event } }),
+        emptyAcpState(),
+      );
+      render(
+        <SessionBanners
+          sessionId="s-1"
+          state={state}
+          acpWorkerState="absent"
+          trashedAt={null}
+          archivedAt={null}
+          snoozedUntil={null}
+          dismissError={() => {}}
+        />,
+      );
+      expect(screen.queryByTestId("startup-error-banner") !== null, label).toBe(banner);
+      cleanup();
+    }
+  });
+});
+
 describe("SessionBanners login-required startup error", () => {
   it("logs in the tool of the session it belongs to", async () => {
     const fetchSpy = vi.fn().mockResolvedValue({
@@ -381,7 +422,13 @@ describe("StartupWaitLine", () => {
             dismissError={vi.fn()}
           />
           {card === "stopped" && (
-            <StoppedCard sessionId="s1" agent="Claude Code" restartFailure={state.restartFailure} canRestart canSend />
+            <StoppedCard
+              start={{ state: "idle", respawn: async () => true }}
+              agent="Claude Code"
+              restartFailure={state.restartFailure}
+              canRestart
+              canSend
+            />
           )}
         </>
       );

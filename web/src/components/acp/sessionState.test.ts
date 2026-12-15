@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { ADAPTER_REASON, sessionState, type SessionState, type SessionStateInput } from "./sessionState";
+import { sessionState, type SessionState, type SessionStateInput } from "./sessionState";
 
 const ready: SessionStateInput = {
   agent: "Claude Code",
-  incompatible: false,
+  incompatible: null,
   containerGone: null,
   readOnly: false,
   serverDown: false,
@@ -13,6 +13,7 @@ const ready: SessionStateInput = {
   workerDown: false,
   stopped: false,
 };
+const ADAPTER = "Update the agent plugin or aoe to send.";
 const GONE = "Recreate the container to send messages.";
 const READ_ONLY = "This Daemon is read-only, so messages can't be sent.";
 const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
@@ -23,11 +24,18 @@ describe("sessionState", () => {
   it("picks one card and the line under the composer from one precedence, so they never disagree", () => {
     const rows: Array<[string, Partial<SessionStateInput>, SessionState]> = [
       ["ready", {}, { card: null, reason: null }],
-      ["adapter out of date", { incompatible: true }, { card: "adapter", reason: blocking(ADAPTER_REASON) }],
+      ["adapter refused", { incompatible: ADAPTER }, { card: "adapter", reason: blocking(ADAPTER) }],
       [
         "adapter out of date outranks everything",
-        { incompatible: true, containerGone: GONE, readOnly: true, serverDown: true, stopped: true, workerDown: true },
-        { card: "adapter", reason: blocking(ADAPTER_REASON) },
+        {
+          incompatible: ADAPTER,
+          containerGone: GONE,
+          readOnly: true,
+          serverDown: true,
+          stopped: true,
+          workerDown: true,
+        },
+        { card: "adapter", reason: blocking(ADAPTER) },
       ],
       ["container gone", { containerGone: GONE }, { card: "container-gone", reason: blocking(GONE) }],
       [

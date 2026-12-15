@@ -1,8 +1,8 @@
 import type { QueuedReasonInput } from "./queuedReason";
 
 export interface SessionStateInput extends Pick<QueuedReasonInput, "agent" | "waitingFor"> {
-  /** The adapter is older than this AoE needs, so it never runs. */
-  incompatible: boolean;
+  /** What an adapter that failed the compatibility check leaves Send to say; set only while it is refused. */
+  incompatible: string | null;
   /** What a gone container leaves Send to say; set only while the container is gone. */
   containerGone: string | null;
   /** The Daemon refuses every send. */
@@ -31,8 +31,6 @@ export interface SessionState {
   reason: ComposerReason | null;
 }
 
-export const ADAPTER_REASON = "Update the adapter to send.";
-
 /** The Stopped card's words, kept together so a change of wording is one line. */
 export const STOPPED_COPY = {
   title: (agent: string) => `${agent} is stopped`,
@@ -58,7 +56,7 @@ export function sessionState(input: SessionStateInput): SessionState {
 }
 
 function reasonFor(input: SessionStateInput): ComposerReason | null {
-  if (input.incompatible) return { text: ADAPTER_REASON, blocking: true };
+  if (input.incompatible) return { text: input.incompatible, blocking: true };
   if (input.containerGone) return { text: input.containerGone, blocking: true };
   if (input.readOnly) return { text: "This Daemon is read-only, so messages can't be sent.", blocking: true };
   if (input.serverDown) return null;

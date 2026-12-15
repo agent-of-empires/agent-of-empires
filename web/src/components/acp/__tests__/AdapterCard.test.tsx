@@ -99,7 +99,12 @@ function openDetails(getByTestId: (id: string) => HTMLElement) {
 async function renderScreen(
   detail: IncompatibleAgentDetail,
   answer: AgentInstallInfo | null = info(),
-  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer; onSwitchToTerminal?: () => void } = {},
+  props: {
+    isSandboxed?: boolean;
+    recreateContainer?: RecreateContainer;
+    onSwitchToTerminal?: () => void;
+    onLeaveWithFocus?: () => void;
+  } = {},
   { closed = false }: { closed?: boolean } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
@@ -229,6 +234,13 @@ describe("AdapterCard", () => {
       "protocol 1 · this AoE speaks 2",
     ],
     [
+      "protocol, versions it can't read",
+      protocol("one", "two"),
+      info(),
+      "Claude uses a protocol this AoE doesn't support",
+      "protocol two · this AoE speaks one",
+    ],
+    [
       "proxy hello",
       { kind: "invalid_proxy_hello", reason: "unsupported proxy protocol_version 9" },
       info(),
@@ -260,6 +272,8 @@ describe("AdapterCard", () => {
     const body = getByTestId("startup-error-details-body").textContent;
     expect(body).toContain("The plugin's proxy hello was rejected");
     expect(body).not.toContain("contract version");
+    // The composer's line repeats this fix.
+    expect(stepTitles(getByTestId)[0]).toBe("Update the agent plugin or aoe");
   });
 
   it.each([
@@ -1143,5 +1157,69 @@ describe("on arrival", () => {
     expect(view.queryByTestId("startup-error-restart")).toBeNull();
     openDetails(view.getByTestId);
     expect(within(view.getByTestId("startup-error-more-actions")).getByText("Check again")).toBeTruthy();
+  });
+});
+
+describe("AdapterCard across late answers and its own departure", () => {
+  const copyButton = (view: ReturnType<typeof render>) => {
+    if (!view.queryByTestId("startup-error-copy-command")) openDetails(view.getByTestId);
+    return view.getByTestId("startup-error-copy-command");
+  };
+
+  it("keeps Copied with the command it copied when install-info then changes the command", async () => {
+    let answerInfo: (answer: AgentInstallInfo) => void = () => {};
+    fetchAgentInstallInfo.mockReturnValue(new Promise((resolve) => (answerInfo = resolve)));
+    let finishWrite: (ok: boolean) => void = () => {};
+    writeClipboard.mockImplementationOnce(() => new Promise((resolve) => (finishWrite = resolve)));
+    const view = render(<AdapterCard detail={incompatible()} sessionId="s1" isSandboxed />);
+    // Until install-info answers, a sandboxed Session's command is the hint run inside the container.
+    fireEvent.click(copyButton(view));
+    expect(writeClipboard).toHaveBeenLastCalledWith(CLAUDE_NPM);
+    await act(async () => answerInfo(info(sandbox)));
+    await waitFor(() => expect(view.getByRole("heading").textContent).toContain("Claude"));
+    await act(async () => finishWrite(true));
+    expect(copyButton(view).textContent, "the clipboard holds the earlier command").toBe("Copy update command");
+    fireEvent.click(copyButton(view));
+    expect(writeClipboard).toHaveBeenLastCalledWith(IN_CONTAINER);
+    await waitFor(() => expect(copyButton(view).textContent).toBe("Copied"));
+  });
+
+  it("returns focus from Recreate's dialog to Details when a late update answer moved Recreate there", async () => {
+    let answerUpdate: (status: unknown) => void = () => {};
+    fetchUpdateStatus.mockReturnValue(new Promise((resolve) => (answerUpdate = resolve)));
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {} },
+      { closed: true },
+    );
+    fireEvent.click(view.getByRole("button", { name: "Recreate container" }));
+    const dialog = await view.findByRole("dialog");
+    await act(async () =>
+      answerUpdate({ update_command: "aoe update", update_check_mode: "notify", current_version: "1.0.0" }),
+    );
+    await waitFor(() => expect(view.getByTestId("startup-error-copy-command")).toBeTruthy());
+    expect(view.queryByTestId("startup-error-recreate-container"), "Recreate moved under closed Details").toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
+  });
+
+  it("hands focus on when it leaves while holding it, and leaves focus elsewhere alone", async () => {
+    const held = vi.fn();
+    const view = await renderScreen(incompatible(), info(), { onLeaveWithFocus: held }, { closed: true });
+    view.getByTestId("startup-error-details").focus();
+    view.rerender(<></>);
+    expect(held).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const elsewhere = vi.fn();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    const other = await renderScreen(incompatible(), info(), { onLeaveWithFocus: elsewhere }, { closed: true });
+    outside.focus();
+    other.rerender(<></>);
+    expect(elsewhere).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
   });
 });

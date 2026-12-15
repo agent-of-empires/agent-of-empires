@@ -74,6 +74,40 @@ test("a stopped Session's card starts it", async ({ page }) => {
   await expect.poll(() => spawns).toEqual(["POST"]);
 });
 
+test("a Start refused after the card left still says so when the card comes back", async ({ page }) => {
+  // Mutable: the sessions poll reads it each time, as the Daemon reports the Worker starting and then gone again.
+  const fields: Record<string, unknown> = { acp_agent: "claude", acp_worker_state: "absent" };
+  const mock = await mockAcpSession(page, {
+    title: "phone-start-refused",
+    acpSessionId: "acp-1",
+    sessionFields: fields,
+    initialEvents: [stopped("user_stopped")],
+  });
+  let refuse: () => void = () => {};
+  const spawned = new Promise<void>((started) =>
+    page.route("**/api/sessions/*/acp/spawn", async (r) => {
+      started();
+      await new Promise<void>((go) => (refuse = go));
+      await r.fulfill({
+        status: 409,
+        json: { error: "teardown_pending", message: "The previous Worker is still shutting down." },
+      });
+    }),
+  );
+  await openStructuredSession(page, mock);
+  const card = stateCard(page, "stopped");
+  await card.getByRole("button", { name: "Start" }).tap();
+  await spawned;
+  fields.acp_worker_state = "resuming";
+  await expect(card, "starting removes the card").toHaveCount(0, { timeout: 10_000 });
+  refuse();
+  fields.acp_worker_state = "absent";
+  await expect(card).toBeVisible({ timeout: 10_000 });
+  const failed = page.getByTestId("start-failed");
+  await expect(failed).toHaveText("Start failed: Server returned 409. The previous Worker is still shutting down.");
+  expect((await failed.boundingBox())!.y, "above the card").toBeLessThan((await card.boundingBox())!.y);
+});
+
 const ADAPTER_CASES = [
   {
     name: "an adapter the web dashboard may update",
@@ -102,7 +136,11 @@ for (const c of ADAPTER_CASES) {
   }) => {
     const mock = await mockAcpSession(page, {
       title: "phone-adapter",
-      initialEvents: [{ IncompatibleAgent: { detail: c.detail } }],
+      // The Daemon follows every compatibility refusal with a startup error (publish_rejection).
+      initialEvents: [
+        { IncompatibleAgent: { detail: c.detail } },
+        { AgentStartupError: { message: "adapter refused" } },
+      ],
     });
     await page.route("**/api/sessions/*/acp/terminal-check", (r) =>
       r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } }),
@@ -130,6 +168,7 @@ for (const c of ADAPTER_CASES) {
     await expect(actions[1]).toBeVisible();
     // Nothing scrolls first: the title and both actions sit between the header and the composer as the card arrives.
     await expectAtTranscriptEnd(page, card);
+    await expect(page.getByTestId("startup-error-banner")).toHaveCount(0);
     const header = (await page.locator("header").first().boundingBox())!;
     const composer = (await page.locator("[data-session-composer]").boundingBox())!;
     for (const part of [card.getByRole("heading"), ...actions]) {
@@ -160,6 +199,7 @@ test("an adapter newer than this AoE: Use Terminal view asks before switching", 
           },
         },
       },
+      { AgentStartupError: { message: "adapter refused" } },
     ],
   });
   await page.route("**/api/sessions/*/acp/terminal-check", (r) =>

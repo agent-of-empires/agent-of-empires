@@ -57,7 +57,8 @@ export function SessionBanners({
   const idle = healthy && !state.turnActive;
   return (
     <>
-      {state.startupError && state.startupCause?.kind !== "container_missing" && (
+      {/* A gone container and an incompatible adapter have their own card, which owns recovery. */}
+      {state.startupError && state.startupCause?.kind !== "container_missing" && !state.incompatibleAgent && (
         <StartupErrorBanner
           sessionId={sessionId}
           tool={tool}

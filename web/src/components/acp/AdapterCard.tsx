@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
 import type { IncompatibleAgentDetail } from "../../lib/acpTypes";
@@ -14,6 +14,7 @@ import { writeClipboard } from "../../lib/clipboard";
 import { BUTTON_INLINE, BUTTON_SECONDARY, CAPTION_INLINE } from "../../lib/surfaces";
 import { CommandBlock, InlineCode, RecoveryActionRow, type RecoveryAction } from "./RecoveryActionRow";
 import { StateCard } from "./StateCard";
+import { protocolLabel, protocolSide, adapterFix } from "./adapterProtocol";
 import { RecreateContainerDialog } from "../sidebar/RecreateContainerDialog";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 
@@ -26,6 +27,8 @@ interface Props {
   recreateContainer?: RecreateContainer;
   /** Opens the switch-view confirmation; omitted where the dashboard can't switch to Terminal view. */
   onSwitchToTerminal?: () => void;
+  /** Where focus goes when the card leaves while holding it, as it does once a fix from it succeeds. */
+  onLeaveWithFocus?: () => void;
 }
 
 const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents"';
@@ -64,25 +67,6 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
 
 // As the Update banner gives it.
 const DAEMON_RESTART_COMMAND = "aoe serve --restart";
-
-/** An ACP protocol version as the Daemon sends it: `ProtocolVersion(2)`, its Debug form, or a bare `2`. */
-function protocolNumber(version: string): number | null {
-  const m = /^(?:ProtocolVersion\()?(\d+)\)?$/.exec(version.trim());
-  return m ? Number(m[1]) : null;
-}
-
-type ProtocolSide = "adapter_newer" | "adapter_older" | null;
-
-/** Which side a protocol mismatch needs updated; null when either version can't be read. */
-function protocolSide(detail: IncompatibleAgentDetail): ProtocolSide {
-  if (detail.kind !== "unsupported_protocol_version") return null;
-  const expected = protocolNumber(detail.expected);
-  const received = protocolNumber(detail.received);
-  if (expected === null || received === null || expected === received) return null;
-  return received > expected ? "adapter_newer" : "adapter_older";
-}
-
-const protocolLabel = (version: string) => String(protocolNumber(version) ?? version);
 
 interface AoeUpdate {
   command: string;
@@ -129,7 +113,14 @@ const manualUpdates = (nightly: boolean) =>
 
 /** Ends the transcript when the adapter compatibility check refuses the Session: what's wrong, the two actions that
  *  fix it from here or carry on, and the steps behind Details. */
-export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateContainer, onSwitchToTerminal }: Props) {
+export function AdapterCard({
+  detail,
+  sessionId,
+  isSandboxed = false,
+  recreateContainer,
+  onSwitchToTerminal,
+  onLeaveWithFocus,
+}: Props) {
   const info = useInstallInfo(sessionId, detail);
   const side = protocolSide(detail);
   // Check again would restart the adapter against the same AoE, so a newer adapter's only fix is updating AoE.
@@ -139,8 +130,32 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
   const name = info?.display_name ?? null;
   const stepOneId = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // The command copied, so Copied stays with it when a later answer changes the command.
+  const [copied, setCopied] = useState<string | null>(null);
   const [recreating, setRecreating] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const detailsToggle = useRef<HTMLButtonElement>(null);
+  // Recreate can move under Details while its dialog is open (a late answer adds an action), so closing returns to
+  // the button where it is now, else to Details.
+  const [recreateReturn] = useState<RefObject<HTMLElement | null>>(() => ({
+    get current() {
+      return (
+        root.current?.querySelector<HTMLElement>('[data-testid="startup-error-recreate-container"]') ??
+        detailsToggle.current
+      );
+    },
+  }));
+  const leaveWithFocus = useRef(onLeaveWithFocus);
+  useLayoutEffect(() => {
+    leaveWithFocus.current = onLeaveWithFocus;
+  });
+  // Runs before the card's nodes are removed, so it still sees whether focus was inside.
+  useLayoutEffect(() => {
+    const card = root.current;
+    return () => {
+      if (card?.contains(document.activeElement)) leaveWithFocus.current?.();
+    };
+  }, []);
 
   const { state: respawnState, error: respawnError, respawn } = useRespawnSession(sessionId);
   // A version failure that arrives after a successful install is a new detail.
@@ -279,8 +294,11 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
         : (manualCommand ?? containerHint);
   const copy: RecoveryAction | null = handCommand
     ? {
-        label: copied ? "Copied" : "Copy update command",
-        onClick: () => void writeClipboard(splitInstallHint(handCommand).command).then(setCopied),
+        label: copied === splitInstallHint(handCommand).command ? "Copied" : "Copy update command",
+        onClick: () => {
+          const command = splitInstallHint(handCommand).command;
+          void writeClipboard(command).then((ok) => setCopied((now) => (ok ? command : now === command ? null : now)));
+        },
         testId: "startup-error-copy-command",
       }
     : null;
@@ -297,7 +315,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
 
   return (
     // The alert wraps the whole card, so it is announced as the screen it replaced was.
-    <div role="alert" aria-live="assertive" data-testid="startup-error-screen">
+    <div ref={root} role="alert" aria-live="assertive" data-testid="startup-error-screen">
       <StateCard
         kind="adapter"
         tone="error"
@@ -374,6 +392,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
 
             <div className="mt-4 border-t border-surface-700 pt-2">
               <button
+                ref={detailsToggle}
                 type="button"
                 data-testid="startup-error-details"
                 aria-expanded={detailsOpen}
@@ -398,14 +417,14 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
                     <ol className="mt-2 space-y-3 text-sm" data-testid="startup-error-steps">
                       {detail.kind === "invalid_proxy_hello" ? (
                         <>
-                          <Step n={1} title="Update the agent plugin or aoe">
+                          <Step n={1} title={adapterFix(detail)}>
                             The agent's proxy sent a hello this aoe build rejects: {detail.reason}.
                           </Step>
                           {!observer && <Step n={2} title="Click Check again" />}
                         </>
                       ) : adapterNewer && detail.kind === "unsupported_protocol_version" ? (
                         <>
-                          <Step n={1} title="Update AoE on the Daemon's machine">
+                          <Step n={1} title={`${adapterFix(detail)} on the Daemon's machine`}>
                             This AoE speaks ACP protocol {protocolLabel(detail.expected)}, and the adapter speaks{" "}
                             {protocolLabel(detail.received)}.
                             {aoeUpdate?.checksOff ? (
@@ -445,11 +464,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
                             n={protocolWaitsOnContainer ? 2 : 1}
-                            title={
-                              sandboxed
-                                ? "Update the adapter inside this Session's container"
-                                : "Update the adapter on the Daemon's machine"
-                            }
+                            title={`${adapterFix(detail)} ${sandboxed ? "inside this Session's container" : "on the Daemon's machine"}`}
                           >
                             {protocolWaitsOnContainer && !protocolCommand ? "Once it's running, install" : "Install"} a
                             version that speaks ACP protocol {protocolLabel(detail.expected)}; this one speaks{" "}
@@ -585,6 +600,7 @@ export function AdapterCard({ detail, sessionId, isSandboxed = false, recreateCo
                   sessionId={sessionId}
                   sessionTitle={recreateContainer.title}
                   onClose={() => setRecreating(false)}
+                  returnTo={recreateReturn}
                 />,
                 document.body,
               )}

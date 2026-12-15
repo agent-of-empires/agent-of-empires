@@ -38,12 +38,15 @@ import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
-import { StoppedCard } from "./StateCard";
+import { StartFailedLine, StoppedCard } from "./StateCard";
+import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
 import type { RecreateContainer } from "../sidebar/sessionActionTargets";
 import { ConfigOptionSwitchFailedNotice } from "./SessionConfigControls";
 import { AdapterCard } from "./AdapterCard";
+import { adapterFix } from "./adapterProtocol";
+import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { AssistantMessage, UserMessage } from "./ThreadMessages";
@@ -259,9 +262,12 @@ function AcpChrome({
     !state.workerIdleStopped &&
     !state.rateLimitParked;
   const workerStarting = state.workerRestarting || acpWorkerState === "resuming";
+  // Held here, not in the Stopped card: Start unmounts that card, and a refusal can come after. A new Agent session
+  // clears it.
+  const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}`);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
-    incompatible: !!state.incompatibleAgent,
+    incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
       state.startupError && state.startupCause?.kind === "container_missing"
@@ -450,6 +456,7 @@ function AcpChrome({
                 }
               })}
 
+              {start.state === "failed" && start.error && <StartFailedLine error={start.error} />}
               {session.card === "adapter" && state.incompatibleAgent && (
                 <AdapterCard
                   detail={state.incompatibleAgent}
@@ -457,6 +464,14 @@ function AcpChrome({
                   isSandboxed={view.isSandboxed}
                   recreateContainer={view.recreateContainer}
                   onSwitchToTerminal={view.onSwitchToTerminal}
+                  // The composer stays mounted through recovery, so nothing else takes focus when the card goes.
+                  onLeaveWithFocus={() =>
+                    focusAfterCard(
+                      document.getElementById(`conversation-composer-${sessionId}`),
+                      viewportRef.current,
+                      isCoarse,
+                    )
+                  }
                 />
               )}
               {session.card === "container-gone" && state.startupError && (
@@ -473,7 +488,7 @@ function AcpChrome({
               )}
               {session.card === "stopped" && (
                 <StoppedCard
-                  sessionId={sessionId}
+                  start={start}
                   agent={agentName(state.agent ?? acpAgent)}
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}

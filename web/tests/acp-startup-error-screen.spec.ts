@@ -27,6 +27,8 @@ async function openRefusedSession(page: Page, allow = false) {
           },
         },
       },
+      // The Daemon follows every compatibility refusal with a startup error (publish_rejection).
+      { AgentStartupError: { message: "claude-agent-acp 0.55.0 is older than the 0.82.0 this aoe needs" } },
     ],
   });
   const settings = { allow };
@@ -209,6 +211,7 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
           },
         },
       },
+      { AgentStartupError: { message: "the adapter speaks ACP protocol 2; this aoe speaks 1" } },
     ],
   });
   const disables: string[] = [];
@@ -244,12 +247,14 @@ test("a newer adapter says to update AoE, and Use Terminal view confirms through
   await expect(
     screen.getByRole("heading", { name: "Claude's adapter is newer than this version of AoE" }),
   ).toBeVisible();
-  // The transcript and composer stay, with Send blocked by the card's reason.
+  // The transcript and composer stay, with Send blocked by the card's reason, which names AoE as the card does.
   await expect(page.locator("[data-session-composer] textarea")).toBeDisabled();
-  await expect(page.locator("[data-session-composer] textarea")).toHaveAttribute(
-    "placeholder",
-    "Update the adapter to send.",
-  );
+  await expect(page.locator("[data-session-composer] textarea")).toHaveAttribute("placeholder", "Update AoE to send.");
+  // The card owns recovery: no generic startup banner offers its own Install and retry, and the paired startup error
+  // turns the empty transcript's starter prompts into the not-running line, so nothing else can send.
+  await expect(page.getByTestId("startup-error-banner")).toHaveCount(0);
+  await expect(page.getByTestId("acp-empty-not-running")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Explain this codebase" })).toHaveCount(0);
   await screen.getByRole("button", { name: "Details" }).click();
   await expect(screen.getByTestId("startup-error-aoe-update-command")).toHaveText("brew upgrade aoe");
   // Check again would restart it against the same AoE.

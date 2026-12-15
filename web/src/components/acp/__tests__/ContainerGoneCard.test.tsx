@@ -12,6 +12,12 @@ import { ContainerGoneCard } from "../ContainerGoneCard";
 import { isNewSessionStarting } from "../startupWait";
 import { SessionBanners } from "../SessionBanners";
 
+const writeClipboard = vi.hoisted(() => vi.fn(async (_text: string) => true));
+vi.mock("../../../lib/clipboard", async (actual) => ({
+  ...(await actual<typeof import("../../../lib/clipboard")>()),
+  writeClipboard,
+}));
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -154,6 +160,14 @@ describe("ContainerGoneCard", () => {
     expect(requests).toContain("POST /api/sessions/s1/recreate-container");
     expect(screen.queryByTestId("state-card")).toBeNull();
     expect(screen.getByTestId("startup-wait-line").textContent).toContain("Starting Claude…");
+  });
+
+  it("copies the Daemon's message from Details", async () => {
+    renderFailed(typed);
+    fireEvent.click(screen.getByTestId("container-gone-details"));
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeClipboard).toHaveBeenLastCalledWith(GONE);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeTruthy();
   });
 
   it("leaves an untyped startup error to the generic banner", () => {

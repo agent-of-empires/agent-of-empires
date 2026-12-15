@@ -1,6 +1,6 @@
 import { useId } from "react";
 
-import { useRespawnSession } from "../../hooks/useRespawnSession";
+import type { RespawnState } from "../../hooks/useRespawnSession";
 import { BUTTON_PRIMARY_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { PROMPT_CARD } from "./promptCard";
@@ -54,19 +54,20 @@ export function StateCard({
 /** A stopped Worker. Each way back is offered only where the server allows it: a send where it takes prompts, Start
  *  where it allows a restart. */
 export function StoppedCard({
-  sessionId,
+  start,
   agent,
   restartFailure,
   canRestart,
   canSend,
 }: {
-  sessionId: string;
+  /** The Start request, owned by the view so its failure outlives the card (see StartFailedLine). */
+  start: { state: RespawnState; respawn: () => Promise<boolean> };
   agent: string;
   restartFailure: string | null;
   canRestart: boolean;
   canSend: boolean;
 }) {
-  const { state: startState, error: startError, respawn } = useRespawnSession(sessionId);
+  const { state: startState, respawn } = start;
   const sentence = canSend
     ? canRestart
       ? STOPPED_COPY.sendOrStart
@@ -104,13 +105,20 @@ export function StoppedCard({
               Start requested. Messages send once {agent} is ready.
             </div>
           )}
-          {startState === "failed" && startError && (
-            <div className="text-xs md:text-meta text-status-error-text">Start failed: {startError}</div>
-          )}
         </>
       }
     >
       {sentence}
     </StateCard>
+  );
+}
+
+/** A refused Start, shown above whatever card the Session comes back to, or none: starting removes the Stopped card,
+ *  and a refusal can arrive after that. */
+export function StartFailedLine({ error }: { error: string }) {
+  return (
+    <div role="alert" data-testid="start-failed" className="text-xs md:text-meta text-status-error-text">
+      Start failed: {error}
+    </div>
   );
 }
