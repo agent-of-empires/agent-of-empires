@@ -202,6 +202,111 @@ impl Instance {
         self.idle_dormant_since = Some(Timestamp::now());
     }
 
+    /// Arm the first-turn claim before the turn can complete.
+    pub(crate) fn arm_first_turn_handoff(&mut self, turn_key: &str) {
+        self.first_turn_handoff = Some(FirstTurnHandoff {
+            turn_key: turn_key.to_string(),
+            delivered: false,
+            started: false,
+            pane_activity: None,
+        });
+    }
+
+    /// Record that the armed turn reached the agent.
+    pub(crate) fn mark_first_turn_delivered(&mut self) {
+        if let Some(handoff) = self.first_turn_handoff.as_mut() {
+            handoff.delivered = true;
+        }
+    }
+
+    /// Drop the claim for a turn whose delivery failed or was abandoned.
+    pub(crate) fn abandon_first_turn_handoff(&mut self, turn_key: &str) {
+        if self
+            .first_turn_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.turn_key == turn_key)
+        {
+            self.first_turn_handoff = None;
+        }
+    }
+
+    pub(crate) fn record_first_turn_pane_activity(
+        &mut self,
+        turn_key: &str,
+        activity: Option<i64>,
+    ) {
+        if let Some(handoff) = self
+            .first_turn_handoff
+            .as_mut()
+            .filter(|handoff| handoff.turn_key == turn_key)
+        {
+            handoff.pane_activity = activity;
+        }
+    }
+
+    /// Fold a structured status into the first-turn claim. A completion event after
+    /// the turn was published ends the claim.
+    pub(crate) fn note_structured_first_turn_status(&mut self) {
+        let delivered = self
+            .first_turn_handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.delivered);
+        if !delivered {
+            return;
+        }
+        match self.status {
+            Status::Running | Status::Waiting => {
+                if let Some(handoff) = self.first_turn_handoff.as_mut() {
+                    handoff.started = true;
+                }
+            }
+            Status::Idle | Status::Stopped | Status::Error | Status::Deleting => {
+                self.first_turn_handoff = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Fold a terminal poll into the first-turn claim. An `Idle` ends the claim
+    /// only after the turn was observed working, or when the pane produced output
+    /// after delivery; an early idle-looking poll before the turn starts keeps it.
+    pub(crate) fn note_terminal_first_turn_status(
+        &mut self,
+        previous: Status,
+        activity: Option<i64>,
+    ) {
+        let Some(handoff) = self.first_turn_handoff.as_ref() else {
+            return;
+        };
+        if !handoff.delivered {
+            return;
+        }
+        let started = handoff.started;
+        let output_after_delivery = match (activity, handoff.pane_activity) {
+            (Some(now), Some(delivered_at)) => now > delivered_at,
+            _ => false,
+        };
+        match self.status {
+            Status::Running | Status::Waiting => {
+                if let Some(handoff) = self.first_turn_handoff.as_mut() {
+                    handoff.started = true;
+                }
+            }
+            Status::Idle => {
+                let completed = started
+                    || matches!(previous, Status::Running | Status::Waiting)
+                    || output_after_delivery;
+                if completed {
+                    self.first_turn_handoff = None;
+                }
+            }
+            Status::Stopped | Status::Error | Status::Deleting => {
+                self.first_turn_handoff = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Whether this session should render as "dormant" (worker auto-stopped
     /// for inactivity, resumable) rather than with its raw `status`. This is
     /// the single source of the deliberate-stop-vs-dormant precedence: a

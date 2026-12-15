@@ -1374,17 +1374,23 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("start_failed");
-            // The login refusal names the tool and what to do; a terminal session has no
-            // queue, so the message is not kept.
+            let launch_indeterminate =
+                kind == crate::daemon::ApiErrorCode::LaunchIndeterminate.as_str();
             let message = match detail.get("message").and_then(Value::as_str) {
                 Some(login) if kind == crate::session::SandboxLoginRequired::CODE => {
                     format!("{login}; terminal sessions have no queue, retry after the login")
                 }
+                Some(message) if launch_indeterminate => message.to_owned(),
                 _ => "Terminal preparation failed".to_string(),
             };
             let mut error = DispatchError::with_kind(code, kind, message);
             if let Some(sid) = detail.get("resume_session_id").and_then(Value::as_str) {
                 error.data.as_mut().expect("typed error data")["resume_session_id"] = sid.into();
+            }
+            if launch_indeterminate {
+                if let Some(cause) = detail.get("cause").and_then(Value::as_str) {
+                    error.data.as_mut().expect("typed error data")["cause"] = cause.into();
+                }
             }
             error
         }
@@ -1448,11 +1454,15 @@ fn map_send_error(e: SendTurnError) -> DispatchError {
             "worker_not_ready",
             "worker not ready; retry",
         ),
-        // Unreachable: this plugin surface never sets `no_revive`.
         SendTurnError::RevivalRefused => DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "no_revive",
             "reviving a stopped worker is required",
+        ),
+        SendTurnError::ContainerMissing => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "container_missing",
+            "the session waits for its sandbox container; the message was not kept",
         ),
         // Both callers keep the message and add its id (`login_required_queued`).
         SendTurnError::LoginRequired(blocked) => login_required_error(
@@ -2364,9 +2374,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn message_send_refused_before_publish_keeps_the_pending_turn() {
-        let _home = crate::session::test_support::isolate_app_dir();
+        let home = crate::session::test_support::isolate_app_dir();
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
         parked.view = crate::session::View::Structured;
@@ -2384,19 +2395,38 @@ mod tests {
         parked.pending_initial_turn = Some(seeded.clone());
         let (deps, state, _dir) = test_deps(vec![parked]);
         seed_native_rows(&state).await;
-        let result = dispatch(
-            &deps,
-            &ctx_with(&["session.message"]),
-            "sessions.message.send",
-            &message_params("sess-msg-pending", "wake up"),
-        )
-        .await;
-        assert!(result.is_err(), "the fake agent cannot start");
-        assert_eq!(
-            state.instances.read().await[0].pending_initial_turn,
-            Some(seeded),
-            "a message refused before publication must keep the pending turn"
-        );
+        for held in [false, true] {
+            let mut _runtime = None;
+            if held {
+                _runtime = Some(
+                    crate::server::test_support::sandbox_without_its_container(
+                        &state,
+                        home.path(),
+                        "sess-msg-pending",
+                    )
+                    .await,
+                );
+                state.acp_supervisor.publish_startup_error_with_cause(
+                    "sess-msg-pending",
+                    "the container is gone".into(),
+                    Some(crate::acp::state::StartupCause::ContainerMissing),
+                );
+            }
+            let result = dispatch(
+                &deps,
+                &ctx_with(&["session.message"]),
+                "sessions.message.send",
+                &message_params("sess-msg-pending", "wake up"),
+            )
+            .await;
+            let refused = result.expect_err("neither a fake agent nor a missing container starts");
+            assert_eq!(kind(&refused) == "container_missing", held, "{refused:?}");
+            assert_eq!(
+                state.instances.read().await[0].pending_initial_turn,
+                Some(seeded.clone()),
+                "a message refused before publication must keep the pending turn"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2510,6 +2540,20 @@ mod tests {
                 crate::session::test_support::login_required("claude")
             )
         );
+        let guidance =
+            "Inspect the existing pane and restore tmux access before retrying; no input was sent.";
+        let indeterminate = map_terminal_error(SendKeysError::Preparation {
+            response: Box::new(axum::http::StatusCode::CONFLICT.into_response()),
+            detail: serde_json::json!({
+                "error": "launch_indeterminate",
+                "cause": "observation_failed",
+                "message": guidance,
+            }),
+        });
+        assert_eq!(indeterminate.code, codes::FAILED_PRECONDITION);
+        assert_eq!(kind(&indeterminate), "launch_indeterminate");
+        assert_eq!(indeterminate.data.unwrap()["cause"], "observation_failed");
+        assert_eq!(indeterminate.message, guidance);
         let secret = map_terminal_error(SendKeysError::Tmux(anyhow::anyhow!(
             "credential=private-value"
         )));
@@ -2684,6 +2728,7 @@ mod tests {
                 vec![
                     Event::Stopped {
                         reason: "cancelled".into(),
+                        initiator: None,
                     },
                     prompt(),
                     Event::ConversationCompactionStarted,
@@ -3688,6 +3733,7 @@ mod tests {
         };
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         };
         record_events(
             &deps,

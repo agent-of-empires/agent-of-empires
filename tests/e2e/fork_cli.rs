@@ -303,6 +303,11 @@ fn fork_from_refusals_persist_nothing() {
             args: &["--sandbox"],
         },
         Case {
+            parent: Parent::Seeded("claude"),
+            title: "Parent",
+            args: &["--no-sandbox"],
+        },
+        Case {
             // A terminal fork cannot carry its state onto a structured session.
             // `--scratch` makes a late rejection observable as a leaked dir.
             parent: Parent::Seeded("claude"),

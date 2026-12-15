@@ -2,7 +2,6 @@
 //! already holds in memory.
 
 use crate::file_watch::FileWatchService;
-use crate::session::Handoff;
 use crate::session::Instance;
 use crate::session::Status;
 use crate::session::Storage;
@@ -768,43 +767,37 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
 
 /// Keep process state without replacing the committed lifecycle or identity.
 ///
-/// The poller guards live in [`Handoff`], shared with the status-poll
-/// branch of [`merge_loaded_rows`]: both hand a prior row's launch-owned process
-/// state to the fresh row, so both must decide the same way whether that row
-/// still runs what the prior one ran.
+/// CapturePollerSlot applies the same execution and live-watcher rules as the
+/// status-poll branch. A transient snapshot must not clear a canonical watcher
+/// or its own compatible repair pacing after that adoption has settled it.
 pub(super) fn merge_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `plugin_revival_pending` is `#[serde(skip)]`, so every fresh disk load
     // defaults it; dropping it here would stop counting a plugin revival that is
     // still waking toward its per-plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
-    // And so is `first_turn_handoff_at`: a reload inside that window would
+    // And so is `first_turn_handoff`: a reload inside that window would
     // otherwise free the slot a handed-off first turn still holds.
-    let first_turn_handoff_at = prior.first_turn_handoff_at;
+    let first_turn_handoff = prior.first_turn_handoff.clone();
     fresh.last_error_check = prior.last_error_check;
     fresh.inherit_runtime(prior, fresh.status == Status::Error);
-    handoff.settle(&mut fresh.capture_poller);
     fresh.plugin_revival_pending = plugin_revival_pending;
-    fresh.first_turn_handoff_at = first_turn_handoff_at;
+    fresh.first_turn_handoff = first_turn_handoff;
 }
 
 /// Adopt the prior row's launch-owned process state onto a fresh row whose
 /// status, panes and detection this tick's tmux scrape already decided, and so
 /// must keep them: [`merge_runtime_fields`] would carry the prior row's
-/// observations back over the fresh ones. The poller guards are the same
-/// [`Handoff`] the full merge applies, because the poller and its repair
-/// window are launch-owned whatever decided the status, and `plugin_revival_pending`
-/// is `#[serde(skip)]` like the poller, so a fresh disk load defaults it.
+/// observations back over the fresh ones. Both paths share CapturePollerSlot's
+/// adoption guards. `plugin_revival_pending` is runtime-only like the poller,
+/// so a fresh disk load defaults it.
 fn merge_process_runtime_fields(prior: Instance, fresh: &mut Instance) {
-    let handoff = Handoff::decide(&prior.capture_poller, prior.held(), fresh.held());
     // `#[serde(skip)]` like the poller, so a fresh disk load defaults it and a
     // revival slower than one tick would stop counting toward its plugin cap.
     let plugin_revival_pending = prior.plugin_revival_pending;
-    let first_turn_handoff_at = prior.first_turn_handoff_at;
-    fresh.inherit_process_runtime(prior);
-    handoff.settle(&mut fresh.capture_poller);
+    let first_turn_handoff = prior.first_turn_handoff.clone();
+    fresh.inherit_process_runtime_from_reload(prior);
     fresh.plugin_revival_pending = plugin_revival_pending;
-    fresh.first_turn_handoff_at = first_turn_handoff_at;
+    fresh.first_turn_handoff = first_turn_handoff;
 }
 
 /// Observations erased by storage loading and carried into the next sample.
@@ -1563,7 +1556,7 @@ fn merge_supplementary_cache(
         }
         row.acp_load_session_capable = prior.acp_load_session_capable;
         row.plugin_revival_pending = prior.plugin_revival_pending;
-        row.first_turn_handoff_at = prior.first_turn_handoff_at;
+        row.first_turn_handoff = prior.first_turn_handoff.clone();
         if matches!(status_source, StatusSource::DiskOnly)
             && supplementary_status_can_be_reused(row, prior_status, tracking.lifecycle_generation)
         {
@@ -3591,19 +3584,20 @@ mod tests {
     /// `plugin_revival_pending` is `#[serde(skip)]`, so every 2s status-poll tick's fresh
     /// disk load defaults it to `false`; without carrying it here, a revival slower than one
     /// tick would silently stop counting toward its plugin's concurrency cap. The same holds
-    /// for `first_turn_handoff_at`, whose slot a reload in its window would free.
+    /// for `first_turn_handoff`, whose slot a reload in its window would free.
     #[test]
     fn merge_runtime_fields_preserves_plugin_revival_pending() {
-        let handoff = crate::time::Timestamp::now();
         let mut prior = Instance::new("seed", "/tmp/seed");
         prior.plugin_revival_pending = true;
-        prior.first_turn_handoff_at = Some(handoff);
+        prior.arm_first_turn_handoff("turn");
+        prior.mark_first_turn_delivered();
+        let handoff = prior.first_turn_handoff.clone();
 
         let mut fresh = Instance::new("seed", "/tmp/seed");
         merge_runtime_fields(prior, &mut fresh);
 
         assert!(fresh.plugin_revival_pending);
-        assert_eq!(fresh.first_turn_handoff_at, Some(handoff));
+        assert_eq!(fresh.first_turn_handoff, handoff);
     }
 
     #[tokio::test]

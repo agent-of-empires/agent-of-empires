@@ -1969,7 +1969,9 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
         assert_eq!(attempted(), 0, "{pass}: nothing was admitted");
     };
     /// Puts the admitted Session in the inventory in the state its create left
-    /// it in: `queued` is its task, still waiting for the worker.
+    /// it in: `queued` is its task, still waiting for the worker. The handoff
+    /// marker is retained through the Running and Idle steps, as production does,
+    /// and only the real status transitions clear it.
     async fn set(f: &Fixture, status: crate::session::Status, queued: bool) {
         let mut instances = f.state.instances.write().await;
         if !instances.iter().any(|i| i.id == "s-admitted") {
@@ -1981,12 +1983,16 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             .iter_mut()
             .find(|i| i.id == "s-admitted")
             .expect("the Session is in the inventory");
+        let previous = live.status;
         live.status = status;
-        if !queued {
-            live.first_turn_handoff_at = None;
+        if queued {
+            live.first_turn_handoff = None;
+            live.pending_initial_turn =
+                Some(crate::session::PendingInitialTurn::for_test("Fix it"));
+        } else {
+            live.pending_initial_turn = None;
+            live.note_terminal_first_turn_status(previous, Some(100));
         }
-        live.pending_initial_turn =
-            queued.then(|| crate::session::PendingInitialTurn::for_test("Fix it"));
     }
 
     // Before the create persists the Session, only the attribution can hold it.
@@ -2012,7 +2018,9 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
             .expect("the Session is in the inventory");
         live.pending_initial_turn = None;
         live.idle_entered_at = Some(crate::time::Timestamp::now());
-        live.first_turn_handoff_at = Some(crate::time::Timestamp::now());
+        live.arm_first_turn_handoff("admitted-turn");
+        live.mark_first_turn_delivered();
+        live.record_first_turn_pane_activity("admitted-turn", Some(100));
     }
     super::suggestions::sweep_auto_start(&f.state).await;
     held("with its task just handed off");

@@ -307,11 +307,6 @@ const requestCases: RequestCase[] = [
     { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
-  [
-    "DELETE /api/sessions/s1/queue",
-    () => api.clearServerQueue("s1"),
-    { respond: new Response(null, { status: 204 }), result: "cleared" },
-  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -478,6 +473,38 @@ const requestCases: RequestCase[] = [
     "PATCH /api/sessions/a%2Fb/mcp-access",
     () => api.saveSessionMcpAccess("a/b", "profile"),
     { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/a%2Fb/access-request",
+    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    {
+      body: { request_id: 3, accept: true, level: "tree" },
+      respond: runtimeJson(session),
+      result: { ok: true, mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "request_changed", message: "Review the new one." }, 409),
+      result: { ok: false, code: "request_changed", message: "Review the new one." },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "not_found", message: "That session has no pending request." }, 404),
+      result: { ok: false, code: "not_found", message: "That session has no pending request." },
+    },
+  ],
+  [
+    "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
+    () => api.removeSessionLink("a/b", "c/d"),
+    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
   ],
   [
     "PATCH /api/sessions/s1/diff-base",
@@ -955,7 +982,7 @@ const failureCases: [string, () => Promise<unknown>, unknown][] = [
     { required: false, authenticated: true, elevated: true, elevated_until_secs: null },
   ],
   ["verifyToken", () => api.verifyToken(), false],
-  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), null],
+  ["enqueueServerPrompt", () => api.enqueueServerPrompt("s1", { id: "q", text: "t" }), "unconfirmed"],
   ["listServerQueue", () => api.listServerQueue("s1"), null],
   ["renameSession", () => api.renameSession("s1", "x"), { ok: false }],
   ["smartRenameSession", () => api.smartRenameSession("s1"), { ok: false }],
@@ -976,6 +1003,69 @@ describe("failure fallbacks", () => {
     expect(await call()).toEqual(fallback);
     offline();
     expect(await call()).toEqual(fallback);
+  });
+});
+
+describe("queue Clear receipts", () => {
+  const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
+
+  it("keeps the Clear deadline off queue uploads", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "q1" }));
+    await api.enqueueServerPrompt("s1", {
+      id: "q1",
+      text: "upload",
+      attachments: [{ kind: "image", mimeType: "image/png", dataB64: "AA==" }],
+    });
+    expect(lastCall().init?.signal).toBeUndefined();
+  });
+
+  it("sends an explicit scope to the encoded queue URL in a single write", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await api.clearServerQueue("a/b", ["q/1", "q 2"])).toBe("accepted");
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "/api/sessions/a%2Fb/queue",
+      expect.objectContaining({
+        method: "PATCH",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(bodyOf(lastCall().init)).toEqual({ remove_ids: ["q/1", "q 2"] });
+  });
+
+  it("cannot invoke legacy bulk Clear when the backend changes before the write", async () => {
+    const rows = ["selected", "hidden"];
+    fetchSpy.mockImplementation(async (_url, init) => {
+      if (init?.method === "HEAD") return new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+      if (init?.method === "DELETE") {
+        rows.length = 0;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 405 });
+    });
+    const result = await api.clearServerQueue("s1", ["selected"]);
+    expect(rows).toEqual(["selected", "hidden"]);
+    expect(result).toBe("unsupported");
+  });
+
+  it("reports an explicit rollback without a transport retry", async () => {
+    fetchSpy.mockResolvedValueOnce(refusal());
+    expect(await api.clearServerQueue("s1", ["q1"])).toBe("refused");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["accepted", () => new Response(null, { status: 204 })],
+    ["unconfirmed", refusal],
+  ])("reports %s after a lost receipt and a retry of the original scope", async (expected, secondResponse) => {
+    offline().mockResolvedValueOnce(secondResponse());
+    const ids = ["q1"];
+    const clear = api.clearServerQueue("s1", ids);
+    ids.push("q2");
+    expect(await clear).toBe(expected);
+    expect(fetchSpy.mock.calls.map(([, init]) => [init?.method, bodyOf(init)])).toEqual([
+      ["PATCH", { remove_ids: ["q1"] }],
+      ["PATCH", { remove_ids: ["q1"] }],
+    ]);
   });
 });
 
@@ -1304,8 +1394,27 @@ it("pasteImage uploads raw base64 and returns the host path", async () => {
   expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
   expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
-  fetchSpy.mockResolvedValueOnce(json({}));
-  expect(await api.pasteImage("s1", file, () => true)).toBeNull();
+});
+
+it.each([
+  ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), "too_large"],
+  ["a refused format", () => Promise.resolve(json({ error: "not_an_image" }, 400)), "unsupported"],
+  ["another refusal", () => Promise.resolve(json({ error: "read_only" }, 403)), "failed"],
+  ["an OK reply without a path", () => Promise.resolve(json({})), "failed"],
+  ["a network error", () => Promise.reject(new TypeError("offline")), "failed"],
+])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
+  fetchSpy.mockImplementationOnce(reply);
+  const file = new File(["hi"], "img.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect(thrown).toBeInstanceOf(api.PasteImageError);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
+});
+
+it("pasteImage refuses an image over 5 MiB without reading or sending it", async () => {
+  const file = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "big.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe("too_large");
+  expect(fetchSpy).not.toHaveBeenCalled();
 });
 
 it("drops an image upload revoked during file decoding without replaying it", async () => {

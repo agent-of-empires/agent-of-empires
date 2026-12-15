@@ -102,6 +102,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind: WorkerKind::Attached,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container: None,
             },
         );
         drop(workers);
@@ -311,6 +312,29 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
     }
 
+    pub(super) async fn test_install_attached_in_container(
+        &self,
+        session_id: &str,
+        identity: RunnerIdentity,
+        container: &str,
+    ) -> Lease {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.install_test_handle(
+            session_id,
+            client,
+            WorkerKind::Attached,
+            Some(identity),
+            Some(container.to_string()),
+        )
+        .await
+    }
+
+    pub(crate) async fn test_install_attached_without_runner(&self, session_id: &str) {
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
+        self.test_install_handle(session_id, client, WorkerKind::Attached, None)
+            .await;
+    }
+
     pub(super) async fn test_install_stdio(&self, session_id: &str) -> Lease {
         let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(session_id.into()));
         self.test_install_handle(session_id, client, WorkerKind::Stdio, None)
@@ -338,6 +362,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         client: AcpClient,
         kind: WorkerKind,
         identity: Option<RunnerIdentity>,
+    ) -> Lease {
+        let container = match &kind {
+            WorkerKind::Runner { spawn_config } => {
+                super::launch::enabled_container(spawn_config.sandbox_info.as_ref())
+            }
+            _ => None,
+        };
+        self.install_test_handle(session_id, client, kind, identity, container)
+            .await
+    }
+
+    async fn install_test_handle(
+        &self,
+        session_id: &str,
+        client: AcpClient,
+        kind: WorkerKind,
+        identity: Option<RunnerIdentity>,
+        container: Option<String>,
     ) -> Lease {
         let mut workers = self.workers.lock().await;
         let lease = {
@@ -372,6 +414,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 kind,
                 launch_epoch: lease.epoch(),
                 lease: lease.clone(),
+                container,
             },
         );
         lease
@@ -426,7 +469,7 @@ pub(super) fn stopped_reasons(sink: &VecSink, session_id: &str) -> Vec<String> {
         .iter()
         .filter(|(id, _, _)| id == session_id)
         .filter_map(|(_, _, ev)| match ev {
-            Event::Stopped { reason } => Some(reason.clone()),
+            Event::Stopped { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .collect()
@@ -544,7 +587,8 @@ pub(super) fn sandbox_info() -> crate::session::SandboxInfo {
         custom_instruction: None,
         before_start_env: Vec::new(),
         before_start_hook_env: Vec::new(),
-        container_workdir: None,
+        // None makes attach ask the host container runtime (#7021).
+        container_workdir: Some("/workspace/aoe-test-sandbox".into()),
         workspace_root_identity: None,
     }
 }

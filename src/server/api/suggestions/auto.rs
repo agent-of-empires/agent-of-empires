@@ -141,7 +141,11 @@ fn project_of(instance: &crate::session::Instance) -> &str {
 /// nobody to deliver it, so neither holds a slot: once the turn has begun the
 /// Session's own status decides. A row whose create is not in flight here is a
 /// crash's, and the Session's own state decides instead.
-fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Instance]) -> bool {
+fn holds_slot(
+    start: &suggestions::AutoSession,
+    instances: &[crate::session::Instance],
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
+) -> bool {
     if start.pending && suggestions::is_starting(&start.session_id) {
         return true;
     }
@@ -156,33 +160,35 @@ fn holds_slot(start: &suggestions::AutoSession, instances: &[crate::session::Ins
     }
     instance.counts_toward_plugin_session_cap()
         || (!instance.is_idle_dormant()
-            && (queued_first_turn(instance) || handed_off_first_turn(instance)))
+            && (queued_first_turn(instance, deliverable) || handed_off_first_turn(instance)))
 }
 
 /// A first turn still queued for delivery, which its create or a retry will
-/// soon send.
-fn queued_first_turn(instance: &crate::session::Instance) -> bool {
-    instance
-        .pending_initial_turn
-        .as_ref()
-        .is_some_and(|turn| turn.error.is_none())
+/// soon send. A stopped Session or a turn the drains suppress holds nothing.
+fn queued_first_turn(
+    instance: &crate::session::Instance,
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
+) -> bool {
+    instance.status != crate::session::Status::Stopped
+        && instance
+            .pending_initial_turn
+            .as_ref()
+            .is_some_and(|turn| turn.error.is_none() && deliverable(&instance.id, turn))
 }
 
-/// A first turn handed to the agent that has not reported back yet: the slot
-/// stays held across the handoff, until the row shows the turn running, waiting
-/// or finished. `idle_entered_at` is stamped on every arrival at `Idle`, so an
-/// `Idle` newer than the handoff is the turn's end and frees the slot.
+/// A delivered first turn whose completion has not been observed yet.
 fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
-    let Some(handoff) = instance.first_turn_handoff_at else {
-        return false;
-    };
-    match instance.status {
-        crate::session::Status::Idle => instance.idle_entered_at.is_none_or(|idle| idle <= handoff),
-        crate::session::Status::Unknown
-        | crate::session::Status::Starting
-        | crate::session::Status::Creating => true,
-        _ => false,
-    }
+    instance
+        .first_turn_handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.delivered)
+        && matches!(
+            instance.status,
+            crate::session::Status::Idle
+                | crate::session::Status::Unknown
+                | crate::session::Status::Starting
+                | crate::session::Status::Creating
+        )
 }
 
 /// The Sessions of `started` that hold a slot, counted per Project. A Session
@@ -190,9 +196,13 @@ fn handed_off_first_turn(instance: &crate::session::Instance) -> bool {
 fn in_flight_per_project(
     started: &[suggestions::AutoSession],
     instances: &[crate::session::Instance],
+    deliverable: &impl Fn(&str, &crate::session::PendingInitialTurn) -> bool,
 ) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for start in started.iter().filter(|start| holds_slot(start, instances)) {
+    for start in started
+        .iter()
+        .filter(|start| holds_slot(start, instances, deliverable))
+    {
         let instance = instances
             .iter()
             .find(|instance| instance.id == start.session_id);
@@ -442,7 +452,10 @@ async fn sweep_criterion(
                     // while this pass awaited a create holds a slot too.
                     let held = {
                         let instances = state.instances.read().await;
-                        in_flight_per_project(&started, &instances)
+                        let deliverable = |id: &str, turn: &crate::session::PendingInitialTurn| {
+                            state.session_service.turn_is_deliverable(id, turn)
+                        };
+                        in_flight_per_project(&started, &instances, &deliverable)
                             .get(&path)
                             .copied()
                             .unwrap_or(0)
@@ -656,7 +669,7 @@ mod tests {
         let started = [running("w", Some("/repos/linked-worktree"))];
         let instances = [running_instance("w", Some("/repos/main"))];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(&started, &instances, &|_, _| true),
             HashMap::from([(String::from("/repos/linked-worktree"), 1)])
         );
     }
@@ -670,12 +683,11 @@ mod tests {
     }
 
     /// A create in flight holds its Project's slot from the row alone, and so
-    /// does a Session whose first turn has not begun. A Session that finished
-    /// its turn frees the slot, as it did before.
+    /// does a Session whose first turn was queued or delivered and not finished.
     #[test]
     fn an_admitted_session_holds_its_project_until_its_first_turn_ends() {
         let held = |start: &suggestions::AutoSession, instances: &[crate::session::Instance]| {
-            in_flight_per_project(std::slice::from_ref(start), instances)
+            in_flight_per_project(std::slice::from_ref(start), instances, &|_, _| true)
         };
         let one = HashMap::from([(String::from("/repos/main"), 1)]);
 
@@ -704,55 +716,86 @@ mod tests {
             "an Idle Session with an undelivered task holds the slot"
         );
 
-        // Handed off: the turn field is cleared and the agent has not reported
-        // yet, so the row still holds the Idle that came before the handoff.
-        let before = crate::time::Timestamp::now();
-        idle.idle_entered_at = Some(before);
+        // A stopped Session's queued turn has nobody to deliver it, even without
+        // the structured stop's dormant marker.
+        let mut stopped = idle.clone();
+        stopped.status = crate::session::Status::Stopped;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&stopped)),
+            HashMap::new(),
+            "a stopped Session frees the slot its queued turn would hold"
+        );
+
+        // Handed off before completion can arrive: the marker holds the slot.
         idle.pending_initial_turn = None;
-        idle.first_turn_handoff_at = Some(before);
+        idle.arm_first_turn_handoff("turn");
+        idle.mark_first_turn_delivered();
         assert_eq!(
             held(&settled, std::slice::from_ref(&idle)),
             one,
-            "a handed-off turn holds the slot until its report lands"
+            "a handed-off turn holds the slot until it finishes"
         );
 
-        // The turn began: the status holds it, whatever the turn field says.
-        idle.status = crate::session::Status::Running;
-        idle.idle_entered_at = None;
-        assert_eq!(
-            held(&settled, std::slice::from_ref(&idle)),
-            one,
-            "a running Session holds the slot"
-        );
-
-        // The turn ended: the row entered Idle after the handoff, so the slot
-        // is free again.
+        // An early idle-looking poll before the turn starts keeps the slot.
+        idle.record_first_turn_pane_activity("turn", Some(10));
         idle.status = crate::session::Status::Idle;
-        idle.idle_entered_at = Some(crate::time::Timestamp::now());
+        idle.note_terminal_first_turn_status(crate::session::Status::Starting, Some(10));
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&idle)),
+            one,
+            "an early Idle does not replace the delivered turn"
+        );
+
+        // The turn began and ended.
+        idle.status = crate::session::Status::Running;
+        idle.note_terminal_first_turn_status(crate::session::Status::Idle, None);
+        idle.status = crate::session::Status::Idle;
+        idle.note_terminal_first_turn_status(crate::session::Status::Running, None);
         assert_eq!(
             held(&settled, std::slice::from_ref(&idle)),
             HashMap::new(),
-            "the turn's own Idle frees the slot"
+            "the turn's own completion frees the slot"
         );
-        idle.idle_entered_at = Some(before);
+
+        // A turn that starts and ends between terminal polls still frees it.
+        let mut missed = running_instance("s", None);
+        missed.status = crate::session::Status::Idle;
+        missed.arm_first_turn_handoff("turn");
+        missed.mark_first_turn_delivered();
+        missed.record_first_turn_pane_activity("turn", Some(10));
+        missed.note_terminal_first_turn_status(crate::session::Status::Idle, Some(11));
         assert_eq!(
-            held(&settled, std::slice::from_ref(&idle)),
-            one,
-            "the Idle before the handoff is not the turn's end"
+            held(&settled, std::slice::from_ref(&missed)),
+            HashMap::new(),
+            "pane output after delivery releases a turn the poll never saw active"
         );
-        idle.status = crate::session::Status::Stopped;
-        idle.idle_entered_at = None;
+
+        // A completed structured turn releases its marker on the Idle event.
+        let mut structured = running_instance("s", None);
+        structured.status = crate::session::Status::Idle;
+        structured.arm_first_turn_handoff("turn");
+        structured.mark_first_turn_delivered();
+        structured.note_structured_first_turn_status();
         assert_eq!(
-            held(&settled, std::slice::from_ref(&idle)),
+            held(&settled, std::slice::from_ref(&structured)),
+            HashMap::new(),
+            "a structured completion releases the slot"
+        );
+
+        // A stopped Session frees the slot its handoff held.
+        let mut handed = running_instance("s", None);
+        handed.status = crate::session::Status::Idle;
+        handed.arm_first_turn_handoff("turn");
+        handed.mark_first_turn_delivered();
+        handed.status = crate::session::Status::Stopped;
+        assert_eq!(
+            held(&settled, std::slice::from_ref(&handed)),
             HashMap::new(),
             "a stopped Session frees the slot its handoff held"
         );
-        idle.status = crate::session::Status::Stopped;
-        assert_eq!(held(&settled, std::slice::from_ref(&idle)), HashMap::new());
 
         // A turn that failed delivery is not queued work, so it holds nothing.
-        let mut failed = idle.clone();
-        failed.first_turn_handoff_at = None;
+        let mut failed = running_instance("s", None);
         failed.status = crate::session::Status::Idle;
         failed.pending_initial_turn = Some(crate::session::PendingInitialTurn::for_test("fix it"));
         failed.pending_initial_turn.as_mut().unwrap().error =
@@ -771,6 +814,17 @@ mod tests {
             held(&settled, std::slice::from_ref(&failed)),
             one,
             "an Error Session with a deliverable turn keeps its slot"
+        );
+
+        // A suppressed consumed turn is not queued work either.
+        assert_eq!(
+            in_flight_per_project(
+                std::slice::from_ref(&settled),
+                std::slice::from_ref(&failed),
+                &|_, _| false,
+            ),
+            HashMap::new(),
+            "a turn the drains suppress frees the slot"
         );
 
         // A stop leaves the turn queued but dormant, and nothing delivers it.
@@ -810,7 +864,7 @@ mod tests {
             parked,
         ];
         assert_eq!(
-            in_flight_per_project(&started, &instances),
+            in_flight_per_project(&started, &instances, &|_, _| true),
             HashMap::from([
                 (String::from("/repos/main"), 1),
                 (String::from("/tmp/aoe-worktree/live"), 1),

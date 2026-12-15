@@ -88,12 +88,13 @@ pub use sessions::{
     create_session_progress, creation_outcome, delete_session, delete_workspace, empty_trash,
     ensure_container_terminal, ensure_session, ensure_terminal, ensure_tool, force_smart_rename,
     get_recent_projects, kill_terminal, list_sessions, paste_image, preview_volume_ignores_globs,
-    read_output, reclaim_session_ownership, recreate_container, rename_session, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    read_output, reclaim_session_ownership, recreate_container, remove_session_link,
+    rename_session, resolve_access_request, restart_session, restore_session,
+    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
+    send_message, serve_session_artifact, session_account_targets, session_diff_file,
+    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
+    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
+    stop_terminal_session, summarize_session, touch_session_access, trash_session,
     update_session_archive, update_session_diff_base, update_session_group, update_session_ignored,
     update_session_mcp_access, update_session_notifications, update_session_pin,
     update_session_snooze, update_session_unread, update_sidebar_view, update_workspace_ordering,
@@ -586,6 +587,8 @@ mod tests {
                 "update_session_diff_base",
                 "update_session_group",
                 "update_session_mcp_access",
+                "resolve_access_request",
+                "remove_session_link",
                 "update_session_notifications",
             ],
         ),
@@ -1518,7 +1521,21 @@ mod tests {
             if !value.attrs.is_empty() {
                 return None;
             }
-            state_call(&value.base, delegate?, state)
+            let base = match ungroup(&value.base) {
+                syn::Expr::Call(call)
+                    if call.attrs.is_empty()
+                        && call.args.len() == 1
+                        && matches!(ungroup(&call.func), syn::Expr::Path(path)
+                            if path.qself.is_none()
+                                && path.path.segments.len() == 2
+                                && path.path.segments[0].ident == "Box"
+                                && path.path.segments[1].ident == "pin") =>
+                {
+                    &call.args[0]
+                }
+                base => base,
+            };
+            state_call(base, delegate?, state)
         }
 
         fn rejection_branch(block: &syn::Block, condition: &syn::Expr) -> bool {
@@ -1827,6 +1844,9 @@ mod tests {
             (shared, "{ if let Some(resp) = read_only_block(state).or_else(|| cityhall_block(state)) { return Err(resp); } Ok(()) }", None, true),
             (signature, "{ prepare_agent_session(state, id, body, mode, None).await }", Some("prepare_agent_session"), true),
             (signature, "{ return super::lifecycle::prepare_agent_session(state, id, body, mode, None).await; }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), true),
+            (signature, "{ Box::pin(prepare_agent_session(other, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
+            (signature, "{ Wrapper::pin(prepare_agent_session(state, id, body, mode, None)).await }", Some("prepare_agent_session"), false),
             (signature, "{ if let Err(resp) = install_gate(&state) { return resp; } work(); }", Some("install_gate"), true),
             (signature, "{ if state.read_only { return Err(read_only_response()); } work(); }", None, true),
             (signature, "{ if state.read_only { return Err(StatusCode::FORBIDDEN.into_response()); } work(); }", None, true),
@@ -2117,6 +2137,7 @@ mod tests {
             ("POST", "/api/sessions/missing/acp/config-option"),
             ("POST", "/api/sessions/missing/acp/disable"),
             ("POST", "/api/sessions/missing/queue"),
+            ("PATCH", "/api/sessions/missing/queue"),
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
@@ -2127,7 +2148,6 @@ mod tests {
             ("DELETE", "/api/projects/work"),
             ("DELETE", "/api/suggestions/presets"),
             ("DELETE", "/api/suggestions/mappings"),
-            ("DELETE", "/api/sessions/missing/queue"),
             ("DELETE", "/api/sessions/missing/queue/p1"),
         ];
         const READS: &[&str] = &[
@@ -2366,6 +2386,10 @@ mod tests {
             (Method::POST, "/api/sandbox/image-pull"),
             (Method::POST, "/api/sandbox/image-pull/cancel"),
             (Method::POST, "/api/sandbox/image-dismiss"),
+            (Method::POST, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login"),
+            (Method::DELETE, "/api/sandbox/login/missing"),
+            (Method::POST, "/api/sandbox/login/missing/code"),
             (Method::PUT, "/api/sessions/missing/file"),
         ] {
             let mut request = Request::builder()

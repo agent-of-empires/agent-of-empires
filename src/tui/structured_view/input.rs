@@ -48,7 +48,7 @@ pub enum Intent {
     CancelInFlight,
     /// Stop the newest running subagent without ending the root turn.
     StopSubagent,
-    /// Drop every queued (not-yet-sent) prompt.
+    /// Drop the queued prompts counted in this view.
     ClearQueue,
     /// Hide a session notice in this view, `None` meaning the oldest visible
     /// one (the `x` key; a click names its own). Local, so another client
@@ -167,8 +167,7 @@ pub fn dispatch(focus: Focus, key: &KeyEvent, ctx: InputContext) -> Intent {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
         return Intent::StopSubagent;
     }
-    // Universal: Ctrl-x drops every queued prompt, intercepted before the
-    // composer sees it so a backlog can always be abandoned. No-op when empty.
+    // Ctrl-x takes precedence over composer input so the shown queue can be cleared.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
         return Intent::ClearQueue;
     }

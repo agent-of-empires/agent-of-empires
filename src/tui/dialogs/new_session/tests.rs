@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::test_support::declare_profile_agents;
 use crate::session::{merge_configs, Config, Instance, ProfileConfig, SandboxInfo, View};
 use crate::tui::dialogs::test_keys::{alt_key, ctrl_key, key, shift_key};
 use crate::tui::dialogs::test_render::find;
@@ -1323,6 +1324,169 @@ fn the_profile_row_cycles_and_rides_along_on_submit() {
         submitted(dialog.handle_key(key(KeyCode::Enter))).profile,
         "work"
     );
+}
+
+fn dialog_on_profile(cached: &[&str], profile: &str, profiles: &[&str]) -> NewSessionDialog {
+    NewSessionDialog::new(
+        AvailableTools::with_tools(cached),
+        Vec::new(),
+        profile,
+        profiles.iter().map(|p| p.to_string()).collect(),
+    )
+}
+
+#[test]
+#[serial_test::serial]
+fn the_agent_list_follows_the_profile_the_dialog_is_on() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    declare_profile_agents("alpha", &["alpha-agent"], None);
+    declare_profile_agents("beta", &["beta-agent"], None);
+
+    let mut dialog = dialog_on_profile(&["claude"], "alpha", &["alpha", "beta"]);
+    assert_eq!(dialog.available_tools, ["claude", "alpha-agent"]);
+
+    focus(&mut dialog, |f| f.profile);
+    for (code, want) in [
+        (KeyCode::Right, ["claude", "beta-agent"]),
+        (KeyCode::Left, ["claude", "alpha-agent"]),
+    ] {
+        dialog.handle_key(key(code));
+        assert_eq!(dialog.available_tools, want);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn switching_profile_gives_the_same_sandbox_and_worktree_as_opening_on_it() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    crate::session::test_support::install_host_only_agent_plugin();
+    declare_profile_agents("alpha", &[], None);
+    for (profile, custom_agents) in [
+        (
+            "custom",
+            "[session.custom_agents]\nhostplug = \"my-hostplug\"\n",
+        ),
+        ("plugin", ""),
+    ] {
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .expect("profile dir")
+                .join("config.toml"),
+            format!(
+                "[sandbox]\nenabled_by_default = true\n[worktree]\nenabled = true\n\
+                 [session]\ndefault_tool = \"hostplug\"\n{custom_agents}"
+            ),
+        )
+        .expect("profile config");
+    }
+
+    for (cached, profile, enabled) in [
+        (&["claude"][..], "custom", true),
+        (&["claude", "hostplug"][..], "plugin", false),
+    ] {
+        let opened = dialog_on_profile(cached, profile, &["alpha", profile]);
+        assert_eq!(opened.selected_tool(), "hostplug");
+        assert_eq!(opened.worktree_enabled, enabled, "opened on {profile}");
+        assert_eq!(
+            opened.sandbox_enabled,
+            enabled && opened.docker_available,
+            "opened on {profile}"
+        );
+
+        let mut switched = dialog_on_profile(cached, "alpha", &["alpha", profile]);
+        switched.docker_available = true;
+        focus(&mut switched, |f| f.profile);
+        switched.handle_key(key(KeyCode::Right));
+        assert_eq!(switched.selected_tool(), "hostplug");
+        assert_eq!(switched.worktree_enabled, enabled, "switched to {profile}");
+        assert_eq!(switched.sandbox_enabled, enabled, "switched to {profile}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn cycling_profile_keeps_focus_on_it_as_the_agent_row_comes_and_goes() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    declare_profile_agents("plain", &[], None);
+    declare_profile_agents("many", &["many-a", "many-b"], None);
+
+    let mut dialog = dialog_on_profile(&["claude"], "plain", &["plain", "many"]);
+    focus(&mut dialog, |f| f.profile);
+    assert_eq!(dialog.field_indices().tool, FieldIndices::ABSENT);
+
+    for (code, agent_row_shown) in [(KeyCode::Right, true), (KeyCode::Left, false)] {
+        dialog.handle_key(key(code));
+        assert_eq!(
+            dialog.field_indices().tool != FieldIndices::ABSENT,
+            agent_row_shown
+        );
+        assert_eq!(focused_row(&dialog), "profile");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_profile_with_no_agent_opens_renders_and_refuses_create() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    declare_profile_agents("staffed", &["staffed-agent"], None);
+    declare_profile_agents("bare", &[], None);
+    let repo = tempfile::tempdir().expect("temp repo");
+    let repo_path = repo.path().to_string_lossy().to_string();
+
+    for (opens_on, cycles) in [("bare", 0), ("staffed", 1)] {
+        let mut dialog = dialog_on_profile(&[], opens_on, &["staffed", "bare"]);
+        focus(&mut dialog, |f| f.profile);
+        for _ in 0..cycles {
+            dialog.handle_key(key(KeyCode::Right));
+        }
+        assert_eq!(dialog.selected_profile(), "bare");
+        dialog.set_path(repo_path.clone());
+        assert!(screen_of(&mut dialog, 100, 40).contains("Agent: (none)"));
+
+        dialog.more_options = false;
+        dialog.focused_field = dialog.path_field();
+        let result = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(result, DialogResult::Continue));
+        assert_eq!(
+            dialog.error_message.as_deref(),
+            Some("No agent is available in profile \"bare\".")
+        );
+        assert_eq!(focused_row(&dialog), "profile");
+        assert!(!dialog.more_options);
+
+        dialog.handle_key(key(KeyCode::Left));
+        assert_eq!(dialog.selected_tool(), "staffed-agent");
+        assert_eq!(dialog.error_message, None);
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn changing_profile_closes_the_create_directory_prompt() {
+    let home = crate::session::test_support::isolate_app_dir();
+    declare_profile_agents("staffed", &["staffed-agent"], None);
+    declare_profile_agents("bare", &[], None);
+    let missing = home.path().join("missing-project");
+
+    let mut dialog = dialog_on_profile(&[], "staffed", &["staffed", "bare"]);
+    dialog.set_path(missing.to_string_lossy().to_string());
+    dialog.more_options = true;
+    dialog.handle_key(key(KeyCode::Enter));
+    assert!(dialog.confirm_create_dir.is_some());
+
+    let profile = dialog.field_indices().profile;
+    dialog.focusable_rects = vec![(profile, ratatui::layout::Rect::new(0, 7, 30, 1))];
+    dialog.handle_click(10, 7);
+    assert_eq!(dialog.selected_profile(), "bare");
+
+    let result = dialog.handle_key(key(KeyCode::Char('y')));
+    assert!(matches!(result, DialogResult::Continue));
+    assert!(!missing.exists());
 }
 
 /// Write a global config with `sandbox.environment` under an isolated home,
