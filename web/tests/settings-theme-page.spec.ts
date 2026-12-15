@@ -171,3 +171,62 @@ test("the terminal app's idle highlight is on Layout, with the Profile picker, n
   await expect(page.getByTestId("settings-profile-picker")).toBeVisible();
   await expect(page.getByTestId("settings-every-profile")).toHaveCount(0);
 });
+
+// Built-in names with the longest segments, plus a short one.
+const LONG_NAMES = ["catppuccin-latte", "tokyo-night-storm", "rose-pine", "dark"];
+
+for (const [width, height] of [
+  [390, 844],
+  [1440, 900],
+] as const) {
+  test(`at ${width}px, a theme name breaks only after a hyphen, in at most two lines, and shows whole`, async ({
+    page,
+  }) => {
+    await mockTheme(page);
+    await page.route("**/api/themes", (r) => r.fulfill({ json: LONG_NAMES.map((name) => ({ name, label: name })) }));
+    await page.route("**/api/themes/*", (r) => r.fulfill({ json: resolved("zinc") }));
+    await page.setViewportSize({ width, height });
+    await page.goto("/settings/theme");
+    await expect(grid(page).getByRole("radio")).toHaveText(LONG_NAMES);
+
+    const lines = await grid(page)
+      .locator("button > span:last-child")
+      .evaluateAll((labels) =>
+        labels.map((label) => {
+          // The text of each line of the label, read from where each character lands.
+          const text = label.textContent ?? "";
+          const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+          const tops: number[] = [];
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            for (let i = 0; i < (node.textContent ?? "").length; i++) {
+              const range = document.createRange();
+              range.setStart(node, i);
+              range.setEnd(node, i + 1);
+              tops.push(Math.round(range.getBoundingClientRect().top));
+            }
+          }
+          const out: string[] = [];
+          tops.forEach((top, i) =>
+            i === 0 || top !== tops[i - 1] ? out.push(text[i]!) : (out[out.length - 1] += text[i]),
+          );
+          const clipped = label.scrollWidth > label.clientWidth;
+          return { lines: out, clipped };
+        }),
+      );
+    expect(lines).toHaveLength(LONG_NAMES.length);
+    for (const [i, { lines: got, clipped }] of lines.entries()) {
+      // Each line after the first starts a hyphen-separated segment, so the name never splits mid-word.
+      expect(got.join(""), "label text").toBe(LONG_NAMES[i]);
+      expect(
+        got.slice(0, -1).every((l) => l.endsWith("-")),
+        `${LONG_NAMES[i]} breaks as ${JSON.stringify(got)}`,
+      ).toBe(true);
+      expect(got.length, `${LONG_NAMES[i]} lines`).toBeLessThanOrEqual(2);
+      expect(clipped, `${LONG_NAMES[i]} truncated`).toBe(false);
+    }
+    // The break opportunities don't split the name a screen reader reads.
+    for (const [i, radio] of (await grid(page).getByRole("radio").all()).entries()) {
+      await expect(radio).toHaveAccessibleName(LONG_NAMES[i]!);
+    }
+  });
+}

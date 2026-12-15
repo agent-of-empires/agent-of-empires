@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { ThemeChoice } from "../lib/api";
 import { loadThemeSwatch, type ThemeSwatch } from "../lib/themeSwatches";
 
@@ -70,7 +70,7 @@ export function ThemeSwatchGrid({ themes, value, onChange, labelledBy, described
       aria-labelledby={labelledBy}
       aria-describedby={describedBy}
       onKeyDown={onKeyDown}
-      className="grid grid-cols-[repeat(auto-fill,minmax(4.5rem,1fr))] gap-3"
+      className="grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-3"
     >
       {themes.map((theme, i) => {
         const on = i === checked;
@@ -86,7 +86,7 @@ export function ThemeSwatchGrid({ themes, value, onChange, labelledBy, described
             aria-checked={on}
             tabIndex={i === tabStop ? 0 : -1}
             onClick={() => !on && onChange(theme.name)}
-            className={`flex min-w-0 flex-col items-center gap-1.5 rounded-lg p-1 text-center text-[12.5px] leading-tight cursor-pointer disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+            className={`flex min-w-0 flex-col items-center gap-1.5 rounded-lg p-1 text-center text-meta leading-tight cursor-pointer disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
               on ? "font-medium text-text-primary" : "text-text-secondary hover:text-text-primary"
             }`}
           >
@@ -103,7 +103,16 @@ export function ThemeSwatchGrid({ themes, value, onChange, labelledBy, described
                   : undefined
               }
             />
-            <span className="w-full break-words">{theme.label}</span>
+            {/* One run of text, so the name reads as one word: it breaks after a hyphen, and inside a part only when that
+                part alone is wider than the cell. */}
+            <span className="w-full wrap-anywhere">
+              {theme.label.split(/(?<=-)/).map((part, j) => (
+                <Fragment key={j}>
+                  {j > 0 && <wbr />}
+                  {part}
+                </Fragment>
+              ))}
+            </span>
           </button>
         );
       })}
