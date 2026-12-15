@@ -330,6 +330,48 @@ describe("AdapterCard", () => {
     expect(getByRole("heading").textContent).toBe(headline);
   });
 
+  it.each([
+    ["saved npm failure", incompatible(true)],
+    ["older protocol", { ...ADAPTER_OLDER, install_command: CLAUDE_NPM }],
+  ] as const)("a host Session's %s offers no recovery while install-info is held", async (_label, detail) => {
+    let answer: (next: AgentInstallInfo | null) => void = () => {};
+    fetchAgentInstallInfo.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { getByTestId, queryByTestId, container } = render(<AdapterCard detail={detail} sessionId="s1" />);
+    await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
+    expect(getByTestId("startup-error-policy").textContent).toContain("Checking how");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual([]);
+    openDetails(getByTestId);
+    expect(queryByTestId("startup-error-steps")).toBeNull();
+    act(() =>
+      answer(
+        info({ install_command: null, npm_installable: false, install_blocked: "managed", managed_by: "managed" }),
+      ),
+    );
+    await waitFor(() => expect(queryByTestId("startup-error-policy")).toBeNull());
+    expect(getByTestId("startup-error-managed").textContent).toContain("AoE installs its own copy");
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+  });
+
+  it("a failed install-info read offers only Try again, which reads it again", async () => {
+    fetchAgentInstallInfo.mockResolvedValue(null);
+    const { getByTestId, getByRole, queryByTestId, container } = render(
+      <AdapterCard detail={incompatible(true)} sessionId="s1" />,
+    );
+    await waitFor(() => expect(getByTestId("startup-error-policy").textContent).toContain("couldn't check"));
+    expect(container.textContent).not.toContain(CLAUDE_NPM);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Try again"]);
+    fetchAgentInstallInfo.mockResolvedValue(
+      info({ install_command: null, npm_installable: false, install_blocked: "managed", managed_by: "managed" }),
+    );
+    fireEvent.click(getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(queryByTestId("startup-error-policy")).toBeNull());
+    openDetails(getByTestId);
+    expect(getByTestId("startup-error-managed")).toBeTruthy();
+    expect(fetchAgentInstallInfo).toHaveBeenCalledTimes(2);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Check again"]);
+  });
+
   it.each<{
     label: string;
     detail: IncompatibleAgentDetail;

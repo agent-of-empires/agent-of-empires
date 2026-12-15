@@ -36,9 +36,15 @@ const SETTING_PATH = 'TUI › Settings › Global › Acp › Advanced › "Let 
 const Code = InlineCode;
 
 /** install-info, re-read when the page regains focus so a setting turned on in
- *  the TUI unlocks the install without a reload. */
-function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): AgentInstallInfo | null {
+ *  the TUI unlocks the install without a reload. `failed` while no read has answered
+ *  and the last one failed. */
+function useInstallInfo(
+  sessionId: string,
+  detail: IncompatibleAgentDetail,
+): { info: AgentInstallInfo | null; failed: boolean; reload: () => void } {
   const [info, setInfo] = useState<AgentInstallInfo | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   // A new detail means the adapter ran again, for example once its container started.
   useEffect(() => {
     let alive = true;
@@ -47,7 +53,9 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
     const load = () => {
       const seq = ++latest;
       void fetchAgentInstallInfo(sessionId).then((next) => {
-        if (alive && seq === latest && next) setInfo(next);
+        if (!alive || seq !== latest) return;
+        if (next) setInfo(next);
+        setFailed(!next);
       });
     };
     const onVisible = () => {
@@ -61,8 +69,8 @@ function useInstallInfo(sessionId: string, detail: IncompatibleAgentDetail): Age
       window.removeEventListener("focus", load);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [sessionId, detail]);
-  return info;
+  }, [sessionId, detail, attempt]);
+  return { info, failed: failed && info === null, reload: () => setAttempt((n) => n + 1) };
 }
 
 // As the Update banner gives it.
@@ -121,10 +129,12 @@ export function AdapterCard({
   onSwitchToTerminal,
   onLeaveWithFocus,
 }: Props) {
-  const info = useInstallInfo(sessionId, detail);
+  const { info, failed: infoFailed, reload: reloadInfo } = useInstallInfo(sessionId, detail);
   const side = protocolSide(detail);
   // Check again would restart the adapter against the same AoE, so a newer adapter's only fix is updating AoE.
   const adapterNewer = side === "adapter_newer";
+  // A host adapter may be one aoe installs itself, so its recovery waits for install-info to say who owns it.
+  const policyUnknown = !isSandboxed && info === null && !adapterNewer && detail.kind !== "invalid_proxy_hello";
   const aoeUpdate = useAoeUpdate(adapterNewer);
   const sandboxed = info?.sandboxed ?? isSandboxed;
   const name = info?.display_name ?? null;
@@ -323,8 +333,19 @@ export function AdapterCard({
   const offered = offersTerminal ? [terminal] : [];
   // Two show: the fix from here then the command to run by hand, or, where the fix happens elsewhere, Terminal view
   // then the command. The rest wait behind Details.
+  const reread: RecoveryAction = {
+    label: "Try again",
+    onClick: reloadInfo,
+    testId: "startup-error-reread",
+  };
   const actions = (
-    offersTerminal && !webInstall ? [terminal, copy, ...fix, ...secondary] : [...fix, copy, ...offered, ...secondary]
+    policyUnknown
+      ? infoFailed
+        ? [reread]
+        : []
+      : offersTerminal && !webInstall
+        ? [terminal, copy, ...fix, ...secondary]
+        : [...fix, copy, ...offered, ...secondary]
   ).filter((a): a is RecoveryAction => a !== null);
   const [firstAction, ...moreActions] = actions;
   const shownActions = moreActions.slice(0, 1);
@@ -383,6 +404,13 @@ export function AdapterCard({
                 update the adapter.
               </p>
             )}
+            {policyUnknown && (
+              <p data-testid="startup-error-policy" className="mt-3 text-sm text-text-secondary">
+                {infoFailed
+                  ? `AoE couldn't check how ${agent}'s adapter is installed here, so it can't say how to fix it yet.`
+                  : `Checking how ${agent}'s adapter is installed here…`}
+              </p>
+            )}
             {needsAllow && (
               <p id={stepOneId} data-testid="startup-error-allow-hint" className="mt-3 text-sm text-text-secondary">
                 Allow installs from the Web dashboard first. Details says where.
@@ -429,7 +457,7 @@ export function AdapterCard({
               </button>
               {detailsOpen && (
                 <div data-testid="startup-error-details-body" className="mt-2 space-y-2 text-meta text-text-secondary">
-                  {updateFailed ? (
+                  {policyUnknown ? null : updateFailed ? (
                     <>
                       {/* Installs turned off since the failure: Try again is disabled until the setting is back on. */}
                       {!allowed && (
