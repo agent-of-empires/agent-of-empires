@@ -1450,6 +1450,7 @@ mod tests {
             while lifecycle.try_recv().is_ok() {}
             let filler = || Event::Stopped {
                 reason: "filler".into(),
+                initiator: None,
             };
             while shared.event_tx.try_send(filler()).is_ok() {}
 

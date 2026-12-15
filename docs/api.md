@@ -1743,6 +1743,8 @@ A cancel answers `202` with `{"disposition": "requested"}`. A conditional cancel
 
 A stop is session-wide, so a turn that begins while the stop is committing is not covered by `if_turn_seq`. A conditional cancel is checked in the Daemon before its control write reaches the runner; a turn that ends and is replaced during that write can receive the cancel ([#6293](https://github.com/agent-of-empires/agent-of-empires/issues/6293)).
 
+For a Structured session, `POST /api/sessions/{id}/stop` also accepts `{"if_highest_seq": n, "initiator": "caller-token"}`. It commits the stop only if the stored history still ends at `n` and no newer sequence has been allocated. A mismatch returns `409 stale_target`; success includes `outcome.stopped_at_seq`. An unreadable history returns `503`. Combining `if_highest_seq` and `if_turn_seq`, using `if_highest_seq` for a Terminal session, or supplying a blank `initiator` returns `400 invalid_body`. When Structured teardown emits a `Stopped` event, its reason remains `user_stopped` and it includes the optional nonblank `initiator`. A stop with no owned worker or pending completion can succeed without emitting an event. Terminal stops do not record `initiator`.
+
 ## POST /api/sessions/{id}/acp/subagents/{child_id}/cancel
 
 Stops one Claude subagent session without ending the root turn. `202` when `session/cancel` was sent to the child, `409` when the child is unknown or did not announce the `cancel` capability (`SubagentRecord.cancel_capable`). `POST /api/sessions/{id}/acp/cancel` still cancels the whole turn.

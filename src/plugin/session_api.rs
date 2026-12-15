@@ -2728,6 +2728,7 @@ mod tests {
                 vec![
                     Event::Stopped {
                         reason: "cancelled".into(),
+                        initiator: None,
                     },
                     prompt(),
                     Event::ConversationCompactionStarted,
@@ -3732,6 +3733,7 @@ mod tests {
         };
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
+            initiator: None,
         };
         record_events(
             &deps,
