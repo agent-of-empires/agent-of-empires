@@ -4254,14 +4254,14 @@ mod tests {
                                 .unwrap_or_else(|| panic!("{case}: C takes over")),
                         )
                     } else {
-                        // The new worker reports: the row settles and its owner is forgotten.
+                        // Assignment alone does not report a status. A completed turn settles the retry.
                         state
                             .acp_events_tx
                             .send(AcpBroadcastFrame {
                                 session_id: id.clone(),
                                 seq: 100,
-                                event: Arc::new(crate::acp::Event::AcpSessionAssigned {
-                                    acp_session_id: "acp-new".into(),
+                                event: Arc::new(crate::acp::Event::Stopped {
+                                    reason: "prompt_complete".into(),
                                 }),
                                 worker_generation: None,
                                 sidebar_status: Some(Status::Idle),
