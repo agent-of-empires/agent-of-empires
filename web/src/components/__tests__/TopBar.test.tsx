@@ -35,6 +35,7 @@ type TopBarOverrides = {
   needsYouCount?: number;
   sidebarColumnVisible?: boolean;
   phoneFloating?: boolean;
+  phonePageTitle?: string;
 };
 
 function topBarProps(overrides: TopBarOverrides = {}) {
@@ -54,6 +55,7 @@ function topBarProps(overrides: TopBarOverrides = {}) {
     sidebarColumnVisible: overrides.sidebarColumnVisible ?? false,
     rightColumnVisible: false,
     phoneFloating: overrides.phoneFloating,
+    phonePageTitle: overrides.phonePageTitle,
   };
 }
 
@@ -78,6 +80,14 @@ describe("TopBar", () => {
     expect(view.getByTestId("header-slot-probe").textContent).toBe("yes");
     expect(view.queryByRole("button", { name: "Back" })).toBeNull();
     expect(view.getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
+  });
+
+  it("shows a phone sidebar page title as a heading pill, and hides it while updates are slow", () => {
+    const view = renderTopBar({ phoneFloating: true, phonePageTitle: "Stats" });
+    const heading = view.getByRole("heading", { level: 1, name: "Stats" });
+    expect(heading.className).toContain("float-control");
+    expect(heading.className).toContain("group-has-[[data-live-slow-notice]]/center:hidden");
+    expect(view.queryByRole("button", { name: "Stats" })).toBeNull();
     view.unmount();
   });
 

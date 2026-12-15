@@ -269,14 +269,14 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/stats");
     await expect(sidebarRow).toBeVisible();
 
-    // Hiding the sidebar lists the page in the header and moves focus there; showing it returns focus to the row.
+    // The shortcut hides the sidebar without moving focus onto the toggle, so the row hands focus to its header button.
     await sidebarRow.focus();
-    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await page.keyboard.press("ControlOrMeta+b");
     await expect(sidebarRow).toBeHidden();
     const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
     await expect(headerStats).toBeVisible();
     await expect(headerStats).toBeFocused();
-    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await page.keyboard.press("ControlOrMeta+b");
     await expect(sidebarRow).toBeVisible();
     await expect(sidebarRow).toBeFocused();
     await expect(headerStats).toHaveCount(0);
@@ -288,7 +288,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByRole("button", { name: "Show sessions" })).toBeVisible();
     await expect(page.getByRole("banner")).toBeVisible();
     await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
-    await expect(page.getByRole("heading", { level: 1 })).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1, name: "Stats" })).toBeVisible();
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await page.getByTestId("topbar-menu").click();
     const drawer = page.getByRole("navigation", { name: "Plugin pages" });

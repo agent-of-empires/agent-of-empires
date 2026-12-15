@@ -7,7 +7,9 @@ import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
 import { useState, type ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { PluginPageView } from "../PluginPageView";
+import { TopBar } from "../../TopBar";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
@@ -29,7 +31,10 @@ vi.mock("../../../lib/sessionRoute", () => ({
   requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
-vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages }));
+vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
+  ...(await importActual<typeof import("../../../lib/pluginUiContext")>()),
+  usePluginPages: () => h.pages,
+}));
 vi.mock("../../../lib/api", () => ({
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
@@ -196,15 +201,36 @@ describe("PluginPageView", () => {
     expect(headerSlot.contains(screen.getByRole("button", { name: "Split view" }))).toBe(true);
   });
 
-  it("on a phone a sidebar page draws no back button or title", async () => {
+  it("on a phone a sidebar page draws no back button; the shell heading carries the title", async () => {
     act(() => setHeaderPageSlot(null));
     h.wide = false;
     h.pages = [{ ...board, placement: "sidebar" }];
     h.mint.mockResolvedValue(true);
-    render(<Host />);
+    render(
+      <MemoryRouter>
+        <TopBar
+          activeWorkspace={undefined}
+          activeSession={null}
+          onToggleSidebar={() => {}}
+          onOpenPalette={() => {}}
+          needsYouCount={0}
+          isDevBuild={false}
+          appMenu={[]}
+          onGoDashboard={() => {}}
+          sidebarColumnVisible={false}
+          rightColumnVisible={false}
+          phoneFloating
+          phonePageTitle={board.title}
+        />
+        <Host />
+      </MemoryRouter>,
+    );
     await screen.findByTestId("plugin-page-frame");
     expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
-    expect(screen.queryByRole("heading")).toBeNull();
+    const heading = screen.getByRole("heading", { level: 1, name: "Board" });
+    expect(heading.className).toContain("float-control");
+    expect(heading.className).toContain("group-has-[[data-live-slow-notice]]/center:hidden");
+    expect(screen.queryByRole("button", { name: "Board" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
   });
 
@@ -225,6 +251,8 @@ describe("PluginPageView", () => {
     h.pages = null;
     view();
     expect(screen.queryByTestId("plugin-page-empty")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
     expect(h.mint).not.toHaveBeenCalled();
   });
 

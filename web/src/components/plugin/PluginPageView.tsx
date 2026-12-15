@@ -425,7 +425,7 @@ export function PluginPageView({
       <PageHeader
         title={page?.title ?? pageId}
         onBack={onBack}
-        sidebar={page?.placement === "sidebar"}
+        placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
         split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
@@ -453,20 +453,21 @@ function SplitToggle({ split }: { split: { on: boolean; toggle: () => void } }) 
 }
 
 /** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page puts its title in
- *  the header slot and draws nothing on a phone. */
+ *  the header slot and draws nothing here on a phone. Until the page list arrives, it draws neither. */
 function PageHeader({
   title,
   onBack,
-  sidebar,
+  placement,
   split,
 }: {
   title: string;
   onBack: () => void;
-  sidebar: boolean;
+  placement: "header" | "sidebar" | null;
   split: { on: boolean; toggle: () => void } | null;
 }) {
   const slot = useHeaderPageSlot();
-  if (sidebar) {
+  if (placement === null) return null;
+  if (placement === "sidebar") {
     if (!slot) return null;
     return createPortal(
       <>

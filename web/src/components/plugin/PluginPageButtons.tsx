@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 import type { PluginPage } from "../../lib/api";
 import { usePluginPages } from "../../lib/pluginUiContext";
@@ -34,39 +34,6 @@ function takeHandoff(path: string, to: HandoffTarget, el: HTMLButtonElement | nu
   if (document.activeElement === document.body || document.activeElement === null) el.focus();
 }
 
-function focusedPageControl(): { path: string; place: HandoffTarget } | null {
-  const el = document.activeElement;
-  if (!(el instanceof HTMLElement)) return null;
-  const path = el.dataset.pluginPagePath;
-  const place = el.dataset.pluginPagePlace;
-  if (!path || (place !== "header" && place !== "sidebar")) return null;
-  return { path, place };
-}
-
-// A press on the sidebar toggle focuses the toggle before the row unmounts, so the row cannot see that it held
-// focus. Remember the page control from pointerdown; the control that mounts takes it in this commit.
-let toggleFrom: { path: string; to: HandoffTarget; gesture: number } | null = null;
-let toggleGesture = 0;
-
-function noteSidebarTogglePointerDown(target: EventTarget | null) {
-  if (!(target instanceof Element)) return;
-  const label = target.closest("button")?.getAttribute("aria-label") ?? "";
-  if (label !== "Toggle sidebar" && !label.startsWith("Toggle sidebar,")) return;
-  const gesture = ++toggleGesture;
-  const control = focusedPageControl();
-  toggleFrom = control ? { path: control.path, to: control.place === "sidebar" ? "header" : "sidebar", gesture } : null;
-  // A press that never clicks must not hand focus off on a later render.
-  requestAnimationFrame(() => {
-    if (toggleFrom?.gesture === gesture) toggleFrom = null;
-  });
-}
-
-function takeToggleHandoff(path: string, to: HandoffTarget, el: HTMLButtonElement | null) {
-  if (!el || toggleFrom?.path !== path || toggleFrom.to !== to) return;
-  toggleFrom = null;
-  el.focus();
-}
-
 function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
   const path = pluginPagePath(page);
   const sidebarPage = inSidebar(page);
@@ -83,14 +50,11 @@ function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
   useLayoutEffect(() => {
     if (!current) return;
     takeHandoff(path, "header", ref.current);
-    takeToggleHandoff(path, "header", ref.current);
   }, [current, path]);
 
   return (
     <button
       ref={ref}
-      data-plugin-page-path={path}
-      data-plugin-page-place="header"
       onClick={() => requestNavigate(path)}
       className={`w-8 h-8 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors ${
         current
@@ -110,12 +74,6 @@ function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
 export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean }) {
   const pages = usePluginPages()?.filter((page) => !sidebarVisible || !inSidebar(page));
   const { pathname } = useLocation();
-  // Capture runs before the toggle takes focus, while the page control still holds it.
-  useEffect(() => {
-    const onPointerDown = (event: PointerEvent) => noteSidebarTogglePointerDown(event.target);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, []);
 
   if (!pages?.length) return null;
   // Bounded and scrollable, so many pages never push the palette pill out of the header.
@@ -157,15 +115,12 @@ function SidebarPageRow({
   useLayoutEffect(() => {
     if (!visible) return;
     takeHandoff(path, "sidebar", ref.current);
-    takeToggleHandoff(path, "sidebar", ref.current);
   }, [visible, path]);
 
   return (
     <button
       ref={ref}
       type="button"
-      data-plugin-page-path={path}
-      data-plugin-page-place="sidebar"
       onClick={() => requestNavigate(path)}
       className={`${rowClass} ${current ? sessionRowChromeClass(true, false) : sidebarRowIdleClass} ${compact ? "justify-center" : ""}`}
       aria-label={compact ? page.title : undefined}
