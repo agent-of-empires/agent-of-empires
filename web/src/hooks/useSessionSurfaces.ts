@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
-import {
-  usePluginUiEntries,
-  usePluginUiGeneration,
-} from "../lib/pluginUiContext";
+import { usePluginUiEntries, usePluginUiGeneration } from "../lib/pluginUiContext";
 import {
   cardSessionIds,
   hasStructuredSurface,
@@ -48,9 +45,7 @@ interface ReadCursor {
  * this is a string: it re-reads when a plugin is installed or removed, not on each poll.
  */
 function pluginKey(entries: readonly { plugin_id: string }[]): string {
-  return [...new Set(entries.map((entry) => entry.plugin_id))]
-    .sort()
-    .join("\u0000");
+  return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
 }
 
 /**
@@ -69,12 +64,7 @@ export function useSessionSurfaces(session: SessionResponse | null): {
   const identity =
     session === null
       ? null
-      : [
-          session.id,
-          session.view ?? "",
-          session.tool ?? "",
-          session.agent_profile?.v ?? "",
-        ].join("\u0000");
+      : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
   const trigger = `${pluginKey(plugins)}\u0000${generation}`;
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
@@ -83,8 +73,7 @@ export function useSessionSurfaces(session: SessionResponse | null): {
     attempt: 0,
   });
   // A new identity or plugin set starts its own retries.
-  if (cursor.identity !== identity || cursor.trigger !== trigger)
-    setCursor({ identity, trigger, attempt: 0 });
+  if (cursor.identity !== identity || cursor.trigger !== trigger) setCursor({ identity, trigger, attempt: 0 });
   const [state, setState] = useState<SurfaceReadState | null>(null);
   useEffect(() => {
     if (!id || !identity) return;
@@ -122,19 +111,13 @@ export function useSessionSurfaces(session: SessionResponse | null): {
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
   }, []);
-  if (state && state.identity === identity)
-    return { document: state.document, read: state.read };
+  if (state && state.identity === identity) return { document: state.document, read: state.read };
   return { document: null, read: "pending" };
 }
 
 /** This device's default surface and the setter that persists it for this device alone. */
-export function useSurfacePreference(): [
-  SurfacePreference,
-  (next: SurfacePreference) => void,
-] {
-  const [preference, setPreference] = useState<SurfacePreference>(
-    readSurfacePreference,
-  );
+export function useSurfacePreference(): [SurfacePreference, (next: SurfacePreference) => void] {
+  const [preference, setPreference] = useState<SurfacePreference>(readSurfacePreference);
   const update = useCallback((next: SurfacePreference) => {
     writeSurfacePreference(next);
     setPreference(next);
@@ -165,9 +148,7 @@ export interface DeviceSurface {
 }
 
 /** The surface this device draws for a Session, and the way to choose another. */
-export function useDeviceSurface(
-  session: SessionResponse | null,
-): DeviceSurface {
+export function useDeviceSurface(session: SessionResponse | null): DeviceSurface {
   const view = sessionRuntime(session ?? {});
   const { document, read } = useSessionSurfaces(session);
   const [preference, setPreference] = useSurfacePreference();
@@ -181,17 +162,13 @@ export function useDeviceSurface(
   const sessionId = session?.id ?? null;
   const drawnKey = sessionId === null ? null : `${sessionId}\u0000${view}`;
   // Remembered from what was drawn, so the choice outlives this render's document.
-  const [cardSessions, setCardSessions] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
+  const [cardSessions, setCardSessions] = useState<ReadonlySet<string>>(() => new Set());
   // A read in flight keeps the panel this device already shows: what it drew last for this
   // Session and runtime, else the cards it is already keeping while the preference names them.
   const lastDrawn = drawn?.key === drawnKey ? drawn.surface : null;
   const pendingSurface =
     lastDrawn ??
-    (sessionId !== null &&
-    cardSessions.has(sessionId) &&
-    preferredSurface(preference, view) === "structured"
+    (sessionId !== null && cardSessions.has(sessionId) && preferredSurface(preference, view) === "structured"
       ? "structured"
       : null);
   const resolved = useMemo(
@@ -200,12 +177,7 @@ export function useDeviceSurface(
   );
   // Adjusting state from a resolved surface, not from an effect: React re-renders at once and
   // the remembered set never lags the panel this device is actually showing.
-  const remembered = cardSessionIds(
-    cardSessions,
-    session,
-    resolved,
-    read !== "pending",
-  );
+  const remembered = cardSessionIds(cardSessions, session, resolved, read !== "pending");
   if (remembered !== cardSessions) setCardSessions(remembered);
   // What the rest of the dashboard may predict from. Remembered pane ids belong only to an
   // explicit cards preference: an auto preference follows each Session's runtime, so a worker
@@ -214,19 +186,12 @@ export function useDeviceSurface(
     () => (preference === "structured" ? cardSessions : EMPTY_SESSIONS),
     [preference, cardSessions],
   );
-  if (
-    read === "ready" &&
-    (drawn?.key !== drawnKey || drawn.surface !== resolved)
-  ) {
+  if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved)) {
     setDrawn({ key: drawnKey, surface: resolved });
   }
   // Both surfaces exist only on a pane runtime whose plugin feeds a transcript.
-  const canChoose =
-    !!document && document.terminal !== null && hasStructuredSurface(document);
-  const choose = useCallback(
-    (surface: Surface) => setPreference(preferenceFor(surface, view)),
-    [setPreference, view],
-  );
+  const canChoose = !!document && document.terminal !== null && hasStructuredSurface(document);
+  const choose = useCallback((surface: Surface) => setPreference(preferenceFor(surface, view)), [setPreference, view]);
   return {
     surface: resolved,
     preference,

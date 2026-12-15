@@ -30,17 +30,12 @@ export function defaultSurface(view: "terminal" | "structured"): Surface {
 }
 
 /** A Session's runtime, as the two surfaces name it. */
-export function sessionRuntime(session: {
-  view?: "terminal" | "structured";
-}): "terminal" | "structured" {
+export function sessionRuntime(session: { view?: "terminal" | "structured" }): "terminal" | "structured" {
   return session.view === "structured" ? "structured" : "terminal";
 }
 
 /** The surface a device's preference names, `auto` following the runtime. */
-export function preferredSurface(
-  preference: SurfacePreference,
-  view: "terminal" | "structured",
-): Surface {
+export function preferredSurface(preference: SurfacePreference, view: "terminal" | "structured"): Surface {
   return preference === "auto" ? defaultSurface(view) : preference;
 }
 
@@ -55,10 +50,7 @@ export function unopenedSurface(
   session: { id: string; view?: "terminal" | "structured" },
   cardSessions: ReadonlySet<string>,
 ): Surface {
-  return sessionRuntime(session) === "structured" ||
-    cardSessions.has(session.id)
-    ? "structured"
-    : "terminal";
+  return sessionRuntime(session) === "structured" || cardSessions.has(session.id) ? "structured" : "terminal";
 }
 
 /**
@@ -67,10 +59,7 @@ export function unopenedSurface(
  * cards have neither, so keys buffered for one would only reach the agent once this device
  * opens the terminal.
  */
-export function selectionRaisesKeyboard(
-  session: { view?: "terminal" | "structured" },
-  surface: Surface,
-): boolean {
+export function selectionRaisesKeyboard(session: { view?: "terminal" | "structured" }, surface: Surface): boolean {
   return sessionRuntime(session) === "structured" || surface === "terminal";
 }
 
@@ -87,13 +76,11 @@ export function resolveSurface(
   read: SurfaceRead = surfaces ? "ready" : "pending",
   drawn: Surface | null = null,
 ): Surface {
-  if (!surfaces)
-    return read === "pending" && drawn ? drawn : defaultSurface(view);
+  if (!surfaces) return read === "pending" && drawn ? drawn : defaultSurface(view);
   const wanted = preferredSurface(preference, view);
   // A pane runtime whose plugin feeds no transcript has no cards to draw, and the terminal is
   // the surface it does serve. A worker's agent is a piped adapter, so it has no terminal.
-  if (wanted === "structured" && !hasStructuredSurface(surfaces))
-    return surfaces.terminal ? "terminal" : "structured";
+  if (wanted === "structured" && !hasStructuredSurface(surfaces)) return surfaces.terminal ? "terminal" : "structured";
   if (wanted === "terminal" && !surfaces.terminal) return "structured";
   return wanted;
 }
@@ -108,9 +95,7 @@ export function structuredCandidates(
   sessions: readonly SessionResponse[],
   cardSessions: ReadonlySet<string>,
 ): SessionResponse[] {
-  return sessions.filter(
-    (session) => session.view === "structured" || cardSessions.has(session.id),
-  );
+  return sessions.filter((session) => session.view === "structured" || cardSessions.has(session.id));
 }
 
 /**
@@ -128,8 +113,7 @@ export function cardSessionIds(
 ): ReadonlySet<string> {
   if (!settled || !session || session.view === "structured") return previous;
   const had = previous.has(session.id);
-  if (surface === "structured")
-    return had ? previous : new Set(previous).add(session.id);
+  if (surface === "structured") return had ? previous : new Set(previous).add(session.id);
   if (!had) return previous;
   const next = new Set(previous);
   next.delete(session.id);
