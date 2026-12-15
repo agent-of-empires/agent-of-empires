@@ -12,10 +12,10 @@ use tracing::info;
 
 pub fn run() -> Result<()> {
     let app_dir = crate::session::get_app_dir()?;
-    run_in(&app_dir.join("config.toml"))
+    run_in(&app_dir.join("config.toml"), &app_dir.join("state.toml"))
 }
 
-pub(crate) fn run_in(path: &Path) -> Result<()> {
+pub(crate) fn run_in(path: &Path, _state: &Path) -> Result<()> {
     config_file::rewrite(path, |doc| {
         let Some(session) = doc.get_mut("session").and_then(|s| s.as_table_mut()) else {
             return false;
@@ -39,7 +39,7 @@ mod tests {
         let unchanged = |toml: &'static str| (Some(toml), Some(toml));
         assert_rewrites(
             "config.toml",
-            run_in,
+            |config| run_in(config, &config.with_file_name("state.toml")),
             &[
                 (
                     Some("[session]\ndefault_attach_mode = \"tmux\"\nyolo_mode_default = false\n"),
@@ -52,5 +52,31 @@ mod tests {
                 (None, None),
             ],
         );
+    }
+
+    #[test]
+    fn registers_a_notice_only_when_it_rewrites_tmux() {
+        const NOTICE: &str = "[[setting_notices]]\nkey = \"session.default_attach_mode\"\nfrom = \"tmux\"\nto = \"live_send\"\nversion = \"1.28.0\"\n";
+        let cases = [
+            ("[session]\ndefault_attach_mode = \"tmux\"\n", Some(NOTICE)),
+            ("[session]\ndefault_attach_mode = \"live_send\"\n", None),
+            ("[session]\nyolo_mode_default = true\n", None),
+            ("this is not = = toml", None),
+        ];
+        for (config_toml, notice) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            let state = dir.path().join("state.toml");
+            std::fs::write(&config, config_toml).unwrap();
+            for _ in 0..2 {
+                run_in(&config, &state).unwrap();
+                let got = std::fs::read_to_string(&state).ok();
+                assert_eq!(
+                    got.map(|s| s.parse::<toml::Table>().unwrap()),
+                    notice.map(|s| s.parse::<toml::Table>().unwrap()),
+                    "{config_toml:?}"
+                );
+            }
+        }
     }
 }
