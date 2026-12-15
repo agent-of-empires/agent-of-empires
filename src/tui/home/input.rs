@@ -5314,6 +5314,7 @@ impl HomeView {
             }
         }
         self.sync_needs_you_kept();
+        self.sync_sessions_filter_kept();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
         }

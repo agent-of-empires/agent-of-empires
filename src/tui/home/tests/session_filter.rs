@@ -178,7 +178,10 @@ fn a_pick_stays_listed_after_its_last_row_goes() {
     env.view.handle_key(key(KeyCode::Esc), None);
     assert_eq!(titles(&env), vec!["session0"]);
 
-    // The picked session leaves the view; the dialog still offers the pick that is on.
+    // Move the selection off the row so it is not kept listed until the cursor leaves it, then
+    // let the picked session leave the view; the dialog still offers the pick that is on.
+    env.view.selected_session = None;
+    env.view.sessions_filter_kept = None;
     let id = env.view.instance_at(0).id.clone();
     env.view.mutate_instance(&id, |inst| {
         inst.status = Status::Stopped;
@@ -283,4 +286,149 @@ fn the_clear_row_clears_every_pick() {
     assert_eq!(env.view.sessions_filter.statuses, vec![Status::Waiting]);
     let screen = render_home_to_string(&mut env.view, 120, 40);
     assert!(screen.contains("Clear filters"), "{screen}");
+}
+
+fn with_status(mut inst: Instance, status: Status) -> Instance {
+    inst.status = status;
+    inst
+}
+
+fn id_of(env: &TestEnv, title: &str) -> String {
+    env.view
+        .instances
+        .values()
+        .find(|inst| inst.title == title)
+        .map(|inst| inst.id.clone())
+        .unwrap_or_else(|| panic!("no {title} session"))
+}
+
+/// Publish a Status change through the session feed, as the daemon does.
+fn publish_statuses(view: &mut HomeView, updates: &[(&str, Status)]) {
+    let mut snapshot = view
+        .session_feed
+        .applied_snapshot()
+        .unwrap()
+        .as_ref()
+        .clone();
+    snapshot.cursor.revision += 1;
+    for (id, status) in updates {
+        let row = snapshot
+            .contents
+            .sessions
+            .iter_mut()
+            .find(|row| row.id == *id)
+            .unwrap();
+        row.status = status.wire_str().to_string();
+    }
+    let cursor = snapshot.cursor.clone();
+    view.session_feed
+        .publish_for_test(crate::tui::session_feed::SessionFeedResult::Snapshot(
+            Arc::new(snapshot),
+        ));
+    assert!(view.apply_session_feed());
+    assert!(view.session_feed.receipt_applied(&cursor));
+}
+
+/// A selected row whose Status changes out of the picked Statuses stays listed and selected
+/// until the selection leaves it, as the needs-you filter keeps a read row.
+#[test]
+#[serial]
+fn a_selected_row_stays_listed_when_its_status_leaves_the_pick() {
+    let instances = [
+        with_status(Instance::new("one", "/tmp/a"), Status::Running),
+        with_status(Instance::new("two", "/tmp/b"), Status::Waiting),
+        with_status(Instance::new("three", "/tmp/c"), Status::Error),
+    ];
+    let mut env = seeded_env(test_home(), &instances, true);
+    let two = id_of(&env, "two");
+    let three = id_of(&env, "three");
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    // Status options: Waiting (0), Running (1), Error (2).
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    env.view.handle_key(key(KeyCode::Esc), None);
+    let mut listed = titles(&env);
+    listed.sort();
+    assert_eq!(listed, vec!["three", "two"]);
+
+    env.view.select_session_by_id(&two);
+    assert_eq!(env.view.selected_session.as_deref(), Some(two.as_str()));
+
+    publish_statuses(&mut env.view, &[(&two, Status::Running)]);
+    assert!(
+        titles(&env).contains(&"two".to_string()),
+        "the selected row stays listed"
+    );
+    assert_eq!(env.view.selected_session.as_deref(), Some(two.as_str()));
+    assert_eq!(env.view.session_row(&two), Some(env.view.cursor));
+
+    env.view.select_session_by_id(&three);
+    assert_eq!(
+        titles(&env),
+        vec!["three"],
+        "once the selection leaves it, the row drops out"
+    );
+}
+
+/// A filter pick that hides the selected row moves the cursor to that session's group header,
+/// not to whichever row slid into its index.
+#[test]
+#[serial]
+fn a_filter_pick_that_hides_the_selected_row_lands_on_its_group_header() {
+    let instances = [
+        with_status(instance_in("alpha", "/tmp/util", "util"), Status::Running),
+        with_status(instance_in("beta", "/tmp/util", "util"), Status::Error),
+    ];
+    let mut env = seeded_env(test_home(), &instances, true);
+    let alpha = id_of(&env, "alpha");
+    env.view.select_session_by_id(&alpha);
+    assert_eq!(env.view.selected_session.as_deref(), Some(alpha.as_str()));
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    // Status options: Running (0), Error (1).
+    env.view.handle_key(key(KeyCode::Down), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    assert_eq!(env.view.sessions_filter.statuses, vec![Status::Error]);
+    assert_eq!(env.view.selected_session, None);
+    assert_eq!(env.view.selected_group.as_deref(), Some("util"));
+    let header = env
+        .view
+        .flat_items
+        .iter()
+        .position(|item| matches!(item, Item::Group { path, .. } if path == "util"))
+        .expect("the group header is listed");
+    assert_eq!(env.view.cursor, header);
+    env.view.handle_key(key(KeyCode::Esc), None);
+}
+
+/// Revealing a session the Filter dialog hides, as creating one does, clears the picks so the
+/// session shows and can be attached.
+#[test]
+#[serial]
+fn revealing_a_session_the_filter_hides_clears_the_picks() {
+    let instances = [
+        with_status(Instance::new("one", "/tmp/a"), Status::Running),
+        with_status(Instance::new("two", "/tmp/b"), Status::Waiting),
+    ];
+    let mut env = seeded_env(test_home(), &instances, true);
+    let one = id_of(&env, "one");
+
+    env.view.handle_key(key(KeyCode::Char('F')), None);
+    env.view.handle_key(key(KeyCode::Char(' ')), None);
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert_eq!(env.view.sessions_filter.statuses, vec![Status::Waiting]);
+
+    assert!(env.view.reveal_session(&one, true).unwrap());
+    assert!(
+        !env.view.sessions_filter.is_active(),
+        "the picks step aside"
+    );
+    assert_eq!(env.view.selected_session.as_deref(), Some(one.as_str()));
+    assert!(
+        env.view.pending_created_attach.is_some(),
+        "the new session can attach"
+    );
 }

@@ -5,9 +5,11 @@
 //! unfiltered list has no test to run.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
+use super::bindings::{self, ActionId};
 use super::{HomeView, SessionFilterDialog};
-use crate::session::projects::repo_label;
+use crate::session::projects::{canonical_key, repo_label};
 use crate::session::{Instance, Status};
 
 /// Statuses in the filter's order, as the web sidebar lists them.
@@ -64,7 +66,10 @@ pub(in crate::tui) struct FilterCounts {
 
 impl FilterCounts {
     /// The counts over `rows`, as the web counts the rows above its footer whatever else is on.
-    pub(in crate::tui) fn of<'a>(rows: impl IntoIterator<Item = &'a Instance>) -> Self {
+    pub(in crate::tui) fn of<'a>(
+        rows: impl IntoIterator<Item = &'a Instance>,
+        registered: &[crate::session::Project],
+    ) -> Self {
         let mut statuses = [0usize; MENU_STATUSES.len()];
         let mut agents: Vec<(String, String, usize)> = Vec::new();
         let mut projects: Vec<(String, String, usize)> = Vec::new();
@@ -73,11 +78,11 @@ impl FilterCounts {
                 statuses[at] += 1;
             }
             bump_group(&mut agents, agent_label(&inst.tool), inst.tool.clone());
-            bump_group(
-                &mut projects,
-                repo_label(inst.repo_path()),
-                inst.repo_path().to_string(),
-            );
+            bump_group(&mut projects, String::new(), inst.repo_path().to_string());
+        }
+        let labels = project_labels(&projects, registered);
+        for ((label, _, _), named) in projects.iter_mut().zip(labels) {
+            *label = named;
         }
         let statuses = MENU_STATUSES
             .into_iter()
@@ -111,6 +116,41 @@ pub(super) fn sort_by_label(groups: &mut [(String, String, usize)]) {
     });
 }
 
+/// Label each Repository path by its registered Project's name, else its folder, and add the
+/// parent folder when two paths would read alike, as the web sidebar's `projectLabeller` does.
+fn project_labels(
+    groups: &[(String, String, usize)],
+    registered: &[crate::session::Project],
+) -> Vec<String> {
+    let name = |path: &str| {
+        registered
+            .iter()
+            .find(|p| canonical_key(p.path.as_str()) == canonical_key(path))
+            .map_or_else(|| repo_label(path), |p| p.name.clone())
+    };
+    let labels: Vec<String> = groups.iter().map(|(_, path, _)| name(path)).collect();
+    groups
+        .iter()
+        .enumerate()
+        .map(|(at, (_, path, _))| {
+            let label = &labels[at];
+            let collides = labels.iter().filter(|other| *other == label).count() > 1;
+            match (collides, parent_folder(path)) {
+                (true, Some(parent)) => format!("{label} ({parent})"),
+                _ => label.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The folder above a path, for telling two same-named Repositories apart.
+fn parent_folder(path: &str) -> Option<String> {
+    Path::new(path.trim_end_matches('/'))
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+}
+
 /// The Agent's display name, else its `tool` as written.
 pub(super) fn agent_label(tool: &str) -> String {
     crate::agents::labels_for(tool)
@@ -121,7 +161,10 @@ pub(super) fn agent_label(tool: &str) -> String {
 impl HomeView {
     /// Open the filter dialog over the counts of the rows the other filters leave.
     pub(super) fn open_session_filter(&mut self) {
-        let counts = FilterCounts::of(self.instances_other_filters_keep().iter());
+        let counts = FilterCounts::of(
+            self.instances_other_filters_keep().iter(),
+            &self.registered_projects,
+        );
         self.session_filter_dialog = Some(SessionFilterDialog::new(
             self.sessions_filter.clone(),
             counts,
@@ -138,6 +181,8 @@ impl HomeView {
             return;
         }
         self.sessions_filter = picked;
+        // The picks the user just chose hide the selected row, as turning on needs-you does.
+        self.sessions_filter_kept = None;
         self.rebuild_flat_items_keeping_cursor();
         self.update_selected();
     }
@@ -148,6 +193,7 @@ impl HomeView {
             return;
         }
         self.sessions_filter.clear();
+        self.sessions_filter_kept = None;
         self.rebuild_flat_items_keeping_cursor();
         self.update_selected();
         self.flash_status("Showing every session");
@@ -156,12 +202,15 @@ impl HomeView {
     /// Close the dialog, keeping the picks, and say what stayed on.
     pub(super) fn close_session_filter(&mut self) {
         self.session_filter_dialog = None;
-        let active = self.sessions_filter.is_active();
-        self.flash_status(if active {
-            "Filters kept; Shift+F to change, c to clear"
+        if self.sessions_filter.is_active() {
+            let change = bindings::label(ActionId::SessionFilter, self.strict_hotkeys);
+            let clear = bindings::label(ActionId::ClearSessionFilter, self.strict_hotkeys);
+            self.flash_status(&format!(
+                "Filters kept; {change} to change, {clear} to clear"
+            ));
         } else {
-            "Showing every session"
-        });
+            self.flash_status("Showing every session");
+        }
     }
 }
 
@@ -236,7 +285,7 @@ mod tests {
         running.status = Status::Running;
         running.tool = "codex".to_string();
 
-        let counts = FilterCounts::of([&waiting, &idle, &running]);
+        let counts = FilterCounts::of([&waiting, &idle, &running], &[]);
         assert_eq!(
             counts.statuses,
             vec![
@@ -261,6 +310,37 @@ mod tests {
                 .map(|(label, path, count)| (label.as_str(), path.as_str(), *count))
                 .collect::<Vec<_>>(),
             vec![("a", "/tmp/a", 1), ("b", "/tmp/b", 1), ("c", "/tmp/c", 1)]
+        );
+    }
+
+    #[test]
+    fn repositories_with_one_folder_name_show_their_parent_and_a_registered_name_wins() {
+        let one = Instance::new("one", "/a/api");
+        let two = Instance::new("two", "/b/api");
+        let counts = FilterCounts::of([&one, &two], &[]);
+        assert_eq!(
+            counts
+                .projects
+                .iter()
+                .map(|(label, path, _)| (label.as_str(), path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("api (a)", "/a/api"), ("api (b)", "/b/api")]
+        );
+
+        let registered = crate::session::Project::new(
+            "Payments",
+            "/b/api",
+            crate::session::ProjectScope::Global,
+        );
+        let other = Instance::new("other", "/c/payments");
+        let counts = FilterCounts::of([&two, &other], &[registered]);
+        assert_eq!(
+            counts
+                .projects
+                .iter()
+                .map(|(label, path, _)| (label.as_str(), path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("Payments", "/b/api"), ("payments", "/c/payments")]
         );
     }
 }

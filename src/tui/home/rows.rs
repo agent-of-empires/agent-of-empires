@@ -274,14 +274,14 @@ impl HomeView {
     }
 
     pub(in crate::tui) fn build_flat_items(&self) -> Vec<Item> {
-        self.build_flat_items_hiding(self.hide_stopped_in_groups, self.needs_you_only)
+        self.build_flat_items_hiding(self.hide_stopped_in_groups, self.needs_you_only, true)
     }
 
     /// Rebuild the rows and, while stopped sessions are hidden, every group header's full count.
     pub(super) fn refresh_flat_items(&mut self) {
         self.flat_items = self.build_flat_items();
         self.group_totals = if self.hide_stopped_in_groups {
-            self.build_flat_items_hiding(false, self.needs_you_only)
+            self.build_flat_items_hiding(false, self.needs_you_only, true)
                 .into_iter()
                 .filter_map(|item| match item {
                     Item::Group {
@@ -356,7 +356,7 @@ impl HomeView {
     pub(super) fn hidden_by_filter(&self, inst: &Instance) -> bool {
         (self.needs_you_only && !self.listed_by_needs_you(inst))
             || self.hidden_as_stopped(inst)
-            || !self.sessions_filter.keeps(inst)
+            || !self.listed_by_sessions_filter(inst)
     }
 
     /// The sessions of the active view the `y` filter and the needs-you filter keep, without the
@@ -373,11 +373,42 @@ impl HomeView {
 
     /// The sessions of the active view the Filter dialog keeps.
     fn passing_sessions_filter(&self) -> Vec<Instance> {
-        let filter = &self.sessions_filter;
         self.cloned_instances_in_active_view()
             .into_iter()
-            .filter(|inst| filter.keeps(inst))
+            .filter(|inst| self.listed_by_sessions_filter(inst))
             .collect()
+    }
+
+    /// Whether the Filter dialog lists `inst`: its picks keep it, or it is the selection kept.
+    pub(super) fn listed_by_sessions_filter(&self, inst: &Instance) -> bool {
+        self.sessions_filter.keeps(inst)
+            || self.sessions_filter_kept.as_deref() == Some(inst.id.as_str())
+    }
+
+    /// Keep the selected session listed under the Filter dialog's picks until the selection
+    /// leaves it, as the needs-you filter does: a reply that moves a Waiting session to
+    /// Running keeps its row under the cursor instead of dropping to a neighbour.
+    pub(super) fn sync_sessions_filter_kept(&mut self) {
+        let kept = self
+            .selected_session
+            .clone()
+            .filter(|_| self.sessions_filter.is_active())
+            .filter(|id| {
+                self.get_instance(id)
+                    .is_some_and(|inst| self.listed_by_sessions_filter(inst))
+            });
+        let released = std::mem::replace(&mut self.sessions_filter_kept, kept);
+        if released.is_some()
+            && released != self.sessions_filter_kept
+            && self.sessions_filter.is_active()
+            && released
+                .as_deref()
+                .and_then(|id| self.get_instance(id))
+                .is_some_and(|inst| !self.sessions_filter.keeps(inst))
+        {
+            self.rebuild_flat_items_keeping_cursor();
+            self.update_selected();
+        }
     }
 
     /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept.
@@ -440,7 +471,7 @@ impl HomeView {
         {
             return None;
         }
-        let unfiltered = self.build_flat_items_hiding(false, false);
+        let unfiltered = self.build_flat_items_hiding(false, false, false);
         let at = unfiltered
             .iter()
             .position(|item| matches!(item, Item::Session { id: sid, .. } if sid == id))?;
@@ -473,12 +504,28 @@ impl HomeView {
             .collect()
     }
 
-    fn build_flat_items_hiding(&self, hide_stopped: bool, needs_you_only: bool) -> Vec<Item> {
+    fn build_flat_items_hiding(
+        &self,
+        hide_stopped: bool,
+        needs_you_only: bool,
+        apply_sessions_filter: bool,
+    ) -> Vec<Item> {
         if self.group_by == GroupByMode::Project {
-            return self.build_flat_items_by_project(hide_stopped, needs_you_only);
+            return self.build_flat_items_by_project(
+                hide_stopped,
+                needs_you_only,
+                apply_sessions_filter,
+            );
         }
 
-        let mut pool = self.shown_in_groups(self.passing_sessions_filter(), hide_stopped);
+        let mut pool = self.shown_in_groups(
+            if apply_sessions_filter {
+                self.passing_sessions_filter()
+            } else {
+                self.cloned_instances_in_active_view()
+            },
+            hide_stopped,
+        );
         // Headers rank by every member, so the rows the filter hides do not move them.
         let ranked = needs_you_only.then(|| pool.clone());
         if needs_you_only {
@@ -504,11 +551,16 @@ impl HomeView {
 
     /// Repository mode: one header per repository with the session's Groups nested inside.
     /// Archived rows keep only their repository, which buckets the Archived section.
-    fn build_flat_items_by_project(&self, hide_stopped: bool, needs_you_only: bool) -> Vec<Item> {
+    fn build_flat_items_by_project(
+        &self,
+        hide_stopped: bool,
+        needs_you_only: bool,
+        apply_sessions_filter: bool,
+    ) -> Vec<Item> {
         let mut grouped: Vec<Instance> = self
             .cloned_instances_in_active_view()
             .into_iter()
-            .filter(|inst| self.sessions_filter.keeps(inst))
+            .filter(|inst| !apply_sessions_filter || self.listed_by_sessions_filter(inst))
             .map(|mut inst| {
                 inst.group_path = if inst.is_archived() || inst.is_trashed() {
                     project_group_key(&inst)

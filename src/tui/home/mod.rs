@@ -708,6 +708,9 @@ pub struct HomeView {
     /// The selected session the needs-you filter keeps listed after it stops needing you,
     /// until the selection leaves it.
     pub(super) needs_you_kept: Option<String>,
+    /// The selected session the Filter dialog keeps listed after its picks no longer carry it,
+    /// until the selection leaves it.
+    pub(super) sessions_filter_kept: Option<String>,
     /// While stopped sessions are hidden, each group header's full count, keyed by path and
     /// profile, so the header can show `visible/total`.
     pub(super) group_totals: HashMap<(String, Option<String>), usize>,

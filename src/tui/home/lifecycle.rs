@@ -404,6 +404,7 @@ impl HomeView {
             sessions_filter: Default::default(),
             session_filter_dialog: None,
             needs_you_kept: None,
+            sessions_filter_kept: None,
             group_totals: HashMap::new(),
             opener_exits: Vec::new(),
             restart_cooldown_at: std::collections::HashMap::new(),

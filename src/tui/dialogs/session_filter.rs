@@ -21,8 +21,11 @@ const PREFIX: usize = 6;
 /// The least space between a label and its count.
 const COUNT_GAP: usize = 2;
 
-/// The letter that clears every section, so no row may claim it.
+/// The letter that clears every section.
 const CLEAR_KEY: char = 'c';
+/// Keys the dialog already uses, so no row's mnemonic may take them: `c` clears, and `j` and
+/// `k` move the cursor.
+const RESERVED_KEYS: [char; 3] = [CLEAR_KEY, 'j', 'k'];
 
 /// One line of the dialog's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,10 +162,10 @@ impl SessionFilterDialog {
         }
     }
 
-    /// One letter per option, taken from the label where its first free letter reads; `c`
-    /// stays with `Clear filters`.
+    /// One letter per option, taken from the label where its first free letter reads;
+    /// `RESERVED_KEYS` stay with the dialog.
     fn mnemonics(&self) -> Vec<Option<char>> {
-        let mut taken = vec![CLEAR_KEY];
+        let mut taken = RESERVED_KEYS.to_vec();
         self.options()
             .iter()
             .map(|entry| {
@@ -418,5 +421,35 @@ fn push_mnemonic<'a>(
             spans.push(Span::styled(label[end..].to_string(), style));
         }
         None => spans.push(Span::styled(label.to_string(), style)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::dialogs::test_keys::key;
+
+    /// A label that starts with `j` or `k` must not take a navigation key, and none takes `c`.
+    #[test]
+    fn mnemonics_never_take_navigation_or_clear_keys() {
+        let counts = FilterCounts {
+            statuses: vec![],
+            agents: vec![
+                ("Claude Code".to_string(), "claude".to_string(), 1),
+                ("Kimi Code".to_string(), "kimi".to_string(), 1),
+            ],
+            projects: vec![("jobs".to_string(), "/tmp/jobs".to_string(), 1)],
+        };
+        let mut dialog = SessionFilterDialog::new(SessionsFilter::default(), counts);
+        assert!(!dialog.keys.contains(&Some('j')));
+        assert!(!dialog.keys.contains(&Some('k')));
+        assert!(!dialog.keys.contains(&Some('c')));
+
+        dialog.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(dialog.cursor, 1, "j moves the cursor, it does not toggle");
+        assert!(!dialog.filter().is_active());
+        dialog.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(dialog.cursor, 0, "k moves the cursor, it does not toggle");
+        assert!(!dialog.filter().is_active());
     }
 }
