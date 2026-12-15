@@ -4,6 +4,7 @@
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
+import { composer as composerBox } from "./helpers/acp";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 
 async function openSession(page: Page, title: string) {
@@ -21,7 +22,7 @@ async function openSession(page: Page, title: string) {
     await r.fulfill({ status: 500, body: "the worker went away" });
   });
   await openStructuredSession(page, mock);
-  const composer = page.getByRole("textbox", { name: /Send a message/i });
+  const composer = composerBox(page);
   return { composer, sent, fail: answer, transcript: page.getByTestId("acp-viewport") };
 }
 
