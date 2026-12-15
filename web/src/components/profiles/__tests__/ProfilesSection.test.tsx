@@ -467,7 +467,8 @@ describe("ProfilesSection", () => {
     finish(commits);
     if (commits) {
       await waitFor(() => expect(row("qa").getAttribute("aria-current")).toBe("true"));
-      expect(loads, "qa loaded only once the save came back").toEqual([true]);
+      // The load starts in an effect, which can run after the row shows as current.
+      await waitFor(() => expect(loads, "qa loaded only once the save came back").toEqual([true]));
     } else {
       await waitFor(() => api.getByText("The description didn't save, so work is still open."));
       expect(row("work").getAttribute("aria-current")).toBe("true");
