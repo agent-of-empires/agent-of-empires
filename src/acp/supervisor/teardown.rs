@@ -904,8 +904,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         let claim = |orphan: Option<&OrphanStop>| {
             if let (false, Some(lease)) = (debt_publishes, &lease) {
                 lease.owe_stop_completion_with_initiator(
-                    Some(orphan.map_or("user_stopped", |owed| owed.reason)),
-                    orphan.map_or(initiator.as_deref(), |owed| owed.initiator.as_deref()),
+                    Some("user_stopped"),
+                    orphan.map_or(initiator.as_deref(), |owed| {
+                        owed.initiator.as_deref().or(initiator.as_deref())
+                    }),
                     StopTerminal::Published,
                 );
             }
@@ -922,10 +924,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 (false, None)
             };
         let terminal = if carried && !debt_publishes {
-            let reason = orphan.as_ref().map_or("user_stopped", |owed| owed.reason);
+            let reason = "user_stopped";
             let initiator = orphan
                 .as_ref()
-                .map_or_else(|| initiator.clone(), |owed| owed.initiator.clone());
+                .and_then(|owed| owed.initiator.clone())
+                .or_else(|| initiator.clone());
             let persisted = super::publish_next_persisted(
                 self.sink.as_ref(),
                 &self.next_seqs,
@@ -2353,6 +2356,34 @@ mod tests {
                 .collect();
             assert_eq!(stopped, vec![Some("reaper".into())], "via_stop: {via_stop}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_user_stop_supersedes_a_non_user_orphan() {
+        let _home = isolate_home();
+        let (sink, store, _rx, _tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let id = "orphan-user-stop-supersedes-rate-limit";
+        lock_recover(&sup.orphan_stops).insert(id.into(), OrphanStop::owed("rate_limited"));
+
+        sup.shutdown_and_wait_with_policy(
+            id,
+            Duration::from_secs(5),
+            false,
+            None,
+            Some("cos-reaper".into()),
+        )
+        .await
+        .expect("workerless user stop");
+
+        assert!(store.replay_from(id, 0).iter().any(|(_, event)| {
+            matches!(
+                event,
+                Event::Stopped { reason, initiator }
+                    if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
+            )
+        }));
     }
 
     #[tokio::test]
