@@ -230,8 +230,14 @@ export function SettingsView({
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
-  // A failed load keeps the tab, so its error and Retry stay reachable.
-  const hasSuggestionProviders = (suggestions.snapshot?.providers.length ?? 0) > 0 || suggestions.failed;
+  const storedTab = safeGetItem(LAST_TAB_KEY);
+  const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
+  // A failed load keeps the tab, so its error and Retry stay reachable. A page the URL or last visit names stays while
+  // its snapshot loads, so it doesn't open on the fallback first.
+  const hasSuggestionProviders =
+    (suggestions.snapshot?.providers.length ?? 0) > 0 ||
+    suggestions.failed ||
+    (suggestions.snapshot === null && (tab === "suggestions" || lastTab === "suggestions"));
   // Seed empty rather than "default" so the initial
   // useEffect-gated loadSettings doesn't fire a wasted
   // fetchSettings("default") against a profile that may not exist.
@@ -270,12 +276,16 @@ export function SettingsView({
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
-  // No tab in the URL: mobile shows the section list, desktop reopens the last visited page,
+  // A URL page that wasn't available when Settings resolved it stays on the fallback until a page is picked,
+  // so a page appearing later doesn't swap the one in use.
+  const [declined, setDeclined] = useState<string | null>(null);
+  const nextDeclined = tab && !allowedTab(tab) ? tab : declined === tab ? declined : null;
+  if (nextDeclined !== declined) setDeclined(nextDeclined);
+  const usable = allowedTab(tab) && nextDeclined !== tab;
+  // No usable tab in the URL: mobile shows the section list, desktop reopens the last visited page,
   // which a browser may still hold under an earlier tab's id.
-  const storedTab = safeGetItem(LAST_TAB_KEY);
-  const lastTab = storedTab === null ? undefined : pageForTabId(storedTab, cityhall);
-  const activeTab: TabId = allowedTab(tab) ? tab : allowedTab(lastTab) ? lastTab : "theme";
-  const showList = !allowedTab(tab);
+  const activeTab: TabId = usable ? tab : allowedTab(lastTab) ? lastTab : "theme";
+  const showList = !usable;
   // A hand-written row hit, revealed once its tab shows the row. Any later navigation drops it, so a row that renders
   // after its fetch can't be revealed over a newer choice.
   const [anchorRequest, setAnchorRequest] = useState<{ id: string; tab: TabId } | null>(null);
@@ -290,6 +300,7 @@ export function SettingsView({
   const onSelectTab = useCallback(
     (next: TabId) => {
       setAnchorRequest(null);
+      setDeclined(null);
       safeSetItem(LAST_TAB_KEY, next);
       selectTabRoute(next);
     },

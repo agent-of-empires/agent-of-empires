@@ -1400,7 +1400,7 @@
         "web/src/components/settings/SettingsRedirect.tsx",
         "web/src/components/SettingsView.tsx"
       ],
-      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303."
+      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. A URL page the sidebar lacks when Settings resolves it keeps the fallback page or phone list until a page is picked, so a page that appears later (Idle & sleep after a recovered /api/about) can't swap the page in use; Suggestions counts as available while its snapshot loads for its own URL or a remembered visit. #6997."
     },
     {
       "id": "suggestions.review-and-start",
