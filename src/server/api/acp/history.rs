@@ -457,6 +457,29 @@ fn chunk_run_before(
     }
 }
 
+fn page_model(
+    store: &crate::acp::event_store::EventStore,
+    session_id: &str,
+    events: &[(u64, crate::acp::state::Event)],
+) -> crate::acp::transcript::TranscriptModel {
+    use crate::acp::transcript::TranscriptModel;
+    let Some((lowest, first)) = events.first() else {
+        return TranscriptModel::new();
+    };
+    if let Some(grouping) = store.transcript_grouping_before(session_id, *lowest) {
+        return TranscriptModel::from_grouping(grouping, lowest - 1);
+    }
+    let mut model = TranscriptModel::new();
+    let run = chunk_run_before(store, session_id, *lowest, first, ROWS_PRIOR_BATCH);
+    if let Some((seq, prior)) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
+        prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
+    }) {
+        model.observe_prior(seq, &prior);
+    }
+    model.observe_run(&run);
+    model
+}
+
 /// Paged transcript replay from the durable event store. `before` pages
 /// backward; `view=rows` returns the page folded into transcript rows with
 /// identical paging metadata.
@@ -518,27 +541,7 @@ pub async fn acp_replay(
         page.has_more,
     );
     let (frames, rows) = if q.view.as_deref() == Some("rows") {
-        let mut model = crate::acp::transcript::TranscriptModel::new();
-        let run = page
-            .events
-            .first()
-            .map_or_else(Vec::new, |(lowest, first)| {
-                chunk_run_before(
-                    &state.acp_event_store,
-                    &id,
-                    *lowest,
-                    first,
-                    ROWS_PRIOR_BATCH,
-                )
-            });
-        if let Some((seq, prior)) =
-            prior_message_marker_for_page(run.iter().chain(&page.events), |lowest| {
-                prior_message_marker(&state.acp_event_store, &id, lowest, ROWS_PRIOR_BATCH)
-            })
-        {
-            model.observe_prior(seq, &prior);
-        }
-        model.observe_run(&run);
+        let mut model = page_model(&state.acp_event_store, &id, &page.events);
         for (seq, event) in &page.events {
             model.apply_event(*seq, event);
         }
