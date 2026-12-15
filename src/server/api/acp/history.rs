@@ -1109,96 +1109,490 @@ done
         }
     }
 
+    use crate::acp::state::test_support::{prompt, stopped};
+    use crate::acp::state::WorkflowProgress;
+    use crate::acp::transcript::{TranscriptModel, TranscriptRow, TranscriptRowKind};
+
+    fn agent_message(text: &str, id: Option<&str>) -> Event {
+        Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        }
+    }
+
+    fn agent_thought(text: &str, id: Option<&str>) -> Event {
+        Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: id.map(Into::into),
+        }
+    }
+
+    fn progress(run_id: &str, completed: u64) -> Event {
+        Event::WorkflowRunProgress {
+            run_id: run_id.into(),
+            progress: WorkflowProgress {
+                label: None,
+                completed: Some(completed),
+                total: None,
+            },
+        }
+    }
+
+    fn numbered(log: Vec<Event>) -> Vec<(u64, Event)> {
+        (1..).zip(log).collect()
+    }
+
+    fn state_with_log(log: &[(u64, Event)]) -> (Arc<AppState>, String) {
+        let inst = crate::session::Instance::new("t", "/tmp");
+        let id = inst.id.clone();
+        let store = Arc::new(
+            crate::acp::event_store::EventStore::temporary_for_test(0).expect("event store"),
+        );
+        let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
+            vec![inst],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(store),
+            |_| {},
+            |s| s,
+        );
+        for (seq, event) in log {
+            state
+                .acp_event_store
+                .record(&id, *seq, event)
+                .expect("record");
+        }
+        (state, id)
+    }
+
+    fn set_stored_groupings(state: &AppState, sql: &str) {
+        state
+            .acp_event_store
+            .hold_writer()
+            .execute(sql, [])
+            .unwrap();
+    }
+
+    fn folded(log: &[(u64, Event)]) -> TranscriptModel {
+        let mut model = TranscriptModel::new();
+        for (seq, event) in log {
+            model.apply_event(*seq, event);
+        }
+        model
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Cursor {
+        Since(u64),
+        Before(u64),
+    }
+
+    async fn rows_page(
+        state: &Arc<AppState>,
+        id: &str,
+        cursor: Cursor,
+        limit: Option<u64>,
+    ) -> Vec<TranscriptRow> {
+        let (since, before) = match cursor {
+            Cursor::Since(since) => (since, None),
+            Cursor::Before(before) => (0, Some(before)),
+        };
+        let q = ReplayQuery {
+            since,
+            limit,
+            before,
+            view: Some("rows".into()),
+            history_identity: None,
+        };
+        let resp = acp_replay(
+            State(Arc::clone(state)),
+            Path(id.to_string()),
+            axum::extract::Query(q),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK, "{cursor:?} limit {limit:?}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        serde_json::from_slice::<ReplayResponse>(&bytes)
+            .unwrap()
+            .rows
+            .expect("rows present")
+    }
+
+    async fn rows_page_and_rows_read(
+        state: &Arc<AppState>,
+        id: &str,
+        cursor: Cursor,
+        limit: Option<u64>,
+    ) -> (Vec<TranscriptRow>, u64) {
+        let before = state.acp_event_store.rows_read();
+        let rows = rows_page(state, id, cursor, limit).await;
+        (rows, state.acp_event_store.rows_read() - before)
+    }
+
+    fn sampled(lo: u64, hi: u64) -> Vec<u64> {
+        let span = hi - lo;
+        (0..=span)
+            .filter(|i| {
+                span <= 14
+                    || *i < 7
+                    || *i + 3 > span
+                    || [span / 4, span / 2, span / 2 + 1, 3 * span / 4].contains(i)
+            })
+            .map(|i| lo + i)
+            .collect()
+    }
+
+    fn page_requests(len: u64) -> Vec<(Cursor, Option<u64>)> {
+        let since = sampled(0, len - 1).into_iter().flat_map(|since| {
+            [
+                (Cursor::Since(since), Some(1)),
+                (Cursor::Since(since), None),
+            ]
+        });
+        let before = sampled(2, len + 1).into_iter().flat_map(|before| {
+            [
+                (Cursor::Before(before), Some(1)),
+                (Cursor::Before(before), Some(3)),
+            ]
+        });
+        since.chain(before).collect()
+    }
+
+    fn without_clock(rows: &[TranscriptRow]) -> Vec<TranscriptRow> {
+        rows.iter()
+            .cloned()
+            .map(|mut row| {
+                row.at = crate::time::Timestamp::default();
+                row
+            })
+            .collect()
+    }
+
+    fn without_grouping(rows: &[TranscriptRow]) -> Vec<TranscriptRow> {
+        without_clock(rows)
+            .into_iter()
+            .map(|mut row| {
+                row.group_id.clear();
+                row.message_start = false;
+                row
+            })
+            .collect()
+    }
+
+    fn assert_follows_fold(rows: &[TranscriptRow], fold: &TranscriptModel, context: &str) {
+        for row in rows {
+            let want = fold
+                .rows()
+                .iter()
+                .find(|r| r.id == row.id)
+                .unwrap_or_else(|| panic!("{context}: the fold has no row {}", row.id));
+            assert_eq!(
+                (&row.group_id, row.message_start),
+                (&want.group_id, want.message_start),
+                "{context}: {}",
+                row.id
+            );
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Stored {
+        Indexed,
+        Corrupt,
+    }
+
     /// A rows page starting inside a message or thought gives its rows the
-    /// group and start a fold from the start gives them, past a split in the run below.
+    /// group and start a fold of the whole log gives them, and every other
+    /// field the rows a page folded from the log below gives them. A page
+    /// with no usable stored state gets those rows whole.
     #[tokio::test]
     async fn acp_replay_view_rows_keeps_the_group_a_page_continues() {
-        let message = |text: &str, id: Option<&str>| Event::AgentMessageChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
-        let thought = |text: &str, id: Option<&str>| Event::AgentThoughtChunk {
-            text: text.into(),
-            message_id: id.map(Into::into),
-        };
         let (a, b) = (Some("m-a"), Some("m-b"));
-        let logs = [
-            vec![message("x", a), message("y", a), message("z", a)],
-            vec![message("x", None), message("y", None), message("z", None)],
-            vec![message("x", a), message("y", b), message("z", b)],
-            vec![
-                message("x", None),
-                Event::ThinkingStarted,
-                message("y", None),
-            ],
-            vec![
-                thought("w", Some("t-a")),
-                thought("x", Some("t-a")),
-                thought(" ", Some("t-b")),
-                thought("y", Some("t-b")),
-                thought("z", Some("t-b")),
-            ],
+        let long_run = std::iter::once(prompt("long"))
+            .chain(std::iter::repeat_n(agent_message("x", None), 270))
+            .chain([Event::ThinkingStarted])
+            .chain(std::iter::repeat_n(agent_message("y", None), 20))
+            .chain(std::iter::repeat_n(agent_message("z", a), 3))
+            .chain(std::iter::repeat_n(agent_message("w", b), 3))
+            .collect();
+        let cases: Vec<(&str, Vec<Event>, Stored)> = vec![
+            (
+                "one message id",
+                vec![
+                    agent_message("x", a),
+                    agent_message("y", a),
+                    agent_message("z", a),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "id-less message",
+                vec![
+                    agent_message("x", None),
+                    agent_message("y", None),
+                    agent_message("z", None),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "message id change",
+                vec![
+                    agent_message("x", a),
+                    agent_message("y", b),
+                    agent_message("z", b),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "invisible event inside a message",
+                vec![
+                    agent_message("x", None),
+                    Event::ThinkingStarted,
+                    agent_message("y", None),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "blank thought chunk",
+                vec![
+                    agent_thought("w", Some("t-a")),
+                    agent_thought("x", Some("t-a")),
+                    agent_thought(" ", Some("t-b")),
+                    agent_thought("y", Some("t-b")),
+                    agent_thought("z", Some("t-b")),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "several turns",
+                vec![
+                    prompt("one"),
+                    agent_message("x", a),
+                    agent_message("y", a),
+                    agent_thought("p", Some("t-a")),
+                    agent_thought("q", Some("t-a")),
+                    stopped("end_turn"),
+                    prompt("two"),
+                    agent_thought(" ", Some("t-b")),
+                    agent_thought("r", Some("t-b")),
+                    agent_message("s", None),
+                    agent_message("t", None),
+                    Event::ThinkingStarted,
+                    agent_message("u", None),
+                    stopped("end_turn"),
+                    prompt("three"),
+                    agent_message("v", Some("m-c")),
+                    agent_message("w", Some("m-d")),
+                    agent_message("x", Some("m-d")),
+                    stopped("end_turn"),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "run longer than a lookback batch",
+                long_run,
+                Stored::Indexed,
+            ),
+            (
+                "quota notice after earlier agent text in the turn",
+                vec![
+                    prompt("go"),
+                    agent_message("Working on it.", None),
+                    Event::ThinkingStarted,
+                    agent_message("", None),
+                    agent_message("You've hit your session limit", None),
+                    agent_message("tail", None),
+                    stopped("end_turn"),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "thought id change across an invisible event",
+                vec![
+                    prompt("go"),
+                    agent_thought("a", Some("t-a")),
+                    Event::ThinkingStarted,
+                    agent_thought("b", Some("t-b")),
+                    agent_thought("c", Some("t-b")),
+                    stopped("end_turn"),
+                ],
+                Stored::Indexed,
+            ),
+            (
+                "stored state that does not decode",
+                vec![
+                    prompt("go"),
+                    agent_message("x", a),
+                    agent_message("y", a),
+                    agent_message("z", a),
+                ],
+                Stored::Corrupt,
+            ),
         ];
-        for log in logs {
-            let inst = crate::session::Instance::new("t", "/tmp");
-            let id = inst.id.clone();
-            let state = crate::server::test_support::build_test_app_state(vec![inst]);
-            let mut full = crate::acp::transcript::TranscriptModel::new();
-            for (seq, event) in (1..).zip(&log) {
-                state
-                    .acp_event_store
-                    .record(&id, seq, event)
-                    .expect("record");
-                full.apply_event(seq, event);
-            }
-            for since in 0..log.len() as u64 {
-                let q = ReplayQuery {
-                    since,
-                    limit: None,
-                    before: None,
-                    view: Some("rows".into()),
-                    history_identity: None,
-                };
-                let resp = acp_replay(
-                    State(state.clone()),
-                    Path(id.clone()),
-                    axum::extract::Query(q),
-                )
-                .await
-                .into_response();
-                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                let rows = serde_json::from_slice::<ReplayResponse>(&bytes)
-                    .unwrap()
-                    .rows
-                    .expect("rows present");
-                let above_since: Vec<&str> = full
-                    .rows()
-                    .iter()
-                    .filter(|r| {
-                        r.id.rsplit('-')
-                            .next()
-                            .and_then(|n| n.parse::<u64>().ok())
-                            .is_some_and(|seq| seq > since)
-                    })
-                    .map(|r| r.id.as_str())
-                    .collect();
-                assert_eq!(
-                    rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-                    above_since,
-                    "since {since}: {log:?}"
+        for (label, log, stored) in cases {
+            let log = numbered(log);
+            let len = log.len() as u64;
+            let fold = folded(&log);
+            let (state, id) = state_with_log(&log);
+            let (today, today_id) = state_with_log(&log);
+            set_stored_groupings(&today, "UPDATE acp_events SET transcript_grouping = NULL");
+            if matches!(stored, Stored::Corrupt) {
+                set_stored_groupings(
+                    &state,
+                    "UPDATE acp_events SET transcript_grouping = 'not json'
+                     WHERE transcript_grouping IS NOT NULL",
                 );
-                for row in &rows {
-                    let want = full.rows().iter().find(|r| r.id == row.id).unwrap();
-                    assert_eq!(
-                        (&row.group_id, row.message_start),
-                        (&want.group_id, want.message_start),
-                        "since {since}: {log:?}"
-                    );
+            }
+            for (cursor, limit) in page_requests(len) {
+                let context = format!("{label}: {cursor:?} limit {limit:?}");
+                let rows = rows_page(&state, &id, cursor, limit).await;
+                let expected = rows_page(&today, &today_id, cursor, limit).await;
+                match stored {
+                    Stored::Indexed => {
+                        assert_follows_fold(&rows, &fold, &context);
+                        assert_eq!(
+                            without_grouping(&rows),
+                            without_grouping(&expected),
+                            "{context}"
+                        );
+                    }
+                    Stored::Corrupt => {
+                        assert_eq!(without_clock(&rows), without_clock(&expected), "{context}")
+                    }
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_reads_the_same_rows_whatever_the_length_of_the_run_it_continues() {
+        let mut reads = Vec::new();
+        for run_length in [50u64, 5000] {
+            let log = numbered(
+                std::iter::once(prompt("go"))
+                    .chain((0..run_length).map(|_| agent_message("x", None)))
+                    .collect(),
+            );
+            let head = log.len() as u64;
+            let fold = folded(&log);
+            let (state, id) = state_with_log(&log);
+            let mut run_reads = Vec::new();
+            for distance_from_end in [0, 20] {
+                let first_seq = head - distance_from_end;
+                for cursor in [Cursor::Since(first_seq - 1), Cursor::Before(first_seq + 1)] {
+                    let (rows, read) = rows_page_and_rows_read(&state, &id, cursor, Some(1)).await;
+                    assert_eq!(
+                        rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                        [format!("msg-{first_seq}")],
+                        "run {run_length}: {cursor:?}"
+                    );
+                    assert_follows_fold(&rows, &fold, &format!("run {run_length}: {cursor:?}"));
+                    run_reads.push((distance_from_end, format!("{cursor:?}"), read));
+                }
+            }
+            reads.push(run_reads);
+        }
+        assert_eq!(reads[0].len(), 4);
+        for (short, long) in reads[0].iter().zip(&reads[1]) {
+            assert_eq!(
+                short.2, long.2,
+                "rows read at {} from the end of the run, {}: 50 chunks vs 5000",
+                short.0, short.1
+            );
+        }
+    }
+
+    async fn assert_progress_replacement_keeps_pages_bounded(
+        log: Vec<Event>,
+        deleted_seq: u64,
+        shallow_since: u64,
+        deep_since: u64,
+    ) {
+        let log = numbered(log);
+        let head = log.len() as u64;
+        let retained: Vec<_> = log
+            .iter()
+            .filter(|(seq, _)| *seq != deleted_seq)
+            .cloned()
+            .collect();
+        let fold = folded(&retained);
+        let (state, id) = state_with_log(&log);
+        assert!(
+            state
+                .acp_event_store
+                .replay_page(&id, 0, None)
+                .events
+                .iter()
+                .all(|(seq, _)| *seq != deleted_seq),
+            "the later progress row deletes seq {deleted_seq}"
+        );
+        for (cursor, limit) in page_requests(head) {
+            let rows = rows_page(&state, &id, cursor, limit).await;
+            assert_follows_fold(&rows, &fold, &format!("{cursor:?} limit {limit:?}"));
+        }
+        let (_, shallow) =
+            rows_page_and_rows_read(&state, &id, Cursor::Since(shallow_since), Some(1)).await;
+        let (_, deep) =
+            rows_page_and_rows_read(&state, &id, Cursor::Since(deep_since), Some(1)).await;
+        assert_eq!(
+            deep, shallow,
+            "a page at the end of the run reads as many rows as one near its start"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_progress_row_replaced_between_two_chunks_leaves_pages_after_the_next_prompt_bounded()
+    {
+        let log = std::iter::once(prompt("one"))
+            .chain([agent_message("a", None), progress("run", 1)])
+            .chain(std::iter::repeat_n(agent_message("b", None), 5))
+            .chain([progress("run", 2), prompt("two")])
+            .chain(std::iter::repeat_n(agent_message("c", None), 300))
+            .collect();
+        assert_progress_replacement_keeps_pages_bounded(log, 3, 15, 309).await;
+    }
+
+    #[tokio::test]
+    async fn a_progress_row_replaced_between_a_chunk_and_another_event_leaves_every_page_bounded() {
+        let log = [
+            prompt("one"),
+            agent_message("a", None),
+            progress("run", 1),
+            Event::ThinkingStarted,
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(agent_message("b", None), 300))
+        .chain([progress("run", 2)])
+        .collect();
+        assert_progress_replacement_keeps_pages_bounded(log, 3, 10, 303).await;
+    }
+
+    #[tokio::test]
+    async fn a_page_starting_at_stopped_omits_the_empty_output_row_of_a_prompt_only_turn() {
+        let log = numbered(vec![
+            prompt("go"),
+            stopped("end_turn"),
+            agent_message("done", Some("m-1")),
+        ]);
+        let fold = folded(&log);
+        assert!(
+            fold.rows()
+                .iter()
+                .any(|r| r.kind == TranscriptRowKind::EmptyOutput),
+            "a fold of the whole log shows the empty output row"
+        );
+        let (state, id) = state_with_log(&log);
+        let rows = rows_page(&state, &id, Cursor::Since(1), None).await;
+        assert_eq!(
+            rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [TranscriptRowKind::Message],
+            "{rows:?}"
+        );
+        assert_follows_fold(&rows, &fold, "page at Stopped");
     }
 
     #[test]
