@@ -152,6 +152,7 @@ export function Dialog({
   layer,
   onDismiss,
   dismissOn,
+  noBareShortcuts,
   footer,
   outside,
   children,
@@ -177,6 +178,8 @@ export function Dialog({
   /** Backdrop dismissal; omitted while the dialog can't be dismissed. */
   onDismiss?: () => void;
   dismissOn?: "click" | "mousedown";
+  /** Keeps bare global shortcuts, including Escape, from acting behind this dialog. */
+  noBareShortcuts?: boolean;
   footer?: ReactNode;
   outside?: ReactNode;
   children: ReactNode;
@@ -192,6 +195,7 @@ export function Dialog({
         "aria-labelledby": ariaLabel ? undefined : `${id}-title`,
         "aria-describedby": describedBy || undefined,
         "data-testid": testId,
+        ...(noBareShortcuts ? { "data-no-bare-shortcuts": true } : {}),
       }}
       panelProps={{ "data-testid": panelTestId }}
       panelClassName={panelClassName}

@@ -2283,12 +2283,16 @@ pub struct AgentExtensionOfferResponse {
 /// Query params for `GET /api/plugins/agent-extensions/offer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentExtensionOfferQuery {
+    /// Empty when the Daemon should resolve the agent the Session will launch.
     pub tool: String,
     pub profile: String,
     #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub sandbox: bool,
+    /// The agent a fork inherits from its source, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_tool: Option<String>,
 }
 
 /// What the user answered for an offered companion extension.
@@ -2308,6 +2312,9 @@ pub struct AgentExtensionDecision {
     pub profile: String,
     #[serde(default)]
     pub path: String,
+    /// The targets the user saw; a mismatch is refused.
+    #[serde(default)]
+    pub targets: Vec<String>,
     pub action: AgentExtensionAction,
 }
 

@@ -2879,9 +2879,9 @@ export async function fetchAgentExtensionOffer(query: {
 /** Record the user's companion extension answer with the Daemon. */
 export async function decideAgentExtension(
   decision: AgentExtensionDecision,
-): Promise<{ ok: boolean; message?: string }> {
+): Promise<{ ok: boolean; code?: string; message?: string }> {
   const result = await okWithMessage("/api/plugins/agent-extensions/decision", jsonInit("POST", decision));
-  return { ok: result.ok, message: result.message };
+  return { ok: result.ok, code: result.code, message: result.message };
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
