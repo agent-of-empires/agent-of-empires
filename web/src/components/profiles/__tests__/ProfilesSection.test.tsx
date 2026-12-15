@@ -1090,6 +1090,10 @@ describe("ProfilesSection", () => {
     await waitFor(() => expect(description(api).disabled, "the rename waits").toBe(true));
     expect(calls("/api/profiles/work/rename", "PATCH"), "nothing renamed while the save is out").toEqual([]);
     await act(async () => refuse());
+    // Refused, the store's text is the newest, so the rename sends it again and waits on that.
+    await waitFor(() => expect(sentDescriptions()).toEqual(["client repos", "client repos"]));
+    expect(calls("/api/profiles/work/rename", "PATCH")).toEqual([]);
+    await act(async () => refuse());
     await waitFor(() => api.getByText("The description didn't save, so work wasn't renamed."));
     expect(calls("/api/profiles/work/rename", "PATCH")).toEqual([]);
   });
@@ -1264,6 +1268,115 @@ describe("ProfilesSection", () => {
     expect(api.getByRole("button", { name: "Rename qa" }), "the delete didn't step back to main").toBeTruthy();
   });
 
+  /** Holds `method url` until the returned release is called; other requests answer as usual. */
+  function hold(url: string, method: string) {
+    const held = { release: () => {} };
+    const others = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation((input, init) =>
+      String(input) === url && init?.method === method
+        ? new Promise((resolve) => (held.release = () => resolve(jsonResponse({ ok: true }))))
+        : others(input, init),
+    );
+    return held;
+  }
+  const wide = () =>
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn(() => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} })),
+    );
+  const profilesGroup = (api: Api) => api.getByRole("group", { name: "Profiles" });
+
+  it("deletes once on a phone when Delete is tapped twice, and shows the list after", async () => {
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+    const del = hold("/api/profiles/work", "DELETE");
+    const api = await mountAndSelectWork();
+    fireEvent.click(api.getByRole("button", { name: "Delete" }));
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    await expectBody("/api/profiles/work", "DELETE");
+    fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    profileList = [TWO_PROFILES[0], { name: "qa", is_default: false, description: "" }];
+    await act(async () => del.release());
+    await waitFor(() => expect(api.getByText(/A Profile is a separate set/)).toBeTruthy());
+    expect(calls("/api/profiles/work", "DELETE")).toHaveLength(1);
+    expect(api.queryByText("Couldn't delete work.")).toBeNull();
+    expect(within(profilesGroup(api)).queryByRole("button", { name: /^work/ })).toBeNull();
+  });
+
+  it("renames once on a phone when Rename is submitted twice, and names the new Profile after", async () => {
+    const rename = hold("/api/profiles/work/rename", "PATCH");
+    const api = await mountAndSelectWork();
+    renameTo(api, "office");
+    await expectBody("/api/profiles/work/rename", "PATCH");
+    fireEvent.keyDown(api.getByLabelText("Profile name"), { key: "Enter" });
+    profileList = [TWO_PROFILES[0], { name: "office", is_default: false, description: "" }];
+    await act(async () => rename.release());
+    await waitFor(() => api.getByRole("button", { name: "Rename office" }));
+    expect(calls("/api/profiles/work/rename", "PATCH")).toHaveLength(1);
+    expect(api.queryByText("Couldn't rename work.")).toBeNull();
+  });
+
+  it("keeps the selected Profile opened on a phone while a create is out", async () => {
+    const create = hold("/api/profiles", "POST");
+    const api = mount();
+    const list = await api.findByRole("group", { name: "Profiles" });
+    fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+    fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "qa" } });
+    fireEvent.click(api.getByRole("button", { name: "Create" }));
+    await expectBody("/api/profiles", "POST", { name: "qa" });
+    // main is selected on load, so this opens it without a wait.
+    fireEvent.click(within(list).getByRole("button", { name: /^main/ }));
+    await waitFor(() => api.getByRole("button", { name: "Rename main" }));
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+    await act(async () => create.release());
+    await waitFor(() =>
+      expect(
+        fetchSpy.mock.calls.filter(([u, init]) => String(u) === "/api/profiles" && !init?.method).length,
+      ).toBeGreaterThan(1),
+    );
+    await act(async () => {});
+    expect(api.getByRole("button", { name: "Rename main" }), "the create didn't open qa over main").toBeTruthy();
+  });
+
+  it.each([
+    ["a create", "/api/profiles", "POST"],
+    ["a rename", "/api/profiles/work/rename", "PATCH"],
+    ["a delete", "/api/profiles/work", "DELETE"],
+  ] as const)("keeps a Profile picked on a wide screen while %s is out", async (_label, url, method) => {
+    wide();
+    profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
+    const request = hold(url, method);
+    const api = await mountAndSelectWork();
+    if (method === "POST") {
+      fireEvent.click(api.getByRole("button", { name: "New Profile" }));
+      fireEvent.change(api.getByLabelText("New Profile name"), { target: { value: "clients" } });
+      fireEvent.click(api.getByRole("button", { name: "Create" }));
+    } else if (method === "PATCH") {
+      renameTo(api, "office");
+    } else {
+      fireEvent.click(api.getByRole("button", { name: "Delete" }));
+      fireEvent.click(api.getByRole("button", { name: "Delete work" }));
+    }
+    await expectBody(url, method);
+    fireEvent.click(within(profilesGroup(api)).getByRole("button", { name: "qa" }));
+    await waitFor(() => api.getByRole("button", { name: "Rename qa" }));
+    profileList = [
+      TWO_PROFILES[0],
+      ...(method === "DELETE"
+        ? []
+        : [{ name: method === "PATCH" ? "office" : "work", is_default: false, description: "" }]),
+      { name: "qa", is_default: false, description: "" },
+      ...(method === "POST" ? [{ name: "clients", is_default: false, description: "" }] : []),
+    ];
+    await act(async () => request.release());
+    await waitFor(() =>
+      expect(
+        fetchSpy.mock.calls.filter(([u, init]) => String(u) === "/api/profiles" && !init?.method).length,
+      ).toBeGreaterThan(1),
+    );
+    await act(async () => {});
+    expect(api.getByRole("button", { name: "Rename qa" }), "qa stays selected").toBeTruthy();
+  });
+
   it("opens a Profile once on a phone when it is tapped twice while a save holds the pick", async () => {
     profileList = [...TWO_PROFILES, { name: "qa", is_default: false, description: "" }];
     let release: () => void = () => {};
@@ -1352,6 +1465,71 @@ describe("ProfilesSection", () => {
     expect(api.queryByRole("button", { name: "Try again" })).toBeNull();
     api.unmount();
     expect(sent(), "nothing resends the older text").toEqual(["first", "second"]);
+  });
+
+  it.each([
+    ["commits", true, ["first", "second"]],
+    // Refused, the store holds second, so that is what goes again.
+    ["is refused", false, ["first", "second", "second"]],
+  ] as const)(
+    "sends no older text when the page leaves again before a newer save answers, which then %s",
+    async (_label, secondCommits, want) => {
+      // First refused, second typed, the page left and came back on main, then left again while second is still out.
+      let answerSecond: () => void = () => {};
+      patchWith(({ description }) =>
+        description === "first"
+          ? Promise.resolve(jsonResponse({ error: "invalid" }, 400))
+          : new Promise((resolve) => {
+              answerSecond = () =>
+                resolve(secondCommits ? jsonResponse({ ok: true }) : jsonResponse({ error: "invalid" }, 400));
+            }),
+      );
+      const sent = () =>
+        calls("/api/profiles/work/settings", "PATCH").map(([, init]) => JSON.parse(init!.body as string).description);
+      const first = await mountAndSelectWork();
+      fireEvent.change(description(first), { target: { value: "first" } });
+      await waitFor(() => first.getByText("Couldn't save"), { timeout: 3000 });
+      fireEvent.change(description(first), { target: { value: "second" } });
+      first.unmount();
+      await waitFor(() => expect(sent()).toEqual(["first", "second"]));
+      const again = mount();
+      await waitFor(() => again.getByRole("button", { name: "Rename main" }));
+      const held = newestSave("work")!;
+      again.unmount();
+      expect(sent(), "nothing goes while second is out").toEqual(["first", "second"]);
+      await act(async () => {
+        answerSecond();
+        await held;
+      });
+      await waitFor(() => expect(sent()).toEqual(want));
+    },
+  );
+
+  it("makes a rename opened with older refused text wait for a newer save, and send no older text", async () => {
+    let commitSecond: () => void = () => {};
+    patchWith(({ description }) =>
+      description === "first"
+        ? Promise.resolve(jsonResponse({ error: "invalid" }, 400))
+        : new Promise((resolve) => {
+            commitSecond = () => resolve(jsonResponse({ ok: true }));
+          }),
+    );
+    const sent = () =>
+      calls("/api/profiles/work/settings", "PATCH").map(([, init]) => JSON.parse(init!.body as string).description);
+    const first = await mountAndSelectWork();
+    fireEvent.change(description(first), { target: { value: "first" } });
+    await waitFor(() => first.getByText("Couldn't save"), { timeout: 3000 });
+    fireEvent.change(description(first), { target: { value: "second" } });
+    first.unmount();
+    await waitFor(() => expect(sent()).toEqual(["first", "second"]));
+    const api = await mountAndSelectWork();
+    renameTo(api, "office");
+    await waitFor(() => expect(description(api).disabled, "the rename waits").toBe(true));
+    expect(sent(), "the field's older text doesn't go").toEqual(["first", "second"]);
+    expect(calls("/api/profiles/work/rename", "PATCH")).toEqual([]);
+    await act(async () => commitSecond());
+    await waitFor(() => expect(calls("/api/profiles/work/rename", "PATCH")).toHaveLength(1));
+    expect(sent()).toEqual(["first", "second"]);
   });
 
   it("treats a Profile named constructor like any other", async () => {

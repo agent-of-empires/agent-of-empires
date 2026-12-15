@@ -64,6 +64,16 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
   const flush = async (): Promise<SaveOutcome> => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
+    // Untyped, the field holds what the store had when it mounted, and a save sent before then may be newer: let every
+    // save out answer first, then send only what the store still holds as refused, so older text never lands last.
+    if (!typed.current && waiting.current === null) {
+      let seen: Promise<SaveOutcome> | null = null;
+      for (let out = newestSave(profile); out !== null && out !== seen; out = newestSave(profile)) {
+        seen = out;
+        await out;
+      }
+      if (!typed.current && waiting.current === null) unsaved.current = refusedDraft(profile)?.text ?? null;
+    }
     const text = waiting.current ?? unsaved.current;
     waiting.current = null;
     if (text !== null) return save(text);

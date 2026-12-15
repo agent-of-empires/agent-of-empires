@@ -148,11 +148,31 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     setRefocusDelete(false);
   };
 
+  // Where an action that finished later leaves the selection: on `to` while it is still the newest action, else only
+  // when the selection is still `from`, the Profile it renamed or deleted. A Profile picked meanwhile stays.
+  const selectAfter = (here: () => boolean, from: string | null, to: string) => {
+    if (here()) return selectProfile(to);
+    setPicked((now) => (from !== null && now === from ? to : now));
+  };
+
+  // A second tap on Create, Rename or Delete while one is out is ignored: it would cancel the first one's navigation and
+  // then fail against what the first one changed.
+  const submitting = useRef(false);
+  const once = async (run: () => Promise<unknown>) => {
+    if (submitting.current) return;
+    submitting.current = true;
+    try {
+      await run();
+    } finally {
+      submitting.current = false;
+    }
+  };
+
   // Every way off the Profile shown waits for its description to save, and runs `go` only if it committed; otherwise
   // it shows `refusal` and the Profile stays open with its text and Try again. A null `refusal` goes on regardless.
   // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
   // didn't save; the banner names each. `go` navigates only while `here()`: a Back or Forward, or a newer action on
-  // this page (a second tap included), meanwhile wins.
+  // this page, meanwhile wins.
   const leave = async (refusal: string | null, go: (here: () => boolean) => unknown, everyKept = false) => {
     const startedOn = ++history.current.moves;
     const here = () => history.current.mounted && history.current.moves === startedOn;
@@ -176,7 +196,11 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
   const stillOpen = () => `${refusedSave(selected)}is still open.`;
 
   const pickProfile = (name: string) => {
-    if (name === selected) return openDetail(name);
+    if (name === selected) {
+      // Still a newer action than any out, so one finishing later doesn't open another Profile over this one.
+      history.current.moves += 1;
+      return openDetail(name);
+    }
     void leave(stillOpen(), (here) => {
       if (!here()) return;
       setError(null);
@@ -259,37 +283,41 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError =
     if (trimmed === from) return closeInput();
     const invalid = validateProfileName(trimmed);
     if (invalid) return setError(invalid);
-    await leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
-      if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
-        return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
-      }
-      profileNamed(trimmed);
-      if (from !== null) await onRenamed();
-      closeInput();
-      await reload();
-      selectProfile(trimmed);
-      if (!here()) return;
-      if (from === null) openDetail(trimmed);
-      else if (named) openDetail(trimmed, true);
-    });
+    await once(() =>
+      leave(from !== null ? `${refusedSave(from)}wasn't renamed.` : stillOpen(), async (here) => {
+        if (!(await (from !== null ? renameProfile(from, trimmed) : createProfile(trimmed)))) {
+          return setError(from !== null ? `Couldn't rename ${from}.` : `Couldn't create ${trimmed}.`);
+        }
+        profileNamed(trimmed);
+        if (from !== null) await onRenamed();
+        closeInput();
+        await reload();
+        selectAfter(here, from, trimmed);
+        if (!here()) return;
+        if (from === null) openDetail(trimmed);
+        else if (named) openDetail(trimmed, true);
+      }),
+    );
   };
 
   // The description belongs to the Profile going away, so its outcome doesn't stop the delete.
   const handleDelete = (name: string) =>
-    leave(null, async (here) => {
-      if (!(await deleteProfile(name))) {
-        setRefocusDelete(true);
-        setConfirmingDelete(null);
-        return setError(`Couldn't delete ${name}.`);
-      }
-      setError(null);
-      forgetDeletedProfile(name);
-      const list = await fetchProfiles();
-      setProfiles(list);
-      selectProfile(list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
-      // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
-      if (named && here()) navigate(-1);
-    });
+    once(() =>
+      leave(null, async (here) => {
+        if (!(await deleteProfile(name))) {
+          setRefocusDelete(true);
+          setConfirmingDelete(null);
+          return setError(`Couldn't delete ${name}.`);
+        }
+        setError(null);
+        forgetDeletedProfile(name);
+        const list = await fetchProfiles();
+        setProfiles(list);
+        selectAfter(here, name, list.find((p) => p.is_default)?.name ?? list[0]?.name ?? "");
+        // The history entry names the deleted Profile at any width, so step back to the list as a phone's Back would.
+        if (named && here()) navigate(-1);
+      }),
+    );
 
   const handleSetDefault = async (name: string) => {
     setError(null);
