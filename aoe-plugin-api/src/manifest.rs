@@ -670,6 +670,9 @@ pub struct UiContribution {
     /// `page` only: the page can show the session it opens in a pane below itself.
     #[serde(default, skip_serializing_if = "is_false")]
     pub split_view: bool,
+    /// `page` only: the plugin's own `bool` setting that, while off, keeps the page out of the dashboard's lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
     /// `pane` only: the worker pushes a stub and renders the content on `ui.pane.render`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
@@ -2656,6 +2659,12 @@ impl PluginManifest {
                 "split_view requires api_version >= 43".into(),
             );
         }
+        if self.api_version < 44 {
+            check(
+                self.ui.iter().all(|u| u.visible_when.is_none()),
+                "visible_when requires api_version >= 44".into(),
+            );
+        }
         if let Some(suggestions) = &self.suggestions {
             check(
                 self.api_version >= 23,
@@ -2820,9 +2829,10 @@ impl PluginManifest {
                         && u.entry.is_none()
                         && !u.deep_link
                         && u.placement.is_none()
-                        && !u.split_view,
+                        && !u.split_view
+                        && u.visible_when.is_none(),
                     format!(
-                        "ui[{i}]: title, icon, entry, deep_link, placement and split_view are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view and visible_when are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -2831,6 +2841,14 @@ impl PluginManifest {
                 self.api_version >= 41 || u.placement != Some(PagePlacement::Sidebar),
                 format!("ui[{i}].placement = \"sidebar\" requires api_version >= 41"),
             );
+            if let Some(key) = &u.visible_when {
+                check(
+                    self.settings
+                        .iter()
+                        .any(|s| &s.key == key && s.value_type == SettingType::Bool),
+                    format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares"),
+                );
+            }
             // The id is a URL path segment of the page route.
             check(
                 u.id.bytes()
@@ -3569,6 +3587,46 @@ mod tests {
                 "split_view on another slot",
                 format!("{HEAD}43\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nsplit_view = true\n"),
                 "only valid on a page slot",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_visible_when_names_a_declared_bool_setting_from_api_44() {
+        const SETTINGS: &str = "\n[[settings]]\nkey = \"desk\"\ntype = \"bool\"\n\n\
+            [[settings]]\nkey = \"size\"\ntype = \"integer\"\n";
+        let ui = |api: u32, slot: &str, key: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}visible_when = \"{key}\"\n{SETTINGS}"
+            )
+        };
+        let m = PluginManifest::from_toml_str(&ui(44, "page", "desk")).expect("parses");
+        assert_eq!(m.ui[0].visible_when.as_deref(), Some("desk"));
+        rejects(&[
+            (
+                "visible_when before api_version 44",
+                ui(43, "page", "desk"),
+                "visible_when requires api_version >= 44",
+            ),
+            (
+                "visible_when on another slot",
+                ui(44, "card", "desk"),
+                "only valid on a page slot",
+            ),
+            (
+                "an undeclared setting",
+                ui(44, "page", "nope"),
+                "visible_when \"nope\" must name a bool setting",
+            ),
+            (
+                "a setting of another type",
+                ui(44, "page", "size"),
+                "visible_when \"size\" must name a bool setting",
             ),
         ]);
     }

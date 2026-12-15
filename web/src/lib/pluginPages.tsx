@@ -7,8 +7,13 @@ export function pluginPagePath(page: Pick<PluginPage, "plugin_id" | "id">): stri
   return `/plugins/${encodeURIComponent(page.plugin_id)}/${encodeURIComponent(page.id)}`;
 }
 
-export function buildPluginPageActions(pages: PluginPage[]): CommandAction[] {
-  return pages.map((page) => ({
+/** The pages a list offers: all but those whose setting is off. Resolve a URL against the full list instead. */
+export function listedPluginPages(pages: PluginPage[] | null): PluginPage[] {
+  return pages?.filter((page) => !page.hidden) ?? [];
+}
+
+export function buildPluginPageActions(pages: PluginPage[] | null): CommandAction[] {
+  return listedPluginPages(pages).map((page) => ({
     id: `plugin-page:${page.plugin_id}:${page.id}`,
     title: page.title,
     subtitle: page.plugin_id,

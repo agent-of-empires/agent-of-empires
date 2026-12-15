@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { useLocation } from "react-router-dom";
 import type { PluginPage } from "../../lib/api";
 import { usePluginPages } from "../../lib/pluginUiContext";
-import { pluginPagePath } from "../../lib/pluginPages";
+import { listedPluginPages, pluginPagePath } from "../../lib/pluginPages";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { requestNavigate } from "../../lib/sessionRoute";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
@@ -72,10 +72,10 @@ function PageButton({ page, current }: { page: PluginPage; current: boolean }) {
 
 /** One TopBar button per header page, beside the palette pill. Sidebar pages join them while the sidebar is hidden. */
 export function PluginPageButtons({ sidebarVisible }: { sidebarVisible: boolean }) {
-  const pages = usePluginPages()?.filter((page) => !sidebarVisible || !inSidebar(page));
+  const pages = listedPluginPages(usePluginPages()).filter((page) => !sidebarVisible || !inSidebar(page));
   const { pathname } = useLocation();
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   // Bounded and scrollable, so many pages never push the palette pill out of the header.
   return (
     <div className="flex shrink-0 max-w-[40%] items-center gap-1 overflow-x-auto">
@@ -144,10 +144,10 @@ export function PluginPageSidebarRows({
   /** False while the sidebar column is collapsed. The key changes, so a focused row remounts and hands focus to its header button. */
   visible?: boolean;
 }) {
-  const pages = usePluginPages()?.filter(inSidebar);
+  const pages = listedPluginPages(usePluginPages()).filter(inSidebar);
   const pathname = window.location.pathname;
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return pages.map((page) => {
     const path = pluginPagePath(page);
     return (
@@ -166,10 +166,10 @@ export function PluginPageSidebarRows({
 
 /** A phone's drawer lists the plugin pages above its footer controls, in place of the TopBar's buttons. */
 export function PluginPageDrawerRows() {
-  const pages = usePluginPages();
+  const pages = listedPluginPages(usePluginPages());
   const pathname = window.location.pathname;
 
-  if (!pages?.length) return null;
+  if (!pages.length) return null;
   return (
     <nav aria-label="Plugin pages" className="flex w-full flex-col">
       {pages.map((page) => {

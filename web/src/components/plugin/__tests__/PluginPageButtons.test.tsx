@@ -68,6 +68,39 @@ it("keeps sidebar pages out of the header while the sidebar shows them, and list
   expect(screen.getAllByRole("button").map((r) => r.textContent)).toEqual(["Board", "Stats", "Old"]);
 });
 
+it("leaves a page whose setting is off out of the header, the sidebar and the drawer", () => {
+  const off = (p: PluginPage): PluginPage => ({ ...p, hidden: true });
+  const lists = () => {
+    const { container, unmount } = render(
+      <MemoryRouter>
+        <div data-list="header">
+          <PluginPageButtons sidebarVisible={false} />
+        </div>
+        <div data-list="sidebar">
+          <PluginPageSidebarRows compact={false} rowClass="row" />
+        </div>
+        <div data-list="drawer">
+          <PluginPageDrawerRows />
+        </div>
+      </MemoryRouter>,
+    );
+    const names = [...container.querySelectorAll<HTMLElement>("[data-list]")].map((list) =>
+      within(list)
+        .queryAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    );
+    unmount();
+    return names;
+  };
+  const board = page("board", "Board");
+  const stats = page("stats", "Stats", "sidebar");
+  const desk = page("desk", "Desk", "sidebar");
+  h.pages = [off(board), off(stats), desk];
+  expect(lists()).toEqual([["Desk"], ["Desk"], ["Desk"]]);
+  h.pages = [board, { ...stats, hidden: false }, off(desk)];
+  expect(lists()).toEqual([["Board", "Stats"], ["Stats"], ["Board", "Stats"]]);
+});
+
 it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and navigates on click", () => {
   h.navigate.mockClear();
   h.pages = [page("board", "Board"), page("stats", "Stats", "sidebar")];
