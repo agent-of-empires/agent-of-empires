@@ -54,7 +54,7 @@ pub struct EditRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct ClearRequest {
-    pub ids: Vec<String>,
+    pub remove_ids: Vec<String>,
 }
 
 const QUEUE_SAVE_FAILED: &str = "the queue change could not be saved; try again";
@@ -313,11 +313,7 @@ pub async fn queue_list(
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
     }
-    (
-        [crate::acp::SCOPED_QUEUE_CLEAR_HEADER],
-        Json(state.session_service.queued_prompt_views(&id).await),
-    )
-        .into_response()
+    Json(state.session_service.queued_prompt_views(&id).await).into_response()
 }
 
 /// `PATCH /api/sessions/{id}/queue/{promptId}`: replace a queued prompt's text.
@@ -398,7 +394,7 @@ pub async fn queue_remove(
     }
 }
 
-/// `DELETE /api/sessions/{id}/queue`: remove the supplied row ids.
+/// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.
 pub async fn queue_clear(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -410,7 +406,7 @@ pub async fn queue_clear(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
-    let Json(ClearRequest { ids }) = match req {
+    let Json(ClearRequest { remove_ids: ids }) = match req {
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
@@ -449,7 +445,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn bulk_delete_requires_a_scope_and_cleans_only_matching_rows() {
+    async fn queue_patch_requires_a_scope_and_cleans_only_matching_rows() {
         use crate::server::peer::ConnectionPeer;
         use axum::body::{to_bytes, Body};
         use axum::extract::ConnectInfo;
@@ -529,29 +525,39 @@ mod tests {
                 rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
             }
         };
-        let probe = request(Method::HEAD, "target", None).await.unwrap();
-        let (header, scope) = crate::acp::SCOPED_QUEUE_CLEAR_HEADER;
-        assert_eq!(probe.status(), StatusCode::OK);
-        assert_eq!(probe.headers().get(header).unwrap(), scope);
+        // An older client cannot accidentally clear the whole queue.
+        assert_eq!(
+            request(Method::DELETE, "target", None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
 
         let mut ids = vec!["unknown"; MAX_CLEAR_IDS];
-        let at_limit = serde_json::json!({ "ids": ids }).to_string();
+        let at_limit = serde_json::json!({ "remove_ids": ids }).to_string();
         ids.push("a");
-        let oversized = serde_json::json!({ "ids": ids }).to_string();
+        let oversized = serde_json::json!({ "remove_ids": ids }).to_string();
         for (body, expected) in [
             (None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
             (Some(""), StatusCode::BAD_REQUEST),
             (Some("{}"), StatusCode::UNPROCESSABLE_ENTITY),
-            (Some(r#"{"ids":null}"#), StatusCode::UNPROCESSABLE_ENTITY),
-            (Some(r#"{"ids":["a",2]}"#), StatusCode::UNPROCESSABLE_ENTITY),
             (
-                Some(r#"{"ids":["a",""]}"#),
+                Some(r#"{"remove_ids":null}"#),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(r#"{"remove_ids":["a",2]}"#),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some(r#"{"remove_ids":["a",""]}"#),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (Some(oversized.as_str()), StatusCode::UNPROCESSABLE_ENTITY),
         ] {
             assert_eq!(
-                request(Method::DELETE, "target", body)
+                request(Method::PATCH, "target", body)
                     .await
                     .unwrap()
                     .status(),
@@ -564,9 +570,9 @@ mod tests {
             .prompt_admission("target", "unknown")
             .await
             .is_none());
-        for body in [r#"{"ids":[]}"#, &at_limit] {
+        for body in [r#"{"remove_ids":[]}"#, &at_limit] {
             assert_eq!(
-                request(Method::DELETE, "target", Some(body))
+                request(Method::PATCH, "target", Some(body))
                     .await
                     .unwrap()
                     .status(),
@@ -581,9 +587,13 @@ mod tests {
         let single = queue_remove(State(state.clone()), Path(("target".into(), "b".into())))
             .await
             .into_response();
-        let bulk = request(Method::DELETE, "target", Some(r#"{"ids":["a","late"]}"#))
-            .await
-            .unwrap();
+        let bulk = request(
+            Method::PATCH,
+            "target",
+            Some(r#"{"remove_ids":["a","late"]}"#),
+        )
+        .await
+        .unwrap();
         drop(fail_writes);
         let [(code, value)] = ApiErrorCode::QueueClearNotSaved.header();
         for (prompt, refused) in [("a", bulk), ("b", single)] {
@@ -614,9 +624,9 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 request(
-                    Method::DELETE,
+                    Method::PATCH,
                     "target",
-                    Some(r#"{"ids":["a","unknown","a"]}"#)
+                    Some(r#"{"remove_ids":["a","unknown","a"]}"#)
                 )
                 .await
                 .unwrap()

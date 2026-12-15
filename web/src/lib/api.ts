@@ -2282,12 +2282,12 @@ type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 async function queueWrite<T>(
   sessionId: string,
   init: RequestInit,
-  successStatus: number,
-  read: (response: Response) => T | Promise<T>,
+  read: (response: Response) => T | Promise<T> | undefined,
 ): Promise<T | "unconfirmed" | "refused"> {
   try {
     const response = await fetch(queuePath(sessionId), init);
-    if (response.status === successStatus) return await read(response);
+    const result = read(response);
+    if (result !== undefined) return await result;
     if (
       (response.status >= 400 && response.status < 500 && response.status !== 408) ||
       (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
@@ -2331,8 +2331,7 @@ export async function enqueueServerPrompt(
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
     sessionId,
     request,
-    200,
-    (response) => response.json(),
+    (response) => (response.status === 200 ? response.json() : undefined),
   );
 }
 
@@ -2372,27 +2371,17 @@ export async function clearServerQueue(
   sessionId: string,
   ids: readonly string[],
 ): Promise<QueueWriteOutcome | "unsupported"> {
-  const request = jsonInit("DELETE", { ids });
-  const sendClear = async () => {
-    try {
-      // An open dashboard can outlive the Daemon that served its assets.
-      const probe = await fetch(queuePath(sessionId), {
-        method: "HEAD",
-        cache: "no-store",
-        signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
-      });
-      if (!probe.ok) return "refused" as const;
-      if (probe.headers.get("AoE-Queue-Clear-Scope") !== "ids") return "unsupported" as const;
-    } catch {
-      return "refused" as const;
-    }
-    return queueWrite(
+  // Legacy Daemons implement unscoped DELETE on this URL. Never fall back to it.
+  const request = jsonInit("PATCH", { remove_ids: ids });
+  const sendClear = () =>
+    queueWrite<"accepted" | "unsupported">(
       sessionId,
       { ...request, signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS) },
-      204,
-      () => "accepted" as const,
+      (response) => {
+        if (response.status === 405) return "unsupported";
+        if (response.status === 204) return "accepted";
+      },
     );
-  };
   const first = await sendClear();
   if (first !== "unconfirmed") return first;
   return (await sendClear()) === "accepted" ? "accepted" : "unconfirmed";

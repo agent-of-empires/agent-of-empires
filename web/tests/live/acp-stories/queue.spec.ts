@@ -83,10 +83,10 @@ test("Clear cancels a pending replay already in flight from another tab", async 
     await openStructuredView(other, serve, sessionId);
     const post = await replay;
     const { id } = post.postDataJSON() as { id: string };
-    const cleared = page.waitForResponse((r) => r.url() === url && r.request().method() === "DELETE");
+    const cleared = page.waitForResponse((r) => r.url() === url && r.request().method() === "PATCH");
     await page.getByRole("button", { name: "Clear all", exact: true }).click();
     const response = await cleared;
-    expect(response.request().postDataJSON().ids).toContain(id);
+    expect(response.request().postDataJSON().remove_ids).toContain(id);
     expect(response.status()).toBe(204);
     release.resolve();
     expect(await (await post.response())?.json()).toEqual({ id, cleared: true });
@@ -94,6 +94,47 @@ test("Clear cancels a pending replay already in flight from another tab", async 
     await expect(other.getByTestId("queued-strip")).toHaveCount(0);
   } finally {
     release.resolve();
+    await other.close();
+  }
+});
+
+test("a mounted second tab retries a paused prompt when Clear is refused", async ({ page, request, spawnServe }) => {
+  const { serve, sessionId, queue } = await startHeldTurn(page, spawnServe, "story-refused-clear");
+  await queue("already queued");
+  await expect(page.getByRole("button", { name: "already queued", exact: true })).toBeVisible();
+  const session = `${serve.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
+  const url = `${session}/queue`;
+  const clearing = Promise.withResolvers<void>();
+  const refuse = Promise.withResolvers<void>();
+  await page.route(`${session}/acp/prompt`, (route) => route.fulfill({ status: 503, body: "worker_not_ready" }));
+  await page.route(url, async (route) => {
+    if (route.request().method() === "POST") return route.fulfill({ status: 503 });
+    if (route.request().method() !== "PATCH") return route.continue();
+    clearing.resolve();
+    await refuse.promise;
+    await route.fulfill({ status: 403 });
+  });
+  const failed = page.waitForResponse((r) => r.url() === url && r.request().method() === "POST");
+  await queue("saved locally");
+  expect((await failed).status()).toBe(503);
+  const other = await page.context().newPage();
+  try {
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    await clearing.promise;
+    const listed = other.waitForResponse((r) => r.url() === url && r.request().method() === "GET");
+    await openStructuredView(other, serve, sessionId);
+    await listed;
+    await expect(other.getByText(/Paused. Use ×/)).toBeVisible();
+    const replay = other.waitForResponse((r) => r.url() === url && r.request().method() === "POST", { timeout: 5000 });
+    refuse.resolve();
+    expect((await replay).status()).toBe(200);
+    await expect(other.getByText(/Paused. Use ×/)).toHaveCount(0);
+    expect(await (await request.get(url)).json()).toMatchObject([
+      { text: "already queued" },
+      { text: "saved locally" },
+    ]);
+  } finally {
+    refuse.resolve();
     await other.close();
   }
 });
@@ -138,17 +179,19 @@ test.describe("collapsed phone queue", () => {
       .toEqual(["visible before Clear", "hidden before Clear"]);
     const [visible, hidden] = await readQueue();
 
-    const intercepted = Promise.withResolvers<Request>();
+    // Hold both writes in the fixture. A lost acknowledgement makes the browser retry.
+    const attempts: Request[] = [];
     await page.route(queueUrl, async (route) => {
-      const original = route.request();
-      if (original.method() === "DELETE") {
-        intercepted.resolve(original);
-        return;
-      }
-      await route.continue();
+      if (route.request().method() !== "PATCH") return route.continue();
+      attempts.push(route.request());
+      await route.fulfill({ status: 503 });
     });
     await page.getByRole("button", { name: "Clear 1 shown", exact: true }).click();
-    const original = await intercepted.promise;
+    await expect(page.getByRole("button", { name: "Resume sending" })).toBeVisible();
+    expect(attempts.map((attempt) => attempt.postDataJSON())).toEqual([
+      { remove_ids: [visible!.id] },
+      { remove_ids: [visible!.id] },
+    ]);
     await expect(row(visible!.text)).toHaveCount(0);
     await expect(row(hidden!.text)).toBeVisible();
     await expect(page.getByTestId("queued-strip-header")).toContainText("Queued (1)");
@@ -167,17 +210,10 @@ test.describe("collapsed phone queue", () => {
     const later = (await readQueue())[2]!;
     expect(later.attachments).toMatchObject([{ name: "later.txt" }]);
 
-    // Forward from the fixture because the original document was discarded at navigation.
-    const afterEachDelete = [];
-    for (const attempt of ["original", "retry"]) {
-      expect((await request.fetch(original)).status(), attempt).toBe(204);
-      afterEachDelete.push(await readQueue());
+    for (const attempt of attempts) {
+      expect((await request.fetch(attempt)).status()).toBe(204);
+      expect(await readQueue()).toEqual([hidden, later]);
     }
-    expect(afterEachDelete).toEqual([
-      [hidden, later],
-      [hidden, later],
-    ]);
-    expect(original.postDataJSON()).toEqual({ ids: [visible!.id] });
 
     await openStructuredView(page, serve, sessionId);
     await expect(row("hidden before Clear")).toBeVisible();
@@ -229,7 +265,7 @@ test("a follow-up added during Clear all survives reopening the session", async 
   for (const text of oldTexts) await queue(text);
   await expect.poll(async () => (await queuedTexts()).sort()).toEqual(oldTexts);
 
-  // Observe fetch at invocation, before the network can reorder the POST and DELETE.
+  // Observe fetch at invocation, before the network can reorder the POST and PATCH.
   const promptPosts = await page.evaluateHandle((promptPath) => {
     let count = 0;
     const fetch = window.fetch.bind(window);
@@ -242,12 +278,12 @@ test("a follow-up added during Clear all survives reopening the session", async 
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   await page.route(queueUrl, async (route) => {
-    if (route.request().method() !== "DELETE") return route.fallback();
+    if (route.request().method() !== "PATCH") return route.fallback();
     started.resolve();
     await release.promise;
     await route.continue();
   });
-  const cleared = page.waitForResponse((res) => res.url() === queueUrl && res.request().method() === "DELETE");
+  const cleared = page.waitForResponse((res) => res.url() === queueUrl && res.request().method() === "PATCH");
   let postedBeforeClear: number;
   try {
     await page.getByRole("button", { name: "Clear all" }).click();

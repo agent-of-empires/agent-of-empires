@@ -22,12 +22,11 @@ async function openQueue(page: Page, clearStatus = 204) {
   await page.route("**/api/sessions/*/queue", async (route) => {
     const method = route.request().method();
     if (method === "GET") return route.fulfill({ json: rows });
-    if (method === "HEAD") return route.fulfill({ headers: { "AoE-Queue-Clear-Scope": "ids" } });
-    if (method !== "DELETE") return route.fallback();
-    const { ids } = route.request().postDataJSON() as { ids: string[] };
+    if (method !== "PATCH") return route.fallback();
+    const { remove_ids } = route.request().postDataJSON() as { remove_ids: string[] };
     started.resolve();
     await release.promise;
-    if (clearStatus === 204) rows = rows.filter((row) => !ids.includes(row.id));
+    if (clearStatus === 204) rows = rows.filter((row) => !remove_ids.includes(row.id));
     cleared.resolve();
     await route.fulfill({ status: clearStatus });
   });

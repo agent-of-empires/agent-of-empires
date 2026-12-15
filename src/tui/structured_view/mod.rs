@@ -2543,21 +2543,21 @@ mod tests {
             remote.push("from another client".into());
             let cleared = supports_scope && status.is_success();
             let rows = remote.entries()[usize::from(cleared)..].to_vec();
-            let app = Router::new().route(
-                "/api/sessions/s-1/queue",
-                get(move || async move {
-                    let mut headers = axum::http::HeaderMap::new();
-                    if supports_scope {
-                        let (name, scope) = crate::acp::SCOPED_QUEUE_CLEAR_HEADER;
-                        headers.insert(name, scope.parse().unwrap());
-                    }
-                    (headers, Json(rows))
-                })
-                .delete(move |Json(body): Json<serde_json::Value>| async move {
+            let route = get(move || async move { Json(rows) })
+                .head(|| async { [("aoe-queue-clear-scope", "ids")] });
+            // Model a switch from a scope-aware reader to a legacy writer.
+            let route = if supports_scope {
+                route.patch(move |Json(body): Json<serde_json::Value>| async move {
                     sent.send(body).unwrap();
                     status
-                }),
-            );
+                })
+            } else {
+                route.delete(move || async move {
+                    sent.send(serde_json::Value::Null).unwrap();
+                    StatusCode::NO_CONTENT
+                })
+            };
+            let app = Router::new().route("/api/sessions/s-1/queue", route);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             state.http = HttpClient::new(DaemonEndpoint::new(
                 format!("http://{}", listener.local_addr().unwrap()),
@@ -2578,7 +2578,7 @@ mod tests {
             if supports_scope {
                 assert_eq!(
                     requests.try_recv().unwrap(),
-                    serde_json::json!({"ids":["test-0"]})
+                    serde_json::json!({"remove_ids":["test-0"]})
                 );
             }
             assert!(requests.try_recv().is_err());

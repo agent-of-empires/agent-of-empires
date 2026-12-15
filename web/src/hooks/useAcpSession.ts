@@ -35,6 +35,7 @@ import {
   cacheSet,
   flushPersist,
   isQueuedReplayBlocked,
+  onQueueClearRelease,
   persistQueueClearPause,
   sweepExpiredStorage,
   withQueueClearPauses,
@@ -525,7 +526,7 @@ async function postQueuedRow(
   return "confirmed";
 }
 
-function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<void> {
+function migrateQueue(sessionId: string, pending: QueuedPrompt[], skipped: Set<string>): Promise<void> {
   const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
   for (const { id } of pending) {
     if (heldBackIds.has(id) && !waiting?.has(id)) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
@@ -534,7 +535,7 @@ function migrateQueue(sessionId: string, pending: QueuedPrompt[]): Promise<void>
   if (rows.length === 0) return Promise.resolve();
   return postQueuedInOrder(sessionId, async (entry) => {
     for (const q of rows) {
-      await postQueuedRow(sessionId, entry, q);
+      if ((await postQueuedRow(sessionId, entry, q)) === "deferred") skipped.add(q.id);
     }
   });
 }
@@ -879,7 +880,7 @@ export function useAcpSession(
   );
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.
-  const queueMigrationRef = useRef(new Map<string, Promise<void>>());
+  const queueMigrationRef = useRef(new Map<string, { ready: Promise<void>; skipped: Set<string> }>());
   useEffect(() => {
     if (!sessionId) return;
     const targets = queueAckTargets.get(sessionId) ?? new Set<Dispatch<Action>>();
@@ -889,6 +890,16 @@ export function useAcpSession(
       if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
     };
   }, [sessionId]);
+  useEffect(() => {
+    if (!sessionId || status !== "open") return;
+    return onQueueClearRelease(sessionId, (ids) => {
+      const skipped = queueMigrationRef.current.get(sessionId)?.skipped;
+      if (!skipped?.size) return;
+      const retry = new Set(ids.filter((id) => skipped.has(id) && !isQueuedReplayBlocked(sessionId, id)));
+      for (const id of retry) skipped.delete(id);
+      resumeDeferredPosts(sessionId, retry, refreshQueue);
+    });
+  }, [sessionId, status]);
   // The sidebar badge takes this browser's count only between the first queue list after an open and the close.
   const queueListedRef = useRef(false);
   useEffect(() => {
@@ -909,13 +920,15 @@ export function useAcpSession(
     let migration = queueMigrationRef.current.get(sessionId);
     if (!migration) {
       const pending = queuedPromptsRef.current.filter((q) => q.pending);
-      migration = waitForReplays(migrateQueue(sessionId, pending), refreshQueue);
+      const skipped = new Set<string>();
+      const ready = waitForReplays(migrateQueue(sessionId, pending, skipped), refreshQueue);
+      migration = { ready, skipped };
       queueMigrationRef.current.set(sessionId, migration);
     }
-    const migrated = migration;
+    const { ready } = migration;
     let retry: ReturnType<typeof setTimeout> | undefined;
     void (async () => {
-      await migrated;
+      await ready;
       if (cancelled) return;
       for (const delay of [...QUEUE_LIST_RETRY_MS, null]) {
         let rows: ServerQueuedPrompt[] | null;

@@ -60,9 +60,9 @@ function driver(serve: ServeHandle, sessionId: string) {
     remove: (id: string) => fetch(`${url}/${id}`, { method: "DELETE" }),
     clear: (ids: string[]) =>
       fetch(url, {
-        method: "DELETE",
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify({ remove_ids: ids }),
       }),
     edit: (id: string, text: string) =>
       fetch(`${url}/${id}`, {

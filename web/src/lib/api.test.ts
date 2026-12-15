@@ -975,7 +975,6 @@ describe("failure fallbacks", () => {
 });
 
 describe("queue Clear receipts", () => {
-  const supported = () => new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
   const refusal = () => new Response(null, { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } });
 
   it("keeps the Clear deadline off queue uploads", async () => {
@@ -988,42 +987,53 @@ describe("queue Clear receipts", () => {
     expect(lastCall().init?.signal).toBeUndefined();
   });
 
-  it("probes the Daemon before sending an encoded URL and explicit scope", async () => {
-    fetchSpy.mockResolvedValueOnce(supported()).mockResolvedValueOnce(new Response(null, { status: 204 }));
+  it("sends an explicit scope to the encoded queue URL in a single write", async () => {
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
     expect(await api.clearServerQueue("a/b", ["q/1", "q 2"])).toBe("accepted");
-    expect(fetchSpy.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
-      ["/api/sessions/a%2Fb/queue", "HEAD"],
-      ["/api/sessions/a%2Fb/queue", "DELETE"],
-    ]);
-    for (const [, init] of fetchSpy.mock.calls) expect(init?.signal).toBeInstanceOf(AbortSignal);
-    expect(bodyOf(lastCall().init)).toEqual({ ids: ["q/1", "q 2"] });
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "/api/sessions/a%2Fb/queue",
+      expect.objectContaining({
+        method: "PATCH",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(bodyOf(lastCall().init)).toEqual({ remove_ids: ["q/1", "q 2"] });
   });
 
-  it("sends no DELETE to a Daemon lacking scoped Clear support", async () => {
-    fetchSpy.mockResolvedValueOnce(empty());
-    expect(await api.clearServerQueue("s1", ["q1"])).toBe("unsupported");
-    expect(lastCall().init?.method).toBe("HEAD");
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  it("cannot invoke legacy bulk Clear when the backend changes before the write", async () => {
+    const rows = ["selected", "hidden"];
+    fetchSpy.mockImplementation(async (_url, init) => {
+      if (init?.method === "HEAD") return new Response(null, { headers: { "AoE-Queue-Clear-Scope": "ids" } });
+      if (init?.method === "DELETE") {
+        rows.length = 0;
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 405 });
+    });
+    const result = await api.clearServerQueue("s1", ["selected"]);
+    expect(rows).toEqual(["selected", "hidden"]);
+    expect(result).toBe("unsupported");
   });
 
   it("reports an explicit rollback without a transport retry", async () => {
-    fetchSpy.mockResolvedValueOnce(supported()).mockResolvedValueOnce(refusal());
+    fetchSpy.mockResolvedValueOnce(refusal());
     expect(await api.clearServerQueue("s1", ["q1"])).toBe("refused");
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
   it.each([
     ["accepted", () => new Response(null, { status: 204 })],
     ["unconfirmed", refusal],
   ])("reports %s after a lost receipt and a retry of the original scope", async (expected, secondResponse) => {
-    fetchSpy.mockResolvedValueOnce(supported());
-    offline().mockResolvedValueOnce(supported()).mockResolvedValueOnce(secondResponse());
+    offline().mockResolvedValueOnce(secondResponse());
     const ids = ["q1"];
     const clear = api.clearServerQueue("s1", ids);
     ids.push("q2");
     expect(await clear).toBe(expected);
-    const deletes = fetchSpy.mock.calls.filter(([, init]) => init?.method === "DELETE");
-    expect(deletes.map(([, init]) => bodyOf(init))).toEqual([{ ids: ["q1"] }, { ids: ["q1"] }]);
+    expect(fetchSpy.mock.calls.map(([, init]) => [init?.method, bodyOf(init)])).toEqual([
+      ["PATCH", { remove_ids: ["q1"] }],
+      ["PATCH", { remove_ids: ["q1"] }],
+    ]);
   });
 });
 

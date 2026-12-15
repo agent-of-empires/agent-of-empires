@@ -171,6 +171,17 @@ export function persistQueueClearPause(sessionId: string, ids: readonly string[]
   return () => removeQueueClearPauses(sessionId, [key]);
 }
 
+/** Only other tabs receive storage events. A successful Clear writes done marks before releasing its pause. */
+export function onQueueClearRelease(sessionId: string, release: (ids: readonly string[]) => void): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.newValue !== null || !event.key?.startsWith(clearPausePrefix(sessionId))) return;
+    const pause = parseEntry<QueueClearPause>(event.oldValue);
+    if (Array.isArray(pause?.ids)) release(pause.ids);
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 function hasStored(key: string): boolean {
   try {
     return window.localStorage.getItem(key) !== null;
