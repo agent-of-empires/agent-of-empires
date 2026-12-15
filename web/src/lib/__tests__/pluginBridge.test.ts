@@ -113,19 +113,25 @@ describe("resolveRequest", () => {
     },
     {
       method: "input.touch",
-      params: { phase: "start", x: 1, y: 2, roomLeft: false, roomRight: true, selection: false },
+      params: { phase: "start", x: 1, y: 2, time: 5, roomLeft: false, roomRight: true, selection: false },
       grants: { capabilities: [], readOnly: true, cityhall: true },
       error: null,
     },
     {
       method: "input.touch",
-      params: { phase: "swipe", x: 1, y: 2, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "swipe", x: 1, y: 2, time: 5, roomLeft: false, roomRight: false, selection: false },
       grants: {},
       error: "invalid_params",
     },
     {
       method: "input.touch",
-      params: { phase: "start", x: Number.NaN, y: 0, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "start", x: Number.NaN, y: 0, time: 5, roomLeft: false, roomRight: false, selection: false },
+      grants: {},
+      error: "invalid_params",
+    },
+    {
+      method: "input.touch",
+      params: { phase: "start", x: 1, y: 0, roomLeft: false, roomRight: false, selection: false },
       grants: {},
       error: "invalid_params",
     },
@@ -173,9 +179,18 @@ describe("resolveRequest", () => {
 
   it("maps an input hint to the call", () => {
     expect(
-      resolve("input.touch", { phase: "end", x: -3, y: 4, roomLeft: true, roomRight: false, selection: true }),
+      resolve("input.touch", { phase: "end", x: -3, y: 4, time: 5, roomLeft: true, roomRight: false, selection: true }),
     ).toEqual({
-      call: { method: "input.touch", phase: "end", x: -3, y: 4, roomLeft: true, roomRight: false, selection: true },
+      call: {
+        method: "input.touch",
+        phase: "end",
+        x: -3,
+        y: 4,
+        time: 5,
+        roomLeft: true,
+        roomRight: false,
+        selection: true,
+      },
     });
   });
 

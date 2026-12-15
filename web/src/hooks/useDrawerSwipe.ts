@@ -53,14 +53,16 @@ export interface DrawerSample {
   phase: DrawerPhase;
   x: number;
   y: number;
+  /** When the touch happened, in ms on the sender's own clock. */
+  time: number;
   roomLeft: boolean;
   roomRight: boolean;
   selection: boolean;
 }
 
 interface TrackedSample extends DrawerSample {
+  fromPage: boolean;
   touches: number;
-  now: number;
 }
 
 type EngageListener = () => void;
@@ -78,13 +80,9 @@ function notifyEngage() {
   for (const listener of engageListeners) listener();
 }
 
-/** Feeds a sample from outside the window, in viewport coordinates. The host stamps the clock. */
+/** Feeds a page's sample, in viewport coordinates. */
 export function feedDrawerSwipe(sample: DrawerSample) {
-  activeFeed?.({
-    ...sample,
-    touches: 1,
-    now: performance.now(),
-  });
+  activeFeed?.({ ...sample, fromPage: true, touches: 1 });
 }
 
 /**
@@ -106,6 +104,7 @@ export function useDrawerSwipe(
     let startTime = 0;
     let moved = false;
     let tracking = false;
+    let startedByPage = false;
     // A sidebar drag that follows the finger, once its direction is known.
     let dragging: { open: boolean; dx: number; at: number; velocity: number } | null = null;
     let room: Record<SwipeDirection, boolean> = { left: false, right: false };
@@ -141,6 +140,7 @@ export function useDrawerSwipe(
       if (sample.x <= SYSTEM_EDGE_GUARD_PX || sample.x >= window.innerWidth - SYSTEM_EDGE_GUARD_PX) return;
       if (dragging) settleDrag(true);
       tracking = true;
+      startedByPage = sample.fromPage;
       dragging = null;
       if (path) {
         const scrolled = scrollRoom(path);
@@ -150,7 +150,7 @@ export function useDrawerSwipe(
       }
       startX = sample.x;
       startY = sample.y;
-      startTime = sample.now;
+      startTime = sample.time;
       moved = false;
     };
 
@@ -164,15 +164,15 @@ export function useDrawerSwipe(
       const dy = sample.y - startY;
       if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) > HOLD_SLOP_PX) {
         moved = true;
-        if (sample.now - startTime >= HOLD_MS) {
+        if (sample.time - startTime >= HOLD_MS) {
           tracking = false;
           return;
         }
       }
       if (dragging) {
-        dragging.velocity = (dx - dragging.dx) / Math.max(1, sample.now - dragging.at);
+        dragging.velocity = (dx - dragging.dx) / Math.max(1, sample.time - dragging.at);
         dragging.dx = dx;
-        dragging.at = sample.now;
+        dragging.at = sample.time;
         latestOnTrack.current?.(dx, dragging.open);
         return;
       }
@@ -183,7 +183,7 @@ export function useDrawerSwipe(
         const action = drawerSwipeAction(dir, s);
         if (!room[dir] && (action === "open-sidebar" || action === "close-sidebar")) {
           dismissFocus();
-          dragging = { open: s.sidebarOpen, dx, at: sample.now, velocity: 0 };
+          dragging = { open: s.sidebarOpen, dx, at: sample.time, velocity: 0 };
           track(dx, dragging.open);
           return;
         }
@@ -202,14 +202,13 @@ export function useDrawerSwipe(
       }
     };
 
-    const onEnd = () => settleDrag(true);
-    const onCancel = () => settleDrag(false);
-
     const accept = (sample: TrackedSample, path?: EventTarget[]) => {
+      // A page and the window each steer only their own touch, on their own clock, so a frame opening or closing
+      // leaves a native drag alone.
+      if (sample.phase !== "start" && sample.fromPage !== startedByPage) return;
       if (sample.phase === "start") onStart(sample, path);
       else if (sample.phase === "move") onMove(sample);
-      else if (sample.phase === "cancel") onCancel();
-      else onEnd();
+      else settleDrag(sample.phase === "end");
     };
 
     const sampleFrom = (phase: DrawerPhase, e: TouchEvent): TrackedSample => {
@@ -221,8 +220,9 @@ export function useDrawerSwipe(
         roomLeft: false,
         roomRight: false,
         selection: document.getSelection()?.isCollapsed === false,
+        fromPage: false,
         touches: e.touches.length,
-        now: performance.now(),
+        time: performance.now(),
       };
     };
 
@@ -231,18 +231,9 @@ export function useDrawerSwipe(
       unwatchTarget?.();
       unwatchTarget = null;
     };
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: Event) => {
       clearTargetWatch();
-      accept({
-        phase: "end",
-        x: 0,
-        y: 0,
-        roomLeft: false,
-        roomRight: false,
-        selection: false,
-        touches: 0,
-        now: performance.now(),
-      });
+      settleDrag(e.type !== "touchcancel");
     };
     const onTouchStart = (e: TouchEvent) => {
       clearTargetWatch();

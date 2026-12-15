@@ -758,13 +758,13 @@ describe("PluginPageView", () => {
       aoeBridge: 1,
       id: 2,
       method: "input.touch",
-      params: { phase: "start", x: 40, y: 50, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "start", x: 40, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     await request({
       aoeBridge: 1,
       id: 3,
       method: "input.touch",
-      params: { phase: "move", x: 200, y: 50, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "move", x: 200, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     expect(onAction).toHaveBeenCalledWith("open-sidebar");
     expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: null });
@@ -804,7 +804,7 @@ describe("PluginPageView", () => {
 
     tracker.unmount();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
-    feedDrawerSwipe({ phase: "end", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
+    feedDrawerSwipe({ phase: "end", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
   });
 
   it("a header page swipe does not open or blur, and closing the frame drops a live drag", async () => {
@@ -822,13 +822,13 @@ describe("PluginPageView", () => {
       aoeBridge: 1,
       id: 2,
       method: "input.touch",
-      params: { phase: "start", x: 40, y: 50, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "start", x: 40, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     await header.request({
       aoeBridge: 1,
       id: 3,
       method: "input.touch",
-      params: { phase: "move", x: 200, y: 50, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "move", x: 200, y: 50, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     expect(onAction).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(field);
@@ -859,13 +859,13 @@ describe("PluginPageView", () => {
       aoeBridge: 1,
       id: 2,
       method: "input.touch",
-      params: { phase: "start", x: 40, y: 40, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "start", x: 40, y: 40, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     await sidebar.request({
       aoeBridge: 1,
       id: 3,
       method: "input.touch",
-      params: { phase: "move", x: 220, y: 40, roomLeft: false, roomRight: false, selection: false },
+      params: { phase: "move", x: 220, y: 40, time: 0, roomLeft: false, roomRight: false, selection: false },
     });
     expect(track).toHaveBeenCalledWith(expect.any(Number), false);
     sidebar.unmount();

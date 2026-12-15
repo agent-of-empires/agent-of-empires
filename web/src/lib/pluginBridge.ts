@@ -34,6 +34,7 @@ export type BridgeCall =
       phase: "start" | "move" | "end" | "cancel";
       x: number;
       y: number;
+      time: number;
       roomLeft: boolean;
       roomRight: boolean;
       selection: boolean;
@@ -147,9 +148,15 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
   [
     "input.touch",
     {
-      parse: ({ phase, x, y, roomLeft, roomRight, selection }) =>
-        isPhase(phase) && isFiniteNum(x) && isFiniteNum(y) && isBool(roomLeft) && isBool(roomRight) && isBool(selection)
-          ? { method: "input.touch", phase, x, y, roomLeft, roomRight, selection }
+      parse: ({ phase, x, y, time, roomLeft, roomRight, selection }) =>
+        isPhase(phase) &&
+        isFiniteNum(x) &&
+        isFiniteNum(y) &&
+        isFiniteNum(time) &&
+        isBool(roomLeft) &&
+        isBool(roomRight) &&
+        isBool(selection)
+          ? { method: "input.touch", phase, x, y, time, roomLeft, roomRight, selection }
           : null,
     },
   ],

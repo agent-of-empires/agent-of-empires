@@ -170,7 +170,7 @@
 
   function pointOf(e) {
     var t = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
-    return { x: t ? t.clientX : 0, y: t ? t.clientY : 0 };
+    return { x: t ? t.clientX : 0, y: t ? t.clientY : 0, time: e.timeStamp };
   }
 
   function postTouch(phase, point, roomLeft, roomRight) {
@@ -178,6 +178,7 @@
       phase: phase,
       x: point.x,
       y: point.y,
+      time: point.time,
       roomLeft: roomLeft,
       roomRight: roomRight,
       selection: selecting(),

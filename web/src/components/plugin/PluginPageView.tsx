@@ -110,7 +110,7 @@ function closePort(port: { current: MessagePort | null }) {
   port.current = null;
   setPluginPageTextFocused(null);
   // The frame is gone, so a finger still down will not deliver touchend.
-  feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
+  feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, time: 0, roomLeft: false, roomRight: false, selection: false });
 }
 
 function newNonce(): string {
@@ -175,6 +175,7 @@ function applyInput(call: BridgeCall, frame: HTMLIFrameElement | null) {
         phase: call.phase,
         x: rect.left + clampTo(call.x, rect.width),
         y: rect.top + clampTo(call.y, rect.height),
+        time: call.time,
         roomLeft: call.roomLeft,
         roomRight: call.roomRight,
         selection: call.selection,
@@ -405,7 +406,14 @@ export function PluginPageView({
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
       const channel = event.ports[0];
-      if (req?.method !== "ready" || req.id === undefined || !channel || !nonce.current || req.params.nonce !== nonce.current) return;
+      if (
+        req?.method !== "ready" ||
+        req.id === undefined ||
+        !channel ||
+        !nonce.current ||
+        req.params.nonce !== nonce.current
+      )
+        return;
       port.current = channel;
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));

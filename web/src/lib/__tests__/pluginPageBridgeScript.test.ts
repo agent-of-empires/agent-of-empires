@@ -101,9 +101,12 @@ describe("plugin-page-bridge.js", () => {
     const { win } = openPage();
     expect(win.eval("new MessageChannel() instanceof MessageChannel")).toBe(true);
     const { posts } = await connect(win, transferred);
-    touch(win, "touchstart", win.document.body, 40, 20);
+    const start = touch(win, "touchstart", win.document.body, 40, 20);
     await flush();
-    expect(posts.at(-1)).toMatchObject({ method: "input.touch", params: { phase: "start", x: 40, y: 20 } });
+    expect(posts.at(-1)).toMatchObject({
+      method: "input.touch",
+      params: { phase: "start", x: 40, y: 20, time: start.timeStamp },
+    });
     expect(posts.some((message) => message.method === "ready")).toBe(false);
   });
 

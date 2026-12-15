@@ -232,7 +232,7 @@ describe("useDrawerSwipe", () => {
     const stop = subscribeDrawerEngage(engage);
     const { unmount } = renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
     const sample = (phase: "start" | "move" | "end", x: number, roomRight = false) =>
-      feedDrawerSwipe({ phase, x, y: 100, roomLeft: false, roomRight, selection: false });
+      feedDrawerSwipe({ phase, x, y: 100, time: 0, roomLeft: false, roomRight, selection: false });
 
     sample("start", 8);
     sample("move", 200);
@@ -252,8 +252,8 @@ describe("useDrawerSwipe", () => {
     expect(engage).toHaveBeenCalled();
     stop();
     unmount();
-    feedDrawerSwipe({ phase: "start", x: 150, y: 100, roomLeft: false, roomRight: false, selection: false });
-    feedDrawerSwipe({ phase: "move", x: 300, y: 100, roomLeft: false, roomRight: false, selection: false });
+    feedDrawerSwipe({ phase: "start", x: 150, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+    feedDrawerSwipe({ phase: "move", x: 300, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
     expect(onAction).toHaveBeenCalledOnce();
   });
 
@@ -269,15 +269,40 @@ describe("useDrawerSwipe", () => {
     expect(onAction).toHaveBeenCalledWith("open-sidebar");
   });
 
-  it("a cancel snaps a live drag back without the action", () => {
+  it("a cancel snaps a live drag back without the action, but a page cannot cancel a native drag", () => {
     const onAction = vi.fn();
     const onTrack = vi.fn();
     renderHook(() => useDrawerSwipe(CLOSED, onAction, onTrack));
-    dispatchTouch("touchstart", [[150, 100]]);
-    dispatchTouch("touchmove", [[320, 100]]);
-    feedDrawerSwipe({ phase: "cancel", x: 0, y: 0, roomLeft: false, roomRight: false, selection: false });
-    expect(onTrack).toHaveBeenCalledWith(null, false);
+    const page = (phase: "start" | "move" | "cancel", x: number) =>
+      feedDrawerSwipe({ phase, x, y: 100, time: 0, roomLeft: false, roomRight: false, selection: false });
+
+    page("start", 150);
+    page("move", 320);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
+
+    swipe([150, 100], [320, 100]);
+    page("cancel", 0);
+    expect(onTrack).toHaveBeenLastCalledWith(170, false);
+    dispatchTouch("touchcancel", []);
+    expect(onTrack).toHaveBeenLastCalledWith(null, false);
     expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, number[], string | null]>([
+    ["slow", [0, 100, 200], null],
+    ["quick", [0, 10, 15], "open-sidebar"],
+  ])("judges a %s forwarded drag by when it happened, not by when its samples arrived", (_label, times, action) => {
+    const onAction = vi.fn();
+    renderHook(() => useDrawerSwipe(CLOSED, onAction, vi.fn()));
+    const feed = (phase: "start" | "move" | "end", x: number, time: number) =>
+      feedDrawerSwipe({ phase, x, y: 100, time, roomLeft: false, roomRight: false, selection: false });
+    feed("start", 150, times[0]!);
+    feed("move", 170, times[1]!);
+    feed("move", 180, times[2]!);
+    feed("end", 180, times[2]!);
+    if (action) expect(onAction).toHaveBeenCalledExactlyOnceWith(action);
+    else expect(onAction).not.toHaveBeenCalled();
   });
 
   it("reads scroll room on an accepted start and not again on the moves", () => {
