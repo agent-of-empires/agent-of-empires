@@ -3425,12 +3425,15 @@ mod tests {
         let hidden_image = closed.join("volume.dmg");
         std::fs::write(&hidden_image, b"another account's image").unwrap();
         set_mode(&closed, 0o000);
+        // Root opens it all the same, and then nothing below covers the refusal.
+        let hidden_open = std::fs::File::open(&hidden_image);
         let beside_hidden = snapshot(&[hidden_image, aliased_image.clone()], &root, "/dev/disk42");
         let hidden = without_entities(&closed.join("volume.dmg"));
         let hidden_detached = verify(&hidden, false);
         let hidden_unattached = staging_verify_unattached_inventory(&hidden, image_identity);
         let hidden_claims_mount = verify(&beside_hidden, true);
         set_mode(&closed, 0o700);
+        assert!(hidden_open.is_err(), "run this test as a normal user");
         hidden_detached.unwrap();
         hidden_unattached.unwrap();
         assert!(hidden_claims_mount
