@@ -17,6 +17,8 @@ const deleted = new Set<string>();
 // save has started, and a field mounted later waits on it.
 const saves = new Map<string, { generation: number; request: Promise<SaveOutcome> }>();
 let generations = 0;
+// The text a save committed, for the clear that save made; a clear from a delete or a new name carries none.
+const committedTexts = new Map<string, string>();
 
 /** Sends `profile`'s next save; `send` is told, when its result lands, whether it is still the newest. */
 export function sendSave(
@@ -34,10 +36,12 @@ export function newestSave(profile: string): Promise<SaveOutcome> | null {
   return saves.get(profile)?.request ?? null;
 }
 
-/** Records the refused text for `profile`, or clears it with null. */
-export function setRefusedDraft(profile: string, draft: RefusedDraft | null) {
+/** Records the refused text for `profile`, or clears it with null, naming the text a save committed if one did. */
+export function setRefusedDraft(profile: string, draft: RefusedDraft | null, committed?: string) {
   if (draft !== null && deleted.has(profile)) return;
   if (draft === null && !drafts.has(profile)) return;
+  if (committed === undefined) committedTexts.delete(profile);
+  else committedTexts.set(profile, committed);
   const next = new Map(drafts);
   if (draft === null) next.delete(profile);
   else next.set(profile, draft);
@@ -72,12 +76,12 @@ export function refusedDraft(profile: string): RefusedDraft | null {
 export function watchRefusedDraft(
   profile: string,
   seen: RefusedDraft | null,
-  onRefused: (draft: RefusedDraft) => void,
+  onChange: (draft: RefusedDraft | null, committed: string | null) => void,
 ): () => void {
   let last = seen ?? undefined;
   const listener = () => {
     const draft = drafts.get(profile);
-    if (draft && draft !== last) onRefused(draft);
+    if (draft !== last) onChange(draft ?? null, draft ? null : (committedTexts.get(profile) ?? null));
     last = draft;
   };
   listeners.add(listener);

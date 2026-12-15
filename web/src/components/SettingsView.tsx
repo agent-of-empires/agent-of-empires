@@ -576,7 +576,14 @@ export function SettingsView({
 
     switch (activeTab) {
       case "profiles":
-        return <ProfilesSection readOnly={readOnly} onRenamed={onServerAboutRefresh} editTabs={profileScopedTabs} />;
+        return (
+          <ProfilesSection
+            readOnly={readOnly}
+            onRenamed={onServerAboutRefresh}
+            editTabs={profileScopedTabs}
+            editTabsError={schemaError ? { message: schemaError, retry: () => void loadSchema() } : null}
+          />
+        );
 
       case "defaults": {
         const acp = settings?.acp ?? {};

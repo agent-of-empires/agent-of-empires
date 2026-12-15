@@ -37,6 +37,8 @@ interface Props {
   onRenamed: () => Promise<void> | void;
   /** The Settings pages a Profile can override fields on; each gets a button that opens it scoped to the Profile. */
   editTabs: readonly TabId[];
+  /** Set when the pages a Profile can change failed to load: shown with Retry in place of Edit configuration. */
+  editTabsError?: { message: string; retry: () => void } | null;
 }
 
 const EXPLAINER =
@@ -54,7 +56,7 @@ const PLUS_ICON = (
 /** A rename names the Profile it was opened on. */
 type NameInput = { mode: "create"; value: string } | { mode: "rename"; value: string; profile: string };
 
-export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
+export function ProfilesSection({ readOnly, onRenamed, editTabs, editTabsError = null }: Props) {
   const navigate = useNavigate();
   const location = useLocation();
   const wide = useIsWideViewport();
@@ -149,9 +151,10 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
   // Every way off the Profile shown waits for its description to save, and runs `go` only if it committed; otherwise
   // it shows `refusal` and the Profile stays open with its text and Try again. A null `refusal` goes on regardless.
   // Leaving the section (`everyKept`) also waits on the fields kept for other Profiles, and stays while any of those
-  // didn't save; the banner names each. `go` navigates only while `here()`: a Back or Forward meanwhile wins.
+  // didn't save; the banner names each. `go` navigates only while `here()`: a Back or Forward, or a newer action on
+  // this page (a second tap included), meanwhile wins.
   const leave = async (refusal: string | null, go: (here: () => boolean) => unknown, everyKept = false) => {
-    const startedOn = history.current.moves;
+    const startedOn = ++history.current.moves;
     const here = () => history.current.mounted && history.current.moves === startedOn;
     setLeaving((n) => n + 1);
     try {
@@ -543,7 +546,19 @@ export function ProfilesSection({ readOnly, onRenamed, editTabs }: Props) {
               </div>
             ))}
 
-            {shown && editTabs.length > 0 && (
+            {shown && editTabsError && (
+              <div>
+                <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm text-status-error-text">{editTabsError.message}</span>
+                  <button type="button" onClick={editTabsError.retry} className={BUTTON_SECONDARY_SM}>
+                    Retry
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {shown && !editTabsError && editTabs.length > 0 && (
               <div>
                 <h4 className="text-[15px] md:text-sm font-semibold text-text-primary mb-2">Edit configuration</h4>
                 <div className="flex flex-wrap gap-2">

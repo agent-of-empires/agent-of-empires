@@ -50,7 +50,7 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
       updateProfileSettings(profile, { description: trimmed ? trimmed : null }).then((outcome) => {
         if (!isNewest()) return outcome;
         unsaved.current = outcome === "committed" ? null : text;
-        setRefusedDraft(profile, outcome === "committed" ? null : { text, outcome });
+        setRefusedDraft(profile, outcome === "committed" ? null : { text, outcome }, text);
         if (outcome === "committed" && waiting.current === null) onDraft("committed");
         // A save shows its outcome only while the field still holds the text it sent.
         if (mounted.current && latest.current === text) {
@@ -78,12 +78,20 @@ export function ProfileDescriptionField({ profile, stored, readOnly, onDraft, fl
     };
   });
 
-  // A save the page sent before this field mounted (leaving Settings and coming back before it answered) can be
-  // refused after it: show that here as if seeded, unless the user has typed on this mount.
+  // A save the page sent before this field mounted (leaving Settings and coming back before it answered) can land
+  // after it: a refusal shows here as if seeded, and a commit replaces the older text the field opened with, so nothing
+  // resends that text over it. Text typed on this mount stays.
   useEffect(
     () =>
-      watchRefusedDraft(profile, seed, (draft) => {
+      watchRefusedDraft(profile, seed, (draft, committed) => {
         if (typed.current) return;
+        if (draft === null) {
+          latest.current = committed;
+          unsaved.current = null;
+          setEdited(committed);
+          setStatus(committed === null ? { kind: "idle" } : { kind: "saved" });
+          return;
+        }
         latest.current = draft.text;
         unsaved.current = draft.text;
         setEdited(draft.text);
