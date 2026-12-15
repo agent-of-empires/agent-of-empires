@@ -7374,9 +7374,10 @@ mod tests {
             app.home.changelog_dialog.is_some(),
             "the changelog opens too"
         );
-        app.home.changelog_dialog = None;
         let shown = draw_wide(&mut app);
         assert!(shown.contains("Open a Session with"), "{shown}");
+        app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
+        assert!(app.home.changelog_dialog.is_none());
 
         app.home
             .handle_key(KeyEvent::from(KeyCode::Char('.')), None);

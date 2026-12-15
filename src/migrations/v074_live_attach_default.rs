@@ -95,7 +95,7 @@ mod tests {
     const TMUX_CONFIG: &str = "[session]\ndefault_attach_mode = \"tmux\"\n";
 
     #[test]
-    fn a_failed_notice_write_leaves_the_config_on_tmux() {
+    fn a_notice_that_cannot_be_registered_leaves_the_config_on_tmux() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let state = dir.path().join("state.toml");

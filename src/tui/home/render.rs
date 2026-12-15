@@ -5201,12 +5201,16 @@ impl HomeView {
             self.setting_notice_dismiss = Some(dismiss_rect);
         }
 
-        let text_width = (dismiss_x - area.x).saturating_sub(2) as usize;
-        let text = format!(
-            " {}",
-            crate::tui::components::text::truncate_to_width(text, text_width)
-        );
-        let gap = ((dismiss_x - area.x) as usize).saturating_sub(Span::raw(text.as_str()).width());
+        let lead = (dismiss_x - area.x) as usize;
+        let text = if lead == 0 {
+            String::new()
+        } else {
+            format!(
+                " {}",
+                crate::tui::components::text::truncate_to_width(text, lead.saturating_sub(2))
+            )
+        };
+        let gap = lead.saturating_sub(Span::raw(text.as_str()).width());
         let mut spans = vec![
             Span::styled(text, Style::default().fg(theme.text)),
             Span::raw(" ".repeat(gap)),

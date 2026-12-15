@@ -2022,6 +2022,16 @@ fn setting_notice_renders_on_rows_too_narrow_for_its_dismiss_control() {
         show_pending_notices(&mut env, vec![attach_mode_notice()]);
         render_home_to_string(&mut env.view, width, 24);
     }
+
+    let mut env = create_test_env_with_sessions(1);
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    let shown = render_home_to_string(&mut env.view, 10, 24);
+    let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    let target = env.view.setting_notice_dismiss.expect("dismiss is drawn");
+    assert_eq!(
+        (target.y, target.right()),
+        (row, col + "dismiss".len() as u16)
+    );
 }
 
 #[test]
