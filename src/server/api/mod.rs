@@ -763,6 +763,11 @@ mod tests {
             ],
         ),
         (
+            "agent_extensions.rs",
+            include_str!("agent_extensions.rs"),
+            &["decide_agent_extension"],
+        ),
+        (
             "plugins.rs",
             include_str!("plugins.rs"),
             &[
