@@ -3716,6 +3716,23 @@ describe("resolveApproval outcomes", () => {
     ],
   ])("rejects and reports %s so the card can retry", async (_label, respond, error) => {
     installAcpFakes(({ url }) => (url.includes("/acp/approvals/") ? respond() : undefined));
+    cacheSet("sess-approve", {
+      ...emptyAcpState(),
+      pendingApprovals: [
+        {
+          nonce: "n-1",
+          destructive: false,
+          requested_at: "2026-01-01T00:00:00Z",
+          tool_call: {
+            id: "pending-tool",
+            name: "Bash",
+            kind: "execute",
+            args_preview: "{}",
+            started_at: "2026-01-01T00:00:00Z",
+          },
+        },
+      ],
+    });
     const { result } = render("sess-approve");
     await flushAsync();
     await act(() => expect(result.current.resolveApproval("n-1", "Allow")).rejects.toThrow());

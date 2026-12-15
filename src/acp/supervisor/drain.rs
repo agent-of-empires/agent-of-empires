@@ -20,7 +20,7 @@ use super::teardown::{
     settle_sweeping_if_owed, tear_down_runner, wait_for_exit, OrphanStop, OrphanStops,
 };
 use super::{
-    lock_recover, publish_next_persisted, publish_with_next_seq, BroadcastSink, Launcher,
+    lock_recover, publish_next_persisted, try_lock_recover, BroadcastSink, Launcher,
     PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
     Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
@@ -73,6 +73,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
     }
 }
+
+type EnqueueDrain<'a> = dyn FnMut(&Event, Option<u64>, bool) -> Option<Persisted> + 'a;
 
 struct Drain<S> {
     session_id: String,
@@ -289,70 +291,108 @@ impl<S: BroadcastSink> Drain<S> {
         lease: &Lease,
         event: &mut Event,
     ) -> Result<Option<Persisted>, ()> {
-        let mut workers = self.workers.lock().await;
-        let lifecycle = lock_recover(&self.lifecycle);
-        if lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
-            return Err(());
-        }
-        let handle = match workers.get_mut(&self.session_id) {
-            Some(handle) if handle.lease == *lease => Some(handle),
-            Some(_) => return Err(()),
-            None => {
-                if lifecycle.phase(&self.session_id) != WorkerPhase::Stopping
-                    || !lease.retirement().has_retained_drain()
-                {
-                    return Err(());
+        self.with_drain_writes(lease, 1, true, |workers, enqueue| {
+            if let Some(handle) = workers.get_mut(&self.session_id) {
+                match event {
+                    Event::AcpSessionAssigned { acp_session_id } => {
+                        handle.native_session_id = Some(acp_session_id.clone());
+                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
+                            spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
+                            spawn_config.seed_history_replay = false;
+                        }
+                        if self.clear_pending_context_reset() {
+                            self.notify.notify_waiters();
+                        }
+                    }
+                    Event::SessionContextReset { .. } => {
+                        handle.native_session_id = None;
+                        if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
+                            spawn_config.stored_acp_session_id = None;
+                            spawn_config.fork_from = None;
+                        }
+                    }
+                    _ => {}
                 }
-                None
             }
-        };
-        if let Some(handle) = handle {
-            match event {
-                Event::AcpSessionAssigned { acp_session_id } => {
-                    handle.native_session_id = Some(acp_session_id.clone());
-                    if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                        spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
-                        spawn_config.seed_history_replay = false;
-                    }
-                    if self.clear_pending_context_reset() {
-                        self.notify.notify_waiters();
-                    }
-                }
-                Event::SessionContextReset { .. } => {
-                    handle.native_session_id = None;
-                    if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
-                        spawn_config.stored_acp_session_id = None;
-                        spawn_config.fork_from = None;
-                    }
-                }
-                _ => {}
+            if let Event::PromptRuntimeError {
+                evidence: Some(evidence),
+                ..
+            } = event
+            {
+                evidence.generation = Some(crate::session::ErrorEvidenceGeneration::AcpWorker(
+                    lease.epoch(),
+                ));
             }
-        }
-        if let Event::PromptRuntimeError {
-            evidence: Some(evidence),
-            ..
-        } = event
-        {
-            evidence.generation = Some(crate::session::ErrorEvidenceGeneration::AcpWorker(
-                lease.epoch(),
-            ));
-        }
-        Ok(publish_with_next_seq(
-            &self.next_seqs,
-            &self.session_id,
-            |seq| {
-                if matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited") {
-                    Some(
-                        self.sink
-                            .queue_from_worker(&self.session_id, seq, event, lease.epoch()),
-                    )
-                } else {
-                    self.sink
-                        .publish_from_worker(&self.session_id, seq, event, lease.epoch());
-                    None
+            let receipt =
+                matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
+            enqueue(event, Some(lease.epoch()), receipt)
+        })
+        .await
+    }
+
+    async fn with_drain_writes<R>(
+        &self,
+        lease: &Lease,
+        count: usize,
+        retained_worker: bool,
+        publish: impl FnOnce(
+            &mut std::collections::HashMap<String, super::WorkerHandle>,
+            &mut EnqueueDrain<'_>,
+        ) -> R,
+    ) -> Result<R, ()> {
+        loop {
+            // A publisher holding a lock can need a writer slot. Release ours before waiting for it.
+            let mut writes = self.sink.reserve_drain_writes(count).await.ok_or(())?;
+            let Ok(mut workers) = self.workers.try_lock() else {
+                drop(writes);
+                drop(self.workers.lock().await);
+                continue;
+            };
+            let lifecycle = match try_lock_recover(&self.lifecycle) {
+                Some(lifecycle) => lifecycle,
+                None => {
+                    drop(workers);
+                    drop(writes);
+                    super::sink::blocking_io(|| drop(lock_recover(&self.lifecycle)));
+                    continue;
                 }
-            },
-        ))
+            };
+            if lifecycle.current_lease(&self.session_id).as_ref() != Some(lease) {
+                return Err(());
+            }
+            if retained_worker
+                && !match workers.get(&self.session_id) {
+                    Some(handle) => handle.lease == *lease,
+                    None => {
+                        matches!(
+                            lifecycle.phase(&self.session_id),
+                            WorkerPhase::Running | WorkerPhase::Stopping
+                        ) && lease.retirement().has_retained_drain()
+                    }
+                }
+            {
+                return Err(());
+            }
+            let counter = super::session_seq(&self.next_seqs, &self.session_id);
+            let Some(mut last) = try_lock_recover(&counter.next) else {
+                drop(lifecycle);
+                drop(workers);
+                drop(writes);
+                super::sink::blocking_io(|| drop(lock_recover(&counter.next)));
+                continue;
+            };
+            return Ok(publish(&mut workers, &mut |event, generation, receipt| {
+                let seq = counter.allocate(&mut last);
+                writes.enqueue(
+                    self.sink.as_ref(),
+                    &self.session_id,
+                    seq,
+                    event,
+                    generation,
+                    receipt,
+                )
+            }));
+        }
     }
 
     async fn pump(
@@ -1112,14 +1152,16 @@ impl<S: BroadcastSink> Drain<S> {
                         return None;
                     }
                     respawn_lease.owe_stop_completion(None);
+                    let event = Event::startup_error(
+                        "Prime native termination is unproven; replacement remains blocked",
+                    );
+                    if let Ok(Some(receipt)) = self
+                        .with_drain_writes(&respawn_lease, 1, false, |_, enqueue| {
+                            enqueue(&event, None, true)
+                        })
+                        .await
                     {
-                        let _workers = self.workers.lock().await;
-                        let lifecycle = lock_recover(&self.lifecycle);
-                        if lifecycle.current_lease(session_id).as_ref() == Some(&respawn_lease) {
-                            self.publish(Event::startup_error(
-                                "Prime native termination is unproven; replacement remains blocked",
-                            ));
-                        }
+                        receipt.wait();
                     }
                     self.settle_retirement(&respawn_lease, settlement).await;
                 }
@@ -1483,18 +1525,27 @@ impl<S: BroadcastSink> Drain<S> {
                 session = %session_id,
                 "respawn failed: {e}"
             );
-            let _workers = self.workers.lock().await;
-            let lifecycle = lock_recover(&self.lifecycle);
-            if lifecycle.current_lease(session_id).as_ref() == Some(respawn_lease) {
-                if super::launch::blames_adapter_binary(&e) {
-                    lock_recover(&self.incompatible_binaries)
-                        .insert(session_id.clone(), config.spec.command.clone());
-                }
-                if !publish_rejection(&e, |event| self.publish(event)) {
-                    self.publish(Event::startup_error(format!(
-                        "ACP agent respawn failed: {e}"
-                    )));
-                }
+            let mut events = Vec::new();
+            if !publish_rejection(&e, |event| events.push(event)) {
+                events.push(Event::startup_error(format!(
+                    "ACP agent respawn failed: {e}"
+                )));
+            }
+            if let Ok(last) = self
+                .with_drain_writes(respawn_lease, events.len(), false, |_, enqueue| {
+                    if super::launch::blames_adapter_binary(&e) {
+                        lock_recover(&self.incompatible_binaries)
+                            .insert(session_id.clone(), config.spec.command.clone());
+                    }
+                    let last = events.len() - 1;
+                    events.iter().enumerate().fold(None, |_, (index, event)| {
+                        enqueue(event, None, index == last)
+                    })
+                })
+                .await
+            {
+                last.expect("the last rejection publication has a receipt")
+                    .wait();
             }
         }
         if converted {
@@ -1708,6 +1759,83 @@ mod tests {
     use super::super::ChannelSink;
     use super::*;
     use crate::daemon::AcpWorkerState;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn full_writer_queue_does_not_hold_worker_custody_or_accept_a_replaced_event() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-stale-after-capacity";
+        let (sink, store, mut frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let drain = recovery_test_drain(&supervisor, id);
+        let (at_writer, arrived) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        sink.test_run_on_writer(move || {
+            at_writer.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        });
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        sink.test_fill_write_queue();
+
+        let mut stale = Event::AcpSessionAssigned {
+            acp_session_id: "stale-id".into(),
+        };
+        let publication = drain.publish_owned(&lease, &mut stale);
+        tokio::pin!(publication);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(publication.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            supervisor.workers.try_lock().is_ok(),
+            "writer capacity must not hold workers"
+        );
+        assert!(
+            supervisor.lifecycle.try_lock().is_ok(),
+            "writer capacity must not hold lifecycle"
+        );
+        supervisor.test_install_stdio("unrelated").await;
+        let replacement = supervisor.test_respawn_worker(id).await;
+        assert_ne!(replacement, lease.epoch());
+        release.send(()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), publication)
+            .await
+            .unwrap()
+            .is_err());
+        sink.flush();
+        assert!(store.replay_from(id, 0).is_empty());
+        assert_eq!(supervisor.latest_seq(id), 0);
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_detaching_running_lease_keeps_publication_custody() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-detaching-custody";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let drain = recovery_test_drain(&supervisor, id);
+        let handle = supervisor.workers.lock().await.remove(id).unwrap();
+        lease.retirement().record_worker(handle);
+        assert_eq!(
+            lock_recover(&supervisor.lifecycle).phase(id),
+            WorkerPhase::Running
+        );
+        let mut event = Event::AgentMessageChunk {
+            text: "buffered reply".into(),
+            message_id: None,
+        };
+        assert!(drain.publish_owned(&lease, &mut event).await.is_ok());
+        sink.flush();
+        let events = store.replay_from(id, 0);
+        assert!(
+            matches!(events.as_slice(), [(1, Event::AgentMessageChunk { text, .. })] if text == "buffered reply")
+        );
+    }
 
     #[tokio::test]
     #[serial_test::serial]

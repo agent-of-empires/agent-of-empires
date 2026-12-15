@@ -175,8 +175,8 @@ response alone does not prove closure; real transport closure remains fatal.
 | Producer | Evidence and consumer behavior |
 | --- | --- |
 | Terminal detector | The winning current rule owns the diagnostic. Terminal text remains heuristic; pane metadata supplies independent liveness. Ongoing retry and newer activity retain their existing Status rules. |
-| Ordinary local prompt result | Emits `PromptRuntimeError` then one `Stopped("prompt_failed")`. SDK result provenance and reported code do not establish provider origin. The connection, native identity and history remain available for the next explicit request. |
-| Ordinary adopted runner completion | Preserves the same diagnostic and failed terminal, ordered before a new local turn. Aborted completion is not success. |
+| Ordinary local prompt rejection | Emits `PromptRuntimeError`, returns the rejected input in `PromptRejected`, then emits one `Stopped("prompt_rejected")`. SDK provenance and error code do not establish provider origin. The next explicit request can use the same connection and conversation. |
+| Ordinary adopted runner failure | Emits `PromptRuntimeError` and one `Stopped("prompt_failed")` before a new local turn. Aborted completion is not success. |
 | ACP transport or control closure | Remains a connection failure, including idle EOF and closure after a request error. It is not relabelled as a provider response or automatically retryable evidence. |
 | Rate limit / rejected stored session | Retains its existing distinct parking or `SessionContextReset` path. Error ingestion does not authorize a fresh conversation. |
 | State, Status and clients | Failed completion closes the turn and projects Error independently of the running worker. Transcript, usage and pending approvals/elicitations survive. No implicit prompt replay occurs. |
@@ -193,17 +193,16 @@ Admitted requests and notifications share the identity fence for their effects.
 A pending human response therefore does not block native progress, a later
 prompt error, or EOF dispatch. Identity begin and commit/replay take exclusive
 access; candidate requests wait for commit without holding shared access.
-An explicit reset still waits for old callback replies within its existing
-deadline. Expiry leaves the conversation and unanswered cards intact; it does
-not answer or discard them.
+A context reset refused while a callback is pending leaves the conversation and
+unanswered cards intact. Answer the card and submit `/clear` again.
 
 The existing terminal claim records the failed outcome of its owned main turn.
 Ambiguous later output, thinking or accounting cannot mint a second main-turn
 terminal for that failed owner. Native content and tool/background bookkeeping
 still flow, and background work keeps its own records. The main failure can
-therefore remain Error while background work continues. An explicit next prompt,
-successful intentional conversation reset, or new runtime ownership releases
-the local outcome fence. This is producer ownership, not permission to retry,
+therefore remain Error while background work continues. An explicit next prompt
+(including Remote Control input that is not an echo), successful reset or new
+runtime ownership releases the fence. This is not permission to retry,
 replace a provider, or create a conversation. Rate-limit parking for owned
 outcomes is unchanged. Error and Idle alone never authorize effects.
 
@@ -221,10 +220,10 @@ publication does not mutate an absent worker or replacement configuration.
 Adopted completions claim their captured turn before waiting for event capacity.
 Their enqueue and the resume-idle fallback recheck that turn under the same short
 publication exclusion used by local activation. No synchronous guard crosses an
-await. SDK EOF first fails pending requests; its close callback then lets only a
-locally-owned prompt settle before applying fatal connection policy. The SDK
-request future remains owned by that prompt, so early abandonment still cancels
-it. An adopted turn has no local owner and never enters this close wait.
+await. SDK EOF fails pending requests first. Its close callback then waits for a
+local prompt or an adopted completion already delivered to its owner to publish
+its terminal. Adoption alone does not trigger the wait. Early abandonment still
+cancels the local prompt's SDK request.
 An adopted completion uses the existing private SDK completion-marker lane.
 Its self-contained payload holds only the bounded classified diagnostic and
 captured turn, not arbitrary ACP data or another local outcome's waiter.

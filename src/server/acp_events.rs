@@ -820,7 +820,7 @@ async fn persist_assigned_observation(
     }) {
         return;
     }
-    let (profile, generation, conversation, previous_id, cache_stopped) = {
+    let (profile, generation, conversation, previous_id, cached_status) = {
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| row.id == frame.session_id) else {
             return;
@@ -833,7 +833,7 @@ async fn persist_assigned_observation(
             row.lifecycle_generation,
             row.conversation_state(),
             row.acp_session_id.clone(),
-            row.status == Status::Stopped,
+            row.status,
         )
     };
     let observed = state
@@ -843,6 +843,7 @@ async fn persist_assigned_observation(
     let owner = state.clone();
     let id = frame.session_id.clone();
     let issuing_epoch = frame.worker_generation;
+    let assignment_seq = frame.seq;
     let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let native =
             crate::server::session_store::NativeSessionStore::open(owner.clone(), &profile, None)?;
@@ -897,7 +898,7 @@ async fn persist_assigned_observation(
                 && row.terminal_handoff.is_none()
                 && row.launch_is_finalized();
             if correlated
-                && cache_stopped
+                && cached_status == Status::Stopped
                 && !row.is_idle_dormant()
                 && matches!(
                     row.status,
@@ -905,6 +906,8 @@ async fn persist_assigned_observation(
                 )
             {
                 repair_status = Some(row.status);
+            } else if correlated && cached_status == Status::Starting && !row.is_idle_dormant() {
+                repair_status = Some(Status::Idle);
             }
             apply_acp_session_change(row, &id, Some(&change), correlated, true);
             if correlated {
@@ -922,7 +925,7 @@ async fn persist_assigned_observation(
                 row.id == id
                     && row.source_profile == profile
                     && row.lifecycle_generation == generation
-                    && row.status == Status::Stopped
+                    && row.status == cached_status
                     && !row.is_idle_dormant()
                     && issuing_epoch.is_some_and(|issued| {
                         owner
@@ -931,8 +934,23 @@ async fn persist_assigned_observation(
                             .is_some_and(|lease| lease.epoch() == issued)
                     })
             }) {
+                if cached_status == Status::Starting {
+                    let retired = owner.acp_supervisor.retired_through(&id);
+                    let retry = owner
+                        .retry_starting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !retry.get(&id).is_some_and(|attempt| {
+                        attempt.epoch == issuing_epoch
+                            && !attempt.rolled_back
+                            && assignment_seq > attempt.retired_through(retired)
+                    }) {
+                        return Ok(());
+                    }
+                }
                 let old = row.status;
                 apply_status_intent(row, StatusPolicy::Heal, status, &owner.status_tx);
+                settle_retry_starting(&owner.retry_starting, row, old);
                 if row.status != old {
                     owner
                         .mutation_epoch
@@ -1893,7 +1911,7 @@ async fn persist_last_idle_at(
 /// completed turn still ends on this edge and needs no case of its own. A
 /// direct `Waiting -> Idle` means the turn stopped while still blocked on the
 /// user, who is by construction present for it. Successful and parked stops
-/// project `Idle`; `prompt_failed` projects `Error` and does not drain queued work.
+/// project `Idle`; `prompt_failed` projects `Error`, so it does not mark unread.
 pub(super) fn should_mark_acp_unread(
     inst: &Instance,
     old_status: Status,
@@ -6128,6 +6146,8 @@ mod tests {
         for (tagged, cached_status, stale, pinned, renamed) in [
             (true, Status::Error, false, false, false),
             (true, Status::Stopped, false, false, false),
+            (true, Status::Starting, false, false, false),
+            (true, Status::Starting, true, false, false),
             (false, Status::Error, false, false, false),
             (true, Status::Error, true, false, false),
             (true, Status::Error, false, true, false),
@@ -6213,6 +6233,18 @@ mod tests {
                 let replacement = state.acp_supervisor.test_respawn_worker(&id).await;
                 assert_ne!(replacement, epoch);
             }
+            if cached_status == Status::Starting {
+                state.retry_starting.lock().unwrap().insert(
+                    id.clone(),
+                    RetryAttempt {
+                        attempt: 1,
+                        watermark: 0,
+                        epoch: Some(epoch),
+                        origin: RetryOrigin::Error,
+                        rolled_back: false,
+                    },
+                );
+            }
             let gate = pause_assignment_listener_for_test(&id, 1);
 
             let listener = tokio::spawn(acp_event_listener(state.clone()));
@@ -6296,12 +6328,16 @@ mod tests {
             );
             assert_eq!(
                 row.status,
-                if tagged && !stale && cached_status == Status::Stopped {
+                if tagged && !stale && matches!(cached_status, Status::Stopped | Status::Starting) {
                     Status::Idle
                 } else {
                     cached_status
                 },
                 "{case:?}: assignment is not operation success"
+            );
+            assert_eq!(
+                state.retry_starting.lock().unwrap().contains_key(&id),
+                cached_status == Status::Starting && stale
             );
             assert_eq!(
                 row.last_error.as_deref(),

@@ -58,6 +58,12 @@ pub trait BroadcastSink: Send + Sync + 'static {
     ) -> Persisted {
         self.queue_persisted(session_id, seq, event)
     }
+    fn reserve_drain_writes(
+        &self,
+        _count: usize,
+    ) -> impl std::future::Future<Output = Option<DrainWrites<'_>>> + Send {
+        std::future::ready(Some(DrainWrites(None)))
+    }
     /// Drop all stored events for a session (import retry).
     fn clear_session_events(&self, _session_id: &str) {}
     /// Delete a removed session's events after every earlier write; with `retired_life`, refuse
@@ -158,7 +164,7 @@ const WRITE_QUEUE_CAPACITY: usize = 4096;
 /// then broadcast, in seq order on one writer thread.
 pub struct ChannelSink {
     persister: Arc<Persister>,
-    jobs: Option<std::sync::mpsc::SyncSender<Job>>,
+    jobs: Option<tokio::sync::mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     flushes: std::sync::atomic::AtomicUsize,
@@ -203,6 +209,53 @@ enum Job {
     Test(Box<dyn FnOnce() + Send>),
 }
 
+/// Bounded writer capacity reserved before taking worker ownership locks.
+pub struct DrainWrites<'a>(Option<tokio::sync::mpsc::PermitIterator<'a, Job>>);
+
+impl DrainWrites<'_> {
+    pub(super) fn enqueue(
+        &mut self,
+        sink: &impl BroadcastSink,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        worker_generation: Option<u64>,
+        receipt: bool,
+    ) -> Option<Persisted> {
+        let Some(permits) = &mut self.0 else {
+            return match (worker_generation, receipt) {
+                (Some(generation), true) => {
+                    Some(sink.queue_from_worker(session_id, seq, event, generation))
+                }
+                (Some(generation), false) => {
+                    sink.publish_from_worker(session_id, seq, event, generation);
+                    None
+                }
+                (None, _) => Some(sink.queue_persisted(session_id, seq, event)),
+            };
+        };
+        let (done, wait) = if receipt {
+            let (done, wait) = std::sync::mpsc::sync_channel(1);
+            (Some(done), Some(wait))
+        } else {
+            (None, None)
+        };
+        permits
+            .next()
+            .expect("drain reserved a slot per publication")
+            .send(Job::Publish(Box::new(Publication {
+                session_id: session_id.to_string(),
+                seq,
+                event: event.clone(),
+                attachments: Vec::new(),
+                worker_generation,
+                persisted: done,
+                life: None,
+            })));
+        wait.map(Persisted::pending)
+    }
+}
+
 impl ChannelSink {
     pub fn new(
         tx: broadcast::Sender<crate::server::AcpBroadcastFrame>,
@@ -216,12 +269,12 @@ impl ChannelSink {
             retired_lives: Default::default(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         });
-        let (jobs, queue) = std::sync::mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
+        let (jobs, mut queue) = tokio::sync::mpsc::channel(WRITE_QUEUE_CAPACITY);
         let worker = Arc::clone(&persister);
         let writer = std::thread::Builder::new()
             .name("acp-event-writer".into())
             .spawn(move || {
-                for job in queue {
+                while let Some(job) = queue.blocking_recv() {
                     // The job moves into the guarded call, so keep what names its gap.
                     let publication = match &job {
                         Job::Publish(p) => Some((p.session_id.clone(), p.seq)),
@@ -252,18 +305,26 @@ impl ChannelSink {
 
     /// Queue `job` behind earlier publications; run it inline if the writer is gone.
     fn submit(&self, job: Job) {
-        use std::sync::mpsc::TrySendError;
+        use tokio::sync::mpsc::error::{SendError, TrySendError};
         let Some(jobs) = &self.jobs else {
             return self.persister.run(job);
         };
         let job = match jobs.try_send(job) {
             Ok(()) => return,
-            Err(TrySendError::Disconnected(job)) => job,
+            Err(TrySendError::Closed(job)) => job,
             Err(TrySendError::Full(job)) => {
                 tracing::warn!(target: "acp.event_store", "event write queue full; waiting for the writer");
-                match blocking_io(|| jobs.send(job)) {
+                let send = || jobs.blocking_send(job);
+                let result = match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor())
+                {
+                    Ok(tokio::runtime::RuntimeFlavor::CurrentThread) => {
+                        std::thread::scope(|scope| scope.spawn(send).join().unwrap())
+                    }
+                    _ => blocking_io(send),
+                };
+                match result {
                     Ok(()) => return,
-                    Err(std::sync::mpsc::SendError(job)) => job,
+                    Err(SendError(job)) => job,
                 }
             }
         };
@@ -357,6 +418,14 @@ fn lock_retired(
 static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl BroadcastSink for ChannelSink {
+    async fn reserve_drain_writes(&self, count: usize) -> Option<DrainWrites<'_>> {
+        let jobs = self.jobs.as_ref()?;
+        jobs.reserve_many(count)
+            .await
+            .ok()
+            .map(|permits| DrainWrites(Some(permits)))
+    }
+
     fn publish(&self, session_id: &str, seq: u64, event: &Event) {
         let _ = self.publish_persisted(session_id, seq, event);
     }

@@ -17,7 +17,7 @@ use super::command_loop::Session;
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
 use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
-use crate::acp::acp_client::control::prompt_outcome_to_response;
+use crate::acp::acp_client::control::{prompt_outcome_to_response, PromptStartError};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{
     acp_internal_error, control_transport_closed_error, is_authentication_failure,
@@ -45,6 +45,7 @@ type SteerFut = Pin<Box<dyn Future<Output = (PromptInput, AcpResult<serde_json::
 
 enum PromptResult {
     Response(PromptReply),
+    NotSent(agent_client_protocol::Error),
     ControlClosed(agent_client_protocol::Error),
 }
 
@@ -228,9 +229,9 @@ impl Session {
                 .to_owned(),
             0,
         );
-        shared.prompt_in_flight.store(true, Ordering::Relaxed);
-        let _scope = LocalPromptScope(shared.clone());
         shared.terminal_claim.begin_turn();
+        shared.prompt_in_flight.store(true, Ordering::Release);
+        let _scope = LocalPromptScope(shared.clone());
         shared.between_prompt.reset_for_prompt();
         clear_captured_rejections(&shared.rate_limit_rejections);
         shared
@@ -281,6 +282,10 @@ impl Session {
                 res = &mut prompt_fut, if !simulate_orphan => {
                     match res {
                         PromptResult::Response(res) => self.on_prompt_result(&mut turn, res).await?,
+                        PromptResult::NotSent(error) => {
+                            turn.flags.rejection = Some(error);
+                            Flow::Break
+                        }
                         PromptResult::ControlClosed(error) => return Err(error),
                     }
                 }
@@ -356,8 +361,13 @@ impl Session {
             Ok(params) => {
                 let rx = match control.prompt(params).await {
                     Ok(rx) => rx,
-                    Err(error) => {
-                        return Box::pin(async move { PromptResult::ControlClosed(error) })
+                    Err(PromptStartError::NotSent(error)) => {
+                        return Box::pin(async move { PromptResult::NotSent(error) });
+                    }
+                    Err(PromptStartError::TransportClosed) => {
+                        return Box::pin(async move {
+                            PromptResult::ControlClosed(control_transport_closed_error())
+                        });
                     }
                 };
                 Box::pin(async move {

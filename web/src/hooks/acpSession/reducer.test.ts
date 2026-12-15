@@ -170,6 +170,13 @@ describe("locally resolved cards", () => {
           expect(resolved.interactionError).toBeNull();
           expect(resolved.lastError).toBe("canonical operation failed");
           expect(resolved.lastErrorEvidence).toEqual(evidence ?? null);
+          const delayed = reducer(resolved, {
+            kind: "error",
+            message: "late POST failure",
+            target: { kind, nonce },
+          });
+          expect(delayed.interactionError).toBeNull();
+          expect(delayed.lastError).toBe("canonical operation failed");
           const dismissedInteraction = reducer(retryFailed, { kind: "clear_error" });
           expect(dismissedInteraction.lastError).toBe("canonical operation failed");
           expect(dismissedInteraction.interactionError).toBeNull();

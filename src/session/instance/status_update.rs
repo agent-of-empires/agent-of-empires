@@ -637,6 +637,10 @@ impl Instance {
             if self.status == Status::Error {
                 if is_dead {
                     self.explain_error_from_pane(&session, metadata, true);
+                    self.record_terminal_error(
+                        ErrorEvidenceSource::TmuxObservation,
+                        Self::observed_pane_runtime(metadata, true),
+                    );
                 } else if self.last_error.is_none() {
                     self.last_error
                         .set(summarize_error_from_pane(&capture_for_status(
@@ -645,6 +649,7 @@ impl Instance {
                 }
             } else {
                 self.last_error.clear();
+                self.last_error_evidence = None;
             }
             return ModeEvidence::Unread;
         }
@@ -1721,6 +1726,20 @@ provider_versions = ["^18"]
             ),
             "plugin-owned"
         );
+        assert_eq!(
+            owned
+                .last_error_evidence
+                .as_ref()
+                .map(|evidence| evidence.runtime),
+            Some(RuntimeEvidence::PaneExited { exit_code: None }),
+        );
+        owned.update_status_with_metadata_inner(
+            Some(&agent_pane_metadata("modeowner", None)),
+            Some(&name),
+        );
+        assert_ne!(owned.status, Status::Error);
+        assert!(owned.last_error.is_none());
+        assert!(owned.last_error_evidence.is_none());
         let mut live = row(|_| {});
         live.settle_mode(
             Some("plan mode on".into()),

@@ -50,11 +50,30 @@ describe("operation and interaction error banners", () => {
       observed_at_ms: 100,
     },
   ] as const)("reveals the retained operation failure after an interaction retry succeeds (%j)", (evidence) => {
-    let state = applyEvent(emptyAcpState(), {
-      session_id: "s",
-      seq: 1,
-      event: { PromptRuntimeError: { message: "canonical operation failure", evidence } },
-    });
+    let state = applyEvent(
+      {
+        ...emptyAcpState(),
+        pendingApprovals: [
+          {
+            nonce: "pending-card",
+            destructive: false,
+            requested_at: "2026-01-01T00:00:00Z",
+            tool_call: {
+              id: "pending-tool",
+              name: "Bash",
+              kind: "execute",
+              args_preview: "{}",
+              started_at: "2026-01-01T00:00:00Z",
+            },
+          },
+        ],
+      },
+      {
+        session_id: "s",
+        seq: 1,
+        event: { PromptRuntimeError: { message: "canonical operation failure", evidence } },
+      },
+    );
     state = reducer(state, {
       kind: "error",
       message: "approval HTTP request failed",

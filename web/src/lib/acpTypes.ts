@@ -618,6 +618,8 @@ export interface ReducedState {
   /** Absent on a daemon that predates session notices. */
   session_notices?: SessionNotice[];
   operation_error?: OperationErrorEvidence | null;
+  /** Whether late progress belongs to a failed prompt, even without its terminal frame. */
+  prompt_failed?: boolean;
   /** Background tasks, running and recently finished; omitted when there are none. */
   background_tasks?: {
     task_id: string;
@@ -691,6 +693,8 @@ export interface AcpState {
   optimisticRows: ActivityRow[];
   /** Frames with `seq` at or below this are dropped, so replays are idempotent. */
   lastSeq: number;
+  /** Reduced-state watermark for the settled turn and its failure fence. */
+  turnProjectionSeq?: number;
   /** Highest seq a `reduced_state` snapshot covered; replayed frames at or below it are already in its `runs`. */
   subagentsSeq?: number;
   /** `session/new` or `session/load` answered, so the Agent's session exists. */
@@ -1368,6 +1372,16 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   if (frame.seq <= state.lastSeq) {
     return state;
   }
+  const next = reduceRawEvent(state, frame);
+  if (frame.seq <= (state.turnProjectionSeq ?? 0)) {
+    next.promptFailed = state.promptFailed;
+    next.serverTurnActive = state.serverTurnActive;
+    next.turnActive = deriveTurnActive(next);
+  }
+  return next;
+}
+
+function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
   const next = { ...state, lastSeq: frame.seq };
   const event = frame.event;
   if (typeof event === "string") {
@@ -1585,6 +1599,11 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   if ("ApprovalResolved" in event || "ElicitationResolved" in event) {
     const kind = "ApprovalResolved" in event ? "approval" : "elicitation";
     const nonce = "ApprovalResolved" in event ? event.ApprovalResolved.nonce : event.ElicitationResolved.nonce;
+    if (kind === "approval") {
+      next.pendingApprovals = next.pendingApprovals.filter((card) => card.nonce !== nonce);
+    } else {
+      next.pendingElicitations = next.pendingElicitations.filter((card) => card.nonce !== nonce);
+    }
     if (next.interactionError?.target?.kind === kind && next.interactionError.target.nonce === nonce) {
       next.interactionError = null;
     }
@@ -2002,6 +2021,15 @@ export function applyReducedState(
   const locallyResolved = state.locallyResolved.filter((nonce) => stillPending.has(nonce));
   const resolved = new Set(locallyResolved);
   const snapshotIsNewer = seq === undefined || seq >= state.lastSeq;
+  const adoptTurn = snapshotIsNewer && (seq === undefined || seq >= (state.turnProjectionSeq ?? 0));
+  const serverTurnActive = adoptTurn ? reduced.turn_active : state.serverTurnActive;
+  const target = state.interactionError?.target;
+  const targetPending =
+    target?.kind === "approval"
+      ? reduced.pending_approvals.some(({ nonce }) => nonce === target.nonce)
+      : target?.kind === "elicitation"
+        ? reduced.pending_elicitations.some(({ nonce }) => nonce === target.nonce)
+        : true;
   const subagents = mergeSubagents(state.subagents, reduced.subagents ?? [], snapshotIsNewer);
   return {
     ...state,
@@ -2015,6 +2043,10 @@ export function applyReducedState(
     thinking: reduced.thinking != null,
     rateLimit: reduced.rate_limit,
     lastErrorEvidence: snapshotIsNewer ? (reduced.operation_error ?? null) : state.lastErrorEvidence,
+    promptFailed: adoptTurn ? (reduced.prompt_failed ?? state.promptFailed) : state.promptFailed,
+    turnProjectionSeq:
+      adoptTurn && reduced.prompt_failed !== undefined && seq !== undefined ? seq : state.turnProjectionSeq,
+    interactionError: adoptTurn && !targetPending ? null : state.interactionError,
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
@@ -2023,9 +2055,9 @@ export function applyReducedState(
     // window still shows, and a snapshot without the field clears a stale one.
     integrationLost: reduced.integration_lost ?? null,
     // A false frame cannot suppress a prompt whose POST is still unacknowledged.
-    serverTurnActive: reduced.turn_active,
+    serverTurnActive,
     turnActive: deriveTurnActive({
-      serverTurnActive: reduced.turn_active,
+      serverTurnActive,
       inflightPromptIds: state.inflightPromptIds,
     }),
     cancelling: reduced.cancelling,

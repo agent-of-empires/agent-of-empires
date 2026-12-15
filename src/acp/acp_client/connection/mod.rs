@@ -361,6 +361,8 @@ pub(super) async fn run_connection_task<W, R>(
                         && shared.prompt_in_flight.load(Ordering::Acquire)
                 };
                 if pending {
+                    #[cfg(test)]
+                    shared.transport_settlement_waiting.notify_one();
                     settled.await;
                 }
                 Err(acp_internal_error("agent transport closed".into()))
@@ -385,10 +387,13 @@ pub(super) async fn run_connection_task<W, R>(
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
                                     if let Some(outcome) =
-                                        control.deliver_prompt_completion(marker, || {
+                                        control.deliver_prompt_completion(marker, |pending| {
                                             shared
                                                 .runner_completion_pending
-                                                .store(true, Ordering::Release);
+                                                .store(pending, Ordering::Release);
+                                            if !pending {
+                                                shared.local_prompt_settled.notify_waiters();
+                                            }
                                         })
                                     {
                                         shared.adopted_completion_tx.send_replace(Some(outcome));

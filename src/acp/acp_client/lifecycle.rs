@@ -188,6 +188,17 @@ impl TerminalClaim {
         true
     }
 
+    pub(super) fn begin_remote_after_failure(&self) -> bool {
+        let mut state = self.state.lock().expect("terminal claim mutex poisoned");
+        if !state.failed {
+            return false;
+        }
+        state.epoch += 1;
+        state.claimed = false;
+        state.failed = false;
+        true
+    }
+
     pub(super) fn clear_failed_outcome(&self) {
         self.state
             .lock()

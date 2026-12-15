@@ -1405,7 +1405,16 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
             }
         })
         .await;
-        if !matches!(mode, "idle" | "adopted") {
+        if matches!(mode, "idle" | "adopted") {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !matches!(
+                    fake.event_rx.recv().await.expect("startup remains open"),
+                    Event::AcpSessionAssigned { .. }
+                ) {}
+            })
+            .await
+            .expect("native assignment before EOF");
+        } else {
             fake.cmd_tx
                 .send(ClientCmd::Prompt(Vec::new().into()))
                 .await
@@ -1417,6 +1426,13 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
         }
         if mode == "cancelling" {
             fake.cmd_tx.send(unconditional_cancel().0).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while fake.cancels.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("agent received cancellation before EOF");
         }
         if mode != "after_error" {
             fake.agent_write.lock().await.shutdown().await.unwrap();
@@ -1716,84 +1732,54 @@ async fn request_failure_keeps_the_pending_permission_responder_usable() {
 
 #[tokio::test]
 async fn request_error_then_eof_survives_public_event_backpressure() {
-    let mut fake =
-        spawn_fake_connection("s-backpressure", None, true, |id| {
-            let mut lines: Vec<_> = (0..80)
-                .map(|index| {
-                    serde_json::json!({
-                        "jsonrpc": "2.0", "method": "session/update",
-                        "params": {"sessionId": "s-backpressure", "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": format!("partial output {index}\n")}
-                        }}
-                    })
-                    .to_string()
-                })
-                .collect();
-            lines.push(serde_json::json!({
-            "jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "request failed"}
-        }).to_string());
-            lines
-        })
-        .await;
-    fake.cmd_tx
-        .send(ClientCmd::Prompt(Vec::new().into()))
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let capacity = fake
-                .event_queue
-                .upgrade()
-                .expect("connection still owns its event queue")
-                .capacity();
-            if capacity == 0 {
-                break;
+        let (seen, mut request) = mpsc::channel(1);
+        let mut fake = spawn_fake_connection("s-backpressure", None, false, move |id| {
+            seen.try_send(id.clone()).expect("one prompt");
+            Vec::new()
+        }).await;
+        fake.cmd_tx.send(ClientCmd::Prompt(PromptInput::text("retry this input"))).await.unwrap();
+        let id = request.recv().await.expect("agent received the prompt");
+        while !matches!(fake.event_rx.recv().await.expect("turn started before closure"), Event::TurnStarted { .. }) {}
+        let queue = fake.event_queue.upgrade().expect("connection owns event queue");
+        let slots = {
+            let reserve = queue.reserve_many(queue.max_capacity());
+            tokio::pin!(reserve);
+            loop {
+                tokio::select! {
+                    result = &mut reserve => break result.expect("queue has room for a terminal"),
+                    event = fake.event_rx.recv() => { assert!(event.is_some(), "connection remains open"); }
+                }
             }
-            tokio::task::yield_now().await;
+        };
+        let rejection = serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"request failed"}});
+        write_line(&fake.agent_write, &rejection.to_string()).await;
+        fake.state.terminal_publication_waiting.notified().await;
+        fake.agent_write.lock().await.shutdown().await.unwrap();
+        fake.state.transport_settlement_waiting.notified().await;
+        drop(slots);
+        drop(queue);
+        let mut order = Vec::new();
+        while let Some(event) = fake.event_rx.recv().await {
+            match event {
+                Event::PromptRuntimeError { .. } => order.push("diagnostic"),
+                Event::PromptRejected { text, .. } => {
+                    assert_eq!(text, "retry this input");
+                    order.push("rejection");
+                }
+                Event::Stopped { reason, .. } => {
+                    assert_eq!(reason, "prompt_rejected");
+                    order.push("terminal");
+                }
+                Event::AgentStartupError { .. } => order.push("closure"),
+                _ => {}
+            }
         }
-    })
-    .await
-    .expect("public event queue fills before draining resumes");
-    let mut events = collect_terminal(&mut fake).await;
-    tokio::time::timeout(Duration::from_secs(10), fake.connection)
-        .await
-        .unwrap()
-        .unwrap();
-    while let Some(event) = fake.event_rx.recv().await {
-        events.push(event);
-    }
-    let failure = events
-        .iter()
-        .position(|event| matches!(event, Event::PromptRuntimeError { .. }))
-        .unwrap();
-    let terminal = events
-        .iter()
-        .position(
-            |event| matches!(event, Event::Stopped { reason, .. } if reason == "prompt_rejected"),
-        )
-        .unwrap();
-    let closure = events
-        .iter()
-        .position(|event| matches!(event, Event::AgentStartupError { .. }))
-        .unwrap();
-    assert!(failure < terminal && terminal < closure);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::Stopped { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, Event::AgentMessageChunk { .. }))
-            .count(),
-        80
-    );
-    fake.agent.abort();
-    let _ = fake.agent.await;
+        assert_eq!(order, ["diagnostic", "rejection", "terminal", "closure"]);
+        fake.connection.await.unwrap();
+        fake.agent.abort();
+        let _ = fake.agent.await;
+    }).await.expect("terminal and EOF must both wait before capacity is released");
 }
 
 #[tokio::test]

@@ -834,7 +834,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 2;
+pub const FOLD_VERSION: u32 = 3;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1532,10 +1532,10 @@ impl AcpState {
                 self.recent_diffs.drain(..excess);
             }
             Event::ThinkingStarted | Event::AgentThoughtChunk { .. } => {
-                self.thinking = Some(ThinkingSignal {
-                    started_at: Timestamp::now(),
-                });
                 if self.sidebar_phase != SidebarPhase::PromptFailed {
+                    self.thinking = Some(ThinkingSignal {
+                        started_at: Timestamp::now(),
+                    });
                     self.turn_active = true;
                     self.sidebar_phase = SidebarPhase::Active;
                 }

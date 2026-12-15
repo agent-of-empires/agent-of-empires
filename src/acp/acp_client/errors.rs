@@ -1,7 +1,6 @@
 //! `AcpError`, its classifiers, and the ACP wire errors aoe synthesizes.
 
 use crate::acp::approvals::ApprovalDecision;
-use std::borrow::Cow;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -210,18 +209,18 @@ pub(super) fn public_error_text(message: &str, details: Option<&str>) -> String 
     const CAP: usize = 2048;
     const LABEL: &str = "\nDetails: ";
     const ELLIPSIS: &str = "...";
-    let primary = super::spawn::scrub_stderr_secrets(message);
+    let mut primary = crate::logging::redact(&super::spawn::scrub_stderr_secrets(message));
     if primary.len() > CAP {
         return super::delete::truncate_for_log(&primary, CAP - ELLIPSIS.len());
     }
     let remaining = CAP - primary.len();
     if remaining <= LABEL.len() + ELLIPSIS.len() {
-        return primary.into_owned();
+        return primary;
     }
     let Some(details) = details.filter(|details| !details.trim().is_empty()) else {
-        return primary.into_owned();
+        return primary;
     };
-    let details = super::spawn::scrub_stderr_secrets(details);
+    let details = crate::logging::redact(&super::spawn::scrub_stderr_secrets(details));
     let budget = remaining - LABEL.len();
     let truncated = details.len() > budget;
     let mut end = if truncated {
@@ -233,23 +232,13 @@ pub(super) fn public_error_text(message: &str, details: Option<&str>) -> String 
         end -= 1;
     }
     let extra = LABEL.len() + end + if truncated { ELLIPSIS.len() } else { 0 };
-    let mut message = match primary {
-        Cow::Owned(mut message) => {
-            message.reserve_exact(extra);
-            message
-        }
-        Cow::Borrowed(primary) => {
-            let mut message = String::with_capacity(primary.len() + extra);
-            message.push_str(primary);
-            message
-        }
-    };
-    message.push_str(LABEL);
-    message.push_str(&details[..end]);
+    primary.reserve_exact(extra);
+    primary.push_str(LABEL);
+    primary.push_str(&details[..end]);
     if truncated {
-        message.push_str(ELLIPSIS);
+        primary.push_str(ELLIPSIS);
     }
-    message
+    primary
 }
 
 pub(super) fn prompt_runtime_error(
@@ -354,8 +343,14 @@ mod tests {
     fn public_prompt_error_scrubs_both_texts_and_caps_the_combined_utf8_diagnostic() {
         let primary_secret = "sk-ant-abcdefghijklmnop1234567890";
         let details_secret = "ghp_abcdefghijklmnop1234567890";
-        let error = agent_client_protocol::Error::new(-32603, format!("primary {primary_secret}"))
-            .data(serde_json::json!({"details": format!("cause {details_secret}"), "privateTokenMarker": "hidden"}));
+        let error = agent_client_protocol::Error::new(
+            -32603,
+            format!("primary {primary_secret}; password=fixturePrimaryPass"),
+        )
+        .data(serde_json::json!({
+            "details": format!("cause {details_secret}; password='fixtureDetailPass' https://fakeUser:fakePass@example.invalid/route"),
+            "privateTokenMarker": "hidden"
+        }));
         let public = serde_json::to_string(&prompt_runtime_error(
             &error,
             crate::session::ErrorEvidenceSource::LocalPromptResult,
@@ -363,8 +358,17 @@ mod tests {
         .unwrap();
         assert!(!public.contains(primary_secret));
         assert!(!public.contains(details_secret));
-        assert!(!public.contains("privateTokenMarker"));
+        for secret in [
+            "privateTokenMarker",
+            "fixturePrimaryPass",
+            "fixtureDetailPass",
+            "fakeUser",
+            "fakePass",
+        ] {
+            assert!(!public.contains(secret));
+        }
         assert!(public.contains("primary") && public.contains("cause"));
+        assert!(public.contains("example.invalid/route"));
         for primary in [
             "short primary".to_owned(),
             "é".repeat(1014),

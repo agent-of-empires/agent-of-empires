@@ -58,6 +58,7 @@ function reducedState(over: Partial<ReducedState> = {}): ReducedState {
     available_commands: [],
     available_modes: [],
     current_mode_id: null,
+    turn_active: false,
     cancelling: false,
     compacting: false,
     ...over,
@@ -1060,6 +1061,33 @@ describe("operation failure evidence", () => {
     expect(state.lastErrorEvidence).toBeNull();
     expect(state.turnActive).toBe(true);
     expect(applyReducedState(state, reducedState({ operation_error: evidence }), [], 2).lastErrorEvidence).toBeNull();
+  });
+
+  it("clears only a resolved targeted error when reconnect skips its raw resolution", () => {
+    const state = {
+      ...emptyAcpState(),
+      lastSeq: 5,
+      lastError: "operation failed",
+      interactionError: { message: "dismissed card failed", target: { kind: "approval" as const, nonce: "gone" } },
+    };
+    expect(applyReducedState(state, reducedState(), [], 4).interactionError).toEqual(state.interactionError);
+    const recovered = applyReducedState(state, reducedState(), [], 6);
+    expect(recovered.interactionError).toBeNull();
+    expect(recovered.lastError).toBe("operation failed");
+    const untargeted = { ...state, interactionError: { message: "network failure" } };
+    expect(applyReducedState(untargeted, reducedState(), [], 6).interactionError).toEqual(untargeted.interactionError);
+  });
+
+  it("fences late progress after a failed prompt outside the replay window", () => {
+    let state = applyReducedState(emptyAcpState(), reducedState({ prompt_failed: true }), [], 10);
+    state = ev(state, 9, { UserPromptSent: { text: "replayed original prompt" } });
+    expect(state.turnActive).toBe(false);
+    state = ev(state, 11, { AgentThoughtChunk: { text: "late output" } });
+    expect(state.turnActive).toBe(false);
+    state = ev(state, 12, { UserPromptSent: { text: "explicit follow-up" } });
+    state = applyReducedState(state, reducedState({ prompt_failed: true, turn_active: false }), [], 10);
+    state = ev(state, 13, { AgentThoughtChunk: { text: "new output" } });
+    expect(state.turnActive).toBe(true);
   });
 
   it("does not reopen a failed turn on unowned thinking in raw replay", () => {

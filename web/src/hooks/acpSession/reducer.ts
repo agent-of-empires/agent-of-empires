@@ -282,8 +282,16 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, lagged: true };
     case "lagged_resolved":
       return { ...state, lagged: false };
-    case "error":
-      return { ...state, interactionError: { message: action.message, target: action.target } };
+    case "error": {
+      const target = action.target;
+      if (
+        (target?.kind === "approval" && !state.pendingApprovals.some(({ nonce }) => nonce === target.nonce)) ||
+        (target?.kind === "elicitation" && !state.pendingElicitations.some(({ nonce }) => nonce === target.nonce))
+      ) {
+        return state;
+      }
+      return { ...state, interactionError: { message: action.message, target } };
+    }
     case "blocked_launch": {
       // A recovery event that landed while the refused response was in flight outranks it.
       const { [action.promptId]: sentAt, ...promptRecoveries } = state.promptRecoveries;

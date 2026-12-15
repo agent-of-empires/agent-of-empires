@@ -42,7 +42,7 @@ pub(crate) use agents::{
 pub(crate) use drain::container_remains;
 pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
-pub use sink::{BroadcastSink, ChannelSink, Persisted};
+pub use sink::{BroadcastSink, ChannelSink, DrainWrites, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
 const MAX_RESPAWNS_IN_WINDOW: u32 = 3;
@@ -1287,6 +1287,14 @@ impl SupervisorError {
         let session_id = session_id.into();
         warn!(target: "acp.supervisor", %site, session = %session_id, "spawn cancelled");
         Self::SpawnCancelled(session_id)
+    }
+}
+
+fn try_lock_recover<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(lock) => Some(lock),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
