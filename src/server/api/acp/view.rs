@@ -4025,6 +4025,7 @@ mod tests {
             sentinel,
             &crate::acp::Event::Stopped {
                 reason: "projection sentinel".into(),
+                initiator: None,
             },
         )?;
         let response = terminal_handoff_request(
