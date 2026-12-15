@@ -716,6 +716,13 @@ impl HomeView {
             );
         }
         // No displayed row, approval or selection changes before every read and parse succeeds.
+        self.one_letter_profile_tags = super::render::distinct_profile_initials(
+            snapshot
+                .contents
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str()),
+        );
         self.instances = next;
         self.group_trees = trees;
         self.storages.extend(opened_storages);

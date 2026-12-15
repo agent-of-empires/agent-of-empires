@@ -124,6 +124,7 @@ impl HomeView {
             sort_order,
             group_by,
             row_tag_mode: resolved.session.row_tag,
+            one_letter_profile_tags: false,
             show_activity_age: resolved.session.show_activity_age,
             show_structured_badge: resolved.session.show_structured_badge,
             hide_snoozed_with_stopped: resolved.session.hide_snoozed_with_stopped,

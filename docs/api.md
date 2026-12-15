@@ -1291,6 +1291,18 @@ epoch, with matching lifecycle generation, profile, and live terminal identity.
 A successful terminal restart can still have canonical status `Starting`.
 Clients must not wait for `Idle` as an additional attachment grant.
 
+An unproved terminal launch or readiness check can return HTTP `409` with
+`aoe-error-code: launch_indeterminate` and a finite `cause`: `command_timed_out`,
+`observation_failed`, `stabilization_expired`, `ownership_unproven`, or
+`non_exclusive_pane`. For `non_exclusive_pane`, inspect the extra panes or linked
+window. Use Stop, then Start if you intend to stop the session. A refusal is
+not a ready target or a confirmed Agent exit. The response retains a mutation
+receipt when launch state was committed; no wake message or pending send is
+delivered. Clients validate any committed receipt before classifying this refusal,
+without requiring a response body. See
+[Native Session Resume](guides/session-resume.md#pinning-or-resetting-a-conversation)
+for preservation and inspection guidance.
+
 ## GET and PUT /api/sessions/{id}/file
 
 GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
@@ -1519,7 +1531,7 @@ attachment is delivered. Genuine authority loss or an unknown outcome remains
 blocked until reconciled.
 
 A failed launch can still commit a lifecycle generation. The finite
-`aoe-error-code` values `start_failed`, `resume_failed`, and
+`aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
 `managed_resume_refused`, with valid same-epoch runtime receipt headers,
 acknowledge that preparation commit, not a successful
 launch. Clients must apply its snapshot before retrying. A later send or target
@@ -1527,6 +1539,12 @@ probe failure can likewise retain a preparation cursor; it does not acknowledge
 message delivery. Transport loss, local request-task failure, or malformed
 mutation receipts remain unknown; effect-free daemon refusals do not acknowledge
 a commit.
+
+A `launch_indeterminate` response with a valid committed receipt is a known
+refusal, not an unknown RPC outcome. It stays fenced until its snapshot is
+applied. The TUI then displays the refusal without quarantining the row or
+automatically attaching, sending, or replaying input; a new operation requires
+explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
@@ -1702,7 +1720,9 @@ If a write commits but canonical publication fails, the stop remains durable and
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
-the Daemon's default profile if no profile was specified. It sends `POST
+the Daemon's default profile if no profile was specified. If `/api/runtime`
+does not advertise `cli_terminal_stop: true`, the CLI asks the user to upgrade
+the Daemon instead of sending a stop request. Otherwise it sends `POST
 /api/sessions/{id}/stop-terminal` with the runtime epoch and
 `{"expected_profile": "<profile>"}`. The Daemon refuses a changed epoch,
 profile or view. The CLI does not fall back to a local stop or an unguarded

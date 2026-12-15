@@ -1556,11 +1556,48 @@ printf done > "{completed}"
                 &first,
             ]);
             tmux(&["new-session", "-d", "-s", &second, "sleep 120"]);
+            let inventory = || {
+                let output = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(h.home_path().join("tmux.sock"))
+                    .args([
+                        "list-panes",
+                        "-a",
+                        "-F",
+                        "#{session_id}|#{session_name}|#{pane_id}|#{pane_pid}|#{pid}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let mut rows = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                rows.sort();
+                rows
+            };
+            let before = inventory();
+            assert_eq!(
+                before.len(),
+                2,
+                "fixture must contain both physical candidates"
+            );
+            let ambiguous = sdk
+                .ensure_agent(&id, &StartSessionBody::default(), &epoch)
+                .await;
+            assert_eq!(
+                inventory(),
+                before,
+                "ambiguous admission changed physical sessions; SDK result: {ambiguous:?}"
+            );
             assert!(
-                sdk.ensure_agent(&id, &StartSessionBody::default(), &epoch)
-                    .await
-                    .is_err(),
-                "ambiguous existing agents admitted another launch"
+                ambiguous.is_err(),
+                "ambiguous existing agents admitted another launch: {ambiguous:?}"
             );
             assert_eq!(
                 std::fs::read_to_string(&launched).unwrap(),
@@ -4758,4 +4795,56 @@ exit 0
     assert_original_passphrase_login(&h, original);
     assert_eq!(std::fs::read_to_string(running).unwrap().trim(), original);
     assert_eq!(std::fs::read_to_string(saved).unwrap(), future);
+}
+
+/// The lease a Daemon holds dies with it. When a different process holds the lease, the stop
+/// must say so and keep the state; the Daemon released what it no longer holds.
+#[test]
+#[parallel]
+fn stop_refuses_state_while_another_process_holds_the_lifetime_lease() {
+    use fs2::FileExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let target = TuiTestHarness::new_in_tmp("stop_foreign_lease");
+    let source = TuiTestHarness::new_in_tmp("stop_foreign_lease_source");
+    source.run_cli_ok(&["serve", "--core-only"]);
+    let source_app = app_dir_in(source.home_path());
+    let daemon = std::fs::read_to_string(source_app.join("serve.pid"))
+        .expect("the source Daemon publishes its PID")
+        .trim()
+        .to_owned();
+
+    let lease_dir = app_dir_in(target.home_path()).join("daemon");
+    std::fs::create_dir_all(&lease_dir).expect("create the target daemon directory");
+    std::fs::set_permissions(&lease_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict the target daemon directory");
+    let lease_path = lease_dir.join("lifetime.lock");
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lease_path)
+        .expect("open the target lifetime lease");
+    std::fs::set_permissions(&lease_path, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict the target lifetime lease");
+    lease.try_lock_exclusive().expect("hold the target lease");
+
+    std::fs::write(app_dir_in(target.home_path()).join("serve.pid"), &daemon)
+        .expect("record the source Daemon as the target's Daemon");
+    let stderr = target.run_cli_err(&["serve", "--stop"]);
+    assert!(
+        stderr.contains("another process holds the serve lifetime lease"),
+        "the refusal must name the real holder, not the exited Daemon: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app_dir_in(target.home_path()).join("serve.pid"))
+            .expect("serve state is preserved"),
+        daemon,
+        "a foreign lease holder must keep the state in place"
+    );
+    assert!(
+        !pid_alive(daemon.parse().expect("daemon PID")),
+        "the authorized Daemon must still have been stopped"
+    );
 }
