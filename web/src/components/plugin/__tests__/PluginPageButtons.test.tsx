@@ -38,11 +38,15 @@ it("renders one button per page, marks the open one, and navigates on click", ()
 it("lists one drawer row per page, with its title, and navigates on tap", () => {
   h.navigate.mockClear();
   h.pages = [page("board", "Board"), page("stats", "Stats")];
+  window.history.pushState({}, "", "/plugins/acme.kit/board");
   render(<PluginPageDrawerRows />);
   const rows = within(screen.getByRole("navigation", { name: "Plugin pages" })).getAllByRole("button");
   expect(rows.map((r) => r.textContent)).toEqual(["Board", "Stats"]);
+  expect(rows[0].getAttribute("aria-current")).toBe("page");
+  expect(rows[1].getAttribute("aria-current")).toBeNull();
   fireEvent.click(rows[0]);
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/board");
+  window.history.pushState({}, "", "/");
 });
 
 it("keeps sidebar pages out of the header while the sidebar shows them, and lists every page in the drawer", () => {
@@ -67,18 +71,24 @@ it("keeps sidebar pages out of the header while the sidebar shows them, and list
 it("lists only sidebar pages as sidebar rows, icon only on the compact rail, and navigates on click", () => {
   h.navigate.mockClear();
   h.pages = [page("board", "Board"), page("stats", "Stats", "sidebar")];
+  window.history.pushState({}, "", "/plugins/acme.kit/stats");
   const { rerender } = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
   const row = screen.getByRole("button");
   expect(row.textContent).toBe("Stats");
   expect(row.getAttribute("aria-label")).toBeNull();
+  expect(row.getAttribute("aria-current")).toBe("page");
+  expect(row.className).toContain("bg-surface-700/70");
   fireEvent.click(row);
   expect(h.navigate).toHaveBeenCalledExactlyOnceWith("/plugins/acme.kit/stats");
 
   rerender(<PluginPageSidebarRows compact rowClass="row" />);
-  expect(screen.getByRole("button", { name: "Stats" }).textContent).toBe("");
+  const compact = screen.getByRole("button", { name: "Stats" });
+  expect(compact.textContent).toBe("");
+  expect(compact.getAttribute("aria-current")).toBe("page");
+  window.history.pushState({}, "", "/");
 });
 
-it("hands focus from a sidebar row to the page's header button only after the navigation happened", () => {
+it("hands focus from a sidebar row to the page's header button only after the navigation happened", async () => {
   h.pages = [page("stats", "Stats", "sidebar")];
   const header = () =>
     render(
@@ -102,9 +112,12 @@ it("hands focus from a sidebar row to the page's header button only after the na
   expect(document.activeElement).toBe(document.body);
   view.unmount();
 
-  // Refused (unsaved edits): a later visit to the page leaves focus alone.
-  window.history.pushState({}, "", "/");
-  openFromRow(false);
+  // An unclaimed handoff expires, so a header button mounted later does not take focus.
+  window.history.pushState({}, "", "/plugins/acme.kit/stats");
+  const leaving = render(<PluginPageSidebarRows compact={false} rowClass="row" />);
+  screen.getByRole("button", { name: "Stats" }).focus();
+  leaving.unmount();
+  await Promise.resolve();
   view = header();
   expect(document.activeElement).toBe(document.body);
   view.unmount();
@@ -156,4 +169,31 @@ it("hands focus back to the sidebar row when the page closes, and drops a handof
   await Promise.resolve();
   render(<PluginPageSidebarRows compact={false} rowClass="row" />);
   expect(document.activeElement).toBe(document.body);
+});
+
+it("keeps focus on the open sidebar row, and moves it when the sidebar hides and shows", () => {
+  h.pages = [page("stats", "Stats", "sidebar")];
+  window.history.pushState({}, "", "/plugins/acme.kit/stats");
+  const Chrome = ({ visible }: { visible: boolean }) => (
+    <MemoryRouter initialEntries={["/plugins/acme.kit/stats"]}>
+      <PluginPageButtons sidebarVisible={visible} />
+      <PluginPageSidebarRows compact={false} rowClass="row" visible={visible} />
+    </MemoryRouter>
+  );
+  const view = render(<Chrome visible />);
+  const row = () => screen.getByRole("button", { name: "Stats" });
+  row().focus();
+  fireEvent.click(row());
+  expect(document.activeElement).toBe(row());
+
+  view.rerender(<Chrome visible={false} />);
+  const headerButton = screen
+    .getAllByRole("button", { name: "Stats" })
+    .find((button) => button.getAttribute("aria-label") === "Stats");
+  expect(document.activeElement).toBe(headerButton);
+
+  view.rerender(<Chrome visible />);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Stats" }));
+  view.unmount();
+  window.history.pushState({}, "", "/");
 });

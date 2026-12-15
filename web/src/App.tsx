@@ -604,8 +604,6 @@ function AppContent({
     else navigate("/");
   }, [focusMode, onPluginPage, selectPluginPageSession, navigate]);
   const showSettings = settingsRootMatch !== null || settingsTabMatch !== null;
-  // Settings and plugin pages take the full width, sidebar and session panels hidden.
-  const fullPageView = showSettings || pluginPageMatch !== null || suggestionsMatch !== null;
   const settingsTab = settingsTabMatch?.params.tab ?? null;
 
   const {
@@ -710,6 +708,18 @@ function AppContent({
 
   const pluginUiEntries = usePluginUiEntries();
   const pluginPages = usePluginPages();
+  const openPluginPage = pluginPageMatch
+    ? pluginPages?.find(
+        (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
+      )
+    : undefined;
+  // Until the first ui-state snapshot, a plugin route keeps a neutral header on a wide screen and a phone.
+  // A failed or stalled poll leaves pages null, so there is still no Back, no raw id, and no sidebar.
+  const pluginPagesPending = pluginPageMatch !== null && pluginPages == null;
+  // Absent placement is a header page once the list has loaded.
+  const sidebarPluginPage = openPluginPage?.placement === "sidebar";
+  // Settings, suggestions, and header plugin pages take the full width. A sidebar page keeps the session shell.
+  const fullPageView = showSettings || (pluginPageMatch !== null && !sidebarPluginPage) || suggestionsMatch !== null;
   const pluginPageActions = useMemo(() => buildPluginPageActions(pluginPages ?? []), [pluginPages]);
   const suggestionsAction = useMemo<CommandAction>(
     () => ({
@@ -2760,7 +2770,7 @@ function AppContent({
             return activeSession ? { title: activeSession.title, view: renderSessionLayout() } : null;
           }}
           renderSessionMenu={renderSessionMenu}
-          banner={singlePane ? bannerStack : undefined}
+          banner={singlePane && !sidebarPluginPage ? bannerStack : undefined}
         />
       );
     }
@@ -3013,6 +3023,7 @@ function AppContent({
     sessionsLoaded &&
     !activeSessionId &&
     !fullPageView &&
+    !pluginPageMatch &&
     !showSessionWizard &&
     !showHelp &&
     !showAbout &&
@@ -3107,15 +3118,11 @@ function AppContent({
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
     />
   );
-  const pluginPageTitle =
-    pluginPageMatch &&
-    (pluginPages?.find((p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId)
-      ?.title ??
-      pluginPageMatch.params.pageId ??
-      "");
+  const pluginPageTitle = pluginPageMatch ? (openPluginPage?.title ?? pluginPageMatch.params.pageId ?? "") : null;
   let headerPage: { title: string; onBack: () => void } | undefined;
   if (isMdUp && showSettings) headerPage = { title: "Settings", onBack: handleCloseSettings };
-  else if (isMdUp && pluginPageTitle !== null) headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
+  else if (isMdUp && !pluginPagesPending && pluginPageTitle !== null && !sidebarPluginPage)
+    headerPage = { title: pluginPageTitle, onBack: handleClosePluginPage };
   const topBar = (
     <TopBar
       activeWorkspace={activeWorkspace}
@@ -3125,6 +3132,8 @@ function AppContent({
       terminal={caps.canUseTerminal ? { open: terminalOpen, onToggle: () => togglePaneAny("terminal") } : undefined}
       phoneFloating={singlePane && !fullPageView && !focusMode}
       page={headerPage}
+      pageSlot={isMdUp && sidebarPluginPage}
+      phonePageTitle={sidebarPluginPage ? openPluginPage?.title : undefined}
       sessionItems={phoneSessionItems}
       onOpenSessionMenu={
         singlePane && activeSession
@@ -3162,6 +3171,7 @@ function AppContent({
         !rightDockSheet &&
         !rightMaximized &&
         !fullPageView &&
+        !pluginPageMatch &&
         !!activeWorkspace &&
         !!activeSession &&
         !rightDockCollapsed
@@ -3201,13 +3211,21 @@ function AppContent({
                 // visible viewport while the keyboard pans the page.
                 <div
                   className={`md:hidden fixed inset-x-0 top-[var(--vv-offset-top,0px)] z-30 h-[env(safe-area-inset-top)] transition-colors duration-[400ms] [mask-image:linear-gradient(to_bottom,#000_calc(100%-0.375rem),transparent)] ${
-                    drawerPushed || phoneHome ? "bg-surface-950" : "bg-surface-900"
+                    drawerPushed || (phoneHome && !sidebarPluginPage) ? "bg-surface-950" : "bg-surface-900"
                   }`}
                 />
               )}
               {!phoneDrawer && (
-                // A phone's Settings and plugin pages head themselves; a wide one puts Back and its title in this header.
-                <div className={showSettings || pluginPageMatch ? "max-md:hidden" : undefined}>{topBar}</div>
+                // A phone's Settings and header plugin pages head themselves. A sidebar page uses the session header.
+                <div
+                  className={
+                    showSettings || (pluginPageMatch && !sidebarPluginPage && !pluginPagesPending)
+                      ? "max-md:hidden"
+                      : undefined
+                  }
+                >
+                  {topBar}
+                </div>
               )}
               {/* A phone's pages host the banners under their own top controls. */}
               {!phonePagesHostBanners && bannerStack}
@@ -3307,7 +3325,7 @@ function AppContent({
                   // whole, header and all, as clawbolt's and Claude's apps do.
                   className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${phoneHome ? "max-md:pt-[var(--phone-header-h)]" : ""} ${
                     phoneDrawer
-                      ? `max-md:relative max-md:z-10 ${phoneHome ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
+                      ? `max-md:relative max-md:z-10 ${phoneHome && !sidebarPluginPage ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
                       : ""
                   } ${
                     drawerPushed
@@ -3573,6 +3591,7 @@ function AppContent({
                 data-session-input={
                   activeSession &&
                   !fullPageView &&
+                  !pluginPageMatch &&
                   (!singlePane || rightPanelView === "agent" || rightPanelView === "paired")
                     ? ""
                     : undefined

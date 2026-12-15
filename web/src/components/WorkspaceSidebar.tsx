@@ -409,7 +409,13 @@ export function WorkspaceSidebar(props: Props) {
         {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-          <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
+          <SidebarNav
+            compact={compact}
+            offline={offline}
+            open={open}
+            onNew={() => props.onNew()}
+            onSearch={props.onOpenPalette}
+          />
           {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
           <div
             ref={padScrollerForPinnedRow}
