@@ -3153,6 +3153,29 @@ pub(crate) async fn stop_daemon() -> Result<()> {
     stop_daemon_locked(&transaction, true).await
 }
 
+/// How long a lock may outlive the observed exit of the Daemon that held it.
+const LOCK_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The lifetime lease of a Daemon that exited, or `None` while another process keeps it.
+/// macOS hides an exiting process before it closes its files, the lowest descriptor last, so the
+/// lease and then the `serve.lock` a replacement needs can still be held for a moment.
+async fn lifetime_after_exit(
+    transaction: &crate::daemon::lifecycle::Transaction,
+) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
+    let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
+    let mut lifetime = None;
+    loop {
+        if lifetime.is_none() {
+            lifetime = transaction.try_lifetime()?;
+        }
+        let released = lifetime.is_some() && !matches!(try_lock_serve(), Ok(None));
+        if released || std::time::Instant::now() >= deadline {
+            return Ok(lifetime);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
     announce: bool,
@@ -3252,9 +3275,8 @@ async fn stop_daemon_locked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    // The proven-exited Daemon released its lease. Hold it here so the state is deleted only
-    // while nothing else owns the namespace.
-    let _lifetime = transaction.try_lifetime()?.context(
+    // Held so the state is deleted only while nothing else owns the namespace.
+    let _lifetime = lifetime_after_exit(transaction).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
     clear_serve_state(pid);

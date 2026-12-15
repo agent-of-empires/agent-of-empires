@@ -4806,56 +4806,105 @@ exit 0
     assert_eq!(std::fs::read_to_string(saved).unwrap(), future);
 }
 
-/// The lease a Daemon holds dies with it. When a different process holds the lease, the stop
-/// must say so and keep the state; the Daemon released what it no longer holds.
-#[test]
-#[parallel]
-fn stop_refuses_state_while_another_process_holds_the_lifetime_lease() {
+/// A home whose serve state names a Daemon from another home, so the test can hold this home's
+/// `lock` across that Daemon's exit.
+struct HeldLock {
+    target: TuiTestHarness,
+    _source: TuiTestHarness,
+    daemon: u32,
+    lock: std::fs::File,
+}
+
+fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     use fs2::FileExt as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let target = TuiTestHarness::new_in_tmp("stop_foreign_lease");
-    let source = TuiTestHarness::new_in_tmp("stop_foreign_lease_source");
+    let target = TuiTestHarness::new_in_tmp("held_lock");
+    let source = TuiTestHarness::new_in_tmp("held_lock_source");
     source.run_cli_ok(&["serve", "--core-only"]);
-    let source_app = app_dir_in(source.home_path());
-    let daemon = std::fs::read_to_string(source_app.join("serve.pid"))
-        .expect("the source Daemon publishes its PID")
-        .trim()
-        .to_owned();
+    let daemon = daemon_pid(&source).expect("the source Daemon publishes its PID");
+    for path in [daemon_pid_path, daemon_launch_path] {
+        std::fs::copy(path(&source), path(&target)).expect("record the source Daemon");
+    }
 
-    let lease_dir = app_dir_in(target.home_path()).join("daemon");
-    std::fs::create_dir_all(&lease_dir).expect("create the target daemon directory");
-    std::fs::set_permissions(&lease_dir, std::fs::Permissions::from_mode(0o700))
+    let app = app_dir_in(target.home_path());
+    std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
+    std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
         .expect("restrict the target daemon directory");
-    let lease_path = lease_dir.join("lifetime.lock");
-    let lease = std::fs::OpenOptions::new()
+    let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lease_path)
-        .expect("open the target lifetime lease");
-    std::fs::set_permissions(&lease_path, std::fs::Permissions::from_mode(0o600))
-        .expect("restrict the target lifetime lease");
-    lease.try_lock_exclusive().expect("hold the target lease");
-
-    std::fs::write(app_dir_in(target.home_path()).join("serve.pid"), &daemon)
-        .expect("record the source Daemon as the target's Daemon");
-    let stderr = target.run_cli_err(&["serve", "--stop"]);
-    assert!(
-        stderr.contains("another process holds the serve lifetime lease"),
-        "the refusal must name the real holder, not the exited Daemon: {stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(app_dir_in(target.home_path()).join("serve.pid"))
-            .expect("serve state is preserved"),
+        .mode(0o600)
+        .open(app.join(lock))
+        .expect("open the target lock");
+    lock.try_lock_exclusive().expect("hold the target lock");
+    HeldLock {
+        target,
+        _source: source,
         daemon,
-        "a foreign lease holder must keep the state in place"
-    );
-    assert!(
-        !pid_alive(daemon.parse().expect("daemon PID")),
-        "the authorized Daemon must still have been stopped"
-    );
+        lock,
+    }
+}
+
+/// When a different process keeps the lease, the stop must say so and keep the state.
+#[test]
+#[parallel]
+fn stop_and_restart_refuse_state_while_another_process_holds_the_lifetime_lease() {
+    for action in ["--stop", "--restart"] {
+        let held = hold_lock_across_daemon_exit("daemon/lifetime.lock");
+        let state = || {
+            [daemon_pid_path, daemon_launch_path]
+                .map(|path| std::fs::read(path(&held.target)).expect("serve state is preserved"))
+        };
+        let before = state();
+        let stderr = held.target.run_cli_err(&["serve", action]);
+        assert!(
+            stderr.contains("another process holds the serve lifetime lease"),
+            "the refusal must name the real holder, not the exited Daemon: {stderr}"
+        );
+        assert_eq!(
+            state(),
+            before,
+            "{action}: a foreign lease holder must keep the state in place"
+        );
+        assert!(
+            !pid_alive(held.daemon as i32),
+            "the authorized Daemon must still have been stopped"
+        );
+    }
+}
+
+/// macOS reports a Daemon as gone before it has closed the files that carry its locks.
+#[test]
+#[parallel]
+fn restart_waits_for_locks_released_shortly_after_the_exit() {
+    for lock in ["daemon/lifetime.lock", "serve.lock"] {
+        let held = hold_lock_across_daemon_exit(lock);
+        let mut restart = held.target.spawn_cli(&["serve", "--restart"]);
+        wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
+            if pid_alive(held.daemon as i32) {
+                Err("the old Daemon is still running".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let window = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < window && restart.try_wait().expect("restart status").is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held.lock);
+        let output = restart.wait_with_output().expect("restart output");
+        assert!(
+            output.status.success(),
+            "{lock}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let successor = daemon_pid(&held.target).expect("successor PID");
+        assert_ne!(successor, held.daemon, "{lock}");
+        assert!(pid_alive(successor as i32), "{lock}");
+    }
 }
 
 /// Nothing may be signalled for a stop or restart that could not finish afterwards.
