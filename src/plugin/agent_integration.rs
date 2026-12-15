@@ -1262,6 +1262,9 @@ pub(crate) fn declares_hook_status(instance: &Instance) -> bool {
     let Ok(config) = effective_config(instance) else {
         return false;
     };
+    if !config.session.agent_hooks {
+        return false;
+    }
     instance
         .declared_agent_in(&config.session)
         .is_some_and(|agent| {
@@ -4025,6 +4028,11 @@ api_version = 36
                 "{tool} {view:?} {status:?} wire"
             );
         }
+
+        crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
+        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
+        assert_eq!(shown_status, Status::Running, "agent hooks off");
+        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
 
         std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
         let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
