@@ -2845,21 +2845,40 @@ async fn replay_managed_launch(
         println!("Restarting aoe serve daemon (PID {pid})…");
     }
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
-    stage("Stopping the old Daemon");
-    stop_daemon_locked(&transaction, announce).await?;
-    stage("Applying data migrations");
-    let reporter = progress
-        .clone()
-        .unwrap_or_else(crate::cli::migrate::stderr_reporter);
-    let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
-    stage("Starting the new Daemon");
-    complete_rollback_after(start_daemon(&launch.profile, &args, &transaction, announce).await)?;
-    let successor = tokio::task::spawn_blocking(|| {
-        managed_launch(daemon_pid().context("Restart successor is unavailable")?)
-    })
-    .await??;
+    let replaced = async {
+        stage("Stopping the old Daemon");
+        stop_daemon_locked(&transaction, announce).await?;
+        stage("Applying data migrations");
+        let reporter = progress
+            .clone()
+            .unwrap_or_else(crate::cli::migrate::stderr_reporter);
+        let transaction = migrate_managed_launch_reporting(transaction, true, reporter).await?;
+        stage("Starting the new Daemon");
+        complete_rollback_after(
+            start_daemon(&launch.profile, &args, &transaction, announce).await,
+        )?;
+        tokio::task::spawn_blocking(|| {
+            managed_launch(daemon_pid().context("Restart successor is unavailable")?)
+        })
+        .await?
+    }
+    .await;
+    let successor = match replaced {
+        Ok(successor) => successor,
+        Err(error) => return Err(report_if_stopped(error).await),
+    };
     tracing::info!(target: "serve.lifecycle", old_pid = pid, new_pid = successor.pid, "daemon restarted");
     Ok(successor)
+}
+
+/// Says how to start AoE again when a failed restart left no Daemon behind.
+async fn report_if_stopped(error: anyhow::Error) -> anyhow::Error {
+    match tokio::task::spawn_blocking(daemon_status).await {
+        Ok(DaemonStatus::Absent) => error.context(
+            "The restart failed and AoE is stopped. Start it again with `aoe serve --rollback`",
+        ),
+        _ => error,
+    }
 }
 
 fn stale_cleanup_notice(pid: i32, announce: bool) -> Option<&'static str> {

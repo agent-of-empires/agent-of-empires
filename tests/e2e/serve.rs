@@ -4873,6 +4873,16 @@ fn stop_and_restart_refuse_state_while_another_process_holds_the_lifetime_lease(
             !pid_alive(held.daemon as i32),
             "the authorized Daemon must still have been stopped"
         );
+        if action == "--restart" {
+            assert!(
+                stderr.contains("AoE is stopped") && stderr.contains("`aoe serve --rollback`"),
+                "{stderr}"
+            );
+            drop(held.lock);
+            held.target.run_cli_ok(&["serve", "--rollback"]);
+            let successor = daemon_pid(&held.target).expect("rolled back Daemon PID");
+            assert!(successor != held.daemon && pid_alive(successor as i32));
+        }
     }
 }
 
