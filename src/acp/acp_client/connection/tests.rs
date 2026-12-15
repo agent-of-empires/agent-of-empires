@@ -709,6 +709,7 @@ async fn spawn_fake_connection_raw(
         config_options,
         proxy,
         false,
+        false,
         on_prompt,
     )
     .await
@@ -727,6 +728,7 @@ async fn spawn_fake_connection_inner(
     config_options: Option<&'static str>,
     proxy: Option<ProxySpec>,
     close_after_init: bool,
+    refuse_reset: bool,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
     let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
@@ -807,6 +809,9 @@ async fn spawn_fake_connection_inner(
             let replies = match msg["method"].as_str() {
                 Some("initialize") => vec![format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
+                )],
+                Some("session/new") if refuse_reset && new_sessions > 0 => vec![format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"reset explicitly refused"}}}}"#
                 )],
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
@@ -2776,8 +2781,20 @@ async fn agent_update_after_failed_reset_starts_a_new_turn() {
         }
     }
 
-    let mut fake =
-        spawn_fake_connection(SESSION_ID, None, false, |_| panic!("unexpected prompt")).await;
+    let (ready, mut fake) = spawn_fake_connection_inner(
+        SESSION_ID,
+        None,
+        false,
+        "",
+        None,
+        None,
+        None,
+        false,
+        true,
+        |_| panic!("unexpected prompt"),
+    )
+    .await;
+    ready.expect("handshake ok");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     tokio::time::timeout_at(deadline, async {
         while !matches!(
@@ -2802,10 +2819,23 @@ async fn agent_update_after_failed_reset_starts_a_new_turn() {
             outcome.await.unwrap(),
             ResetSessionOutcome::Failed { .. }
         ));
-        while !matches!(
-            fake.event_rx.recv().await.expect("connection remains open"),
-            Event::Stopped { reason } if reason == "session_reset_failed"
-        ) {}
+        let mut reset_evidence = None;
+        loop {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::PromptRuntimeError { evidence, .. } => reset_evidence = evidence,
+                Event::Stopped { reason } if reason == "session_reset_failed" => break,
+                _ => {}
+            }
+        }
+        let evidence = reset_evidence.expect("reset evidence precedes its terminal");
+        assert_eq!(
+            evidence.operation,
+            crate::session::ErrorOperation::ContextReset
+        );
+        assert_eq!(
+            evidence.source,
+            crate::session::ErrorEvidenceSource::LocalPromptResult
+        );
         assert_eq!(fake.state.turns.current(), None);
 
         let newer = agent_update(&mut fake, "continued work")
@@ -3280,6 +3310,7 @@ async fn proxy_lost_between_hello_and_ready_is_integration_lost() {
         None,
         None,
         true,
+        false,
         |_| vec![],
     )
     .await;

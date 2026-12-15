@@ -188,18 +188,24 @@ impl<S: BroadcastSink> Drain<S> {
                     };
                     stored = receipt.is_some_and(Persisted::wait);
                 }
-                if !stored {
-                    warn!(
-                        target: "acp.supervisor",
-                        session = %self.session_id,
-                        "rate_limited stop was not stored; owed until a later write lands"
-                    );
-                    lock_recover(&self.orphan_stops)
-                        .entry(self.session_id.clone())
-                        .or_insert(OrphanStop::owed("rate_limited"));
-                }
-                if let Some(carried) = lease.carried_prompts() {
-                    carried.clear();
+                {
+                    let lifecycle = lock_recover(&self.lifecycle);
+                    if lifecycle.current_lease(&self.session_id).as_ref() != Some(&lease) {
+                        return;
+                    }
+                    if !stored {
+                        warn!(
+                            target: "acp.supervisor",
+                            session = %self.session_id,
+                            "rate_limited stop was not stored; owed until a later write lands"
+                        );
+                        lock_recover(&self.orphan_stops)
+                            .entry(self.session_id.clone())
+                            .or_insert(OrphanStop::owed("rate_limited"));
+                    }
+                    if let Some(carried) = lease.carried_prompts() {
+                        carried.clear();
+                    }
                 }
                 self.drop_handle(&lease, None, None).await;
                 self.rate_limit_wake.notify_one();
@@ -3237,7 +3243,7 @@ mod tests {
     /// store writes nothing.
     struct RateLimitWrites {
         inner: Arc<ChannelSink>,
-        fail_drain_write: bool,
+        fail_drain_write: std::sync::atomic::AtomicBool,
         fail_retry_write: std::sync::atomic::AtomicBool,
     }
 
@@ -3274,7 +3280,14 @@ mod tests {
             event: &Event,
             generation: u64,
         ) -> Persisted {
-            if self.fail_drain_write && is_rate_limited_stop(event) {
+            if is_rate_limited_stop(event)
+                && (self
+                    .fail_drain_write
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .fail_retry_write
+                        .load(std::sync::atomic::Ordering::SeqCst))
+            {
                 return failed_write();
             }
             self.inner.queue_from_worker(id, seq, event, generation)
@@ -3311,7 +3324,7 @@ mod tests {
             );
             let sink = Arc::new(RateLimitWrites {
                 inner,
-                fail_drain_write: true,
+                fail_drain_write: std::sync::atomic::AtomicBool::new(true),
                 fail_retry_write: std::sync::atomic::AtomicBool::new(fail_retry_write),
             });
             let sup = Supervisor::new(Arc::clone(&sink));
