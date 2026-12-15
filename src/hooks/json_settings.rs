@@ -22,8 +22,12 @@ fn event_commands(event: &ResolvedHookEvent, target: HookInstallTarget) -> Vec<S
         .identity_field
         .map(|field| hook_command_session_id(target, field, event.publisher.as_deref()));
     let status = event.status.map(|status| {
-        let bound = event.publisher.as_deref() == Some("claude");
-        status_command_for_event(status, &event.waiting_tools, target, bound)
+        status_command_for_event(
+            status,
+            &event.waiting_tools,
+            target,
+            event.publisher.as_deref(),
+        )
     });
     identity.into_iter().chain(status).collect()
 }

@@ -53,13 +53,14 @@ pub(crate) fn hook_command(status: &str, target: HookInstallTarget) -> String {
 }
 
 /// The status writer for one event. `waiting_tools` adds the tool gate when it can change the
-/// outcome (it only ever rewrites to `waiting`). `bound` drops events from another conversation,
-/// see [`session_binding_guard`].
+/// outcome (it only ever rewrites to `waiting`). `publisher` is the agent whose config fires the
+/// hook: events from another agent's pane are dropped ([`publisher_guard`]), and Claude's also
+/// those from another conversation ([`session_binding_guard`]).
 pub(crate) fn status_command_for_event(
     status: HookStatus,
     waiting_tools: &[String],
     target: HookInstallTarget,
-    bound: bool,
+    publisher: Option<&str>,
 ) -> String {
     let waiting_tools = if status == HookStatus::Waiting {
         &[]
@@ -69,7 +70,7 @@ pub(crate) fn status_command_for_event(
     status_command_with_base(
         status.as_str(),
         waiting_tools,
-        bound,
+        publisher,
         &hook_base_for_target(target),
         target,
     )
@@ -97,15 +98,27 @@ fn session_binding_guard(bound: bool) -> String {
     read
 }
 
+/// Exits when the pane runs another agent than `publisher`: Grok runs Claude's and Cursor's hooks
+/// after its own, and a nested agent inherits the pane's `AOE_*` environment. A pane that names no
+/// agent keeps the write.
+fn publisher_guard(publisher: Option<&str>) -> String {
+    publisher.map_or_else(String::new, |name| {
+        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ] || [ \"$AOE_AGENT_BIN\" = {name} ] || exit 0; ")
+    })
+}
+
 /// Matches the compact `"tool_name":"X"` bytes, which an escaped mention inside a JSON string
 /// value cannot produce.
 fn status_command_with_base(
     status: &str,
     waiting_tools: &[String],
-    bound: bool,
+    publisher: Option<&str>,
     base: &str,
     target: HookInstallTarget,
 ) -> String {
+    let bound = publisher == Some("claude");
+    // Codex stops running an approved hook whose text changes, so its commands stay unguarded.
+    let owner = publisher_guard(installable_publisher(publisher).filter(|name| *name != "codex"));
     let read_stdin = if bound || !waiting_tools.is_empty() {
         "IN=$(cat 2>/dev/null); "
     } else {
@@ -139,14 +152,14 @@ fn status_command_with_base(
         ""
     };
     hook_command_with_write(
-        &format!("{read_stdin}{guard}{write}{qualified_write}"),
+        &format!("{read_stdin}{owner}{guard}{write}{qualified_write}"),
         base,
         target,
     )
 }
 
 fn hook_command_with_base(status: &str, base: &str, target: HookInstallTarget) -> String {
-    status_command_with_base(status, &[], false, base, target)
+    status_command_with_base(status, &[], None, base, target)
 }
 
 /// Host commands check the base's mode and owner (the Rust `dir_guard` is the
@@ -251,9 +264,7 @@ fn hook_command_session_id_sandbox(
     field: HookIdentityField,
     publisher: Option<&str>,
 ) -> String {
-    let publisher_guard = publisher.map_or_else(String::new, |name| {
-        format!("[ -z \"${{AOE_AGENT_BIN:-}}\" ] || [ \"$AOE_AGENT_BIN\" = {name} ] || exit 0; ")
-    });
+    let publisher_guard = publisher_guard(publisher);
     let selector = match field {
         HookIdentityField::SessionId => {
             r#"if (.session_id|type)=="string" then .session_id else empty end"#
@@ -328,6 +339,7 @@ mod tests {
             .args(["-c", script])
             .env("AOE_INSTANCE_ID", id)
             .env_remove(crate::hooks::SESSION_SOURCE_ENV)
+            .env_remove("AOE_AGENT_BIN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -730,7 +742,7 @@ mod tests {
             let cmd = status_command_with_base(
                 "running",
                 &["AskUserQuestion".to_string()],
-                false,
+                None,
                 base.to_str().unwrap(),
                 HookInstallTarget::Host,
             );
@@ -786,7 +798,7 @@ mod tests {
                 let cmd = status_command_with_base(
                     "running",
                     waiting_tools,
-                    true,
+                    Some("claude"),
                     base.to_str().unwrap(),
                     target,
                 );
@@ -830,8 +842,13 @@ mod tests {
             let inst = tight_dir(&base.join("bound"));
             std::fs::write(inst.join("status"), "idle").unwrap();
             std::fs::write(inst.join(&leaf), own).unwrap();
-            let cmd =
-                status_command_with_base("running", &[], true, base.to_str().unwrap(), target);
+            let cmd = status_command_with_base(
+                "running",
+                &[],
+                Some("claude"),
+                base.to_str().unwrap(),
+                target,
+            );
             let payload = format!(r#"{{"session_id":"{id}"}}"#);
             run_hook("sh", &cmd, "bound", &payload, |c| {
                 if let Some(env) = env {
@@ -1144,6 +1161,100 @@ mod tests {
                 writes,
                 "{id}"
             );
+        }
+    }
+
+    /// #7067: Grok runs the installed Claude and Cursor hooks after its own for the same event, so
+    /// each agent's hooks may only write in that agent's pane.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn installed_status_hooks_write_only_in_their_own_agents_pane() {
+        use crate::hooks::test_support::{agent_events, read_json, BaseGuard};
+
+        fn commands(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, value) in map {
+                        match value.as_str().filter(|_| key == "command") {
+                            Some(command) => out.push(command.to_string()),
+                            None => commands(value, out),
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    items.iter().for_each(|item| commands(item, out));
+                }
+                _ => {}
+            }
+        }
+
+        let (_guard, base, tmp) = BaseGuard::ready();
+        let status = base.join("pane/status");
+        for tool in ["claude", "cursor", "codex", "gemini", "qwen"] {
+            let agent = crate::agents::get_agent(tool).unwrap();
+            let path = tmp.path().join(format!("{tool}.json"));
+            let events = agent_events(tool, &[]);
+            let target = HookInstallTarget::Host;
+            if agent.sidecar_hooks.is_some() {
+                crate::hooks::install_cursor_hooks_with_events(&path, target, &events).unwrap();
+            } else {
+                crate::hooks::install_hooks(&path, &events, target).unwrap();
+            }
+            let mut installed = Vec::new();
+            commands(&read_json(&path), &mut installed);
+            installed.retain(|command| command.contains("$D/status"));
+            assert!(!installed.is_empty(), "{tool}");
+            for command in installed {
+                // Codex must re-approve a changed hook, so its text carries no guard.
+                assert_eq!(command.contains("AOE_AGENT_BIN"), tool != "codex", "{tool}");
+                for (pane_agent, writes) in [
+                    (Some(agent.binary), true),
+                    // A pane launched before `AOE_AGENT_BIN`.
+                    (None, true),
+                    (Some("grok"), tool == "codex"),
+                ] {
+                    tight_dir(status.parent().unwrap());
+                    std::fs::write(&status, "error").unwrap();
+                    run_hook("sh", &command, "pane", "{}", |c| {
+                        if let Some(agent) = pane_agent {
+                            c.env("AOE_AGENT_BIN", agent);
+                        }
+                    });
+                    assert_eq!(
+                        std::fs::read_to_string(&status).unwrap() != "error",
+                        writes,
+                        "{tool} hook in a {pane_agent:?} pane: {command}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The container exports `AOE_AGENT_BIN` too, and an install from a release without the guard
+    /// names no publisher.
+    #[test]
+    fn sandbox_status_command_writes_only_in_its_publishers_pane() {
+        let tmp = TempDir::new().unwrap();
+        let base = tight_dir(&tmp.path().join("aoe-hooks"));
+        for (id, publisher, pane_agent, writes) in [
+            ("own", Some("claude"), Some("claude"), true),
+            ("other", Some("claude"), Some("grok"), false),
+            ("pane_without_agent_bin", Some("claude"), None, true),
+            ("unnamed_publisher", None, Some("claude"), true),
+        ] {
+            let command = status_command_with_base(
+                "idle",
+                &[],
+                publisher,
+                base.to_str().unwrap(),
+                HookInstallTarget::Sandbox,
+            );
+            run_hook("sh", &command, id, "{}", |c| {
+                if let Some(agent) = pane_agent {
+                    c.env("AOE_AGENT_BIN", agent);
+                }
+            });
+            assert_eq!(base.join(id).join("status").exists(), writes, "{id}");
         }
     }
 
