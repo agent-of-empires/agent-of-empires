@@ -3223,7 +3223,6 @@ async fn stop_daemon_locked(
             && !process.exited()?,
         "Daemon incarnation changed during authorization; preserving serve state"
     );
-    let lifetime_owned = transaction.try_lifetime()?.is_none();
     tracing::info!(target: "serve.shutdown", pid, "sending SIGTERM to daemon");
     process.signal(nix::libc::SIGTERM)?;
     let term_deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
@@ -3245,12 +3244,11 @@ async fn stop_daemon_locked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    if lifetime_owned {
-        anyhow::ensure!(
-            transaction.try_lifetime()?.is_some(),
-            "Daemon retained lifetime ownership after physical exit; preserving serve state"
-        );
-    }
+    // The proven-exited Daemon released its lease. Hold it here so the state is deleted only
+    // while nothing else owns the namespace.
+    let _lifetime = transaction.try_lifetime()?.context(
+        "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
+    )?;
     clear_serve_state(pid);
     if announce {
         println!("Stopped aoe serve daemon (PID {})", pid);

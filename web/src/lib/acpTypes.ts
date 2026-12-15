@@ -701,7 +701,7 @@ export interface AcpState {
   startupRecoveries: number;
   /** `startupRecoveries` as each in-flight prompt was sent, for the refused-launch guard. */
   promptRecoveries: Record<string, number>;
-  /** Adapter compatibility failure; replaces the session view with `StartupErrorScreen`. */
+  /** Adapter compatibility failure; shown as `AdapterCard` at the end of the transcript. */
   incompatibleAgent: IncompatibleAgentDetail | null;
   lastError: string | null;
   /** Derived from `serverTurnActive || inflightPromptIds.length > 0`; never written directly. */

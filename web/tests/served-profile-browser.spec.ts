@@ -180,7 +180,11 @@ for (const origin of ["session", "profiles"] as const) {
       }
       return route.fulfill({ json: { profile: served } });
     });
-    await page.route("**/api/profiles", (route) => route.fulfill({ json: [{ name: served, is_default: true }] }));
+    // The Profiles page offers Rename once there is a second Profile to tell apart.
+    const others = origin === "profiles" ? [{ name: "Beta", is_default: false }] : [];
+    await page.route("**/api/profiles", (route) =>
+      route.fulfill({ json: [{ name: served, is_default: true }, ...others] }),
+    );
     await page.route("**/api/profiles/*/settings", (route) => route.fulfill({ json: {} }));
     await page.route("**/api/profiles/Alpha/rename", (route) => {
       expect(route.request().postDataJSON()).toEqual({ new_name: "Renamed" });
@@ -236,9 +240,11 @@ for (const origin of ["session", "profiles"] as const) {
       await expect(page.getByRole("heading", { name: "Profiles", exact: true })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Alpha", exact: true })).toBeVisible();
     }
-    await page.getByRole("button", { name: "Rename", exact: true }).click();
-    await page.getByPlaceholder("New name", { exact: true }).fill("Renamed");
-    await page.getByPlaceholder("New name", { exact: true }).press("Enter");
+    const nameInput =
+      origin === "session" ? page.getByPlaceholder("New name", { exact: true }) : page.getByLabel("Profile name");
+    await page.getByRole("button", { name: origin === "session" ? "Rename" : "Rename Alpha", exact: true }).click();
+    await nameInput.fill("Renamed");
+    await nameInput.press("Enter");
     await expect.poll(() => held.length).toBeGreaterThan(0);
     await page.getByRole("button", { name: "Go to dashboard" }).click();
     recordWizardReads = true;

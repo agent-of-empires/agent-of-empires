@@ -172,7 +172,6 @@ describe("SettingsView theme tab save routing", () => {
     renderThemeTab();
     await screen.findByText("Idle Decay (minutes)");
     const idle = inputByLabel("Idle Decay (minutes)");
-    // NumberField re-syncs from its prop unless focused, so focus before typing.
     fireEvent.focus(idle);
     fireEvent.change(idle, { target: { value: "5" } });
     fireEvent.blur(idle);
