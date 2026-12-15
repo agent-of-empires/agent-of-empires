@@ -286,8 +286,9 @@ describe("plugin-page-bridge.js", () => {
       win.aoeGesture.claim(pen);
       doc.body.dispatchEvent(new win.Event(end, { bubbles: true }));
       touch(win, "touchstart", doc.body, 5, 5);
-      await flush();
-      expect(posts.filter((p) => p.method === "input.touch").map((p) => p.params?.phase)).toEqual(["start"]);
+      await expect
+        .poll(() => posts.filter((p) => p.method === "input.touch").map((p) => p.params?.phase))
+        .toEqual(["start"]);
     },
   );
 
