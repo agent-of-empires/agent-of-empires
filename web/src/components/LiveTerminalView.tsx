@@ -180,6 +180,8 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Mounted before the socket opens so the first resize counts it. Ctrl shows only while typing; with none
   // left the toolbar renders nothing, so the bar keeps the bottom edge.
   const toolbarKeys = visibleToolbarKeys(webSettings.mobileToolbarKeys, typingInTerminal);
+  // includes() here, not in the bar props: that call makes the compiler reject clearCtrl's memo.
+  const toolbarHasCompose = toolbarKeys.includes("compose");
   const keyRowShown = !readOnly && coarse && showKeyBar && toolbarKeys.length > 0;
   // Under Only with keyboard the row comes and goes like the keyboard, so tmux's grid ignores it, whichever state the
   // first measurement sees. Hiding it gives the pane its height less the bottom gap the typing bar then takes. Under
@@ -738,7 +740,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           secretPrompt={secretPrompt}
           onOpen={openKeyboard}
           onClose={closeKeyboard}
-          onCompose={keyRowShown && toolbarKeys.includes("compose") ? undefined : openCompose}
+          onCompose={keyRowShown && toolbarHasCompose ? undefined : openCompose}
           joystick={
             webSettings.showArrowJoystick ? (
               // Same rule as the key row: a hidden terminal stays mounted, so going inactive ends a drag in progress.
