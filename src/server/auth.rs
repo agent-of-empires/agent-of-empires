@@ -1960,12 +1960,24 @@ mod tests {
             ),
             Row {
                 passphrase: true,
-                reason: "missing",
                 ..row(
                     "bogus login session",
                     API,
                     vec![("cookie", "aoe_session=bogus-session-id".to_string())],
                     0,
+                    None,
+                )
+            },
+            Row {
+                passphrase: true,
+                ..row(
+                    "bogus login session with wrong bearer",
+                    API,
+                    vec![
+                        ("cookie", "aoe_session=bogus-session-id".to_string()),
+                        ("authorization", "Bearer wrong-token".to_string()),
+                    ],
+                    1,
                     None,
                 )
             },
