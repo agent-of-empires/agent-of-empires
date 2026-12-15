@@ -481,34 +481,51 @@ fn the_kept_filter_hint_is_context_aware() {
     );
 }
 
-/// Clearing a filter restores a committed search match that the filter had hidden, and the
-/// next `n` lands on that first match rather than skipping it.
+/// Clearing a filter restores committed search matches that the filter had hidden, and the
+/// next `n` with the cursor off both lands on the first restored match rather than skipping it.
 #[test]
 #[serial]
 fn clearing_a_filter_rescores_the_committed_search() {
-    let mut env = env_with_mixed_rows();
+    let instances = [
+        with_status(Instance::new("match-one", "/tmp/a"), Status::Running),
+        with_status(Instance::new("match-two", "/tmp/b"), Status::Running),
+        with_status(Instance::new("other", "/tmp/c"), Status::Error),
+    ];
+    let mut env = seeded_env(test_home(), &instances, true);
     env.view.handle_key(key(KeyCode::Char('/')), None);
-    for c in "session1".chars() {
+    for c in "match".chars() {
         env.view.handle_key(key(KeyCode::Char(c)), None);
     }
     env.view.handle_key(key(KeyCode::Enter), None);
-    assert_eq!(env.view.search_matches.len(), 1);
+    assert_eq!(env.view.search_matches.len(), 2);
 
     env.view.handle_key(key(KeyCode::Char('F')), None);
-    // Waiting (0), Running (1); session1 is Waiting.
+    // Running (0), Error (1); the Error pick hides both matches.
     env.view.handle_key(key(KeyCode::Down), None);
     env.view.handle_key(key(KeyCode::Char(' ')), None);
     assert!(
         env.view.search_matches.is_empty(),
-        "the pick hides the match"
+        "the pick hides both matches"
     );
     env.view.handle_key(key(KeyCode::Esc), None);
+
+    let other = id_of(&env, "other");
+    let other_row = env
+        .view
+        .session_row(&other)
+        .expect("the other session is listed");
+    env.view.cursor = other_row;
+    env.view.update_selected();
 
     env.view.handle_key(key(KeyCode::Char('c')), None);
     assert_eq!(
         env.view.search_matches.len(),
-        1,
-        "clearing the pick restores the match"
+        2,
+        "clearing the pick restores both matches"
+    );
+    assert!(
+        !env.view.search_matches.contains(&env.view.cursor),
+        "the cursor is off both restored matches"
     );
     env.view.handle_key(key(KeyCode::Char('n')), None);
     assert_eq!(env.view.cursor, env.view.search_matches[0]);

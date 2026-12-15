@@ -11,11 +11,11 @@ use ratatui::widgets::Paragraph;
 use super::{contains, dialog_block, hit, navigate_list, render_dialog_frame, DialogResult};
 use crate::session::Status;
 use crate::tui::components::hint_buttons::HintButtons;
+use crate::tui::components::{prefix_within_width, rendered_width};
 use crate::tui::home::session_filter::{FilterCounts, SessionsFilter};
 use crate::tui::styles::Theme;
 
 const MIN_WIDTH: u16 = 40;
-const MAX_WIDTH: u16 = 62;
 /// The `> ` cursor and `[x] ` mark before the label.
 const PREFIX: usize = 6;
 /// The least space between a label and its count.
@@ -247,7 +247,7 @@ impl SessionFilterDialog {
         self.cursor = self.cursor.min(options);
         let widest = entries
             .iter()
-            .map(|entry| self.label(entry).0.chars().count())
+            .map(|entry| rendered_width(&self.label(entry).0))
             .max()
             .unwrap_or(0);
         let count_width = entries
@@ -255,18 +255,12 @@ impl SessionFilterDialog {
             .map(|entry| self.label(entry).1.to_string().len())
             .max()
             .unwrap_or(1);
-        let width = (widest + PREFIX + COUNT_GAP + count_width + 3) as u16;
-        let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
-        // Two borders, the divider, its `Clear filters` row and the hint row.
-        const CHROME: u16 = 5;
-        // Keep the footer row under the dialog.
-        let height = (entries.len() as u16 + CHROME).min(area.height.saturating_sub(1));
-        let visible = height.saturating_sub(CHROME) as usize;
-        let block = dialog_block(" Filter Sessions ", theme);
-        let (dialog, inner) = render_dialog_frame(frame, area, width, height, block);
-        self.dialog_area = dialog;
-        self.list_area = inner;
-        self.row_rects.clear();
+        let required = widest + PREFIX + COUNT_GAP + count_width + 3;
+        let width = required.clamp(MIN_WIDTH.min(area.width) as usize, area.width as usize) as u16;
+        let inner_width = width.saturating_sub(2) as usize;
+        let label_width = inner_width
+            .saturating_sub(PREFIX + COUNT_GAP + count_width + 1)
+            .max(1);
 
         let mut lines: Vec<(Option<usize>, Line)> = Vec::with_capacity(entries.len());
         let mut option = 0usize;
@@ -288,44 +282,77 @@ impl SessionFilterDialog {
                 Style::default().fg(theme.text)
             };
             let (label, count) = self.label(entry);
+            let count_text = count.to_string();
             let mark = if self.checked(entry) { "[x]" } else { "[ ]" };
-            let mut spans = vec![
-                Span::styled(if selected { "> " } else { "  " }, style),
-                Span::styled(
-                    format!("{mark} "),
-                    if self.checked(entry) {
-                        style.fg(theme.running)
-                    } else {
-                        style
-                    },
-                ),
-            ];
-            match (self.keys.get(option).copied().flatten(), selected) {
-                (Some(letter), _) => push_mnemonic(&mut spans, &label, letter, style, theme),
-                (None, _) => spans.push(Span::styled(label.clone(), style)),
+            let chunks = wrap_label(&label, label_width);
+            let mut mnemonic = self.keys.get(option).copied().flatten();
+            for (at, &chunk) in chunks.iter().enumerate() {
+                let first = at == 0;
+                let last = at + 1 == chunks.len();
+                let mut spans = Vec::new();
+                if first {
+                    spans.push(Span::styled(if selected { "> " } else { "  " }, style));
+                    spans.push(Span::styled(
+                        format!("{mark} "),
+                        if self.checked(entry) {
+                            style.fg(theme.running)
+                        } else {
+                            style
+                        },
+                    ));
+                } else {
+                    spans.push(Span::styled(" ".repeat(PREFIX), style));
+                }
+                match mnemonic {
+                    Some(letter) if chunk.chars().any(|c| c.eq_ignore_ascii_case(&letter)) => {
+                        push_mnemonic(&mut spans, chunk, letter, style, theme);
+                        mnemonic = None;
+                    }
+                    _ => spans.push(Span::styled(chunk.to_string(), style)),
+                }
+                if last {
+                    let used = PREFIX + rendered_width(chunk) + count_text.len();
+                    let pad = inner_width.saturating_sub(used).saturating_sub(1);
+                    spans.push(Span::styled(" ".repeat(pad), style));
+                    spans.push(Span::styled(count_text.clone(), style.fg(theme.hint)));
+                }
+                lines.push((Some(option), Line::from(spans)));
             }
-            let used = PREFIX + label.chars().count() + count.to_string().len();
-            let pad = (inner.width as usize)
-                .saturating_sub(used)
-                .saturating_sub(1);
-            spans.push(Span::styled(" ".repeat(pad), style));
-            spans.push(Span::styled(count.to_string(), style.fg(theme.hint)));
-            lines.push((Some(option), Line::from(spans)));
             option += 1;
         }
 
-        // Scroll only when the list is taller than the dialog, keeping the cursor's line in view.
-        let cursor_line = lines
+        // Two borders, the divider, its `Clear filters` row and the hint row.
+        const CHROME: u16 = 5;
+        // Keep the footer row under the dialog.
+        let height = (lines.len() as u16 + CHROME).min(area.height.saturating_sub(1));
+        let visible = height.saturating_sub(CHROME) as usize;
+        let block = dialog_block(" Filter Sessions ", theme);
+        let (dialog, inner) = render_dialog_frame(frame, area, width, height, block);
+        self.dialog_area = dialog;
+        self.list_area = inner;
+        self.row_rects.clear();
+
+        // Scroll only when the list is taller than the dialog, keeping the cursor's lines in view.
+        let cursor_start = lines
             .iter()
             .position(|(option, _)| *option == Some(self.cursor))
             .unwrap_or(lines.len());
+        let cursor_end = lines
+            .iter()
+            .rposition(|(option, _)| *option == Some(self.cursor))
+            .unwrap_or(cursor_start);
         let first = if lines.len() <= visible {
             0
         } else {
             let last = lines.len() - visible;
-            let first = self.scroll.min(last).min(cursor_line);
-            if cursor_line >= first + visible {
-                (cursor_line + 1 - visible).min(last)
+            let first = self.scroll.min(last).min(cursor_start);
+            if cursor_end >= first + visible {
+                let keep_from = if cursor_end - cursor_start < visible {
+                    cursor_end + 1 - visible
+                } else {
+                    cursor_start
+                };
+                keep_from.min(last)
             } else {
                 first
             }
@@ -375,6 +402,27 @@ impl SessionFilterDialog {
             Alignment::Left,
         );
     }
+}
+
+/// Split `label` into lines of at most `width` display cells so no text is clipped.
+fn wrap_label(label: &str, width: usize) -> Vec<&str> {
+    if label.is_empty() {
+        return vec![""];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = label;
+    while !rest.is_empty() {
+        let chunk = prefix_within_width(rest, width);
+        if chunk.is_empty() {
+            let end = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            chunks.push(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            chunks.push(chunk);
+            rest = &rest[chunk.len()..];
+        }
+    }
+    chunks
 }
 
 /// Add one more value of a section, or take it out.
@@ -428,6 +476,79 @@ fn push_mnemonic<'a>(
 mod tests {
     use super::*;
     use crate::tui::dialogs::test_keys::key;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// Long labels wrap into chunks that join back to the label and fit the dialog.
+    #[test]
+    fn long_labels_wrap_without_losing_text() {
+        let label = "repo-with-a-very-long-name-that-needs-wrapping";
+        for width in [1, 8, 20, 40] {
+            let chunks = wrap_label(label, width);
+            assert_eq!(chunks.concat(), label, "width {width}");
+            assert!(
+                chunks.iter().all(|chunk| rendered_width(chunk) <= width),
+                "width {width}: {chunks:?}"
+            );
+        }
+        assert!(wrap_label(label, 20).len() > 1);
+    }
+
+    /// The dialog widens past 62 columns on a wide terminal, and a label wider than the
+    /// dialog wraps so its full text stays visible from the keyboard.
+    #[test]
+    fn long_labels_stay_complete_and_distinguishable() {
+        let long_a = format!("repo-{}", "a".repeat(90));
+        let long_b = format!("repo-{}", "b".repeat(90));
+        let counts = FilterCounts {
+            statuses: vec![(Status::Running, 1)],
+            agents: vec![],
+            projects: vec![
+                (long_a.clone(), format!("/tmp/{long_a}"), 1),
+                (long_b.clone(), format!("/tmp/{long_b}"), 1),
+            ],
+        };
+        let theme = crate::tui::styles::load_theme("empire");
+
+        let mut dialog = SessionFilterDialog::new(SessionsFilter::default(), counts.clone());
+        let mut terminal = Terminal::new(TestBackend::new(200, 30)).unwrap();
+        terminal
+            .draw(|frame| dialog.render(frame, frame.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dialog.dialog_area.width > 62, "the dialog widens");
+        assert!(screen.contains(&long_a), "full label a\n{screen}");
+        assert!(screen.contains(&long_b), "full label b\n{screen}");
+
+        let mut dialog = SessionFilterDialog::new(SessionsFilter::default(), counts);
+        let mut terminal = Terminal::new(TestBackend::new(50, 30)).unwrap();
+        terminal
+            .draw(|frame| dialog.render(frame, frame.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = dialog.dialog_area;
+        let mut inner = String::new();
+        for y in area.y + 1..area.bottom() - 1 {
+            for x in area.x + 1..area.right() - 1 {
+                inner.extend(
+                    buffer[(x, y)]
+                        .symbol()
+                        .chars()
+                        .filter(|c| !c.is_whitespace()),
+                );
+            }
+        }
+        assert!(inner.contains(&long_a), "complete label a\n{inner}");
+        assert!(inner.contains(&long_b), "complete label b\n{inner}");
+    }
 
     /// A label that starts with `j` or `k` must not take a navigation key, and none takes `c`.
     #[test]

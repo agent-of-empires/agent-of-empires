@@ -3775,18 +3775,7 @@ impl HomeView {
                 if self.search_matches.is_empty() {
                     return None;
                 }
-                let on_match = self
-                    .search_matches
-                    .get(self.search_match_index)
-                    .is_some_and(|&row| row == self.cursor);
-                if on_match {
-                    self.search_match_index =
-                        (self.search_match_index + 1) % self.search_matches.len();
-                } else {
-                    // The cursor left the match, or rescoring after a filter change restored
-                    // matches: start at the first one instead of skipping it.
-                    self.search_match_index = 0;
-                }
+                self.search_match_index = (self.search_match_index + 1) % self.search_matches.len();
                 self.cursor = self.search_matches[self.search_match_index];
                 self.update_selected();
             }
@@ -8281,9 +8270,14 @@ impl HomeView {
     /// `search_matches` keeps stale indices, and `n`/`N` jumps to the wrong sessions
     /// (#2676).
     pub(super) fn rebuild_flat_items(&mut self) {
+        let had_matches = !self.search_matches.is_empty();
         self.refresh_flat_items();
         if !self.search_query.value().is_empty() {
             self.refresh_search_matches();
+            if !had_matches && !self.search_matches.is_empty() {
+                // The next `n` increments to the first restored match instead of skipping it.
+                self.search_match_index = self.search_matches.len() - 1;
+            }
         }
     }
 
