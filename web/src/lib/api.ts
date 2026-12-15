@@ -1355,7 +1355,7 @@ export interface PluginPage {
   deep_link?: boolean;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
-  /** The page offers split view, showing the session it opens below itself. Absent on older daemons. */
+  /** The page offers split view for the session it opens. Absent on older daemons. */
   split_view?: boolean;
 }
 

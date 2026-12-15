@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ExternalLink, Maximize2, Minimize2, PanelBottom, X } from "lucide-react";
+import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, PanelBottom, Rows2, X } from "lucide-react";
 import {
   fetchPluginUiState,
   fetchPluginSessions,
@@ -27,6 +27,7 @@ import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { usePersistedFlag } from "../usePersistedFlag";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { setSplitPaneSession } from "../../lib/splitPaneSession";
@@ -61,7 +62,28 @@ interface PageHost {
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
 }
 
-const SPLIT_HEIGHT_KEY = "aoe-plugin-page-split-height";
+/** Where split view puts the session. Each side keeps its own size, per browser because it fits a screen. */
+const SPLIT_SIDES = {
+  below: {
+    storageKey: "aoe-plugin-page-split-height",
+    size: "height",
+    separator: "horizontal",
+    cursor: "row-resize",
+    growKey: "ArrowUp",
+    shrinkKey: "ArrowDown",
+  },
+  beside: {
+    storageKey: "aoe-plugin-page-split-width",
+    size: "width",
+    separator: "vertical",
+    cursor: "col-resize",
+    growKey: "ArrowLeft",
+    shrinkKey: "ArrowRight",
+  },
+} as const;
+type SplitSide = keyof typeof SPLIT_SIDES;
+// Narrower, two columns are too tight and the session goes below whatever the viewer chose.
+const BESIDE_MEDIA_QUERY = "(min-width: 1024px)";
 const DEFAULT_SPLIT = 0.5;
 const MIN_SPLIT = 0.2;
 const MAX_SPLIT = 0.8;
@@ -70,6 +92,11 @@ const SPLIT_STEP = 0.05;
 const FRAME_LOAD_TIMEOUT_MS = 15_000;
 // Rounded so arrow steps land on whole percents.
 const clampSplit = (f: number) => Math.round(Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, f)) * 100) / 100;
+
+function loadSplit(side: SplitSide): number {
+  const saved = parseFloat(safeGetItem(SPLIT_SIDES[side].storageKey) ?? "");
+  return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
+}
 
 /** By route, not just id, so a session the dashboard has not loaded, such as one in Trash, still opens. */
 function navigateToSession(id: string) {
@@ -192,11 +219,14 @@ export function PluginPageView({
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
 
-  // Split view, for a page that declares it: the page's openSession fills a bottom pane instead of leaving the page.
+  // Split view, for a page that declares it: the page's openSession fills a second pane instead of leaving the page.
   const wide = useIsWideViewport();
   const splittable = wide && !!page?.split_view;
   const [splitPref, toggleSplit] = usePersistedFlag(`aoe-plugin-page-split:${pluginId}/${pageId}`, false);
   const splitOn = splittable && splitPref;
+  const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
+  const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
+  const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
@@ -386,8 +416,9 @@ export function PluginPageView({
     body = (
       <SplitLayout
         split={split}
+        side={side}
         maximized={maximized}
-        top={(dragging) => (
+        page={(dragging) => (
           <iframe
             key={attempt}
             ref={attachFrame}
@@ -403,7 +434,7 @@ export function PluginPageView({
             data-testid="plugin-page-frame"
           />
         )}
-        bottom={
+        session={
           shown ? (
             <SessionPane
               session={renderSession()}
@@ -426,7 +457,11 @@ export function PluginPageView({
         title={page?.title ?? pageId}
         onBack={onBack}
         placement={pages == null ? null : page?.placement === "sidebar" ? "sidebar" : "header"}
-        split={splittable ? { on: splitOn, toggle: toggleSplit } : null}
+        split={
+          splittable
+            ? { on: splitOn, toggle: toggleSplit, side, toggleSide: splitOn && roomForBeside ? toggleBeside : null }
+            : null
+        }
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
@@ -435,20 +470,46 @@ export function PluginPageView({
   );
 }
 
-function SplitToggle({ split }: { split: { on: boolean; toggle: () => void } }) {
+interface SplitControl {
+  on: boolean;
+  toggle: () => void;
+  side: SplitSide;
+  /** Null while there is nothing to place, or no room to place it beside. */
+  toggleSide: (() => void) | null;
+}
+
+const SPLIT_BUTTON =
+  "w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50";
+
+function SplitControls({ split }: { split: SplitControl }) {
+  const beside = split.side === "beside";
+  const SplitIcon = beside ? Columns2 : PanelBottom;
+  const SideIcon = beside ? Rows2 : Columns2;
+  const sideLabel = beside ? "Show session below" : "Show session beside";
   return (
-    <button
-      type="button"
-      onClick={split.toggle}
-      className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-md cursor-pointer transition-colors hover:bg-surface-700/50 ${
-        split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"
-      }`}
-      aria-label="Split view"
-      aria-pressed={split.on}
-      title="Split view"
-    >
-      <PanelBottom className="size-4" strokeWidth={1.5} aria-hidden="true" />
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={split.toggle}
+        className={`${SPLIT_BUTTON} ${split.on ? "text-brand-400" : "text-text-dim hover:text-text-secondary"}`}
+        aria-label="Split view"
+        aria-pressed={split.on}
+        title="Split view"
+      >
+        <SplitIcon className="size-4" strokeWidth={1.5} aria-hidden="true" />
+      </button>
+      {split.toggleSide && (
+        <button
+          type="button"
+          onClick={split.toggleSide}
+          className={`${SPLIT_BUTTON} text-text-dim hover:text-text-secondary`}
+          aria-label={sideLabel}
+          title={sideLabel}
+        >
+          <SideIcon className="size-4" strokeWidth={1.5} aria-hidden="true" />
+        </button>
+      )}
+    </>
   );
 }
 
@@ -463,7 +524,7 @@ function PageHeader({
   title: string;
   onBack: () => void;
   placement: "header" | "sidebar" | null;
-  split: { on: boolean; toggle: () => void } | null;
+  split: SplitControl | null;
 }) {
   const slot = useHeaderPageSlot();
   if (placement === null) return null;
@@ -477,12 +538,12 @@ function PageHeader({
         >
           {title}
         </span>
-        {split && <SplitToggle split={split} />}
+        {split && <SplitControls split={split} />}
       </>,
       slot,
     );
   }
-  if (slot) return split ? createPortal(<SplitToggle split={split} />, slot) : null;
+  if (slot) return split ? createPortal(<SplitControls split={split} />, slot) : null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button
@@ -498,58 +559,62 @@ function PageHeader({
   );
 }
 
-/** The top pane stays at one tree position, so toggling the split never reloads the page frame. */
+/** Both panes keep their tree position, so toggling or moving the split never reloads the page frame, and moving it
+ *  never remounts the session. */
 function SplitLayout({
   split,
+  side,
   maximized,
-  top,
-  bottom,
+  page,
+  session,
 }: {
   split: boolean;
-  /** The session pane takes the whole height; the page stays mounted, hidden. */
+  side: SplitSide;
+  /** The session pane takes the whole split; the page stays mounted, hidden. */
   maximized: boolean;
-  top: (dragging: boolean) => ReactNode;
-  bottom: ReactNode;
+  page: (dragging: boolean) => ReactNode;
+  session: ReactNode;
 }) {
-  const [fraction, setFraction] = useState(() => {
-    const saved = parseFloat(safeGetItem(SPLIT_HEIGHT_KEY) ?? "");
-    return Number.isFinite(saved) ? clampSplit(saved) : DEFAULT_SPLIT;
-  });
+  const { storageKey, size, separator, cursor, growKey, shrinkKey } = SPLIT_SIDES[side];
+  const [fractions, setFractions] = useState(() => ({ below: loadSplit("below"), beside: loadSplit("beside") }));
+  const fraction = fractions[side];
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  const latest = useRef(fraction);
 
   const settle = (next: number) => {
-    latest.current = next;
-    setFraction(next);
-    safeSetItem(SPLIT_HEIGHT_KEY, String(next));
+    setFractions((f) => ({ ...f, [side]: next }));
+    safeSetItem(storageKey, String(next));
     // Terminals re-fit on resize.
     window.dispatchEvent(new Event("resize"));
   };
   const percent = Math.round(fraction * 100);
   const keySteps: Record<string, number> = {
-    ArrowUp: fraction + SPLIT_STEP,
-    ArrowDown: fraction - SPLIT_STEP,
+    [growKey]: fraction + SPLIT_STEP,
+    [shrinkKey]: fraction - SPLIT_STEP,
     Home: MIN_SPLIT,
     End: MAX_SPLIT,
   };
 
   useEffect(() => {
     if (!dragging) return;
+    let latest: number | null = null;
     const onMove = (e: MouseEvent) => {
       const rect = ref.current?.getBoundingClientRect();
-      if (!rect?.height) return;
-      latest.current = clampSplit((rect.bottom - e.clientY) / rect.height);
-      setFraction(latest.current);
+      if (!rect?.[size]) return;
+      const next = clampSplit(
+        size === "width" ? (rect.right - e.clientX) / rect.width : (rect.bottom - e.clientY) / rect.height,
+      );
+      latest = next;
+      setFractions((f) => ({ ...f, [side]: next }));
     };
     const onUp = () => {
       setDragging(false);
-      safeSetItem(SPLIT_HEIGHT_KEY, String(latest.current));
+      if (latest !== null) safeSetItem(storageKey, String(latest));
       window.dispatchEvent(new Event("resize"));
     };
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
-    document.body.style.cursor = "row-resize";
+    document.body.style.cursor = cursor;
     document.body.style.userSelect = "none";
     return () => {
       document.removeEventListener("mousemove", onMove);
@@ -557,22 +622,22 @@ function SplitLayout({
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
     };
-  }, [dragging]);
+  }, [dragging, side, size, storageKey, cursor]);
 
   // Terminals re-fit on resize.
   useEffect(() => {
     window.dispatchEvent(new Event("resize"));
-  }, [maximized]);
+  }, [maximized, side]);
 
   return (
-    <div ref={ref} className="flex-1 min-h-0 flex flex-col">
-      <div className={maximized ? "hidden" : "flex-1 min-h-0 flex flex-col"}>{top(dragging)}</div>
+    <div ref={ref} className={`flex-1 min-h-0 flex ${side === "below" ? "flex-col" : ""}`}>
+      <div className={maximized ? "hidden" : "flex-1 min-w-0 min-h-0 flex flex-col"}>{page(dragging)}</div>
       {split && (
         <>
           <div
             hidden={maximized}
             role="separator"
-            aria-orientation="horizontal"
+            aria-orientation={separator}
             aria-label="Resize split"
             aria-valuemin={MIN_SPLIT * 100}
             aria-valuemax={MAX_SPLIT * 100}
@@ -589,14 +654,14 @@ function SplitLayout({
               e.preventDefault();
               settle(clampSplit(next));
             }}
-            className="h-1 shrink-0 cursor-row-resize bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500"
+            className={`${side === "below" ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize"} shrink-0 bg-surface-700/60 hover:bg-brand-600/50 transition-colors duration-75 focus-visible:outline-none focus-visible:bg-brand-500`}
           />
           <div
             className="shrink-0 min-h-0 flex flex-col overflow-hidden"
-            style={{ height: maximized ? "100%" : `${percent}%` }}
+            style={{ [size]: maximized ? "100%" : `${percent}%` }}
             data-testid="plugin-page-split-session"
           >
-            {bottom}
+            {session}
           </div>
         </>
       )}

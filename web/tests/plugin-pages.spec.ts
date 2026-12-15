@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
+import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks";
+import { lastResizeCols } from "./helpers/liveTerminal";
 import type { Page } from "@playwright/test";
 
 const PAGE = {
@@ -522,6 +524,75 @@ test.describe("Plugin pages (#4460)", () => {
 
     await page.getByRole("button", { name: "Open full" }).click();
     await expect(page).toHaveURL("/session/sess-a");
+  });
+
+  test("split view moves the session beside the page and back without reloading either", async ({ page }) => {
+    await installTerminalSpies(page);
+    await mockApis(page, [PAGE]);
+    const live = await mockTerminalApis(page, { sessionFields: { id: "sess-a", title: "Ethiopians" } });
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
+    );
+
+    await page.goto("/plugins/acme.kit/board");
+    await expect.poll(() => latestReport(page, "results")).toBeTruthy();
+    const frame = page.frames().find((f) => new URL(f.url()).pathname === PAGE.url)!;
+    await frame.evaluate("window.kept = true");
+    await page.getByRole("button", { name: "Split view" }).click();
+    await frame.evaluate("call('openSession', { id: 'sess-a' })");
+    await live.waitForLiveReady();
+    await page.locator("[data-live-terminal]").first().click();
+    await page.keyboard.type("draft");
+    await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("draft");
+    await live.pushLiveFrame({ content: `$ draft\n${"\n".repeat(23)}`, rows: 24, history: 0 });
+    const sockets = await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__);
+
+    const pageBox = async () => (await page.getByTestId("plugin-page-frame").boundingBox())!;
+    const paneBox = async () => (await page.getByTestId("plugin-page-split-session").boundingBox())!;
+    const divider = page.getByRole("separator", { name: "Resize split" });
+    const belowCols = lastResizeCols(live)!;
+    const below = await paneBox();
+    expect(below.y).toBeGreaterThanOrEqual((await pageBox()).y + (await pageBox()).height);
+
+    await page.getByRole("button", { name: "Show session beside" }).click();
+    await expect(divider).toHaveAttribute("aria-orientation", "vertical");
+    const [left, right] = [await pageBox(), await paneBox()];
+    expect(right.x).toBeGreaterThanOrEqual(left.x + left.width);
+    expect(right.width).toBeGreaterThan(600);
+    expect(right.height).toBe(left.height);
+    expect(right.height).toBeGreaterThan(below.height * 1.5);
+    await expect.poll(() => lastResizeCols(live)!).toBeLessThan(belowCols);
+    const besideCols = lastResizeCols(live)!;
+
+    // Leftwards, over the frame, which must not swallow the drag.
+    const handle = (await divider.boundingBox())!;
+    await page.mouse.move(handle.x + 2, handle.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(handle.x - 200, handle.y + 200, { steps: 5 });
+    await page.mouse.up();
+    expect((await paneBox()).width).toBeGreaterThan(right.width + 180);
+    await expect.poll(() => lastResizeCols(live)!).toBeGreaterThan(besideCols);
+
+    await page.getByRole("button", { name: "Maximize session" }).click();
+    await page.getByRole("button", { name: "Restore split" }).click();
+
+    // Too narrow for two columns: below, with the choice kept for a wider window.
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
+    await expect(page.getByRole("button", { name: /^Show session/ })).toHaveCount(0);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(divider).toHaveAttribute("aria-orientation", "vertical");
+
+    await page.getByRole("button", { name: "Show session below" }).click();
+    await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
+    expect((await paneBox()).height).toBe(below.height);
+
+    expect(await frame.evaluate("window.kept")).toBe(true);
+    await expect(page.locator("[data-live-content]").first()).toContainText("$ draft");
+    await page.locator("[data-live-terminal]").first().click();
+    await page.keyboard.type("ed");
+    await expect.poll(() => Buffer.concat(live.liveInput).toString()).toBe("drafted");
+    expect(await page.evaluate(() => (window as typeof window & { __WS_COUNT__: number }).__WS_COUNT__)).toBe(sockets);
   });
 
   test("split pane offers Retry when the Trash read for the opened session fails", async ({ page }) => {

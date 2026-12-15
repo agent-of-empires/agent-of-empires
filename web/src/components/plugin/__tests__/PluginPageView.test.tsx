@@ -15,6 +15,7 @@ import type { SessionMenuRequest } from "../PluginSessionMenu";
 
 const h = vi.hoisted(() => ({
   wide: true,
+  roomForBeside: true,
   pages: null as PluginPage[] | null,
   mint: vi.fn<(url: string) => Promise<boolean>>(),
   sessions: vi.fn(),
@@ -27,6 +28,7 @@ const h = vi.hoisted(() => ({
   renderSessionMenu: vi.fn<(request: SessionMenuRequest) => ReactNode>(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
+vi.mock("../../../hooks/useMediaQuery", () => ({ useMediaQuery: () => h.roomForBeside }));
 vi.mock("../../../lib/sessionRoute", () => ({
   requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
@@ -127,6 +129,7 @@ beforeEach(() => {
   h.openSession.mockReset();
   h.openTab.mockReset();
   h.wide = true;
+  h.roomForBeside = true;
   h.renderSession.mockReset().mockImplementation((id) => ({ title: `Title ${id}`, view: <p>session {id}</p> }));
   h.renderSessionMenu.mockReset().mockReturnValue(null);
   localStorage.clear();
@@ -671,6 +674,71 @@ describe("PluginPageView", () => {
     fireEvent.keyDown(divider, { key: "Home" });
     expect(pane.style.height).toBe("20%");
     expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.2");
+  });
+
+  it("shows the session beside the page when chosen, remembered per page and sized apart from below", async () => {
+    const { frame, request, rerender } = await readyFrame();
+    expect(screen.queryByRole("button", { name: "Show session beside" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await request({ aoeBridge: 1, id: 2, method: "openSession", params: { id: "s" } });
+    const pane = screen.getByTestId("plugin-page-split-session");
+    const view = screen.getByText("session s");
+    const divider = screen.getByRole("separator", { name: "Resize split" });
+    expect(divider.getAttribute("aria-orientation")).toBe("horizontal");
+    fireEvent.keyDown(divider, { key: "ArrowUp" });
+    expect(pane.style.height).toBe("55%");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show session beside" }));
+    expect(localStorage.getItem("aoe-plugin-page-split-beside:acme.kit/board")).toBe("true");
+    expect(divider.getAttribute("aria-orientation")).toBe("vertical");
+    expect([pane.style.width, pane.style.height]).toEqual(["50%", ""]);
+    // The other axis' arrows do nothing.
+    fireEvent.keyDown(divider, { key: "ArrowUp" });
+    expect(pane.style.width).toBe("50%");
+    fireEvent.keyDown(divider, { key: "ArrowLeft" });
+    expect(pane.style.width).toBe("55%");
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    expect(pane.style.width).toBe("45%");
+    fireEvent.keyDown(divider, { key: "End" });
+    expect(pane.style.width).toBe("80%");
+    fireEvent.keyDown(divider, { key: "Home" });
+    expect(pane.style.width).toBe("20%");
+
+    pane.parentElement!.getBoundingClientRect = () => ({ right: 1000, width: 1000 }) as DOMRect;
+    fireEvent.mouseDown(divider);
+    fireEvent.mouseMove(document, { clientX: 700 });
+    fireEvent.mouseUp(document);
+    expect(pane.style.width).toBe("30%");
+    expect(localStorage.getItem("aoe-plugin-page-split-width")).toBe("0.3");
+    expect(localStorage.getItem("aoe-plugin-page-split-height")).toBe("0.55");
+
+    fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+    expect(pane.style.width).toBe("100%");
+    fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+
+    // Without room for two columns it goes below, the choice kept.
+    h.roomForBeside = false;
+    rerender(<Host />);
+    expect([pane.style.width, pane.style.height]).toEqual(["", "55%"]);
+    expect(screen.queryByRole("button", { name: /^Show session/ })).toBeNull();
+    h.roomForBeside = true;
+    rerender(<Host />);
+    expect(pane.style.width).toBe("30%");
+
+    expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
+    expect(screen.getByText("session s")).toBe(view);
+  });
+
+  it("reopens a page with the side its viewer chose", async () => {
+    localStorage.setItem("aoe-plugin-page-split:acme.kit/board", "true");
+    localStorage.setItem("aoe-plugin-page-split-beside:acme.kit/board", "true");
+    localStorage.setItem("aoe-plugin-page-split-width", "0.35");
+    await readyFrame();
+    expect(screen.getByTestId("plugin-page-split-session").style.width).toBe("35%");
+    fireEvent.click(screen.getByRole("button", { name: "Show session below" }));
+    expect(localStorage.getItem("aoe-plugin-page-split-beside:acme.kit/board")).toBe("false");
+    expect(screen.getByTestId("plugin-page-split-session").style.height).toBe("50%");
   });
 
   it("opens the host session menu at the frame's offset and replies with the pick", async () => {
