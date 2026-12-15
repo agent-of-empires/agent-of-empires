@@ -1400,7 +1400,7 @@
         "web/src/components/settings/SettingsRedirect.tsx",
         "web/src/components/SettingsView.tsx"
       ],
-      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303."
+      "notes": "One route table drives the sidebar, the phone list, CityHall's nav, search locations and the redirects from earlier tab ids and ?field=. #5303. A page that appears late doesn't swap the page in use, and an empty /api/suggestions answer moves focus from Suggestions to the fallback page's button. #6997."
     },
     {
       "id": "suggestions.review-and-start",
@@ -1490,9 +1490,10 @@
         "web/src/components/settings/TemplateEditor.tsx",
         "web/src/components/settings/suggestionsShared.tsx",
         "web/src/components/settings/useSuggestionsSnapshot.ts",
-        "web/src/lib/suggestionTemplate.ts"
+        "web/src/lib/suggestionTemplate.ts",
+        "web/src/components/SettingsView.tsx"
       ],
-      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it."
+      "notes": "Each kind opens its own preset editor, and a save that lands after leaving it does not close the next. Auto start is off until the warning about running an agent on other people's text is accepted, and a kind with it on says so on its row with both caps: items per refresh and Sessions in flight per Project (SuggestionsSettings.test.tsx). Opening the editor or Linked repos moves focus into it, and going back returns focus to the Edit button that opened it. An empty /api/suggestions answer that withdraws the focused Suggestions button moves focus to Theme in Chromium, and leaves it alone once it has left for the body. #6997."
     },
     {
       "id": "settings.worktrees-page",
@@ -7425,7 +7426,7 @@
         "src/hooks/__tests__/useSettingsCommands.test.tsx"
       ],
       "components": ["web/src/components/SettingsView.tsx"],
-      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415."
+      "notes": "Idle & sleep (Keep Sessions running, the systemd section) shows only when /api/about reports platform linux, with no Linux only tag. The spec drives Linux and macOS Daemons through the sidebar, Settings search, the command palette (App's platform wiring) and a direct link, and a slow /api/about with the Settings code already loaded, which draws no other page first, and at desktop and phone widths a Retry that brings Idle & sleep after a failed /api/about, which keeps the page in use and its focus. An unknown platform hiding the page, its fields and its palette entries is pinned by the Vitest files listed. #6415, #6997."
     },
     {
       "id": "settings.search-empty-state",
