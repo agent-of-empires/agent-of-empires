@@ -3078,6 +3078,56 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         );
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn a_stale_running_hook_stays_running_without_a_pane_detector() {
+        const PROFILE: &str = "stale-running-hook-detector-test";
+        const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(901);
+
+        for (tool, expect_running) in [("detectorless-agent", true), ("kiro", false)] {
+            let _registry = install_status_rules(PROFILE, tool, Vec::new());
+
+            let mut inst = Instance::new("stale-running", "/tmp/stale-running");
+            inst.source_profile = PROFILE.to_string();
+            inst.tool = tool.to_string();
+            inst.status = Status::Running;
+            assert!(
+                !tmux::detect::has_manifest(tool),
+                "fixture invariant: {tool} must be on the legacy hook path"
+            );
+            assert_eq!(
+                crate::agents::get_agent(tool).is_some(),
+                tool == "kiro",
+                "fixture invariant: only kiro has a hand-written detector"
+            );
+            write_hook_status(&inst.id, "running");
+            let status_file = crate::hooks::hook_status_dir(&inst.id)
+                .expect("hook dir")
+                .join("status");
+            std::fs::File::options()
+                .write(true)
+                .open(&status_file)
+                .expect("open status file")
+                .set_modified(std::time::SystemTime::now() - STALE_AGE)
+                .expect("age the hook write");
+
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let guard = crate::tmux::SessionCacheGuard::capture();
+            guard.force_present(&[name.as_str()]);
+
+            let metadata = agent_pane_metadata(tool, None);
+            inst.update_status_with_metadata_inner(Some(&metadata), None);
+            crate::hooks::cleanup_hook_status_dir(&inst.id);
+
+            assert_eq!(
+                inst.status == Status::Running,
+                expect_running,
+                "{tool}: a stale `running` hook polled to {:?}",
+                inst.status
+            );
+        }
+    }
+
     /// the legacy hook path cleared `last_error` unconditionally, so an `error` write landed a row
     /// on Error with no explanation to render and no `last_error` for the 30s error re-check
     /// throttle to key on.
