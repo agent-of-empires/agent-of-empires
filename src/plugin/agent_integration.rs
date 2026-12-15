@@ -279,17 +279,26 @@ pub fn catalog<'a, 'b, 'c>(
     )
 }
 
-/// [`catalog`] for the plugins [`super::LoadedPlugin::held_by_remote`] keeps inactive.
+/// [`catalog`] for the plugins [`super::LoadedPlugin::held_by_remote`] keeps inactive: only the
+/// agents lifting the hold would make runnable, so a tool an active plugin also declares, which
+/// would then collide, is left out.
 pub fn remote_held_catalog<'a, 'b, 'c>(
     registry: &'a super::PluginRegistry,
     builtin_names: impl IntoIterator<Item = &'b str>,
     custom_names: impl IntoIterator<Item = &'c str>,
 ) -> Vec<PluginAgent<'a>> {
-    let held = registry
+    let lifted = registry
         .all()
         .iter()
-        .filter(|plugin| plugin.held_by_remote());
-    unique_candidates(plugin_agents(held), builtin_names, custom_names)
+        .filter(|plugin| plugin.active() || plugin.held_by_remote());
+    unique_candidates(plugin_agents(lifted), builtin_names, custom_names)
+        .into_iter()
+        .filter(|agent| {
+            registry
+                .get(agent.plugin)
+                .is_some_and(super::LoadedPlugin::held_by_remote)
+        })
+        .collect()
 }
 
 /// Why `agent` cannot run here, for a create that names it and for the agent list.
