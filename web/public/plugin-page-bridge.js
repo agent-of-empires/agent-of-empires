@@ -2,7 +2,6 @@
 // The dashboard decides; this file never names an action.
 (function () {
   var port = null;
-  var seq = 0;
   var channels = [];
   var claimed = typeof WeakSet === "function" ? new WeakSet() : null;
   var watched = typeof WeakSet === "function" ? new WeakSet() : null;
@@ -35,9 +34,8 @@
   var TEXTLESS = ["n", "a", "D", "s", "?"];
 
   function post(method, params) {
-    if (!port) return;
-    seq += 1;
-    port.postMessage({ aoeBridge: 1, id: "g" + seq, method: method, params: params });
+    // No id: the host sends no reply, so a hint never reaches the page's own handler.
+    if (port) port.postMessage({ aoeBridge: 1, method: method, params: params });
   }
 
   function onPortMessage(e) {

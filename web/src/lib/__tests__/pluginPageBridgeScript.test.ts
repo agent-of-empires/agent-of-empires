@@ -119,7 +119,9 @@ describe("plugin-page-bridge.js", () => {
     expect(new win.MessageEvent("message", { source: realParent }).source).toBe(win.parent);
     touch(win, "touchstart", win.document.body, 12, 8);
     await flush();
-    expect(posts.at(-1)).toMatchObject({ method: "input.touch", id: "g1" });
+    expect(posts.at(-1)).toMatchObject({ method: "input.touch" });
+    // An id would draw a reply into the page's own handler, where it could match a pending request.
+    expect(posts.at(-1)).not.toHaveProperty("id");
   });
 
   it("sends scroll room, and drops an opt-out and a claim", async () => {

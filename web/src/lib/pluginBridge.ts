@@ -15,7 +15,8 @@ export type BridgeErrorCode =
 export type BridgeId = string | number;
 
 export interface BridgeRequest {
-  id: BridgeId;
+  /** Absent only on an input hint, which then gets no reply. */
+  id?: BridgeId;
   method: string;
   params: Record<string, unknown>;
 }
@@ -75,9 +76,10 @@ export function parseRequest(data: unknown): BridgeRequest | null {
   if (!isRecord(data) || data.aoeBridge !== BRIDGE_VERSION) return null;
   const { id, method, params } = data;
   const validId = (isText(id) && id.length <= 128) || (typeof id === "number" && Number.isFinite(id));
-  if (!validId || !isText(method)) return null;
+  if (!isText(method)) return null;
+  if (!validId && !(id === undefined && method.startsWith("input."))) return null;
   if (params !== undefined && !isRecord(params)) return null;
-  return { id, method, params: params ?? {} };
+  return { ...(validId && { id }), method, params: params ?? {} };
 }
 
 type Parse = (params: Record<string, unknown>) => BridgeCall | null;

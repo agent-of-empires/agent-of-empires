@@ -19,6 +19,7 @@ import {
   resolveRequest,
   themePayload,
   type BridgeCall,
+  type BridgeId,
 } from "../../lib/pluginBridge";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
@@ -364,9 +365,12 @@ export function PluginPageView({
     const serve = (channel: MessagePort) => (e: MessageEvent) => {
       const call = parseRequest(e.data);
       if (!call) return;
+      const reply = (message: (id: BridgeId) => unknown) => {
+        if (call.id !== undefined) channel.postMessage(message(call.id));
+      };
       const resolved = resolveRequest(call, grants);
       if ("error" in resolved) {
-        channel.postMessage(bridgeError(call.id, resolved.error, resolved.message));
+        reply((id) => bridgeError(id, resolved.error, resolved.message));
         return;
       }
       if (resolved.call.method.startsWith("input.")) {
@@ -374,7 +378,7 @@ export function PluginPageView({
         if (resolved.call.method !== "input.touch" || page.placement === "sidebar") {
           applyInput(resolved.call, frameRef.current);
         }
-        channel.postMessage(bridgeReply(call.id, null));
+        reply((id) => bridgeReply(id, null));
         return;
       }
       // A call that outlives its frame must not open a menu over the next one.
@@ -384,12 +388,12 @@ export function PluginPageView({
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
       };
       runCall(resolved.call, page.plugin_id, live).then(
-        (result) => channel.postMessage(bridgeReply(call.id, result)),
+        (result) => reply((id) => bridgeReply(id, result)),
         (e: unknown) =>
-          channel.postMessage(
+          reply((id) =>
             e instanceof BridgeRefusal
-              ? bridgeError(call.id, e.code, e.message)
-              : bridgeError(call.id, "failed", `${call.method} failed.`),
+              ? bridgeError(id, e.code, e.message)
+              : bridgeError(id, "failed", `${call.method} failed.`),
           ),
       );
     };
@@ -401,7 +405,7 @@ export function PluginPageView({
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
       const channel = event.ports[0];
-      if (req?.method !== "ready" || !channel || !nonce.current || req.params.nonce !== nonce.current) return;
+      if (req?.method !== "ready" || req.id === undefined || !channel || !nonce.current || req.params.nonce !== nonce.current) return;
       port.current = channel;
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));

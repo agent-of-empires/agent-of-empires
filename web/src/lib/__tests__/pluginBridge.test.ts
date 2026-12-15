@@ -29,6 +29,13 @@ describe("parseRequest", () => {
       params: { id: "s" },
     });
   });
+
+  it("lets only an input hint leave out its id", () => {
+    const hint = { aoeBridge: 1, method: "input.focus", params: { keyboard: true } };
+    expect(parseRequest(hint)).toEqual({ method: "input.focus", params: { keyboard: true } });
+    expect(parseRequest({ ...hint, id: "" })).toBeNull();
+    expect(parseRequest({ ...hint, method: "sessions.list" })).toBeNull();
+  });
 });
 
 describe("openSession newTab", () => {

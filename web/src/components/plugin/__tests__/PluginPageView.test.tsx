@@ -794,10 +794,13 @@ describe("PluginPageView", () => {
     expect(seen[0]).toMatchObject({ key: "k", ctrlKey: true, typing: true });
     window.removeEventListener("aoe-page-key", onKey);
 
-    await request({ aoeBridge: 1, id: 6, method: "input.focus", params: { keyboard: false } });
+    port.postMessage.mockClear();
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: false } });
     expect(mayHaveSoftKeyboard(frame)).toBe(false);
-    await request({ aoeBridge: 1, id: 7, method: "input.focus", params: { keyboard: true } });
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: true } });
     expect(mayHaveSoftKeyboard(frame)).toBe(true);
+    await request({ aoeBridge: 1, method: "input.focus", params: { keyboard: "yes" } });
+    expect(port.postMessage).not.toHaveBeenCalled();
 
     tracker.unmount();
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });

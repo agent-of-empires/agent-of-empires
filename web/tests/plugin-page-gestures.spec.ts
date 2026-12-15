@@ -33,9 +33,16 @@ const HTML = `<!doctype html><html><head><script>${bridge}</script></head><body>
 <button id="last" type="button">Last</button>
 <script>
 const channel = new MessageChannel();
+window.__hints = [];
+window.__replies = [];
+const post = channel.port1.postMessage.bind(channel.port1);
+channel.port1.postMessage = (message) => {
+  window.__hints.push(message);
+  post(message);
+};
 channel.port1.onmessage = (event) => {
   window.__ready = true;
-  if (event.data && String(event.data.id || "").indexOf("g") === 0) window.__hints = (window.__hints || 0) + 1;
+  if (!event.data.event) window.__replies.push(event.data.id);
 };
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [channel.port2]);
 </script></body></html>`;
@@ -70,11 +77,17 @@ async function open(page: Page, placement: "sidebar" | "header") {
   return frame;
 }
 
+type Hint = { method: string; params: Record<string, unknown> };
+
 async function hints(page: Page) {
   return page
     .frameLocator("[data-testid=plugin-page-frame]")
     .locator("body")
-    .evaluate(() => (window as { __hints?: number }).__hints ?? 0);
+    .evaluate(() => (window as unknown as { __hints: Hint[] }).__hints);
+}
+
+async function keys(page: Page) {
+  return (await hints(page)).filter((hint) => hint.method === "input.key").map((hint) => hint.params.key);
 }
 
 async function swipe(page: Page, selector: string) {
@@ -107,16 +120,20 @@ test("a right swipe on a sidebar page body opens the session drawer", async ({ p
   await expect(scrim).toBeHidden();
   await swipe(page, "body");
   await expect(scrim).toBeVisible();
+  // Only `ready` is answered: a hint's reply could settle a page request with the same id.
+  const replies = await page
+    .frameLocator("[data-testid=plugin-page-frame]")
+    .locator("body")
+    .evaluate(() => (window as unknown as { __replies: unknown[] }).__replies);
+  expect(replies).toEqual([1]);
 });
 
 test("a swipe on an opted-out region does not open the drawer", async ({ page }) => {
   await open(page, "sidebar");
   const scrim = page.getByTestId("sidebar-drawer-scrim");
-  const before = await hints(page);
   await swipe(page, "#board");
   await page.frameLocator("[data-testid=plugin-page-frame]").locator("#field").focus();
-  await expect.poll(() => hints(page)).toBeGreaterThan(before);
-  expect((await hints(page)) - before).toBeLessThan(3);
+  await expect.poll(async () => (await hints(page)).map((hint) => hint.method)).toEqual(["input.focus"]);
   await expect(scrim).toBeHidden();
 });
 
@@ -167,6 +184,10 @@ test("typing in a shadow input does not fire a bare shortcut", async ({ page }) 
   const inner = frame.locator("#inner");
   await inner.focus();
   await inner.press("n");
+  // Keys are forwarded in order, so once the chord acts a forwarded n would have been sent before it.
+  await inner.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  expect(await keys(page)).toEqual(["k"]);
   await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
 });
 
@@ -210,13 +231,10 @@ test("a real n stays with a document or window handler and opens New session oth
 test("a host chord in the frame opens the palette, including from a text field", async ({ page }) => {
   await open(page, "sidebar");
   const frame = page.frameLocator("[data-testid=plugin-page-frame]");
-  const before = await hints(page);
   await frame.locator("#field").evaluate((el) => {
     el.focus();
     el.dispatchEvent(new KeyboardEvent("keydown", { key: "n", code: "KeyN", bubbles: true, cancelable: true }));
   });
-  await expect.poll(() => hints(page)).toBeGreaterThan(before);
-  await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
   await frame.locator("#field").evaluate((el) => {
     const mac = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
     el.dispatchEvent(
@@ -231,4 +249,6 @@ test("a host chord in the frame opens the palette, including from a text field",
     );
   });
   await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  expect(await keys(page)).toEqual(["k"]);
+  await expect(page.getByRole("heading", { name: "New session" })).toHaveCount(0);
 });
