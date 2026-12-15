@@ -179,12 +179,12 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
   // the remembered set never lags the panel this device is actually showing.
   const remembered = cardSessionIds(cardSessions, session, resolved, read === "ready");
   if (remembered !== cardSessions) setCardSessions(remembered);
-  // What the rest of the dashboard may predict from. A pane's cards are only what this
-  // preference names, so a device that has chosen the terminal keeps the ids but predicts
-  // and keeps no feed for them: a tap then opens the terminal it will actually draw.
+  // What the rest of the dashboard may predict from. Remembered pane ids belong only to an
+  // explicit cards preference: an auto preference follows each Session's runtime, so a worker
+  // selected in between must not re-expose pane ids the device would draw as terminals.
   const drawnAsCards = useMemo(
-    () => (preferredSurface(preference, view) === "structured" ? cardSessions : EMPTY_SESSIONS),
-    [preference, view, cardSessions],
+    () => (preference === "structured" ? cardSessions : EMPTY_SESSIONS),
+    [preference, cardSessions],
   );
   if (read === "ready" && (drawn?.key !== drawnKey || drawn.surface !== resolved)) {
     setDrawn({ key: drawnKey, surface: resolved });

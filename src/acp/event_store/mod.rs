@@ -445,9 +445,6 @@ impl EventStore {
         Ok(())
     }
 
-    /// Record a provider-pushed pane turn as one contiguous seq block in a single transaction,
-    /// so a Client folding the log sees a whole turn or none of it. A `turn_id` the log already
-    /// holds is refused instead of appended twice.
     /// Record a provider-pushed block at `allocated_first`, the seq the supervisor's allocator
     /// reserved for it. A stored seq beyond that reservation wins, so a counter that is behind
     /// the log never overwrites a row.
