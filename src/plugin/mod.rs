@@ -5,6 +5,7 @@ pub mod agent_integration;
 pub mod auto_update;
 pub(crate) mod bundled_agents;
 pub mod changelog;
+pub mod companion_extension;
 pub mod contributions;
 pub mod discover;
 mod execution;
