@@ -1448,9 +1448,15 @@ mod tests {
         })
         .await
         .expect("dispatcher returns on shutdown");
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(
+            svc.tokio_tx.send(DispatchMsg::Barrier(tx)).is_err(),
+            "dispatcher receiver is gone"
+        );
+        svc.notify_local_change(Path::new("missing-shutdown-notify"));
         assert!(
             !svc.dispatcher_dead.load(Ordering::Acquire),
-            "shutdown must not latch the dispatcher dead"
+            "a closed send after the dispatcher returns must not latch"
         );
     }
 
@@ -1459,18 +1465,6 @@ mod tests {
         drop(rx);
         let (watch_tx, _watch_rx) = std::sync::mpsc::channel();
         FileWatchService::build_with_shutdown(Some(watch_tx), tx, shutdown)
-    }
-
-    #[test]
-    fn shutdown_cancel_then_local_notify_does_not_latch() {
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        shutdown.cancel();
-        let svc = closed_dispatch(shutdown);
-        svc.notify_local_change(Path::new("missing-shutdown-notify"));
-        assert!(
-            !svc.dispatcher_dead.load(Ordering::Acquire),
-            "a closed send after shutdown must not latch"
-        );
     }
 
     #[test]
