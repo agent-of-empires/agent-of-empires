@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
+import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { TopBar } from "../TopBar";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
@@ -60,7 +61,26 @@ function renderTopBar(overrides: TopBarOverrides = {}) {
   return render(<TopBar {...topBarProps(overrides)} />, { wrapper: MemoryRouter });
 }
 
+function SlotProbe() {
+  const slot = useHeaderPageSlot();
+  return <div data-testid="header-slot-probe">{slot ? "yes" : "no"}</div>;
+}
+
 describe("TopBar", () => {
+  it("mounts the page slot without a Back button", () => {
+    const view = render(
+      <>
+        <TopBar {...topBarProps()} pageSlot />
+        <SlotProbe />
+      </>,
+      { wrapper: MemoryRouter },
+    );
+    expect(view.getByTestId("header-slot-probe").textContent).toBe("yes");
+    expect(view.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(view.getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
+    view.unmount();
+  });
+
   it("shows plugin page buttons unless a phone's session drawer lists them", () => {
     plugin.pages = [
       { plugin_id: "acme.kit", id: "board", title: "Board", icon: "kanban", url: "/p", capabilities: [] },

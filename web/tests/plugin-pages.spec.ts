@@ -233,6 +233,7 @@ test.describe("Plugin pages (#4460)", () => {
       icon: "chart-line",
       url: "/api/plugins/acme.kit/pages/stats",
       placement: "sidebar",
+      split_view: true,
     };
     await mockApis(page, [{ ...PAGE, placement: "header" }, SIDEBAR_PAGE]);
     await page.route(`**${SIDEBAR_PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
@@ -246,28 +247,53 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(banner.getByRole("button", { name: "Board", exact: true })).toBeVisible();
     await expect(banner.getByRole("button", { name: "Stats", exact: true })).toHaveCount(0);
 
-    // The open page hides the sidebar, so the header lists it as the current page, and keyboard focus moves there
-    // from the row that unmounted.
+    // Opening keeps the sidebar. Focus stays on the row, and the header keeps the sidebar toggle.
     await sidebarRow.focus();
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL("/plugins/acme.kit/stats");
     await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
-    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
-    await expect(headerStats).toHaveAttribute("aria-current", "page");
-    await expect(headerStats).toBeFocused();
-
-    // Back brings the row back and removes the focused header button, so focus returns to the row.
-    await page.goBack();
-    await expect(sidebarRow).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toBeVisible();
+    await expect(sidebarRow).toHaveAttribute("aria-current", "page");
     await expect(sidebarRow).toBeFocused();
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Toggle sidebar" })).toBeVisible();
+    await expect(banner.getByText("Stats", { exact: true })).toBeVisible();
+    await expect(banner.getByRole("button", { name: "Split view" })).toBeVisible();
+
+    // A header page beside it still takes the full width, with Back.
+    await banner.getByRole("button", { name: "Board", exact: true }).click();
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByRole("navigation", { name: "Sessions sidebar" })).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Back", exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL("/plugins/acme.kit/stats");
+    await expect(sidebarRow).toBeVisible();
+
+    // Hiding the sidebar lists the page in the header and moves focus there; showing it returns focus to the row.
+    await sidebarRow.focus();
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(sidebarRow).toBeHidden();
-    await expect(banner.getByRole("button", { name: "Stats", exact: true })).toBeVisible();
+    const headerStats = banner.getByRole("button", { name: "Stats", exact: true });
+    await expect(headerStats).toBeVisible();
+    await expect(headerStats).toBeFocused();
+    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(sidebarRow).toBeVisible();
+    await expect(sidebarRow).toBeFocused();
+    await expect(headerStats).toHaveCount(0);
 
+    // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
+    await banner.getByRole("button", { name: "Toggle sidebar" }).click();
+    await expect(sidebarRow).toBeHidden();
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("button", { name: "Show sessions" })).toBeVisible();
+    await expect(page.getByRole("banner")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveCount(0);
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
     await page.getByTestId("topbar-menu").click();
     const drawer = page.getByRole("navigation", { name: "Plugin pages" });
     await expect(drawer.getByRole("button")).toHaveText(["Board", "Stats"]);
+    await expect(drawer.getByRole("button", { name: "Stats" })).toHaveAttribute("aria-current", "page");
     await expect(banner.getByRole("button", { name: /^(Board|Stats)$/ })).toHaveCount(0);
   });
 

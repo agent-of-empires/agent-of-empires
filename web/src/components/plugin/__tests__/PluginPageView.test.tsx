@@ -187,6 +187,27 @@ describe("PluginPageView", () => {
     expect(root.firstElementChild!.contains(screen.getByTestId("plugin-page-frame"))).toBe(true);
   });
 
+  it("on a wide screen a sidebar page puts its title and split toggle in the header slot", async () => {
+    h.pages = [{ ...board, placement: "sidebar" }];
+    await openFrame();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByTestId("plugin-page-header")).toBeNull();
+    expect(headerSlot.textContent).toContain("Board");
+    expect(headerSlot.contains(screen.getByRole("button", { name: "Split view" }))).toBe(true);
+  });
+
+  it("on a phone a sidebar page draws no back button or title", async () => {
+    act(() => setHeaderPageSlot(null));
+    h.wide = false;
+    h.pages = [{ ...board, placement: "sidebar" }];
+    h.mint.mockResolvedValue(true);
+    render(<Host />);
+    await screen.findByTestId("plugin-page-frame");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Split view" })).toBeNull();
+  });
+
   it("on a phone heads the page with a back button and its title, without a split toggle", async () => {
     act(() => setHeaderPageSlot(null));
     h.wide = false;

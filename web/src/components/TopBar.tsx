@@ -39,6 +39,8 @@ interface Props {
   /** A wide screen's full page such as Settings: Back and its title replace the sidebar toggle, and the page fills
    *  the header's middle through `useHeaderPageSlot`. */
   page?: { title: string; onBack: () => void };
+  /** Mount the page slot without Back, so a sidebar plugin page can draw its title there. */
+  pageSlot?: boolean;
   /** A phone's views of the open Session, chosen from the ⋯; away from the agent, the pill names the view and
    *  back returns to the agent. */
   phoneViews?: {
@@ -90,6 +92,7 @@ export function TopBar({
   onOpenSessionMenu,
   phoneFloating = false,
   page,
+  pageSlot = false,
   phoneViews,
   appMenu,
   needsYouCount,
@@ -328,7 +331,7 @@ export function TopBar({
             </button>
           )}
           {/* Search lives in the sidebar on desktop with a Session open, and on the phone's session list. */}
-          {page ? (
+          {page || pageSlot ? (
             <div ref={setHeaderPageSlot} className="flex-1 min-w-0 flex items-center justify-end gap-3" />
           ) : (
             <div className={activeSession ? "hidden" : "hidden md:contents"}>
