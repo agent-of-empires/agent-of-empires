@@ -7311,6 +7311,97 @@ mod tests {
         }
     }
 
+    fn start_app_with_claude() -> App {
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&["claude"]),
+            false,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.available_tools_rx = Some(rx);
+        tx.send(DetectedTools {
+            tools: AvailableTools::with_tools(&["claude"]),
+            detection: Default::default(),
+        })
+        .unwrap();
+        assert!(app.poll_tool_detection());
+        app
+    }
+
+    fn draw_wide(app: &mut App) -> String {
+        let mut screen = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
+        screen.draw(|f| app.render(f)).unwrap();
+        screen
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn pending_attach_mode_notice() -> crate::session::config::SettingNotice {
+        crate::session::config::SettingNotice {
+            key: "session.default_attach_mode".to_string(),
+            from: "tmux".to_string(),
+            to: "live_send".to_string(),
+            version: "1.28.0".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn startup_shows_a_pending_setting_notice_beside_the_changelog_until_dismissed() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| {
+            state.has_seen_welcome = true;
+            state.has_responded_to_telemetry = true;
+            state.last_seen_version = Some("0.0.1".to_string());
+            state.setting_notices = vec![pending_attach_mode_notice()];
+        })
+        .unwrap();
+
+        let mut app = start_app_with_claude();
+        assert!(
+            app.home.changelog_dialog.is_some(),
+            "the changelog opens too"
+        );
+        app.home.changelog_dialog = None;
+        let shown = draw_wide(&mut app);
+        assert!(shown.contains("Open a Session with"), "{shown}");
+
+        app.home
+            .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
+        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
+
+        let mut relaunched = start_app_with_claude();
+        assert!(relaunched.home.changelog_dialog.is_none());
+        assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn first_run_shows_no_setting_notice_and_keeps_it_pending_for_the_next_launch() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        update_app_state(|state| state.setting_notices = vec![pending_attach_mode_notice()])
+            .unwrap();
+
+        let mut first = start_app_with_claude();
+        assert!(first.home.welcome_dialog.is_some(), "this is a first run");
+        assert!(!draw_wide(&mut first).contains("Open a Session with"));
+        assert_eq!(AppStateConfig::load().unwrap().setting_notices.len(), 1);
+
+        update_app_state(|state| state.has_seen_welcome = true).unwrap();
+        let mut next = start_app_with_claude();
+        assert!(draw_wide(&mut next).contains("Open a Session with"));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn startup_waits_for_full_detection_before_declaring_no_agents() {

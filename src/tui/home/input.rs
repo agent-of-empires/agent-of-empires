@@ -1004,6 +1004,10 @@ impl HomeView {
         true
     }
 
+    pub fn handle_setting_notice_click(&mut self, _col: u16, _row: u16) -> bool {
+        false
+    }
+
     /// Cancel gestures tied to old screen coordinates before moving the sidebar.
     pub(super) fn set_sidebar_position(&mut self, position: SidebarPosition) {
         if self.sidebar_position == position {

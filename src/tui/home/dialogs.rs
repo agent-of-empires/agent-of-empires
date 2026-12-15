@@ -53,6 +53,8 @@ impl HomeView {
         self.telemetry_ask = true;
     }
 
+    pub fn show_setting_notices(&mut self, _notices: Vec<crate::session::config::SettingNotice>) {}
+
     /// Record the answer, unless Settings or the dashboard already gave one; the Daemon
     /// marks the question answered either way.
     pub(super) fn answer_telemetry_ask(&mut self, opt_in: bool) {

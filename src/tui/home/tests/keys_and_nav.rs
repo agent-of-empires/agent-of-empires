@@ -1860,3 +1860,201 @@ fn telemetry_ask_keeps_both_answers_on_a_narrow_row() {
         .collect();
     assert_eq!(answers, [true, false]);
 }
+
+fn setting_notice(key: &str, from: &str, to: &str) -> crate::session::config::SettingNotice {
+    crate::session::config::SettingNotice {
+        key: key.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        version: "1.28.0".to_string(),
+    }
+}
+
+fn attach_mode_notice() -> crate::session::config::SettingNotice {
+    setting_notice("session.default_attach_mode", "tmux", "live_send")
+}
+
+fn show_pending_notices(env: &mut TestEnv, notices: Vec<crate::session::config::SettingNotice>) {
+    crate::session::update_app_state(|state| state.setting_notices = notices.clone()).unwrap();
+    env.view.show_setting_notices(notices);
+}
+
+fn pending_notice_keys() -> Vec<String> {
+    crate::session::config::AppStateConfig::load()
+        .unwrap()
+        .setting_notices
+        .into_iter()
+        .map(|notice| notice.key)
+        .collect()
+}
+
+fn dismiss_cell(shown: &str) -> Option<(u16, u16)> {
+    shown.lines().enumerate().find_map(|(row, line)| {
+        let col = line.find("dismiss").map(|at| line[..at].chars().count())?;
+        Some((col as u16, row as u16))
+    })
+}
+
+fn rebind_home_key_to_search_next(key: &str) {
+    use crate::tui::home::keybinds;
+    let config = crate::session::Config {
+        keybinds: [("search-next".to_string(), vec![key.to_string()])].into(),
+        ..Default::default()
+    };
+    let (keymap, warnings) = keybinds::from_config(&config);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    keybinds::install(keymap);
+}
+
+fn restore_default_keybinds() {
+    crate::tui::home::keybinds::install(crate::tui::home::keybinds::Keymap::default());
+}
+
+/// The line names the setting's label and key, both option labels, the release and the
+/// Settings category; an option with no label shows as the stored value.
+#[test]
+#[serial]
+fn setting_notice_names_the_setting_both_values_the_release_and_the_category() {
+    for (from, from_shown) in [("tmux", "Tmux"), ("legacy_mode", "legacy_mode")] {
+        let mut env = create_test_env_with_sessions(1);
+        let notice = setting_notice("session.default_attach_mode", from, "live_send");
+        show_pending_notices(&mut env, vec![notice]);
+        let shown = render_home_to_string(&mut env.view, 200, 24);
+        let row = shown
+            .lines()
+            .find(|line| line.contains("Open a Session with"))
+            .unwrap_or_else(|| panic!("{from}: no notice line in\n{shown}"));
+        for part in [
+            "session.default_attach_mode",
+            "changed from",
+            from_shown,
+            "Live mode",
+            "1.28.0",
+            "Settings",
+            "Interaction",
+        ] {
+            assert!(row.contains(part), "{from}: {part:?} missing from {row}");
+        }
+    }
+}
+
+/// A notice for a key the schema lacks is skipped without being deleted, and the next
+/// pending one shows.
+#[test]
+#[serial]
+fn setting_notice_for_an_unknown_key_is_skipped_and_the_next_one_shows() {
+    let mut env = create_test_env_with_sessions(1);
+    let unknown = setting_notice("session.no_such_setting", "a", "b");
+    show_pending_notices(&mut env, vec![unknown, attach_mode_notice()]);
+
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(shown.contains("Open a Session with"), "{shown}");
+    assert!(!shown.contains("no_such_setting"));
+    assert_eq!(
+        pending_notice_keys(),
+        ["session.no_such_setting", "session.default_attach_mode"]
+    );
+}
+
+/// The oldest notice shows first; dismissing it shows the next, and the file holds none
+/// once both are dismissed.
+#[test]
+#[serial]
+fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed() {
+    let mut env = create_test_env_with_sessions(1);
+    let sidebar = setting_notice("session.sidebar_position", "left", "right");
+    show_pending_notices(&mut env, vec![attach_mode_notice(), sidebar]);
+
+    let first = render_home_to_string(&mut env.view, 200, 24);
+    assert!(first.contains("Open a Session with"), "{first}");
+    assert!(!first.contains("Sidebar position"));
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
+    let second = render_home_to_string(&mut env.view, 200, 24);
+    assert!(second.contains("Sidebar position"), "{second}");
+    assert!(!second.contains("Open a Session with"));
+
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert!(pending_notice_keys().is_empty());
+    let last = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!last.contains("Sidebar position"));
+    assert!(!last.contains("Open a Session with"));
+}
+
+/// At 80 columns the dismiss control stays on screen and a click on it dismisses; a click
+/// elsewhere does not.
+#[test]
+#[serial]
+fn setting_notice_dismiss_control_survives_80_columns_and_a_click_dismisses() {
+    let mut env = create_test_env_with_sessions(2);
+    assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+
+    let shown = render_home_to_string(&mut env.view, 80, 24);
+    let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+    assert!(!env.view.handle_setting_notice_click(col, row + 1));
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+
+    assert!(env.view.handle_setting_notice_click(col, row));
+    assert!(pending_notice_keys().is_empty());
+    assert!(dismiss_cell(&render_home_to_string(&mut env.view, 80, 24)).is_none());
+}
+
+/// `.` dismisses only while Home leaves it unbound, and only the hint follows that; the
+/// `dismiss` label keeps working for a click either way.
+#[test]
+#[serial]
+fn setting_notice_dot_key_and_hint_follow_whether_home_binds_dot() {
+    for rebound in [false, true] {
+        restore_default_keybinds();
+        let mut env = create_test_env_with_sessions(1);
+        if rebound {
+            rebind_home_key_to_search_next(".");
+        }
+        assert_eq!(env.view.home_takes_char('.'), rebound);
+        show_pending_notices(&mut env, vec![attach_mode_notice()]);
+
+        let shown = render_home_to_string(&mut env.view, 200, 24);
+        let (col, row) = dismiss_cell(&shown).unwrap_or_else(|| panic!("no dismiss in\n{shown}"));
+        assert_eq!(shown.contains(". dismiss"), !rebound, "{rebound}: hint");
+
+        env.view.handle_key(key(KeyCode::Char('.')), None);
+        assert_eq!(pending_notice_keys().is_empty(), !rebound, "{rebound}: key");
+
+        if rebound {
+            assert!(env.view.handle_setting_notice_click(col, row));
+            assert!(pending_notice_keys().is_empty());
+        }
+    }
+    restore_default_keybinds();
+}
+
+/// Live send relays `.` to the agent, so it hides the line and `.` cannot dismiss it; the
+/// line comes back once live send ends, and a key does not dismiss a line that was not drawn.
+#[test]
+#[serial]
+fn setting_notice_hides_while_live_send_captures_and_keys_do_not_dismiss_it_then() {
+    let mut env = create_test_env_with_sessions(1);
+    show_pending_notices(&mut env, vec![attach_mode_notice()]);
+    env.view.live_send = Some(live_send_state("s1", "one", "aoe_one"));
+
+    let live = render_home_to_string(&mut env.view, 200, 24);
+    assert!(!live.contains("Open a Session with"));
+    assert!(dismiss_cell(&live).is_none());
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(pending_notice_keys(), ["session.default_attach_mode"]);
+
+    env.view.live_send = None;
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert_eq!(
+        pending_notice_keys(),
+        ["session.default_attach_mode"],
+        "a key cannot dismiss a line not drawn"
+    );
+
+    let shown = render_home_to_string(&mut env.view, 200, 24);
+    assert!(shown.contains("Open a Session with"), "{shown}");
+    env.view.handle_key(key(KeyCode::Char('.')), None);
+    assert!(pending_notice_keys().is_empty());
+}
