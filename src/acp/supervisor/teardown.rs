@@ -49,6 +49,9 @@ struct RetiringClient {
 /// Original connections and their publisher stay owned across request cancellation.
 pub(crate) struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
+    pub(super) detach: tokio_util::sync::CancellationToken,
+    pub(super) drain_event: tokio::sync::Mutex<()>,
+    pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
@@ -58,6 +61,9 @@ impl Default for RetirementResources {
     fn default() -> Self {
         Self {
             gate: tokio::sync::Mutex::new(()),
+            detach: tokio_util::sync::CancellationToken::new(),
+            drain_event: tokio::sync::Mutex::new(()),
+            assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
             emit_events: std::sync::atomic::AtomicBool::new(true),
@@ -1157,6 +1163,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     let identity = lease.spawned_runner().or_else(|| lease.previous_runner());
                     // Ownership only: no begin_stop, completion debt, signal, or scope release.
                     retain_worker(&lease, handle, identity);
+                    lease.retirement().detach.cancel();
                     (id, lease, client)
                 })
                 .collect()
@@ -1177,6 +1184,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     .shutdown_done
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            // Wait for the event already removed from inbound, not for EOF recovery.
+            drop(lease.retirement().drain_event.lock().await);
             mark_adapter_route_retired(&lease);
             quiesce_retained_drain(&lease).await;
         }

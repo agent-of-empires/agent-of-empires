@@ -3694,8 +3694,11 @@ mod tests {
             }
             let _ = reduced.apply_event(seq, event);
         }
+        let mut wire = serde_json::to_value(&reduced).unwrap();
+        wire["prompt_failed"] =
+            (reduced.sidebar_phase == crate::acp::state::SidebarPhase::PromptFailed).into();
         (
-            masked(serde_json::to_value(&reduced).unwrap()),
+            masked(wire),
             masked(serde_json::to_value(transcript.rows()).unwrap()),
         )
     }

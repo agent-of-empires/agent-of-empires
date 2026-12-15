@@ -228,7 +228,7 @@ async fn reassert_held_waiting(state: &AppState) {
 
 /// Seed deferred sessions whose logs moved, then replay turn ends the dropped
 /// frames carried.
-async fn recover_after_lag(state: &AppState, skipped: u64) {
+async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
     tracing::warn!(
         target: "acp.event_listener",
         skipped,
@@ -247,6 +247,16 @@ async fn recover_after_lag(state: &AppState, skipped: u64) {
         &state.boot_seeds,
     )
     .await;
+    let retry_ids: Vec<_> = state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for id in retry_ids {
+        recover_missed_retry_assignment(state, &id).await;
+    }
     reassert_held_waiting(state).await;
     if recovered > 0 {
         tracing::info!(
@@ -572,7 +582,7 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
                 {
                     seed_boot_status(&state, &frame.session_id).await;
                 }
-                persist_assigned_observation(&state, &frame, id).await;
+                persist_assigned_observation(&state, &frame, id, false).await;
                 continue;
             }
             change => change,
@@ -802,10 +812,104 @@ pub(super) async fn acp_event_listener(state: Arc<AppState>) {
     }
 }
 
+pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
+    use crate::acp::state::Event;
+    use std::sync::atomic::Ordering;
+
+    let Some(lease) = state.acp_supervisor.running_lease(id) else {
+        return;
+    };
+    let seq = lease.retirement().assigned_seq.load(Ordering::Acquire);
+    let retired = state.acp_supervisor.retired_through(id);
+    if !state
+        .retry_starting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .is_some_and(|retry| {
+            retry.epoch == Some(lease.epoch())
+                && !retry.rolled_back
+                && seq > retry.retired_through(retired)
+        })
+    {
+        return;
+    }
+
+    // The sequence is captured under the lease fence; replay proves it actually reached disk.
+    let store = state.acp_event_store.clone();
+    let session_id = id.to_owned();
+    let Ok(Some((_, Event::AcpSessionAssigned { acp_session_id }))) =
+        tokio::task::spawn_blocking(move || store.replay_through(&session_id, seq - 1, seq).pop())
+            .await
+    else {
+        return;
+    };
+    let fold = state.session_service.fold_control_state(id).await;
+    if fold.last_seq < seq
+        || fold.sidebar_status() != Status::Idle
+        || state
+            .session_service
+            .reports_status_after(id, seq, fold.last_seq)
+            .await
+    {
+        return;
+    }
+    let frame = crate::acp::protocol::AcpBroadcastFrame {
+        session_id: id.to_owned(),
+        seq,
+        event: Arc::new(Event::AcpSessionAssigned {
+            acp_session_id: acp_session_id.clone(),
+        }),
+        worker_generation: Some(lease.epoch()),
+        sidebar_status: Some(Status::Idle),
+    };
+    persist_assigned_observation(state, &frame, acp_session_id, true).await;
+}
+
+fn assignment_follows_startup_error(
+    store: &crate::acp::event_store::EventStore,
+    id: &str,
+    mut before: u64,
+) -> bool {
+    use crate::acp::state::Event;
+
+    loop {
+        let page = store.replay_page_before(id, before, Some(128));
+        if let Some((_, event)) = page.events.iter().rev().find(|(_, event)| {
+            matches!(
+                event,
+                Event::AcpSessionAssigned { .. }
+                    | Event::AgentStartupError { .. }
+                    | Event::IncompatibleAgent { .. }
+                    | Event::IntegrationLost { .. }
+                    | Event::PromptRuntimeError { .. }
+                    | Event::Stopped { .. }
+                    | Event::UserPromptSent { .. }
+                    | Event::UserDiffCommentsPrompt { .. }
+            )
+        }) {
+            return matches!(
+                event,
+                Event::AgentStartupError { .. }
+                    | Event::IncompatibleAgent { .. }
+                    | Event::IntegrationLost { .. }
+            );
+        }
+        let Some(oldest) = page
+            .last_scanned_seq
+            .filter(|seq| page.has_more && *seq < before)
+        else {
+            return false;
+        };
+        before = oldest;
+    }
+}
+
 async fn persist_assigned_observation(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
     assigned_id: String,
+    from_replay: bool,
 ) {
     use crate::session::SessionStore;
 
@@ -836,134 +940,196 @@ async fn persist_assigned_observation(
             row.status,
         )
     };
+    if from_replay && cached_status != Status::Starting {
+        return;
+    }
     let observed = state
         .acp_supervisor
         .native_handoff_store(&frame.session_id, &assigned_id)
         .await;
+    let projected = if cached_status == Status::Error {
+        match frame.sidebar_status {
+            Some(projected) => Some(projected),
+            None => {
+                state
+                    .session_service
+                    .sidebar_status_at(&frame.session_id, frame.seq)
+                    .await
+            }
+        }
+    } else {
+        None
+    };
     let owner = state.clone();
     let id = frame.session_id.clone();
     let issuing_epoch = frame.worker_generation;
     let assignment_seq = frame.seq;
-    let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let native =
-            crate::server::session_store::NativeSessionStore::open(owner.clone(), &profile, None)?;
-        let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
-        let admission = owner
-            .acp_supervisor
-            .current_lease(&id)
-            .filter(|lease| issuing_epoch == Some(lease.epoch()))
-            .and_then(|lease| lease.admission())
-            .filter(|admission| {
-                admission.generation == generation && admission.store.storage().profile() == profile
-            });
-        let admitted_scope = if let Some(admission) = admission {
-            let admitted_store = admission.store.storage();
-            admitted_store.verify_bound_profile()?;
-            anyhow::ensure!(
-                admitted_store.bound_profile_identity()?
-                    == native.storage().bound_profile_identity()?,
-                crate::session::LifecycleReservationError::Superseded
-            );
-            true
-        } else {
-            false
-        };
-        let mut repair_status = None;
-        let change = AcpSessionChange::Assigned(assigned_id);
-        native.commit(&mut |rows, _| {
-            let row = rows
-                .iter_mut()
-                .find(|row| row.id == id)
-                .ok_or(crate::session::SessionGone)?;
-            anyhow::ensure!(
-                row.lifecycle_generation == generation
-                    && conversation.matches(row)
-                    && row.acp_session_id == previous_id
-                    && row.is_structured()
-                    && row
-                        .terminal_handoff
-                        .as_ref()
-                        .is_none_or(|intent| intent.stage
-                            == crate::session::TerminalHandoffStage::RetirementPending)
-                    && issuing_epoch.is_none_or(|issued| owner
-                        .acp_supervisor
-                        .current_lease(&id)
-                        .is_none_or(|lease| lease.epoch() == issued)),
-                crate::session::LifecycleReservationError::Superseded
-            );
-            // Validate the fresh canonical row inside the metadata commit, not
-            // through LaunchAdmission's pre-birth display-title guard.
-            let correlated = admitted_scope
-                && row.ensure_startable().is_ok()
-                && row.terminal_handoff.is_none()
-                && row.launch_is_finalized();
-            if correlated
-                && cached_status == Status::Stopped
-                && !row.is_idle_dormant()
-                && matches!(
-                    row.status,
-                    Status::Starting | Status::Running | Status::Idle | Status::Waiting
-                )
-            {
-                repair_status = Some(row.status);
-            } else if correlated && cached_status == Status::Starting && !row.is_idle_dormant() {
-                repair_status = Some(Status::Idle);
+    let saved = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<Option<(String, crate::time::Timestamp)>> {
+            let native = crate::server::session_store::NativeSessionStore::open(
+                owner.clone(),
+                &profile,
+                None,
+            )?;
+            let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+            let admission = owner
+                .acp_supervisor
+                .current_lease(&id)
+                .filter(|lease| {
+                    issuing_epoch == Some(lease.epoch())
+                        && (!from_replay
+                            || lease
+                                .retirement()
+                                .assigned_seq
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                == assignment_seq)
+                })
+                .and_then(|lease| lease.admission())
+                .filter(|admission| {
+                    admission.generation == generation
+                        && admission.store.storage().profile() == profile
+                });
+            if from_replay && admission.is_none() {
+                return Ok(None);
             }
-            apply_acp_session_change(row, &id, Some(&change), correlated, true);
-            if correlated {
-                row.attest_launch_default_store(observed.as_ref());
-                if let AcpSessionChange::Assigned(assigned) = &change {
-                    row.record_observed_acp_store(assigned, observed.as_ref());
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(status) = repair_status {
-            let _publication = owner.publication.blocking_write();
-            let mut rows = owner.instances.blocking_write();
-            if let Some(row) = rows.iter_mut().find(|row| {
-                row.id == id
-                    && row.source_profile == profile
-                    && row.lifecycle_generation == generation
-                    && row.status == cached_status
-                    && !row.is_idle_dormant()
-                    && issuing_epoch.is_some_and(|issued| {
-                        owner
+            let admitted_scope = if let Some(admission) = admission {
+                let admitted_store = admission.store.storage();
+                admitted_store.verify_bound_profile()?;
+                anyhow::ensure!(
+                    admitted_store.bound_profile_identity()?
+                        == native.storage().bound_profile_identity()?,
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                true
+            } else {
+                false
+            };
+            let startup_recovered = projected == Some(Status::Idle)
+                && assignment_follows_startup_error(&owner.acp_event_store, &id, assignment_seq);
+            let mut repair_status = None;
+            let change = AcpSessionChange::Assigned(assigned_id);
+            native.commit(&mut |rows, _| {
+                let row = rows
+                    .iter_mut()
+                    .find(|row| row.id == id)
+                    .ok_or(crate::session::SessionGone)?;
+                anyhow::ensure!(
+                    row.lifecycle_generation == generation
+                        && conversation.matches(row)
+                        && row.acp_session_id == previous_id
+                        && row.is_structured()
+                        && row
+                            .terminal_handoff
+                            .as_ref()
+                            .is_none_or(|intent| intent.stage
+                                == crate::session::TerminalHandoffStage::RetirementPending)
+                        && issuing_epoch.is_none_or(|issued| owner
                             .acp_supervisor
                             .current_lease(&id)
-                            .is_some_and(|lease| lease.epoch() == issued)
-                    })
-            }) {
-                if cached_status == Status::Starting {
-                    let retired = owner.acp_supervisor.retired_through(&id);
-                    let retry = owner
-                        .retry_starting
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !retry.get(&id).is_some_and(|attempt| {
-                        attempt.epoch == issuing_epoch
-                            && !attempt.rolled_back
-                            && assignment_seq > attempt.retired_through(retired)
-                    }) {
-                        return Ok(());
+                            .is_none_or(|lease| lease.epoch() == issued)),
+                    crate::session::LifecycleReservationError::Superseded
+                );
+                // Validate the fresh canonical row inside the metadata commit, not
+                // through LaunchAdmission's pre-birth display-title guard.
+                let correlated = admitted_scope
+                    && row.ensure_startable().is_ok()
+                    && row.terminal_handoff.is_none()
+                    && row.launch_is_finalized();
+                if correlated
+                    && cached_status == Status::Stopped
+                    && !row.is_idle_dormant()
+                    && matches!(
+                        row.status,
+                        Status::Starting | Status::Running | Status::Idle | Status::Waiting
+                    )
+                {
+                    repair_status = Some(row.status);
+                } else if correlated
+                    && !row.is_idle_dormant()
+                    && (cached_status == Status::Starting || startup_recovered)
+                {
+                    repair_status = Some(Status::Idle);
+                }
+                apply_acp_session_change(row, &id, Some(&change), correlated, true);
+                if correlated {
+                    row.attest_launch_default_store(observed.as_ref());
+                    if let AcpSessionChange::Assigned(assigned) = &change {
+                        row.record_observed_acp_store(assigned, observed.as_ref());
                     }
                 }
-                let old = row.status;
-                apply_status_intent(row, StatusPolicy::Heal, status, &owner.status_tx);
-                settle_retry_starting(&owner.retry_starting, row, old);
-                if row.status != old {
-                    owner
-                        .mutation_epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    owner.runtime.request_publish();
+                Ok(())
+            })?;
+            if let Some(status) = repair_status {
+                let _publication = owner.publication.blocking_write();
+                let mut rows = owner.instances.blocking_write();
+                if let Some(row) = rows.iter_mut().find(|row| {
+                    row.id == id
+                        && row.source_profile == profile
+                        && row.lifecycle_generation == generation
+                        && row.status == cached_status
+                        && !row.is_idle_dormant()
+                        && issuing_epoch.is_some_and(|issued| {
+                            owner
+                                .acp_supervisor
+                                .current_lease(&id)
+                                .is_some_and(|lease| {
+                                    lease.epoch() == issued
+                                        && (!from_replay
+                                            || lease
+                                                .retirement()
+                                                .assigned_seq
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                == assignment_seq)
+                                })
+                        })
+                }) {
+                    if cached_status == Status::Starting {
+                        let retired = owner.acp_supervisor.retired_through(&id);
+                        let retry = owner
+                            .retry_starting
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !retry.get(&id).is_some_and(|attempt| {
+                            attempt.epoch == issuing_epoch
+                                && !attempt.rolled_back
+                                && assignment_seq > attempt.retired_through(retired)
+                        }) {
+                            return Ok(None);
+                        }
+                    }
+                    let old = row.status;
+                    let idle_before = row.last_idle_at;
+                    apply_status_intent(row, StatusPolicy::Heal, status, &owner.status_tx);
+                    settle_retry_starting(&owner.retry_starting, row, old);
+                    if row.status != old {
+                        owner
+                            .mutation_epoch
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        owner.runtime.request_publish();
+                    }
+                    return Ok(row
+                        .last_idle_at
+                        .filter(|at| Some(*at) != idle_before)
+                        .map(|at| (profile, at)));
                 }
             }
-        }
-        Ok(())
-    })
+            Ok(None)
+        },
+    )
     .await;
+    drop(_identity);
+    drop(_namespace);
     match saved {
-        Ok(Ok(())) => {}
+        Ok(Ok(Some((profile, at)))) => {
+            persist_last_idle_at(
+                state.file_watch.clone(),
+                frame.session_id.clone(),
+                profile,
+                at,
+            )
+            .await;
+        }
+        Ok(Ok(None)) => {}
         Ok(Err(error)) => tracing::warn!(target: "acp.event_listener",
             session = %frame.session_id, "save after acp_session_id update: {error}"),
         Err(error) => tracing::warn!(target: "acp.event_listener",
@@ -6143,17 +6309,30 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn acp_event_listener_attests_the_observed_store_on_a_reused_acp_session() {
-        for (tagged, cached_status, stale, pinned, renamed) in [
-            (true, Status::Error, false, false, false),
-            (true, Status::Stopped, false, false, false),
-            (true, Status::Starting, false, false, false),
-            (true, Status::Starting, true, false, false),
-            (false, Status::Error, false, false, false),
-            (true, Status::Error, true, false, false),
-            (true, Status::Error, false, true, false),
-            (true, Status::Error, false, true, true),
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Delivery {
+            Live,
+            StartupRecovery,
+            Lagged,
+            Reconciled,
+        }
+        use Delivery::*;
+        for (tagged, cached_status, stale, pinned, renamed, delivery) in [
+            (true, Status::Error, false, false, false, Live),
+            (true, Status::Stopped, false, false, false, Live),
+            (true, Status::Starting, false, false, false, Live),
+            (true, Status::Starting, true, false, false, Live),
+            (false, Status::Error, false, false, false, Live),
+            (true, Status::Error, true, false, false, Live),
+            (true, Status::Error, false, true, false, Live),
+            (true, Status::Error, false, true, true, Live),
+            (true, Status::Error, false, false, false, StartupRecovery),
+            (true, Status::Starting, false, false, false, Lagged),
+            (true, Status::Starting, true, false, false, Lagged),
+            (true, Status::Starting, false, false, false, Reconciled),
         ] {
-            let case = (tagged, cached_status, stale, pinned, renamed);
+            let case = (tagged, cached_status, stale, pinned, renamed, delivery);
+            let replayed = matches!(delivery, Lagged | Reconciled);
             let temp = tempfile::tempdir().expect("tempdir");
             let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
             let store = temp.path().join(".claude");
@@ -6201,7 +6380,9 @@ mod tests {
             let id = inst.id.clone();
             seed_profile_store(profile, vec![inst.clone()]);
             inst.status = cached_status;
-            inst.last_error.set("earlier operation diagnostic");
+            if delivery != StartupRecovery {
+                inst.last_error.set("earlier operation diagnostic");
+            }
             let state = test_support::build_test_app_state(vec![inst]);
             test_support::refresh_canonical_metadata_for_test(&state).await;
 
@@ -6245,71 +6426,107 @@ mod tests {
                     },
                 );
             }
-            let gate = pause_assignment_listener_for_test(&id, 1);
-
-            let listener = tokio::spawn(acp_event_listener(state.clone()));
-            await_subscribed(&state).await;
-
-            state
-                .acp_events_tx
-                .send(AcpBroadcastFrame {
-                    session_id: id.clone(),
-                    seq: 1,
-                    event: Arc::new(crate::acp::Event::AcpSessionAssigned {
-                        acp_session_id: if stale {
-                            "stale-producer-id"
-                        } else {
-                            "attested-acp-id"
-                        }
-                        .into(),
-                    }),
-                    worker_generation: tagged.then_some(epoch),
-                    sidebar_status: None,
-                })
-                .expect("listener is subscribed");
-
-            let timeout = std::time::Duration::from_secs(5);
-            tokio::time::timeout(timeout, gate.arrived)
-                .await
-                .unwrap()
-                .unwrap();
-            if renamed {
-                let generation = state.instances.read().await[0].lifecycle_generation;
-                let response = axum::response::IntoResponse::into_response(
-                    crate::server::api::sessions::rename_session(
-                        axum::extract::State(state.clone()),
-                        axum::extract::Path(id.clone()),
-                        Ok(axum::Json(
-                            serde_json::from_value(
-                                serde_json::json!({"title": "renamed after native admission"}),
-                            )
-                            .unwrap(),
-                        )),
+            let seq = if delivery == StartupRecovery {
+                state
+                    .acp_event_store
+                    .record(
+                        &id,
+                        1,
+                        &crate::acp::Event::startup_error("runner lost connection"),
                     )
-                    .await,
-                );
-                assert_eq!(
-                    response.status(),
-                    axum::http::StatusCode::OK,
-                    "{case:?}: rename"
-                );
-                let renamed = load_profile_row(profile, &id).unwrap();
-                assert_eq!(renamed.title, "renamed after native admission", "{case:?}");
-                assert_eq!(
-                    renamed.lifecycle_generation, generation,
-                    "{case:?}: display rename is not a new runtime"
-                );
-                assert_eq!(
-                    state.acp_supervisor.current_lease(&id).unwrap().epoch(),
-                    epoch,
-                    "{case:?}: display rename preserves the runtime lease"
-                );
+                    .unwrap();
+                2
+            } else {
+                1
+            };
+            let event = crate::acp::Event::AcpSessionAssigned {
+                acp_session_id: if stale {
+                    "stale-producer-id"
+                } else {
+                    "attested-acp-id"
+                }
+                .into(),
+            };
+            if replayed || delivery == StartupRecovery {
+                state.acp_event_store.record(&id, seq, &event).unwrap();
             }
-            gate.release.send(()).unwrap();
-            tokio::time::timeout(timeout, gate.applied)
-                .await
-                .unwrap()
-                .unwrap();
+            if replayed {
+                if !stale {
+                    state
+                        .acp_supervisor
+                        .current_lease(&id)
+                        .unwrap()
+                        .retirement()
+                        .assigned_seq
+                        .store(seq, std::sync::atomic::Ordering::Release);
+                }
+                if delivery == Lagged {
+                    recover_after_lag(&state, 1).await;
+                } else {
+                    crate::server::acp_reconciler::seed_in_flight_status(&state, &id).await;
+                }
+            }
+
+            let listener = if !replayed {
+                let gate = pause_assignment_listener_for_test(&id, seq);
+                let listener = tokio::spawn(acp_event_listener(state.clone()));
+                await_subscribed(&state).await;
+                state
+                    .acp_events_tx
+                    .send(AcpBroadcastFrame {
+                        session_id: id.clone(),
+                        seq,
+                        event: Arc::new(event),
+                        worker_generation: tagged.then_some(epoch),
+                        sidebar_status: None,
+                    })
+                    .expect("listener is subscribed");
+                let timeout = std::time::Duration::from_secs(5);
+                tokio::time::timeout(timeout, gate.arrived)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if renamed {
+                    let generation = state.instances.read().await[0].lifecycle_generation;
+                    let response = axum::response::IntoResponse::into_response(
+                        crate::server::api::sessions::rename_session(
+                            axum::extract::State(state.clone()),
+                            axum::extract::Path(id.clone()),
+                            Ok(axum::Json(
+                                serde_json::from_value(
+                                    serde_json::json!({"title": "renamed after native admission"}),
+                                )
+                                .unwrap(),
+                            )),
+                        )
+                        .await,
+                    );
+                    assert_eq!(
+                        response.status(),
+                        axum::http::StatusCode::OK,
+                        "{case:?}: rename"
+                    );
+                    let renamed = load_profile_row(profile, &id).unwrap();
+                    assert_eq!(renamed.title, "renamed after native admission", "{case:?}");
+                    assert_eq!(
+                        renamed.lifecycle_generation, generation,
+                        "{case:?}: display rename is not a new runtime"
+                    );
+                    assert_eq!(
+                        state.acp_supervisor.current_lease(&id).unwrap().epoch(),
+                        epoch,
+                        "{case:?}: display rename preserves the runtime lease"
+                    );
+                }
+                gate.release.send(()).unwrap();
+                tokio::time::timeout(timeout, gate.applied)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Some(listener)
+            } else {
+                None
+            };
             let row = state
                 .instances
                 .read()
@@ -6318,8 +6535,10 @@ mod tests {
                 .find(|row| row.id == id)
                 .unwrap()
                 .clone();
-            listener.abort();
-            let _ = listener.await;
+            if let Some(listener) = listener {
+                listener.abort();
+                let _ = listener.await;
+            }
 
             assert_eq!(
                 row.acp_session_id.as_deref(),
@@ -6328,7 +6547,11 @@ mod tests {
             );
             assert_eq!(
                 row.status,
-                if tagged && !stale && matches!(cached_status, Status::Stopped | Status::Starting) {
+                if tagged
+                    && !stale
+                    && (matches!(cached_status, Status::Stopped | Status::Starting)
+                        || delivery == StartupRecovery)
+                {
                     Status::Idle
                 } else {
                     cached_status
@@ -6341,10 +6564,20 @@ mod tests {
             );
             assert_eq!(
                 row.last_error.as_deref(),
-                Some("earlier operation diagnostic"),
+                (delivery != StartupRecovery).then_some("earlier operation diagnostic"),
                 "{case:?}"
             );
             let durable = load_profile_row(profile, &id).expect("row");
+            if cached_status == Status::Starting && !stale {
+                assert!(
+                    row.last_idle_at.is_some(),
+                    "{case:?}: a ready Retry updates Last activity"
+                );
+                assert_eq!(
+                    durable.last_idle_at, row.last_idle_at,
+                    "{case:?}: Last activity survives reload"
+                );
+            }
             assert_eq!(
                 attested_marker(&durable),
                 tagged && !stale,

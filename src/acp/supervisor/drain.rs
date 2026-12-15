@@ -383,6 +383,12 @@ impl<S: BroadcastSink> Drain<S> {
             };
             return Ok(publish(&mut workers, &mut |event, generation, receipt| {
                 let seq = counter.allocate(&mut last);
+                if matches!(event, Event::AcpSessionAssigned { .. }) {
+                    lease
+                        .retirement()
+                        .assigned_seq
+                        .store(seq, std::sync::atomic::Ordering::Release);
+                }
                 writes.enqueue(
                     self.sink.as_ref(),
                     &self.session_id,
@@ -404,7 +410,20 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
-        while let Some(mut event) = inbound.recv().await {
+        let retirement = lease.retirement();
+        loop {
+            let _received = retirement.drain_event.lock().await;
+            let mut event = tokio::select! {
+                biased;
+                _ = retirement.detach.cancelled() => {
+                    end.superseded = true;
+                    return (end, rate_limit_write);
+                }
+                event = inbound.recv() => {
+                    let Some(event) = event else { break };
+                    event
+                }
+            };
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
             if matches!(event, Event::AgentStartupError { .. })
@@ -1808,6 +1827,64 @@ mod tests {
         assert!(store.replay_from(id, 0).is_empty());
         assert_eq!(supervisor.latest_seq(id), 0);
         assert!(frames.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn detach_persists_the_event_taken_before_writer_capacity_returns() {
+        let (_home, _temp) = isolate_home();
+        let id = "s-detach-with-full-writer";
+        let (sink, store, _frames, _db) = channel_sink();
+        let supervisor = Supervisor::new(sink.clone());
+        let lease = supervisor.test_install_stdio(id).await;
+        let (started, at_writer) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        supervisor.test_run_on_writer(move || {
+            started.send(()).unwrap();
+            let _ = held.recv_timeout(Duration::from_secs(10));
+        });
+        at_writer.recv_timeout(Duration::from_secs(5)).unwrap();
+        supervisor.test_fill_write_queue();
+
+        let drain = recovery_test_drain(&supervisor, id);
+        let (tx, rx) = mpsc::channel(1);
+        supervisor
+            .workers
+            .lock()
+            .await
+            .get_mut(id)
+            .unwrap()
+            .drain_task = tokio::spawn(drain.run(lease.clone(), rx));
+        for text in ["received", "not received"] {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        let detach = supervisor.detach_all();
+        tokio::pin!(detach);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(detach.as_mut(), cx).is_pending());
+            assert!(lease.retirement().detach.is_cancelled());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), detach)
+            .await
+            .unwrap();
+        sink.flush();
+        assert!(matches!(
+            store.replay_from(id, 0).as_slice(),
+            [(1, Event::AgentMessageChunk { text, .. })] if text == "received"
+        ));
     }
 
     #[tokio::test]

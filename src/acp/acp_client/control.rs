@@ -1231,6 +1231,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_turn_starts_after_a_backpressured_adopted_failure() {
+        let mut peer = PromptControlPeer::new().await;
+        let consumer = peer.take_consumer().await;
+        let slots = peer
+            .event_tx
+            .reserve_many(peer.event_tx.max_capacity())
+            .await
+            .unwrap();
+        let finish = consumer.finish(PromptOutcome::Error {
+            code: -32603,
+            message: "request failed".into(),
+            data: None,
+        });
+        tokio::pin!(finish);
+        let remote = consumer.remote_message(serde_json::json!({
+            "sessionId": "sid-adopted",
+            "update": {"sessionUpdate":"user_message_chunk",
+                       "content":{"type":"text","text":"follow up"}}
+        }));
+        tokio::pin!(remote);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = &mut finish => panic!("the failure must wait for event capacity"),
+                _ = peer.state.terminal_publication_waiting.notified() => {}
+            }
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(remote.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(slots);
+            tokio::join!(&mut finish, &mut remote);
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::PromptRuntimeError { .. }
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::Stopped { reason, .. } if reason == "prompt_failed"
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::TurnStarted { .. }
+        ));
+        assert!(matches!(
+            peer.events.try_recv().unwrap(),
+            Event::UserPromptSent { text, .. } if text == "follow up"
+        ));
+    }
+
+    #[tokio::test]
     async fn historical_completions_preserve_local_terminal_ownership() {
         let mut peer = PromptControlPeer::new().await;
         let mut completion = peer.prompt().await;

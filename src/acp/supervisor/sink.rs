@@ -419,7 +419,9 @@ static FENCE_CONTENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 
 impl BroadcastSink for ChannelSink {
     async fn reserve_drain_writes(&self, count: usize) -> Option<DrainWrites<'_>> {
-        let jobs = self.jobs.as_ref()?;
+        let Some(jobs) = &self.jobs else {
+            return Some(DrainWrites(None));
+        };
         jobs.reserve_many(count)
             .await
             .ok()
@@ -839,6 +841,22 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    #[tokio::test]
+    async fn drain_stores_worker_events_when_the_writer_could_not_start() {
+        let (mut sink, store, _rx, _tmp) = channel_sink();
+        Arc::get_mut(&mut sink).unwrap().jobs = None;
+        let mut writes = sink.reserve_drain_writes(1).await.unwrap();
+        let event = Event::AcpSessionAssigned {
+            acp_session_id: "native-id".into(),
+        };
+        let persisted = writes.enqueue(sink.as_ref(), "s-1", 1, &event, Some(7), true);
+        assert!(persisted.unwrap().wait());
+        assert!(matches!(
+            store.replay_from("s-1", 0).as_slice(),
+            [(1, Event::AcpSessionAssigned { acp_session_id })] if acp_session_id == "native-id"
+        ));
+    }
 
     /// The writer starts a transcript rung build at each interval and moves on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

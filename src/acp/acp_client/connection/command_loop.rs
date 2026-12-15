@@ -380,6 +380,8 @@ impl Session {
         outcome: crate::acp::control_protocol::PromptOutcome,
     ) -> bool {
         let shared = &self.shared;
+        // A live notification can open the next turn only after this terminal is queued.
+        let _admission = shared.aoe.lifecycle_gate.lock().await;
         let owner = shared.turns.current();
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
             || !shared.prompt_in_flight.load(Ordering::Relaxed)

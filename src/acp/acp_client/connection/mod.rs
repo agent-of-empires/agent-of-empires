@@ -212,6 +212,17 @@ impl PromptTestSession {
             .await
     }
 
+    pub(super) async fn remote_message(&self, notification: serde_json::Value) {
+        let shared = &self.session.as_ref().unwrap().shared;
+        let (notification, _identity) = shared
+            .ingress
+            .notification(serde_json::from_value(notification).unwrap(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        shared.handle_notification(notification, true).await;
+    }
+
     pub(super) async fn run(mut self) -> agent_client_protocol::Result<()> {
         self.session.take().unwrap().run().await
     }

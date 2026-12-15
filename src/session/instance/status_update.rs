@@ -593,6 +593,7 @@ impl Instance {
                 // tmux shows the pane again, so it explains itself, from a fresh capture.
                 if self.last_error.absence().is_some() {
                     self.last_error.clear();
+                    self.last_error_evidence = None;
                     self.detection.activity = None;
                     self.detection.captured_at = None;
                     self.detection.observation_key = None;
@@ -2623,6 +2624,12 @@ contains = "working"
 
         // Present clears a streak and marks the session confirmed alive.
         let mut inst = Instance::new("present-clears-unknown", "/tmp/present-clears-unknown");
+        inst.latch_missing_pane(
+            TmuxAbsence::Unreachable,
+            TMUX_SERVER_UNREACHABLE_ERROR,
+            TMUX_SERVER_UNREACHABLE_LEAD,
+        );
+        inst.last_error_check = None;
         inst.unknown_since = Some(Instant::now() - Duration::from_secs(2));
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let guard = crate::tmux::SessionCacheGuard::capture();
@@ -2630,6 +2637,8 @@ contains = "working"
         inst.update_status_with_metadata_inner(None, None);
         assert!(inst.ever_confirmed_present);
         assert_eq!(inst.unknown_since, None);
+        assert!(inst.last_error.absence().is_none());
+        assert!(inst.last_error_evidence.is_none());
     }
 
     /// A row whose launch is still reserved by another process reads Starting, not a missing pane.
