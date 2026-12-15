@@ -707,22 +707,25 @@ async fn dispatcher_loop(
         "file watch dispatcher started"
     );
     // Panic, abort, and a runtime drop latch the service dead. A daemon
-    // shutdown returns from `run_dispatcher` and does not.
+    // shutdown does not, even when the runtime drops this future before its
+    // next poll.
     struct ExitLatch<'a> {
         svc: &'a Weak<FileWatchService>,
         origin: &'static std::panic::Location<'static>,
+        shutdown: &'a tokio_util::sync::CancellationToken,
         returned: bool,
     }
     impl Drop for ExitLatch<'_> {
         fn drop(&mut self) {
-            if self.returned {
+            let panicking = std::thread::panicking();
+            if self.returned || (self.shutdown.is_cancelled() && !panicking) {
                 return;
             }
             tracing::error!(
                 target: "file_watch.service",
                 origin = %self.origin,
                 thread = ?std::thread::current().name(),
-                panicking = std::thread::panicking(),
+                panicking,
                 in_runtime = tokio::runtime::Handle::try_current().is_ok(),
                 "file watch dispatcher future dropped before run_dispatcher returned"
             );
@@ -734,6 +737,7 @@ async fn dispatcher_loop(
     let mut guard = ExitLatch {
         svc: &svc,
         origin,
+        shutdown: &shutdown,
         returned: false,
     };
     let exit_reason = run_dispatcher(svc.clone(), &mut rx, &shutdown).await;
@@ -1497,6 +1501,34 @@ mod tests {
         assert!(!svc.dispatcher_dead.load(Ordering::Acquire));
         drop(runtime);
         assert!(svc.dispatcher_dead.load(Ordering::Acquire));
+    }
+
+    /// Polls a dispatcher once, then drops it the way a runtime teardown does.
+    async fn drop_polled_dispatcher(cancel: bool) -> bool {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let svc = closed_dispatch(shutdown.clone());
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut dispatcher = Box::pin(super::dispatcher_loop(
+            Arc::downgrade(&svc),
+            rx,
+            std::panic::Location::caller(),
+            shutdown.clone(),
+        ));
+        assert!(futures_util::poll!(dispatcher.as_mut()).is_pending());
+        if cancel {
+            shutdown.cancel();
+        }
+        drop(dispatcher);
+        svc.dispatcher_dead.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn dispatcher_dropped_before_it_sees_the_shutdown_does_not_latch() {
+        assert!(!drop_polled_dispatcher(true).await);
+        assert!(
+            drop_polled_dispatcher(false).await,
+            "a drop without shutdown must latch"
+        );
     }
 
     #[tokio::test]
