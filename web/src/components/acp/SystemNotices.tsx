@@ -6,12 +6,10 @@ import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 /** A drop is named only once it outlasts this, so a phone resuming from the background redials quietly. */
 const RECONNECTING_GRACE_MS = 2000;
 
-const ACTION_BUTTON =
-  "shrink-0 rounded-lg border border-surface-600 px-2.5 py-1 text-[12px] md:text-meta font-medium text-text-primary hover:bg-surface-700/60 cursor-pointer";
-
 /**
  * The conversation's own connection line, one at a time, and only what the app's banners do not already say:
- * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet.
+ * while the Daemon is unreachable its banner speaks for every Session, so this keeps quiet. Once retries run out
+ * the offline card at the end of the transcript takes over.
  */
 export function SystemNotices({
   status,
@@ -22,7 +20,6 @@ export function SystemNotices({
   reconnecting,
   retryCount,
   maxRetries,
-  manualReconnect,
   newSessionStarting = false,
 }: {
   status: AcpContext["status"];
@@ -35,7 +32,6 @@ export function SystemNotices({
   reconnecting: boolean;
   retryCount: number;
   maxRetries: number;
-  manualReconnect: () => void;
   /** The startup wait line already covers a new Session's first connection. */
   newSessionStarting?: boolean;
 }) {
@@ -67,21 +63,12 @@ export function SystemNotices({
       ? "Auto-resume stopped: the same prompt was re-sent too many times without getting through. Send a new prompt."
       : null,
   ].filter((l): l is string => l !== null);
-  const showStopped = exhausted && !daemonDown;
-  if (lines.length === 0 && !showStopped) return null;
+  if (lines.length === 0) return null;
   return (
     <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 space-y-1 text-xs md:text-meta text-status-waiting">
       {lines.map((text) => (
         <div key={text}>{text}</div>
       ))}
-      {showStopped && (
-        <div className="flex items-center justify-between gap-3">
-          <span>{hasEverOpened ? "Connection lost." : "Could not connect."}</span>
-          <button type="button" onClick={manualReconnect} className={ACTION_BUTTON}>
-            Reconnect
-          </button>
-        </div>
-      )}
     </div>
   );
 }

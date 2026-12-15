@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 
 import { STOPPED_COPY } from "../sessionState";
 import { useRespawnSession } from "../../../hooks/useRespawnSession";
-import { StartFailedLine, StoppedCard } from "../StateCard";
+import { OfflineCard, StartFailedLine, StoppedCard } from "../StateCard";
 
 afterEach(() => {
   cleanup();
@@ -69,5 +69,19 @@ describe("StoppedCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(screen.getByTestId("start-failed").textContent).toContain("Start failed:"));
     expect(screen.getByTestId("start-failed").textContent).toContain("spawn failed: boom");
+  });
+});
+
+describe("OfflineCard", () => {
+  it.each([
+    [true, "Connection lost"],
+    [false, "Couldn't connect"],
+  ])("after connecting before (%s) is titled %s, and Reconnect redials", (hasEverOpened, title) => {
+    const reconnect = vi.fn();
+    render(<OfflineCard hasEverOpened={hasEverOpened} reconnect={reconnect} />);
+    expect(card().dataset.state).toBe("offline");
+    expect(screen.getByRole("heading", { name: title })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(reconnect).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,7 +12,7 @@ import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
-import { isNewSessionStarting, notRunningCopy } from "./startupWait";
+import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
@@ -38,7 +38,7 @@ import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
-import { StartFailedLine, StoppedCard } from "./StateCard";
+import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -275,6 +275,8 @@ function AcpChrome({
         : null,
     readOnly: !!view.serverReadOnly,
     serverDown,
+    // The app's Daemon-down banner speaks for every Session while it shows.
+    offline: !serverDown && connectionRetriesExhausted(ctx),
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
@@ -331,7 +333,6 @@ function AcpChrome({
             reconnecting={ctx.reconnecting}
             retryCount={ctx.retryCount}
             maxRetries={ctx.maxRetries}
-            manualReconnect={ctx.manualReconnect}
             newSessionStarting={startingAgent !== null}
           />
         )}
@@ -485,6 +486,9 @@ function AcpChrome({
                   // As a Retry does, so the startup line replaces the card until the Agent starts or fails again.
                   onRecreated={() => ctx.markRestartStarted(state.restartEpoch, state.startupError ?? "")}
                 />
+              )}
+              {session.card === "offline" && (
+                <OfflineCard hasEverOpened={ctx.hasEverOpened} reconnect={ctx.manualReconnect} />
               )}
               {session.card === "stopped" && (
                 <StoppedCard

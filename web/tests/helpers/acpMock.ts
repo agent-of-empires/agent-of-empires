@@ -54,6 +54,12 @@ export interface AcpSessionMock {
   pushEvents: (events: unknown[]) => void;
   /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
   sendReducedState: (patch: Record<string, unknown>) => void;
+  /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
+  dropSocket: (refuse: boolean) => void;
+  /** Redials connect again; counts the connections made since. */
+  acceptSockets: () => void;
+  /** ACP socket connections made, redials included. */
+  socketConnections: () => number;
 }
 
 /**
@@ -143,6 +149,8 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
+  let refuseSockets = false;
+  let connections = 0;
   const frameLog: string[] = [];
   // Rows keep their seq so replay pages rows over the same window as frames.
   const rowLog: Array<{ seq: number; row: Record<string, unknown> }> = [];
@@ -171,6 +179,15 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     telemetryPings: [],
     pushEvents,
     sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
+    dropSocket: (refuse) => {
+      refuseSockets = refuse;
+      void ws?.close();
+      ws = null;
+    },
+    acceptSockets: () => {
+      refuseSockets = false;
+    },
+    socketConnections: () => connections,
   };
 
   await page.route("**/api/login/status*", (r) => r.fulfill({ json: { required: false, authenticated: true } }));
@@ -347,6 +364,11 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     // no-op
   });
   await page.routeWebSocket(/\/sessions\/[^/]+\/acp\/ws/, (route) => {
+    connections++;
+    if (refuseSockets) {
+      void route.close();
+      return;
+    }
     ws = route;
     route.send(JSON.stringify({ kind: "protocol", version: RUNTIME_PROTOCOL_VERSION }));
     const since = Number(new URL(route.url()).searchParams.get("since") ?? "0");

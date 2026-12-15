@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 
 import { SystemNotices } from "./SystemNotices";
 import { emptyAcpState } from "../../lib/acpTypes";
@@ -22,7 +22,6 @@ function noticeProps(overrides?: Partial<NoticeProps>): NoticeProps {
     reconnecting: false,
     retryCount: 0,
     maxRetries: 7,
-    manualReconnect: vi.fn(),
     ...overrides,
   };
 }
@@ -89,13 +88,12 @@ describe("SystemNotices", () => {
     expect(stopped.container.textContent).toBe("");
   });
 
-  it.each([false, true])("offers recovery after retry exhaustion (previously connected: %s)", (hasEverOpened) => {
+  it.each([false, true])("leaves exhausted retries to the offline card (previously connected: %s)", (hasEverOpened) => {
+    vi.useFakeTimers();
     const props = noticeProps({ status: "closed", hasEverOpened, retryCount: 7 });
-    const starting = isNewSessionStarting(emptyAcpState(), props, "resuming", false);
-    const { getByRole, queryByText } = render(<SystemNotices {...props} newSessionStarting={starting} />);
-    expect(starting).toBe(false);
-    expect(queryByText(hasEverOpened ? "Connection lost." : "Could not connect.")).not.toBeNull();
-    fireEvent.click(getByRole("button", { name: "Reconnect" }));
-    expect(props.manualReconnect).toHaveBeenCalledTimes(1);
+    expect(isNewSessionStarting(emptyAcpState(), props, "resuming", false)).toBe(false);
+    const { container } = render(<SystemNotices {...props} />);
+    act(() => vi.advanceTimersByTime(2000));
+    expect(container.textContent).toBe("");
   });
 });

@@ -113,6 +113,23 @@ export function StoppedCard({
   );
 }
 
+/** This view's connection gave up retrying while the Daemon still answers, so only Reconnect brings new messages. */
+export function OfflineCard({ hasEverOpened, reconnect }: { hasEverOpened: boolean; reconnect: () => void }) {
+  return (
+    <StateCard
+      kind="offline"
+      title={hasEverOpened ? "Connection lost" : "Couldn't connect"}
+      actions={
+        <button type="button" onClick={reconnect} className={BUTTON_PRIMARY_SM}>
+          Reconnect
+        </button>
+      }
+    >
+      New messages won&apos;t show here until this view reconnects.
+    </StateCard>
+  );
+}
+
 /** A refused Start, shown above whatever card the Session comes back to, or none: starting removes the Stopped card,
  *  and a refusal can arrive after that. */
 export function StartFailedLine({ error }: { error: string }) {

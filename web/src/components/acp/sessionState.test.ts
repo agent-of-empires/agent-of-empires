@@ -8,6 +8,7 @@ const ready: SessionStateInput = {
   containerGone: null,
   readOnly: false,
   serverDown: false,
+  offline: false,
   waitingFor: null,
   workerStarting: false,
   workerDown: false,
@@ -17,6 +18,7 @@ const ADAPTER = "Update the agent plugin or aoe to send.";
 const GONE = "Recreate the container to send messages.";
 const READ_ONLY = "This Daemon is read-only, so messages can't be sent.";
 const STOPPED = "Claude Code is stopped: Send starts it, then sends.";
+const DAEMON_DOWN = "Can't reach the Daemon right now. Your message stays here if it doesn't send.";
 const blocking = (text: string) => ({ text, blocking: true });
 const delayed = (text: string) => ({ text, blocking: false });
 
@@ -67,9 +69,14 @@ describe("sessionState", () => {
         { card: null, reason: delayed(STOPPED) },
       ],
       [
-        "stopped while the Daemon is unreachable: the card, but no delayed send is promised",
+        "stopped while the Daemon is unreachable: the card, and the line says a message stays put",
         { serverDown: true, workerDown: true, stopped: true },
-        { card: "stopped", reason: null },
+        { card: "stopped", reason: delayed(DAEMON_DOWN) },
+      ],
+      [
+        "Daemon unreachable while a start is under way: its line outranks Starting",
+        { serverDown: true, workerStarting: true },
+        { card: null, reason: delayed(DAEMON_DOWN) },
       ],
       [
         "Daemon unreachable: read-only still shows",
@@ -85,5 +92,30 @@ describe("sessionState", () => {
     expect(rows.map(([name, input]) => [name, sessionState({ ...ready, ...input })])).toEqual(
       rows.map(([name, , want]) => [name, want]),
     );
+  });
+
+  // Each row names the cards that apply at once; the expected column is the one a reorder of the cards changes.
+  it("shows the lost-connection card in its place among the others", () => {
+    const states: Record<string, Partial<SessionStateInput>> = {
+      adapter: { incompatible: ADAPTER },
+      "container-gone": { containerGone: GONE },
+      starting: { workerStarting: true },
+      stopped: { workerDown: true, stopped: true },
+    };
+    const rows: Array<[string[], SessionState["card"]]> = [
+      [[], "offline"],
+      [["adapter"], "adapter"],
+      [["container-gone"], "container-gone"],
+      [["stopped"], "offline"],
+      [["starting"], "offline"],
+      [["starting", "stopped"], "offline"],
+    ];
+    const card = (names: string[]) =>
+      sessionState({ ...ready, offline: true, ...Object.assign({}, ...names.map((n) => states[n])) }).card;
+    expect(rows.map(([names]) => [names.join("+"), card(names)])).toEqual(
+      rows.map(([names, want]) => [names.join("+"), want]),
+    );
+    // Lost connection adds no line of its own: a send still goes over HTTP.
+    expect(sessionState({ ...ready, offline: true }).reason).toBeNull();
   });
 });
