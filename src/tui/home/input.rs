@@ -14,7 +14,6 @@ use super::{
 use crate::session::config::repo_config;
 use crate::session::config::{
     load_config, update_app_state, update_config, GroupByMode, SidebarPosition, SortOrder,
-    StructuredView,
 };
 use crate::session::{list_profiles_for_display, Instance, Item, LifecycleOperation, Status};
 use crate::tui::app::Action;
@@ -66,16 +65,16 @@ impl HomeView {
         self.dialog_tools_with_bundle(self.bundle_ready())
     }
 
-    /// Whether the bundled adapter could start a turn here, under the same
-    /// setting the launch honors. The readiness itself comes from the detection
-    /// worker: probing node here would spawn a process on the UI thread every
-    /// time the dialog opens.
+    /// Whether the dialog offers the bundled adapter, by the rule the web form
+    /// uses. The readiness itself comes from the detection worker: probing node
+    /// here would spawn a process on the UI thread every time the dialog opens.
     fn bundle_ready(&self) -> bool {
-        if !self.bundled_ready {
-            return false;
-        }
         let config = load_config().ok().flatten().unwrap_or_default();
-        config.acp.structured_view != StructuredView::Off
+        crate::acp::quickstart::bundled_offered(
+            &config,
+            &crate::acp::agent_policy::AgentPolicy::load(),
+            || self.bundled_ready,
+        )
     }
 
     pub(super) fn dialog_tools_with_bundle(

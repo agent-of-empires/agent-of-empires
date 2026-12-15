@@ -58,6 +58,7 @@ const info = (over: Partial<AgentInstallInfo> = {}): AgentInstallInfo => ({
   install_blocked: "setting_off",
   sandboxed: false,
   container_install_command: null,
+  doctor_command: null,
   ...over,
 });
 const allowed = { install_allowed: true, install_blocked: null } as const;
@@ -253,6 +254,36 @@ describe("AdapterCard", () => {
     expect(getByTestId("startup-error-version").textContent).toBe(version);
     expect(getByTestId("startup-error-screen").getAttribute("role")).toBe("alert");
   });
+
+  const CODEX_DOCTOR = "aoe acp doctor --fix --adapter codex-acp";
+  const codexOff = {
+    agent: "codex",
+    display_name: "Codex",
+    install_blocked: "auto_install_off",
+    doctor_command: CODEX_DOCTOR,
+  };
+  const olderWithNpm: IncompatibleAgentDetail = { ...ADAPTER_OLDER, install_command: CLAUDE_NPM };
+  it.each([
+    ["managed", incompatible(true), { install_blocked: "managed" }, "AoE installs its own copy", null],
+    ["auto-install off, Codex", incompatible(true), codexOff, "acp.auto_install_adapters is off", CODEX_DOCTOR],
+    ["prebuilt", incompatible(true), { install_blocked: "prebuilt" }, "Replace it there, or unset the variable", null],
+    ["managed, older protocol", olderWithNpm, { install_blocked: "managed" }, "AoE installs its own copy", null],
+  ] as const)(
+    "a saved failure for an adapter AoE runs itself (%s) offers Check again, and copies doctor's command where it's needed",
+    async (_label, detail, over, step, doctor) => {
+      const managed = info({ install_command: null, npm_installable: false, ...over });
+      const { getByTestId, queryByTestId, container } = await renderScreen(detail, managed);
+      expect(getByTestId("startup-error-managed").textContent).toContain(step);
+      expect(queryByTestId("startup-error-doctor-command")?.textContent ?? null).toEqual(
+        doctor && expect.stringContaining(doctor),
+      );
+      expect(container.textContent).not.toContain(CLAUDE_NPM);
+      expect(queryByTestId("startup-error-install-command")).toBeNull();
+      expect(
+        buttons(getByTestId("startup-error-screen")).filter((b) => b !== "Use Terminal view" && b !== "Copy"),
+      ).toEqual(doctor ? ["Check again", "Copy update command"] : ["Check again"]);
+    },
+  );
 
   it("copies only the command from a catalogue hint and shows its note beside it", async () => {
     const { getByTestId, getByRole } = await renderScreen(incompatible(false, OPENCODE), opencode);

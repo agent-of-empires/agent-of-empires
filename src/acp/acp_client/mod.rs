@@ -57,6 +57,7 @@ pub use reset::ResetSessionOutcome;
 #[cfg(test)]
 pub(crate) use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
+    adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
@@ -133,6 +134,8 @@ pub struct AcpClient {
     pending_responders: PendingResponders,
     /// Kills an in-proc agent when the client drops.
     _child: Option<Arc<Mutex<tokio::process::Child>>>,
+    /// The pinned adapter version's lease, released once the in-proc agent has exited.
+    _adapter_lease: Option<spawn::AdapterLease>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
     pub(crate) native_store: Option<crate::session::ExecutionBinding>,
@@ -402,6 +405,7 @@ impl Launch {
             cmd_tx: Some(cmd_tx),
             pending_responders,
             _child: child,
+            _adapter_lease: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: shutdown,
@@ -429,6 +433,7 @@ impl AcpClient {
             cmd_tx,
             pending_responders: Arc::new(Mutex::new(HashMap::new())),
             _child: None,
+            _adapter_lease: None,
             runner_pid: None,
             native_store: None,
             connection_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -646,7 +651,10 @@ impl AcpClient {
 
     /// Launch an agent: a detached runner when `socket_path` is set, else an
     /// in-proc stdio subprocess (tests).
-    pub async fn spawn(config: SpawnConfig, session_id: AcpSessionId) -> Result<Self, AcpError> {
+    pub async fn spawn(
+        mut config: SpawnConfig,
+        session_id: AcpSessionId,
+    ) -> Result<Self, AcpError> {
         if config
             .launch_lease
             .as_ref()
@@ -667,6 +675,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_fs_roots(&config.cwd, &config.additional_dirs);
         state.turns.set_generation(config.generation);
@@ -771,7 +780,7 @@ impl AcpClient {
             return Ok(client);
         }
 
-        let (mut child, native_store, prime_runtime) = spawn_subprocess(&config)?;
+        let (mut child, native_store, prime_runtime, adapter_lease) = spawn_subprocess(&config)?;
         let stdin = child
             .stdin
             .take()
@@ -787,6 +796,7 @@ impl AcpClient {
         let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
         let events = mpsc::channel(64);
         let (mut client, ready_rx) = launch.start(events, transport, Some(child.clone()), None);
+        client._adapter_lease = spawn::AdapterLease::hold(adapter_lease, &child);
         client._prime_runtime = prime_runtime.map(|mut guard| {
             guard.1 = Some(child.clone());
             guard

@@ -179,13 +179,16 @@ export function AdapterCard({
   // A refused Update, cleared by the next detail, which arrives once the started container runs the adapter again.
   const [containerDownFor, setContainerDownFor] = useState<IncompatibleAgentDetail | null>(null);
 
-  const hostCommand = ("install_command" in detail ? detail.install_command : null) ?? null;
+  // aoe runs its own copy, so a saved detail's global npm command no longer applies.
+  const blocked = info?.install_blocked;
+  const managed = blocked === "managed" || blocked === "auto_install_off" || blocked === "prebuilt";
+  const hostCommand = managed ? null : (("install_command" in detail ? detail.install_command : null) ?? null);
   const manualCommand = sandboxed ? (info?.container_install_command ?? null) : hostCommand;
   // A sandboxed adapter npm can't install has no Daemon-built command; its hint runs in the container.
   const containerHint = sandboxed && !manualCommand ? hostCommand : null;
   // Read-only and CityHall dashboards can neither install nor respawn.
   const observer = info?.install_blocked === "read_only" || info?.install_blocked === "cityhall";
-  const webInstall = !observer && "auto_install" in detail && detail.auto_install;
+  const webInstall = !observer && !managed && "auto_install" in detail && detail.auto_install;
   const allowed = info?.install_allowed === true;
   // Only the Update steps wait on the container; manual and protocol steps keep their own.
   const containerDown =
@@ -196,7 +199,7 @@ export function AdapterCard({
   const manualWaitsOnContainer = !webInstall && info?.install_blocked === "container_not_running";
   // Until install-info names the container's command, a sandboxed Session's fallback runs inside the container.
   const protocolCommand =
-    detail.kind === "unsupported_protocol_version" && detail.install_command
+    !managed && detail.kind === "unsupported_protocol_version" && detail.install_command
       ? (sandboxed && info?.container_install_command) || detail.install_command
       : null;
   const protocolInContainer = sandboxed && !info?.container_install_command;
@@ -249,7 +252,7 @@ export function AdapterCard({
   };
   const primary = containerDown ? startContainer : webInstall ? update : checkAgain;
   // AoE can't install this adapter itself, as opposed to a dashboard that may not.
-  const notInstallable = !observer && "auto_install" in detail && !detail.auto_install;
+  const notInstallable = !observer && !managed && "auto_install" in detail && !detail.auto_install;
   const allowStep = (
     <Step n={1} title="Allow installs from the Web dashboard">
       Turn on {SETTING_PATH}. The install runs <Code>npm install</Code> as the Daemon's user.
@@ -298,11 +301,13 @@ export function AdapterCard({
     ? aoeUpdate && !aoeUpdate.checksOff
       ? aoeUpdate.command
       : null
-    : detail.kind === "unsupported_protocol_version"
-      ? protocolCommand
-      : detail.kind === "invalid_proxy_hello"
-        ? null
-        : (manualCommand ?? containerHint);
+    : managed
+      ? (info?.doctor_command ?? null)
+      : detail.kind === "unsupported_protocol_version"
+        ? protocolCommand
+        : detail.kind === "invalid_proxy_hello"
+          ? null
+          : (manualCommand ?? containerHint);
   const copy: RecoveryAction | null = handCommand
     ? {
         label: copied === splitInstallHint(handCommand).command ? "Copied" : "Copy update command",
@@ -479,7 +484,7 @@ export function AdapterCard({
                             </div>
                           </Step>
                         </>
-                      ) : side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
+                      ) : !managed && side === "adapter_older" && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
@@ -492,7 +497,7 @@ export function AdapterCard({
                           </Step>
                           {!observer && <Step n={protocolWaitsOnContainer ? 3 : 2} title="Click Check again" />}
                         </>
-                      ) : detail.kind === "unsupported_protocol_version" ? (
+                      ) : !managed && detail.kind === "unsupported_protocol_version" ? (
                         <>
                           {protocolWaitsOnContainer && <Step n={1} title="Click Check again to start the container" />}
                           <Step
@@ -532,6 +537,30 @@ export function AdapterCard({
                             </Step>
                           )}
                         </>
+                      ) : managed ? (
+                        <Step n={1} title="Click Check again">
+                          <p data-testid="startup-error-managed">
+                            {blocked === "prebuilt" ? (
+                              <>
+                                AoE runs {agent}'s adapter from <Code>AOE_ACP_ADAPTERS_DIR</Code>. Replace it there, or
+                                unset the variable, first.
+                              </>
+                            ) : blocked === "auto_install_off" ? (
+                              <>
+                                AoE runs its own copy of {agent}'s adapter, and <Code>acp.auto_install_adapters</Code>{" "}
+                                is off. Run this first:
+                                {info?.doctor_command && (
+                                  <CommandBlock command={info.doctor_command} testId="startup-error-doctor-command" />
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                AoE installs its own copy of {agent}'s adapter when the Session starts, so there's
+                                nothing to install by hand.
+                              </>
+                            )}
+                          </p>
+                        </Step>
                       ) : manualWaitsOnContainer ? (
                         <>
                           <Step n={1} title="Click Check again to start the container" />

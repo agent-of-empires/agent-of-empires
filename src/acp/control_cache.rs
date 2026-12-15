@@ -78,6 +78,19 @@ pub struct ControlStateCache {
     /// A seq per session whose sidebar status the next hydrate past it
     /// records, and that status once recorded.
     marks: Mutex<HashMap<String, (u64, Option<Status>)>>,
+    /// Why each session's latest launch failed, as plugins see it, and whether a
+    /// later launch has begun since, which lets any error it records replace this one.
+    start_errors: Mutex<HashMap<String, (StartError, bool)>>,
+}
+
+/// A session's launch failure: a machine-stable `kind`, the user-facing `message`, and how
+/// to fix it when aoe knows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StartError {
+    pub kind: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Recover a poisoned lock rather than propagating the panic: a poisoned
@@ -175,8 +188,80 @@ impl ControlStateCache {
         guard.as_ref().map(|c| c.state.sidebar_status())
     }
 
-    /// Drop a session's fold and close its checkpoint gate.
+    /// Record the launch failure `event` reports, or retire it once the launch starts. A bare
+    /// `AgentStartupError` doesn't replace its own launch's richer report, which it often follows.
+    pub fn record_start_error(&self, session_id: &str, event: &Event) {
+        let error = match event {
+            Event::IncompatibleAgent { detail } => StartError {
+                kind: detail.kind().into(),
+                message: detail.user_message(),
+                hint: detail.install_command().map(Into::into),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: Some(cause),
+            } => StartError {
+                kind: serde_json::to_value(cause)
+                    .ok()
+                    .and_then(|v| v["kind"].as_str().map(Into::into))
+                    .unwrap_or_default(),
+                message: message.clone(),
+                hint: cause.hint(),
+            },
+            Event::AgentStartupError {
+                message,
+                cause: None,
+            } => {
+                // A bare error keeps the richer report its own launch already recorded.
+                let mut errors = lock(&self.start_errors);
+                if errors.get(session_id).is_none_or(|(_, stale)| *stale) {
+                    let error = StartError {
+                        kind: "startup_failed".into(),
+                        message: message.clone(),
+                        hint: None,
+                    };
+                    errors.insert(session_id.to_string(), (error, false));
+                }
+                return;
+            }
+            // The launch started, so a later failure must not carry its diagnosis.
+            Event::AcpSessionAssigned { .. } => {
+                self.clear_start_error(session_id);
+                return;
+            }
+            _ => return,
+        };
+        lock(&self.start_errors).insert(session_id.to_string(), (error, false));
+    }
+
+    /// Drop the session's start error as a new launch begins.
+    pub fn clear_start_error(&self, session_id: &str) {
+        lock(&self.start_errors).remove(session_id);
+    }
+
+    /// A launch begins: keep the error for a Retry that rolls back without one,
+    /// but let whatever this launch records replace it.
+    pub fn supersede_start_error(&self, session_id: &str) {
+        if let Some((_, stale)) = lock(&self.start_errors).get_mut(session_id) {
+            *stale = true;
+        }
+    }
+
+    pub fn start_error(&self, session_id: &str) -> Option<StartError> {
+        lock(&self.start_errors)
+            .get(session_id)
+            .map(|(error, _)| error.clone())
+    }
+
+    /// Drop a session's fold and start error, and close its checkpoint gate.
     pub fn forget(&self, session_id: &str) {
+        self.clear_start_error(session_id);
+        self.invalidate_fold(session_id);
+    }
+
+    /// Drop the control fold but keep the start error, which a failed write
+    /// must not erase.
+    pub fn invalidate_fold(&self, session_id: &str) {
         let slot = lock(&self.sessions).remove(session_id);
         let had = slot.inspect(|slot| slot.gate.close()).is_some();
         tracing::debug!(

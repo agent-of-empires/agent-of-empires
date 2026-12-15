@@ -668,6 +668,16 @@ describe("integration lost", () => {
       ),
     ).toEqual(["Fake features unavailable"]);
   });
+
+  it("a worker assignment retires a failed adapter install but keeps a finished one", () => {
+    const setup = (seq: number, severity: string, title: string) =>
+      frame(seq, { SessionNotice: { severity, title, description: null, key: "adapter-setup" } });
+    const assigned = frame(3, { AcpSessionAssigned: { acp_session_id: "a" } });
+    expect(run(empty(), setup(1, "error", "Couldn't install claude-agent-acp."), assigned).sessionNotices).toEqual([]);
+    expect(
+      run(empty(), setup(1, "info", "Installed claude-agent-acp."), assigned).sessionNotices.map((n) => n.title),
+    ).toEqual(["Installed claude-agent-acp."]);
+  });
 });
 
 describe("reconnect cursor", () => {
