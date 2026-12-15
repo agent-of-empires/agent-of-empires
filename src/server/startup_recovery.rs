@@ -33,6 +33,14 @@ pub(super) fn repair_startup_profile_ownership(
     }
     let _identity = crate::session::acquire_session_identity_lock()?;
     for (_, storage) in &storages {
+        for mut row in storage.load_complete_with_groups()?.0 {
+            if row.native_birth_checkpoint.is_some() {
+                if let Err(error) = row.recover_native_birth_in(storage) {
+                    tracing::warn!(target: "session.startup_recovery", session = %row.id, %error,
+                        "retained an unresolved terminal birth");
+                }
+            }
+        }
         let instances = storage.load_complete_with_groups()?.0;
         let now = crate::time::Timestamp::now();
         // Purge and Trash owners survive until their teardown completes.

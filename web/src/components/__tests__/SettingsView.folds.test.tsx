@@ -93,7 +93,13 @@ vi.mock("../../lib/api", () => ({
 function renderView(tab: string) {
   const onSelectTab = vi.fn();
   const utils = render(
-    <SettingsView onClose={() => {}} tab={tab} onSelectTab={onSelectTab} onServerAboutRefresh={() => {}} />,
+    <SettingsView
+      onClose={() => {}}
+      tab={tab}
+      onSelectTab={onSelectTab}
+      onServerAboutRefresh={() => {}}
+      daemonPlatform="linux"
+    />,
   );
   return { ...utils, onSelectTab };
 }

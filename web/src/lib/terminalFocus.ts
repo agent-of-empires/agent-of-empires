@@ -6,7 +6,7 @@ export interface FocusTerminalDetail {
   target: TerminalFocusTarget;
   /** The paired terminal meant; omitted, any view of the target takes it. */
   terminalIndex?: number;
-  /** The Session whose paired terminal is meant; omitted, any Session's. */
+  /** The Session whose terminal is meant; omitted, any Session's. */
   sessionId?: string;
 }
 
@@ -52,12 +52,14 @@ export function consumePendingTerminalFocus(
 }
 
 // Focus the new session's input (composer or xterm) now or when it mounts. Skipped on coarse pointers so a session swap never pops the keyboard.
+// The agent request names the session, so the outgoing session's terminal neither takes focus nor spends the latch.
 export function requestSessionInputFocus(
-  session: { view?: "structured" | "terminal" } | undefined,
+  session: { id: string; view?: "structured" | "terminal" } | undefined,
   isCoarse: boolean,
 ): void {
   if (!session || isCoarse) return;
   const target: TerminalFocusTarget = session.view === "structured" ? "composer" : "agent";
-  setPendingTerminalFocus(target);
-  dispatchFocusTerminal(target);
+  const sessionId = target === "agent" ? session.id : undefined;
+  setPendingTerminalFocus(target, undefined, sessionId);
+  dispatchFocusTerminal(target, undefined, sessionId);
 }

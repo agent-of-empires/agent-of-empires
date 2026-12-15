@@ -409,7 +409,13 @@ export function WorkspaceSidebar(props: Props) {
         {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-          <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
+          <SidebarNav
+            compact={compact}
+            offline={offline}
+            open={open}
+            onNew={() => props.onNew()}
+            onSearch={props.onOpenPalette}
+          />
           {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
           <div
             ref={padScrollerForPinnedRow}
@@ -610,7 +616,7 @@ export function WorkspaceSidebar(props: Props) {
                 <button
                   onClick={() => props.onNew()}
                   disabled={offline}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] md:text-body font-medium text-white hover:bg-brand-500 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-[13px] md:text-body font-medium text-text-on-brand hover:bg-brand-hover cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-brand-600"
                 >
                   <PlusIcon size={14} />
                   New session

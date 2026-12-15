@@ -304,7 +304,7 @@ const requestCases: RequestCase[] = [
   [
     "PATCH /api/sessions/s1/queue/q1",
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
-    { body: { text: "edited" }, result: true },
+    { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
   [
@@ -478,6 +478,38 @@ const requestCases: RequestCase[] = [
     "PATCH /api/sessions/a%2Fb/mcp-access",
     () => api.saveSessionMcpAccess("a/b", "profile"),
     { body: { mcp_access: "profile" }, respond: runtimeJson(session), result: { mutation: { session, cursor } } },
+  ],
+  [
+    "POST /api/sessions/a%2Fb/access-request",
+    () => api.answerAccessRequest("a/b", { request_id: 3, accept: true, level: "tree" }),
+    {
+      body: { request_id: 3, accept: true, level: "tree" },
+      respond: runtimeJson(session),
+      result: { ok: true, mutation: { session, cursor } },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "request_changed", message: "Review the new one." }, 409),
+      result: { ok: false, code: "request_changed", message: "Review the new one." },
+    },
+  ],
+  [
+    "POST /api/sessions/s1/access-request",
+    () => api.answerAccessRequest("s1", { request_id: 3, accept: false }),
+    {
+      body: { request_id: 3, accept: false },
+      respond: json({ error: "not_found", message: "That session has no pending request." }, 404),
+      result: { ok: false, code: "not_found", message: "That session has no pending request." },
+    },
+  ],
+  [
+    "DELETE /api/sessions/a%2Fb/mcp-links/c%2Fd",
+    () => api.removeSessionLink("a/b", "c/d"),
+    { body: undefined, respond: runtimeJson(session), result: { session, cursor } },
   ],
   [
     "PATCH /api/sessions/s1/diff-base",
@@ -1304,8 +1336,27 @@ it("pasteImage uploads raw base64 and returns the host path", async () => {
   expect(await api.pasteImage("s1", file, () => true)).toBe("/wt/img.png");
   expect(lastCall().url).toBe("/api/sessions/s1/paste-image");
   expect(bodyOf(lastCall().init)).toEqual({ mime_type: "image/png", data: btoa("hi") });
-  fetchSpy.mockResolvedValueOnce(json({}));
-  expect(await api.pasteImage("s1", file, () => true)).toBeNull();
+});
+
+it.each([
+  ["a 413", () => Promise.resolve(json({ error: "too_large" }, 413)), "too_large"],
+  ["a refused format", () => Promise.resolve(json({ error: "not_an_image" }, 400)), "unsupported"],
+  ["another refusal", () => Promise.resolve(json({ error: "read_only" }, 403)), "failed"],
+  ["an OK reply without a path", () => Promise.resolve(json({})), "failed"],
+  ["a network error", () => Promise.reject(new TypeError("offline")), "failed"],
+])("pasteImage throws a PasteImageError on %s", async (_name, reply, reason) => {
+  fetchSpy.mockImplementationOnce(reply);
+  const file = new File(["hi"], "img.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect(thrown).toBeInstanceOf(api.PasteImageError);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe(reason);
+});
+
+it("pasteImage refuses an image over 5 MiB without reading or sending it", async () => {
+  const file = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "big.png", { type: "image/png" });
+  const thrown = await api.pasteImage("s1", file, () => true).catch((e: unknown) => e);
+  expect((thrown as InstanceType<typeof api.PasteImageError>).reason).toBe("too_large");
+  expect(fetchSpy).not.toHaveBeenCalled();
 });
 
 it("drops an image upload revoked during file decoding without replaying it", async () => {

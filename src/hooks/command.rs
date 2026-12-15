@@ -81,17 +81,20 @@ pub(crate) fn status_command_for_event(
 /// sidecar is trustworthy because `aoe __extract-session-id` refuses daemon workers. A missing or
 /// malformed sidecar keeps the write, and so does a payload that is not compact JSON, which Claude
 /// emits.
-fn session_binding_guard() -> String {
-    // Both writers publish `session_id.<AOE_SESSION_SOURCE>` when the launch has a source.
+fn session_binding_guard(bound: bool) -> String {
     let leaf =
         "L=session_id; [ -z \"${AOE_SESSION_SOURCE:-}\" ] || L=\"session_id.$AOE_SESSION_SOURCE\"; ";
-    // The sidecar must pass the writer's own checks, else it is ignored like a missing one.
-    format!(
+    let mut read = format!(
         "SID=; {leaf}\
-         case \"$L\" in *[!0-9a-z._-]*) ;; *) {{ read SID < \"$D/$L\"; }} 2>/dev/null ;; esac; \
-         case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
-         *) [ \"${{#SID}}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; "
-    )
+         case \"$L\" in *[!0-9a-z._-]*) ;; *) {{ read SID < \"$D/$L\"; }} 2>/dev/null ;; esac; "
+    );
+    if bound {
+        read.push_str(
+            "case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+             *) [ \"${#SID}\" -gt 256 ] || case \"$IN\" in *\\\"session_id\\\":\\\"$SID\\\"*) ;; *) exit 0 ;; esac ;; esac; ",
+        );
+    }
+    read
 }
 
 /// Matches the compact `"tool_name":"X"` bytes, which an escaped mention inside a JSON string
@@ -108,13 +111,13 @@ fn status_command_with_base(
     } else {
         ""
     };
-    let guard = if bound {
-        session_binding_guard()
+    let guard = if bound || matches!(target, HookInstallTarget::Host) {
+        session_binding_guard(bound)
     } else {
         String::new()
     };
     let write = if waiting_tools.is_empty() {
-        format!("printf {status} > \"$D/status\" 2>/dev/null; ")
+        format!("S={status}; printf {status} > \"$D/status\" 2>/dev/null; ")
     } else {
         let patterns: Vec<String> = waiting_tools
             .iter()
@@ -126,7 +129,20 @@ fn status_command_with_base(
             patterns = patterns.join("|")
         )
     };
-    hook_command_with_write(&format!("{read_stdin}{guard}{write}"), base, target)
+    let qualified_write = if matches!(target, HookInstallTarget::Host) {
+        "case \"${AOE_SESSION_SOURCE:-}\" in \"\"|*[!0-9a-f-]*) ;; \
+         *) case \"$SID\" in \"\"|-*|*[!0-9a-zA-Z._-]*) ;; \
+         *) if [ \"${#SID}\" -le 256 ]; then \
+         printf \"%s|%s\" \"$SID\" \"$S\" > \"$D/status.$AOE_SESSION_SOURCE\" 2>/dev/null; \
+         fi ;; esac ;; esac; "
+    } else {
+        ""
+    };
+    hook_command_with_write(
+        &format!("{read_stdin}{guard}{write}{qualified_write}"),
+        base,
+        target,
+    )
 }
 
 fn hook_command_with_base(status: &str, base: &str, target: HookInstallTarget) -> String {
@@ -261,10 +277,12 @@ fn hook_command_session_id_sandbox(
          LS=$(LC_ALL=C ls -ldn \"$D\" 2>/dev/null) || exit 0; \
          set -- $LS; M=\"$1\"; \
          case \"$M\" in drwx------|drwx------.|drwx------+|drwx------@) ;; *) exit 0 ;; esac; \
-         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; N=0; P=$PPID; \
-         while [ -n \"$B\" ] && [ \"${{P:-0}}\" -gt 0 ]; do \
+         {publisher_guard}B=\"${{AOE_AGENT_BIN:-}}\"; Q=\"${{AOE_AGENT_PROGRAM:-}}\"; E=\"${{AOE_AGENT_EXE:-}}\"; N=0; P=$PPID; \
+         while {{ [ -n \"$B\" ] || [ -n \"$Q\" ] || [ -n \"$E\" ]; }} && [ \"${{P:-0}}\" -gt 0 ]; do \
          A=$(tr \"\\0\" \"\\n\" < /proc/$P/cmdline 2>/dev/null | head -n 1); \
-         [ \"${{A##*/}}\" = \"$B\" ] && N=$((N + 1)); \
+         A=\"${{A##*/}}\"; \
+         X=; [ -z \"$E\" ] || {{ X=$(readlink /proc/$P/exe 2>/dev/null); X=\"${{X% (deleted)}}\"; }}; \
+         {{ {{ [ -n \"$B\" ] && [ \"$A\" = \"$B\" ]; }} || {{ [ -n \"$Q\" ] && [ \"$A\" = \"$Q\" ]; }} || {{ [ -n \"$E\" ] && [ \"$X\" = \"$E\" ]; }}; }} && N=$((N + 1)); \
          P=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$P/status 2>/dev/null); \
          done; \
          [ \"$N\" -le 1 ] || exit 0; \
@@ -417,6 +435,9 @@ mod tests {
                     &common[..],
                     &[
                         "D=\"/tmp/aoe-hooks/$AOE_INSTANCE_ID\"",
+                        "Q=\"${AOE_AGENT_PROGRAM:-}\"",
+                        "E=\"${AOE_AGENT_EXE:-}\"",
+                        "readlink /proc/$P/exe",
                         "command -v jq >/dev/null 2>&1 || exit 0",
                         "jq -r ",
                         ".session_id|type",
@@ -826,6 +847,22 @@ mod tests {
                 want,
                 "{target:?} {env:?} {leaf} {id}"
             );
+            let qualified = inst.join(format!("status.{source}"));
+            if matches!(target, HookInstallTarget::Host)
+                && env == Some(source)
+                && leaf == format!("session_id.{source}")
+                && id == own
+            {
+                assert_eq!(
+                    std::fs::read_to_string(qualified).unwrap(),
+                    format!("{own}|running")
+                );
+            } else {
+                assert!(
+                    !qualified.exists(),
+                    "only the matching current host launch may publish readiness"
+                );
+            }
         }
     }
 
@@ -935,25 +972,141 @@ mod tests {
         }
         let tmp = TempDir::new().unwrap();
         let agent = tmp.path().join("aoe-fake-agent");
+        let fallback = tmp.path().join("aoe-fake-fallback");
+        let wrapper = tmp.path().join("aoe-fake-wrapper");
+        let real_exe = tmp.path().join("cursor-real");
+        let cursor_link = tmp.path().join("cursor-agent");
         std::os::unix::fs::symlink("/bin/sh", &agent).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &fallback).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &wrapper).unwrap();
+        let sh_target = std::fs::canonicalize("/bin/sh").unwrap();
+        std::fs::copy(&sh_target, &real_exe).unwrap();
+        std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real_exe, &cursor_link).unwrap();
+        let real_exe_canonical = std::fs::canonicalize(&real_exe).unwrap();
+        let real_exe_str = real_exe_canonical.to_str().unwrap();
         let hook = hook_command_session_id_sandbox(
             tmp.path().to_str().unwrap(),
             HookIdentityField::SessionId,
             None,
         );
         let payload = r#"{"session_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#;
-        for (id, script, writes) in [
-            ("pane_agent", r#"eval "$HOOK"; true"#, true),
+        for (id, outer, agent_bin, agent_program, agent_exe, script, writes) in [
+            (
+                "pane_agent",
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
+                r#"eval "$HOOK"; true"#,
+                true,
+            ),
             (
                 "nested_agent",
+                &agent,
+                "aoe-fake-agent",
+                None,
+                None,
                 r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
                 false,
             ),
+            (
+                "pane_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                r#"eval "$HOOK"; true"#,
+                true,
+            ),
+            (
+                "nested_fallback_program",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                r#""$FALLBACK" -c 'eval "$HOOK"; true'; true"#,
+                false,
+            ),
+            (
+                "mixed_primary_then_fallback",
+                &agent,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                r#""$FALLBACK" -c 'eval "$HOOK"; true'; true"#,
+                false,
+            ),
+            (
+                "mixed_fallback_then_primary",
+                &fallback,
+                "aoe-fake-agent",
+                Some("aoe-fake-fallback"),
+                None,
+                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                false,
+            ),
+            (
+                "pane_symlink_target_exe",
+                &cursor_link,
+                "agent",
+                Some("cursor-agent"),
+                Some(real_exe_str),
+                r#"eval "$HOOK"; true"#,
+                true,
+            ),
+            (
+                "nested_different_argv0_same_exe",
+                &cursor_link,
+                "agent",
+                Some("cursor-agent"),
+                Some(real_exe_str),
+                r#""$REAL_EXE" -c 'eval "$HOOK"; true'; true"#,
+                false,
+            ),
+            (
+                "nested_real_exe_then_symlink",
+                &real_exe,
+                "agent",
+                Some("cursor-agent"),
+                Some(real_exe_str),
+                r#""$CURSOR_LINK" -c 'eval "$HOOK"; true'; true"#,
+                false,
+            ),
+            (
+                "native_wrapper_with_foreground_agent",
+                &wrapper,
+                "aoe-fake-agent",
+                None,
+                None,
+                r#""$AGENT" -c 'eval "$HOOK"; true'; true"#,
+                true,
+            ),
+            (
+                "native_wrapper_with_nested_agent",
+                &wrapper,
+                "aoe-fake-agent",
+                None,
+                None,
+                r#""$AGENT" -c '"$AGENT" -c "eval \"\$HOOK\"; true"; true'; true"#,
+                false,
+            ),
         ] {
-            run_hook(&agent, script, id, payload, |c| {
+            run_hook(outer, script, id, payload, |c| {
                 c.env("AGENT", &agent)
+                    .env("FALLBACK", &fallback)
+                    .env("REAL_EXE", &real_exe)
+                    .env("CURSOR_LINK", &cursor_link)
                     .env("HOOK", &hook)
-                    .env("AOE_AGENT_BIN", "aoe-fake-agent");
+                    .env("AOE_AGENT_BIN", agent_bin)
+                    .env_remove("AOE_AGENT_PROGRAM")
+                    .env_remove("AOE_AGENT_EXE");
+                if let Some(program) = agent_program {
+                    c.env("AOE_AGENT_PROGRAM", program);
+                }
+                if let Some(exe) = agent_exe {
+                    c.env("AOE_AGENT_EXE", exe);
+                }
             });
             assert_eq!(
                 tmp.path().join(id).join("session_id").exists(),

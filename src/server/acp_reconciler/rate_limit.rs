@@ -583,6 +583,7 @@ mod tests {
         };
         let stopped = || Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         let mut events = vec![prompt(), rate_limit(), stopped()];
         for _ in 0..redeliveries {
@@ -646,7 +647,7 @@ mod tests {
             .into_iter()
             .rev()
             .find_map(|(_, e)| match e {
-                Event::Stopped { reason } => Some(reason),
+                Event::Stopped { reason, .. } => Some(reason),
                 _ => None,
             })
     }
@@ -816,6 +817,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ];
         for (seq, event) in events.iter().enumerate() {
@@ -911,7 +913,7 @@ mod tests {
                 .map(|(seq, _)| seq)
         };
         let stopped =
-            seq_of(|e| matches!(e, Event::Stopped { reason } if reason == "rate_limited"));
+            seq_of(|e| matches!(e, Event::Stopped { reason, .. } if reason == "rate_limited"));
         let resumed = seq_of(|e| matches!(e, Event::RateLimitAutoResumed { .. }));
         assert!(
             stopped.is_some() && stopped < resumed,
@@ -1508,6 +1510,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ]
         .iter()
@@ -1585,6 +1588,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ]
         .iter()
@@ -1652,6 +1656,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ]
         .iter()
@@ -1707,6 +1712,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "rate_limited".into(),
+                    initiator: None,
                 },
             ]
             .iter()
@@ -1770,6 +1776,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "rate_limited".into(),
+                    initiator: None,
                 },
             ]
             .iter()
@@ -1835,6 +1842,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ]
         .iter()
@@ -1914,6 +1922,7 @@ mod tests {
                     },
                     Event::Stopped {
                         reason: "rate_limited".into(),
+                        initiator: None,
                     },
                 ]
                 .iter()
@@ -1989,6 +1998,7 @@ mod tests {
         }
         let stopped = Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         store.record_at(id, next + 3, &stopped, at_ms).unwrap();
         state
@@ -2247,6 +2257,7 @@ mod tests {
                 },
                 Event::Stopped {
                     reason: "rate_limited".into(),
+                    initiator: None,
                 },
             ]
             .iter()
@@ -2304,6 +2315,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         // Report four hours ago; a later rejection inherited it, carrying that time.
         let store = &state.acp_event_store;
@@ -2370,6 +2382,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         // This session reports the reset, a sibling on the account corrects it, then this
         // session reports the same reset again: its history reads A, A, but the second is a
@@ -2438,6 +2451,7 @@ mod tests {
         };
         let stopped = Event::Stopped {
             reason: "rate_limited".into(),
+            initiator: None,
         };
         // The session confirms, an hour ago, the deadline the table already holds from a
         // report four hours old.
@@ -2491,6 +2505,7 @@ mod tests {
             },
             Event::Stopped {
                 reason: "rate_limited".into(),
+                initiator: None,
             },
         ]
         .iter()

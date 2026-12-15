@@ -208,12 +208,15 @@ impl NewSessionDialog {
             // From and attribution lines, then the Prompt row.
             constraints.extend([Constraint::Length(2), Constraint::Length(1)]);
         }
-        // Path, Agent and Title; the Agent row shows even when there is nothing to pick.
-        constraints.extend([Constraint::Length(1); 3]);
+        // Path, Profile, then Agent and Title; the Agent row shows even when there is nothing to pick.
+        constraints.push(Constraint::Length(1));
+        if fields.profile != super::FieldIndices::ABSENT {
+            constraints.push(Constraint::Length(profile_field_height));
+        }
+        constraints.extend([Constraint::Length(1); 2]);
         for (field, height) in [
             (fields.issue_text, 1),
             (fields.more, 1),
-            (fields.profile, profile_field_height),
             (fields.structured, 1),
             (fields.yolo, 1),
             (fields.mcp_access, 1),
@@ -320,11 +323,22 @@ impl NewSessionDialog {
         self.focusable_rects.push((fields.path, area));
         ci += 1;
 
+        if fields.profile != super::FieldIndices::ABSENT {
+            let area = chunks[ci];
+            self.render_profile_field(frame, area, fields.profile, theme);
+            self.focusable_rects.push((fields.profile, area));
+            ci += 1;
+        }
+
         // Cycler and suffix ordering are shared with the Restart dialog.
         let is_tool_focused = has_tool_selection && self.focused_field == fields.tool;
-        let selected_tool = self.available_tools[self.tool_index].as_str();
-        let shown_tool = crate::agents::labels_for(selected_tool)
-            .map_or_else(|| selected_tool.to_owned(), |labels| labels.0);
+        let selected_tool = self.selected_tool();
+        let shown_tool = if selected_tool.is_empty() {
+            "(none)".to_owned()
+        } else {
+            crate::agents::labels_for(selected_tool)
+                .map_or_else(|| selected_tool.to_owned(), |labels| labels.0)
+        };
         let mut tool_spans = tool_cycler_spans(
             "Agent:",
             &shown_tool,
@@ -390,13 +404,6 @@ impl NewSessionDialog {
 
         let line = self.more_options_line(self.focused_field == fields.more, theme);
         ci = self.push_row(frame, &chunks, ci, fields.more, line);
-
-        if fields.profile != super::FieldIndices::ABSENT {
-            let area = chunks[ci];
-            self.render_profile_field(frame, area, fields.profile, theme);
-            self.focusable_rects.push((fields.profile, area));
-            ci += 1;
-        }
 
         if fields.structured != super::FieldIndices::ABSENT {
             let mut line = checkbox_line(
@@ -1090,12 +1097,7 @@ impl NewSessionDialog {
     }
 
     fn render_tool_config(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let selected_tool = self
-            .available_tools
-            .get(self.tool_index)
-            .or_else(|| self.available_tools.first())
-            .map(|s| s.as_str())
-            .unwrap_or("claude");
+        let selected_tool = self.selected_tool();
         self.tool_config_rects = render_tool_config_overlay(
             frame,
             area,

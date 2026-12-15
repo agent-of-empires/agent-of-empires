@@ -377,7 +377,7 @@ pub async fn list_agents(
                     name: a.name.to_string(),
                     display_name: a.display_name.to_string(),
                     icon: None,
-                    binary: a.binary.to_string(),
+                    binary: a.resolved_binary().to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
                     acp_always_yolo: crate::agents::is_always_yolo(a.name),
@@ -4261,14 +4261,9 @@ mod tests {
             ("my-pi", "pi --profile work"),
             ("own-pi", "pi"),
             ("my-claude", "claude"),
-            ("my-settl", "settl"),
         ]);
-        let detect_as = custom_agents(&[
-            ("my-pi", "pi"),
-            ("own-pi", "pi"),
-            ("my-claude", "claude"),
-            ("my-settl", "settl"),
-        ]);
+        let detect_as =
+            custom_agents(&[("my-pi", "pi"), ("own-pi", "pi"), ("my-claude", "claude")]);
         let acp = custom_agents(&[("own-pi", "own-pi-acp")]);
         let entries = build_custom_agent_infos(&custom, &acp, &detect_as, &unrestricted());
         // (terminal, structured): a terminal session runs the base CLI, a structured one its adapter.
@@ -4276,7 +4271,6 @@ mod tests {
             ("my-pi", (true, true)),
             ("own-pi", (true, false)),
             ("my-claude", (false, false)),
-            ("my-settl", (true, false)),
         ] {
             let entry = entries.iter().find(|e| e.name == name).unwrap();
             assert_eq!(
@@ -6172,5 +6166,93 @@ primitive_schema_version = 3
             get_session_agent_default_model(State(state), axum::extract::Path("missing".into()))
                 .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// On a `cursor-agent`-only host, `/api/agents` reports the resolved
+    /// `cursor-agent` binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_agents_reports_resolved_cursor_agent_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cursor_agent = bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", path.as_str())]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) =
+            list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+        else {
+            panic!("list_agents failed");
+        };
+        let cursor = agents.iter().find(|a| a.name == "cursor").unwrap();
+        assert!(
+            cursor.installed,
+            "cursor should be detected via cursor-agent"
+        );
+        assert_eq!(cursor.binary, "cursor-agent");
+    }
+
+    /// On a host where `cursor-agent` is only on the user's login-shell PATH
+    /// (not the daemon's own PATH), `/api/agents` still reports `cursor-agent`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn list_agents_reports_login_shell_only_cursor_agent_binary() {
+        if crate::tmux::tests::run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let login_bin = temp.path().join("login_bin");
+        std::fs::create_dir_all(&login_bin).unwrap();
+        let cursor_agent = login_bin.join("cursor-agent");
+        std::fs::write(&cursor_agent, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cursor_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shell = temp.path().join("fake_login_shell.sh");
+        std::fs::write(
+            &fake_shell,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexec /bin/sh -c \"$2\"\n",
+                login_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shell_str = fake_shell.to_string_lossy().into_owned();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("PATH", "/usr/bin:/bin"),
+            ("SHELL", shell_str.as_str()),
+        ]);
+        let memo = crate::tmux::AgentAvailabilityGuard::capture();
+        memo.clear();
+
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) =
+            list_agents(State(state), axum::extract::Query(AgentsQuery::default())).await
+        else {
+            panic!("list_agents failed");
+        };
+        let cursor = agents.iter().find(|a| a.name == "cursor").unwrap();
+        assert!(
+            cursor.installed,
+            "cursor should be detected via login-shell cursor-agent"
+        );
+        assert_eq!(cursor.binary, "cursor-agent");
     }
 }

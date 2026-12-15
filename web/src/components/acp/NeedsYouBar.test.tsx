@@ -14,6 +14,7 @@ import { AskUserQuestionCard } from "./AskUserQuestionCard";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { needsYouItems } from "./needsYou";
 import { NeedsYouSheet } from "./NeedsYouSheet";
+import { SessionMcpAccessModal } from "../SessionMcpAccessModal";
 import { UrlElicitationCard } from "./UrlElicitationCard";
 
 const connection = vi.hoisted(() => ({ down: false }));
@@ -91,6 +92,45 @@ const bar = () => screen.getByRole("region", { name: "Needs you" });
 const answer = () => fireEvent.click(within(bar()).getByRole("button", { name: "Answer" }));
 const sheet = () => screen.getByRole("dialog");
 const label = () => sheet().getAttribute("aria-label");
+// A sheet on one plan; `open` false is the folded sheet a phone keeps mounted under the composer.
+const planSheet = (open: boolean, onFold = () => {}) => (
+  <NeedsYouSheet
+    items={needsYouItems([plan("p1", "2026-12-11T10:00:00Z")], [])}
+    index={0}
+    open={open}
+    moves={() => 0}
+    snapshotSeen
+    onIndex={() => {}}
+    onFold={onFold}
+    onShowInChat={() => {}}
+    onKeepPlanning={() => {}}
+    onGone={() => {}}
+    resolveApproval={never}
+    resolveElicitation={never}
+  />
+);
+// A dialog from elsewhere in the app, then a sheet folded with its plan viewer left open, both modal in the DOM.
+function dialogOverFoldedSheet() {
+  const onClose = vi.fn();
+  const dialog = (sheetOpen: boolean) => (
+    <>
+      <SessionMcpAccessModal sessionTitle="alpha" current="inherit" onSave={never as never} onClose={onClose} />
+      {planSheet(sheetOpen)}
+    </>
+  );
+  const view = render(dialog(true));
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: /^Plan ready/ })).getByRole("button", { name: "View plan" }),
+  );
+  view.rerender(dialog(false));
+  return { onClose, dialog: screen.getByRole("dialog", { name: "Edit aoe tools reach" }) };
+}
+// A browser drops focus to the body when the element holding it is hidden, as a folding sheet's is.
+function looseFocus() {
+  const holder = document.body.appendChild(document.createElement("button"));
+  holder.focus();
+  holder.remove();
+}
 const allowIn = (el: HTMLElement) =>
   within(el)
     .getAllByRole("button")
@@ -360,27 +400,29 @@ describe("NeedsYouBar", () => {
 
   it("lets a folded sheet's plan viewer hold neither Tab nor Escape", () => {
     const onClose = vi.fn();
-    const sheetWith = (open: boolean) => (
-      <NeedsYouSheet
-        items={needsYouItems([plan("p1", "2026-12-11T10:00:00Z")], [])}
-        index={0}
-        open={open}
-        moves={() => 0}
-        snapshotSeen
-        onIndex={() => {}}
-        onFold={onClose}
-        onShowInChat={() => {}}
-        onKeepPlanning={() => {}}
-        onGone={() => {}}
-        resolveApproval={never}
-        resolveElicitation={never}
-      />
-    );
-    const view = render(sheetWith(true));
+    const view = render(planSheet(true, onClose));
     fireEvent.click(within(sheet()).getByRole("button", { name: "View plan" }));
-    view.rerender(sheetWith(false));
+    view.rerender(planSheet(false, onClose));
     expect(fireEvent.keyDown(document.body, { key: "Tab" }), "Tab not swallowed").toBe(true);
     expect(fireEvent.keyDown(document.body, { key: "Escape" }), "Escape not taken").toBe(true);
+    // The folded sheet stops being modal, but the plan viewer inside it still says it is.
+    expect(document.querySelector("[hidden] > [role=dialog]")!.getAttribute("aria-modal")).toBe("false");
+    expect(document.querySelectorAll('[hidden] [aria-modal="true"]')).toHaveLength(1);
+  });
+
+  it("leaves Escape with loose focus to a dialog shown over a folded sheet", () => {
+    const { onClose } = dialogOverFoldedSheet();
+    looseFocus();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("brings Tab from loose focus into a dialog shown over a folded sheet", () => {
+    const { dialog } = dialogOverFoldedSheet();
+    looseFocus();
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 
   it("disables Keep planning while the Daemon is disconnected, as the card's own buttons are", () => {

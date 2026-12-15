@@ -9,6 +9,7 @@ import { installResizeObserver } from "./liveTerminalHarness";
 import { clearMobileKeyboardProxyInput, deliverMobileKeyboardProxyInput } from "../../lib/mobileKeyboardProxy";
 import { makeSession } from "./fixtures";
 import type { SessionResponse } from "../../lib/types";
+import { toastBus, type ToastApi } from "../../lib/toastBus";
 
 const { ensureSession, ensureTerminal, pasteImage, reportTelemetrySeen } = vi.hoisted(() => ({
   ensureSession: vi.fn<(...args: unknown[]) => Promise<{ ok: boolean; message?: string | null }>>(async () => ({
@@ -32,6 +33,7 @@ vi.mock("../../lib/api", async (importOriginal) => {
     ensureSession,
     ensureTerminal,
     pasteImage: pasteImage.mockImplementation(actual.pasteImage),
+    PasteImageError: actual.PasteImageError,
     isStartRefusal: () => false,
     reportTelemetrySeen,
   };
@@ -394,6 +396,34 @@ describe("read-only live consumers with the real socket and terminal", () => {
     expect(socket.controls().filter(({ type }) => type === "paste")).toEqual(
       uploads ? [{ type: "paste", text: " caption /wt/kept.png ", submit: false }] : [],
     );
+  });
+
+  it.each([
+    [413, "too_large", "shot.png not attached: images over 5 MiB are refused."],
+    [400, "not_an_image", "shot.png not attached: only PNG, JPEG, GIF and WebP images are accepted."],
+    [500, "write_failed", "shot.png not attached: the upload failed."],
+  ])("reports a dropped image the Daemon answers with %i %s and pastes nothing", async (status, code, message) => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ error: code }), { status })),
+    );
+    try {
+      const view = render(<TerminalView session={makeSession({ id: `failed-image-${status}` })} readOnly={false} />);
+      await waitFor(() => expect(FakeWS.sockets).toHaveLength(1));
+      const socket = FakeWS.sockets[0]!;
+      socket.open();
+      socket.deliver({ type: "size_owner", is_owner: true });
+      const file = new File(["hi"], "shot.png", { type: "image/png" });
+      fireEvent.drop(view.container.querySelector("[data-live-terminal]")!, {
+        dataTransfer: { types: ["Files"], files: [file] },
+      });
+      await waitFor(() => expect(error).toHaveBeenCalledWith(message));
+      expect(socket.controls().filter(({ type }) => type === "paste")).toEqual([]);
+    } finally {
+      toastBus.handler = null;
+    }
   });
 
   it.each(["revoked clipboard", ""])(

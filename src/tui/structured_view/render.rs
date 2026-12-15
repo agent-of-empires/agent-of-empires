@@ -631,6 +631,11 @@ fn render_notices(
 }
 
 fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &StructuredViewState) {
+    let hint = if state.queue.has_held_prompt() {
+        "Delivery unconfirmed · Ctrl+X clear all · Ctrl+O open Web"
+    } else {
+        "↑ edit latest · Ctrl+X clear · sends when ready"
+    };
     let line = Line::from(vec![
         Span::styled(
             format!(" Queued {} ", state.queue.len()),
@@ -638,10 +643,7 @@ fn render_queue(frame: &mut Frame, area: Rect, theme: &Theme, state: &Structured
                 .fg(theme.title)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            "↑ edit latest · Ctrl+X clear · sends when ready",
-            Style::default().fg(theme.hint),
-        ),
+        Span::styled(hint, Style::default().fg(theme.hint)),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -3415,6 +3417,19 @@ mod tests {
     }
 
     #[test]
+    fn a_held_queue_shows_the_recovery_hint() {
+        let mut state = test_state();
+        state.queue.push("queued before restart".into());
+        let mut row = state.queue.entries()[0].clone();
+        row.held = true;
+        state.set_queue_snapshot(vec![row]);
+
+        let rendered = render_dump(&state, 80, 24);
+        assert!(rendered.contains("Delivery unconfirmed"), "{rendered}");
+        assert!(rendered.contains("Ctrl+X clear all"), "{rendered}");
+    }
+
+    #[test]
     fn layout_heights() {
         let mut state = test_state();
         assert_eq!(queued_strip_height(&state), 0);
@@ -4951,6 +4966,7 @@ mod tests {
             let mut events = vec![tool_event("msg-1", "Explore repo", None)];
             events.push(Event::Stopped {
                 reason: "end_turn".into(),
+                initiator: None,
             });
             t.set_rows(server_rows(&events));
             t.set_subagents(vec![SubagentRecord {

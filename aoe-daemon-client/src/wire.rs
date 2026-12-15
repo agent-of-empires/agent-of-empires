@@ -222,16 +222,24 @@ pub struct CliCreationOptions {
     /// `None` follows `worktree.workspace_by_default` on the Daemon host.
     #[serde(default)]
     pub workspace: Option<bool>,
+    /// Skip `sandbox.enabled_by_default` on the Daemon host.
+    #[serde(default)]
+    pub no_sandbox: bool,
     pub worktree_path_id: Option<String>,
 }
 
-/// Published suggestion that started a session. The server sets the profile.
+/// Published suggestion that started a session. The server sets the profile,
+/// and stamps `source_url` from the published item rather than taking it from
+/// the request, so a Session remembers what it was started for even after the
+/// item is gone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionOrigin {
     pub provider_id: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -472,7 +480,7 @@ pub struct WorkspaceOrderingPatch {
     pub base_groups: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
-/// The row order a move under Name or Newest first shows, which it commits as the shared
+/// The row order a move under any sort but Custom shows, which it commits as the shared
 /// Custom order with the move. The move is refused as stale once `base` or `groups` no
 /// longer matches what is stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1401,6 +1409,40 @@ pub struct UpdateMcpAccessBody {
     pub mcp_access: crate::McpAccess,
 }
 
+/// What a session asked its user for through `request_access`, `request_link`, `request_adopt` or `find_session`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessRequestKind {
+    /// Raise the session's own `mcp.access` to `level`.
+    Escalate { level: crate::McpAccess },
+    /// Link the session to `peer` so each reaches the other at `tree`.
+    Link { peer: String },
+    /// Make the session the manager of `child`.
+    Adopt { child: String },
+    /// Show the session the live sessions of its profile whose titles hold any of `keywords`.
+    Find { keywords: Vec<String> },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
+pub struct AccessRequestInfo {
+    /// Changes with every request, so an answer applies only to the one the user saw.
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: AccessRequestKind,
+    pub reason: String,
+    pub created_at: String,
+}
+
+/// The user's answer to a pending access request. `level` lowers an accepted escalation.
+#[derive(Serialize, Deserialize)]
+pub struct ResolveAccessRequestBody {
+    /// The `id` of the request being answered.
+    pub request_id: u64,
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::McpAccess>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct MoveSessionGroupOutcome {
     pub previous_group: String,
@@ -1656,6 +1698,16 @@ pub struct QueuedPromptEntry {
     pub origin: PromptOrigin,
 }
 
+/// A row returned by GET /queue, with its delivery state derived by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QueuedPromptView {
+    #[serde(flatten)]
+    pub entry: QueuedPromptEntry,
+    /// Delivery is unconfirmed. Removing this row lets the queue continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+}
+
 /// Ephemeral worker lifecycle; never persisted to the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1819,6 +1871,9 @@ pub struct SessionResponse {
     /// Distinct from `last_accessed_at`: viewing or messaging a session bumps
     /// `last_accessed_at` but leaves `idle_entered_at` alone.
     pub idle_entered_at: Option<String>,
+    /// The latest transition into Idle, kept after the session leaves Idle. Only moves forward.
+    #[serde(default)]
+    pub last_idle_at: Option<String>,
     pub last_error: Option<String>,
     /// Why the initial prompt was not typed into a terminal session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1852,6 +1907,12 @@ pub struct SessionResponse {
     /// The session's own `mcp.access` layer; `inherit` defers to its project, profile or the global setting.
     #[serde(default, skip_serializing_if = "crate::McpAccess::is_inherit")]
     pub mcp_access: crate::McpAccess,
+    /// Sessions the user linked to this one for `tree` reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_links: Vec<String>,
+    /// The request this session is waiting on the user to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_request: Option<Box<AccessRequestInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_container_name: Option<String>,
     /// Negative so older daemon rows decode as repositories.

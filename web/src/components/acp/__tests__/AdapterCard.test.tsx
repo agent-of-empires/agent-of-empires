@@ -7,7 +7,7 @@ import type { IncompatibleAgentDetail } from "../../../lib/acpTypes";
 import type { AgentInstallInfo } from "../../../lib/api";
 import { InstallAgentError } from "../../../lib/api";
 import type { RecreateContainer } from "../../sidebar/sessionActionTargets";
-import { StartupErrorScreen } from "../StartupErrorScreen";
+import { AdapterCard } from "../AdapterCard";
 
 const fetchAgentInstallInfo = vi.fn();
 const installAcpAgent = vi.fn();
@@ -82,7 +82,6 @@ const installOk = (recovered_sessions = 0) => ({
 const spawnCall = () =>
   expect(fetch).toHaveBeenCalledWith("/api/sessions/s1/acp/spawn", expect.objectContaining({ method: "POST" }));
 
-/** Renders once install-info has answered. */
 /** Text sits only on colours the theme contrast test holds to AA on this card. */
 function expectValidatedText(screen: HTMLElement) {
   expect(screen.querySelectorAll(".text-text-dim, .text-status-error")).toHaveLength(0);
@@ -90,15 +89,29 @@ function expectValidatedText(screen: HTMLElement) {
   expect(screen.querySelectorAll(".text-status-running:not([aria-hidden])")).toHaveLength(0);
 }
 
+/** Opens Details, where the steps and every action past the first two live; a no-op once it's open. */
+function openDetails(getByTestId: (id: string) => HTMLElement) {
+  const toggle = getByTestId("startup-error-details");
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+}
+
+/** Renders once install-info has answered, with Details open unless `closed`, since most rows read the steps. */
 async function renderScreen(
   detail: IncompatibleAgentDetail,
   answer: AgentInstallInfo | null = info(),
-  props: { isSandboxed?: boolean; recreateContainer?: RecreateContainer; onSwitchToTerminal?: () => void } = {},
+  props: {
+    isSandboxed?: boolean;
+    recreateContainer?: RecreateContainer;
+    onSwitchToTerminal?: () => void;
+    onLeaveWithFocus?: () => void;
+  } = {},
+  { closed = false }: { closed?: boolean } = {},
 ) {
   fetchAgentInstallInfo.mockResolvedValue(answer);
-  const view = render(<StartupErrorScreen detail={detail} sessionId="s1" {...props} />);
+  const view = render(<AdapterCard detail={detail} sessionId="s1" {...props} />);
   await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
   if (answer) await waitFor(() => expect(view.getByRole("heading").textContent).toContain(answer.display_name));
+  if (!closed) openDetails(view.getByTestId);
   return view;
 }
 
@@ -135,7 +148,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("StartupErrorScreen", () => {
+describe("AdapterCard", () => {
   it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string, string]>([
     [
       "out of date",
@@ -221,6 +234,13 @@ describe("StartupErrorScreen", () => {
       "protocol 1 · this AoE speaks 2",
     ],
     [
+      "protocol, versions it can't read",
+      protocol("one", "two"),
+      info(),
+      "Claude uses a protocol this AoE doesn't support",
+      "protocol two · this AoE speaks one",
+    ],
+    [
       "proxy hello",
       { kind: "invalid_proxy_hello", reason: "unsupported proxy protocol_version 9" },
       info(),
@@ -248,10 +268,12 @@ describe("StartupErrorScreen", () => {
       reason: "proxy hello has an empty plugin_id",
     };
     const { getByTestId } = await renderScreen(detail);
-    fireEvent.click(getByTestId("startup-error-details"));
+    openDetails(getByTestId);
     const body = getByTestId("startup-error-details-body").textContent;
     expect(body).toContain("The plugin's proxy hello was rejected");
     expect(body).not.toContain("contract version");
+    // The composer's line repeats this fix.
+    expect(stepTitles(getByTestId)[0]).toBe("Update the agent plugin or aoe");
   });
 
   it.each([
@@ -259,9 +281,7 @@ describe("StartupErrorScreen", () => {
     [true, "The Agent needs an update in this sandbox"],
   ])("names no Agent until install-info answers (sandboxed=%s)", (isSandboxed, headline) => {
     fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
-    const { getByRole } = render(
-      <StartupErrorScreen detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />,
-    );
+    const { getByRole } = render(<AdapterCard detail={incompatible()} sessionId="s1" isSandboxed={isSandboxed} />);
     expect(getByRole("heading").textContent).toBe(headline);
   });
 
@@ -273,7 +293,7 @@ describe("StartupErrorScreen", () => {
     steps: string[];
     stepOneDone?: boolean;
     buttons: string[];
-    /** The primary button is disabled and described by step 1. */
+    /** The primary button is disabled and described by the line saying to allow installs. */
     locked?: boolean;
     command: string | null;
     text?: string;
@@ -285,7 +305,7 @@ describe("StartupErrorScreen", () => {
       eyebrow: "Adapter out of date",
       steps: ["Allow installs from the Web dashboard", "Update Claude"],
       stepOneDone: false,
-      buttons: ["Update & restart", "Check again"],
+      buttons: ["Update & restart", "Copy update command", "Check again"],
       locked: true,
       command: CLAUDE_NPM,
       text: "AoE installs it where the Daemon runs, then restarts the Agent.",
@@ -297,7 +317,7 @@ describe("StartupErrorScreen", () => {
       eyebrow: "Adapter out of date",
       steps: ["Installs from the Web dashboard are allowed", "Update Claude"],
       stepOneDone: true,
-      buttons: ["Update & restart", "Check again"],
+      buttons: ["Update & restart", "Copy update command", "Check again"],
       command: CLAUDE_NPM,
       text: "AoE installs it where the Daemon runs, then restarts the Agent.",
     },
@@ -308,7 +328,7 @@ describe("StartupErrorScreen", () => {
       eyebrow: "Adapter out of date",
       steps: ["Allow installs from the Web dashboard", "Update Claude in this sandbox"],
       stepOneDone: false,
-      buttons: ["Update & restart", "Check again"],
+      buttons: ["Update & restart", "Copy update command", "Check again"],
       locked: true,
       command: IN_CONTAINER,
       text: "AoE installs it in this Session's container, then restarts the Agent.",
@@ -320,7 +340,7 @@ describe("StartupErrorScreen", () => {
       eyebrow: "Adapter out of date",
       steps: ["Installs from the Web dashboard are allowed", "Update Claude in this sandbox"],
       stepOneDone: true,
-      buttons: ["Update & restart", "Check again"],
+      buttons: ["Update & restart", "Copy update command", "Check again"],
       command: IN_CONTAINER,
       text: "AoE installs it in this Session's container, then restarts the Agent.",
     },
@@ -330,7 +350,7 @@ describe("StartupErrorScreen", () => {
       answer: opencode,
       eyebrow: "Adapter out of date",
       steps: ["Run this where the Daemon runs", "Click Check again"],
-      buttons: ["Check again"],
+      buttons: ["Check again", "Copy update command"],
       command: OPENCODE_COMMAND,
     },
     {
@@ -339,7 +359,7 @@ describe("StartupErrorScreen", () => {
       answer: { ...opencode, sandboxed: true },
       eyebrow: "Adapter out of date",
       steps: ["Run this inside this Session's container", "Click Check again"],
-      buttons: ["Check again"],
+      buttons: ["Check again", "Copy update command"],
       command: OPENCODE_COMMAND,
     },
     {
@@ -379,7 +399,7 @@ describe("StartupErrorScreen", () => {
       answer: info(allowed),
       eyebrow: "Adapter not supported",
       steps: ["Update AoE on the Daemon's machine", "Then restart the Daemon"],
-      buttons: [],
+      buttons: ["Copy update command"],
       command: null,
       text: "This AoE speaks ACP protocol 1, and the adapter speaks 2.",
     },
@@ -402,7 +422,7 @@ describe("StartupErrorScreen", () => {
       expect(update.disabled).toBe(!!c.locked);
       const describedBy = update.getAttribute("aria-describedby");
       expect(describedBy ? document.getElementById(describedBy) : null).toBe(
-        c.locked ? getByTestId("startup-error-step-1") : null,
+        c.locked ? getByTestId("startup-error-allow-hint") : null,
       );
     }
     expect(queryByTestId("startup-error-install-command")?.textContent ?? null).toBe(c.command);
@@ -561,7 +581,7 @@ describe("StartupErrorScreen", () => {
       expect(queryByTestId("startup-error-steps")).toBeNull();
       expect(getByTestId("startup-error-version").textContent).toBe(line);
       expect(queryByTestId("adapter-install-error")).toBeNull();
-      expect(buttons(screen)).toEqual(["Try again", "Check again"]);
+      expect(buttons(screen)).toEqual(["Try again", "Copy update command", "Check again"]);
       expectStepsNameRenderedButtons(screen, []);
       expect(getByTestId("startup-error-fallback").textContent).toContain(
         "Try again, or run this where the Daemon runs, then Check again:",
@@ -571,9 +591,8 @@ describe("StartupErrorScreen", () => {
       );
 
       // npm's output is under Details, not under the buttons.
-      if (output) expect(screen.textContent).not.toContain(output);
-      fireEvent.click(getByTestId("startup-error-details"));
       expect(queryByTestId("startup-error-install-output")?.textContent ?? null).toBe(output);
+      if (output) expect(getByTestId("startup-error-details-body").textContent).toContain(output);
       expectValidatedText(screen);
       expect(fetch).not.toHaveBeenCalled();
 
@@ -609,7 +628,7 @@ describe("StartupErrorScreen", () => {
     const screen = getByTestId("startup-error-screen");
     expect(queryByText("Update failed")).toBeNull();
     expect(getByRole("heading").textContent).toBe("Claude needs an update in this sandbox");
-    expect(buttons(screen)).toEqual(["Start the container"]);
+    expect(buttons(screen)).toEqual(["Start the container", "Copy update command"]);
     expect(stepTitles(getByTestId)).toEqual(["Click Start the container", "Then update the adapter"]);
     expectStepsNameRenderedButtons(screen, stepTitles(getByTestId));
     // The earlier npm failure doesn't sit under Start the container.
@@ -618,7 +637,7 @@ describe("StartupErrorScreen", () => {
     expect(screen.textContent).not.toContain("Try again");
   });
 
-  it("an npm failure, then installs turned off: Try again is disabled and described by the permission step", async () => {
+  it("an npm failure, then installs turned off: Try again is disabled and described by the line saying to allow installs", async () => {
     const view = await failThenRefresh(info(allowed), info());
     const { getByTestId, getByText, queryByTestId } = view;
     const update = getByTestId("startup-error-update-restart") as HTMLButtonElement;
@@ -626,18 +645,18 @@ describe("StartupErrorScreen", () => {
     const screen = getByTestId("startup-error-screen");
     getByText("Update failed");
     expect(update.textContent).toBe("Try again");
-    expect(buttons(screen)).toEqual(["Try again", "Check again"]);
+    expect(buttons(screen)).toEqual(["Try again", "Copy update command", "Check again"]);
     const stepOne = getByTestId("startup-error-step-1");
     expect(stepOne.textContent).toContain(
       'Allow installs from the Web dashboardTurn on TUI › Settings › Global › Acp › Advanced › "Let the Web dashboard install Agents".',
     );
     const describedBy = update.getAttribute("aria-describedby");
-    expect(describedBy ? document.getElementById(describedBy) : null).toBe(stepOne);
+    expect(describedBy ? document.getElementById(describedBy) : null).toBe(getByTestId("startup-error-allow-hint"));
     // npm's failure stays on the version line and its output under Details, apart from the action's description.
     expect(getByTestId("startup-error-version").textContent).toBe("npm exited with code 1");
     expect(stepOne.textContent).not.toContain("exited");
     expect(getByTestId("startup-error-install-command").textContent).toBe(CLAUDE_NPM);
-    fireEvent.click(getByTestId("startup-error-details"));
+    openDetails(getByTestId);
     expect(queryByTestId("startup-error-install-output")?.textContent).toBe("npm ERR! 404");
     expectValidatedText(screen);
   });
@@ -651,7 +670,7 @@ describe("StartupErrorScreen", () => {
       "This Session's container isn't running",
     );
     const screen = getByTestId("startup-error-screen");
-    expect(buttons(screen)).toEqual(["Start the container"]);
+    expect(buttons(screen)).toEqual(["Start the container", "Copy update command"]);
     expect(stepTitles(getByTestId)).toEqual(["Click Start the container", "Then update the adapter"]);
     expectStepsNameRenderedButtons(screen, stepTitles(getByTestId));
     expect(queryByTestId("adapter-install-error")).toBeNull();
@@ -659,8 +678,8 @@ describe("StartupErrorScreen", () => {
     fireEvent.click(getByTestId("startup-error-start-container"));
     spawnCall();
     // The started container runs the adapter, which fails the version check again.
-    view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
-    await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
+    view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
+    await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Copy update command", "Check again"]));
     expect(queryByTestId("startup-error-container-down")).toBeNull();
     expect(queryByTestId("startup-error-fails-again")).toBeNull();
     expect(queryByTestId("adapter-install-error")).toBeNull();
@@ -680,14 +699,14 @@ describe("StartupErrorScreen", () => {
       expect(getByTestId("startup-error-container-down").textContent).toContain(
         "This Session's container isn't running",
       );
-      expect(buttons(screen)).toEqual(["Start the container"]);
+      expect(buttons(screen)).toEqual(["Start the container", "Copy update command"]);
       expect(stepTitles(getByTestId)).toEqual(["Click Start the container", "Then update the adapter"]);
 
       fireEvent.click(getByTestId("startup-error-start-container"));
       spawnCall();
       fetchAgentInstallInfo.mockResolvedValue(started);
-      view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
-      await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Check again"]));
+      view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
+      await waitFor(() => expect(buttons(screen)).toEqual(["Update & restart", "Copy update command", "Check again"]));
       expect(queryByTestId("startup-error-container-down")).toBeNull();
       expect(getByTestId("startup-error-step-1").getAttribute("data-done")).toBe(done);
     },
@@ -695,26 +714,28 @@ describe("StartupErrorScreen", () => {
 
   it("a stopped container: Check again starts it before a manual step or an older adapter's update", async () => {
     const stopped = { ...sandbox, install_allowed: false, install_blocked: "container_not_running" } as const;
-    const cases: [string, IncompatibleAgentDetail, AgentInstallInfo, string[]][] = [
+    const cases: [string, IncompatibleAgentDetail, AgentInstallInfo, string[], string[]][] = [
       [
         // Its command runs inside the container, so Check again starts that first.
         "manual-only",
         incompatible(false, OPENCODE),
         { ...opencode, ...stopped, container_install_command: null },
         ["Click Check again to start the container", "Run this inside this Session's container"],
+        ["Check again", "Copy update command"],
       ],
       [
         "older adapter",
         ADAPTER_OLDER,
         info(stopped),
         ["Click Check again to start the container", "Update the adapter inside this Session's container"],
+        ["Check again"],
       ],
     ];
-    for (const [label, detail, answer, steps] of cases) {
+    for (const [label, detail, answer, steps, shown] of cases) {
       const { getByTestId, queryByTestId } = await renderScreen(detail, answer);
       const screen = getByTestId("startup-error-screen");
       expect(queryByTestId("startup-error-container-down"), label).toBeNull();
-      expect(buttons(screen), label).toEqual(["Check again"]);
+      expect(buttons(screen), label).toEqual(shown);
       const titles = stepTitles(getByTestId);
       expect(titles, label).toEqual(steps);
       expectStepsNameRenderedButtons(screen, titles);
@@ -738,16 +759,28 @@ describe("StartupErrorScreen", () => {
         incompatible(),
         info({ ...sandbox, ...allowed }),
         title,
-        ["Update & restart", "Check again", "Recreate container"],
+        ["Update & restart", "Copy update command", "Check again", "Recreate container"],
       ],
-      ["installs off", incompatible(), info(sandbox), title, ["Update & restart", "Check again", "Recreate container"]],
-      ["stopped container", incompatible(), info(stopped), title, ["Start the container", "Recreate container"]],
+      [
+        "installs off",
+        incompatible(),
+        info(sandbox),
+        title,
+        ["Update & restart", "Copy update command", "Check again", "Recreate container"],
+      ],
+      [
+        "stopped container",
+        incompatible(),
+        info(stopped),
+        title,
+        ["Start the container", "Copy update command", "Recreate container"],
+      ],
       [
         "manual only",
         incompatible(false, OPENCODE),
         { ...opencode, ...sandbox, container_install_command: null },
         title,
-        ["Check again", "Recreate container"],
+        ["Check again", "Copy update command", "Recreate container"],
       ],
       ["protocol", ADAPTER_OLDER, info(sandbox), title, ["Check again", "Recreate container"]],
       ["proxy hello", proxy, info(sandbox), title, ["Check again", "Recreate container"]],
@@ -793,7 +826,7 @@ describe("StartupErrorScreen", () => {
     "Details describes Recreate container only where it's offered: %s",
     async (_label, answer, props, shown) => {
       const { getByTestId } = await renderScreen(incompatible(), answer, props);
-      fireEvent.click(getByTestId("startup-error-details"));
+      openDetails(getByTestId);
       const text = getByTestId("startup-error-details-body").textContent ?? "";
       expect(text).toContain("keeps the image it started with");
       expect(text.includes("Recreate container restarts this Session on the current image")).toBe(shown);
@@ -818,7 +851,7 @@ describe("StartupErrorScreen", () => {
     fireEvent.click(view.getByTestId("startup-error-update-restart"));
     await waitFor(spawnCall);
     expect(view.queryByTestId("startup-error-fails-again")).toBeNull();
-    view.rerender(<StartupErrorScreen detail={incompatible()} sessionId="s1" />);
+    view.rerender(<AdapterCard detail={incompatible()} sessionId="s1" />);
     expect(view.getByTestId("startup-error-fails-again").textContent).toContain(
       "the install didn't change the version it reports",
     );
@@ -830,7 +863,7 @@ describe("StartupErrorScreen", () => {
     const view = await renderScreen(incompatible(), info({ ...sandbox, ...allowed }));
     fireEvent.click(view.getByTestId("startup-error-update-restart"));
     await waitFor(spawnCall);
-    view.rerender(<StartupErrorScreen detail={ADAPTER_NEWER} sessionId="s1" />);
+    view.rerender(<AdapterCard detail={ADAPTER_NEWER} sessionId="s1" />);
     const banner = view.getByTestId("startup-error-fails-again").textContent;
     expect(banner).toContain("newer than this AoE, so AoE needs updating");
     expect(banner).not.toContain("Check again");
@@ -841,7 +874,12 @@ describe("StartupErrorScreen", () => {
     [false, "Host, where the Daemon runs"],
     [true, "This Session's container"],
   ])("Details (sandboxed=%s) starts closed, then holds the rationale and the Where row", async (sandboxed, where) => {
-    const { getByTestId, queryByTestId } = await renderScreen(incompatible(), info(sandboxed ? sandbox : {}));
+    const { getByTestId, queryByTestId } = await renderScreen(
+      incompatible(),
+      info(sandboxed ? sandbox : {}),
+      {},
+      { closed: true },
+    );
     const toggle = getByTestId("startup-error-details");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     // Neutral: the card's red border already marks the error.
@@ -854,13 +892,15 @@ describe("StartupErrorScreen", () => {
     expect(body).toContain(`Where${where}`);
     expect(body).toContain("initialize handshake");
     expect(body.includes("fixes new Sessions only")).toBe(sandboxed);
-    // The dashboard can pull the image, so the TUI isn't needed.
+    // The dashboard can pull the image, so the TUI isn't needed. Step 1 names the TUI setting, so leave the steps out.
+    const rationale = getByTestId("startup-error-details-body").cloneNode(true) as HTMLElement;
+    rationale.querySelector('[data-testid="startup-error-steps"]')?.remove();
     expect(
       body.includes(
         'the dashboard\'s "Sandbox image update available" banner offers Update now to pull it, or shows the command to run.',
       ),
     ).toBe(sandboxed);
-    expect(body).not.toContain("TUI");
+    expect(rationale.textContent).not.toContain("TUI");
   });
 
   it.each<[string, IncompatibleAgentDetail, AgentInstallInfo]>([
@@ -873,7 +913,7 @@ describe("StartupErrorScreen", () => {
     ["proxy hello", { kind: "invalid_proxy_hello", reason: "bad version" }, info()],
   ])("keeps every line on a validated text colour: %s", async (_label, detail, answer) => {
     const { getByTestId } = await renderScreen(detail, answer);
-    fireEvent.click(getByTestId("startup-error-details"));
+    openDetails(getByTestId);
     const screen = getByTestId("startup-error-screen");
     expectValidatedText(screen);
     expect(screen.querySelectorAll(".text-text-secondary").length).toBeGreaterThan(0);
@@ -932,7 +972,7 @@ describe("which side a protocol mismatch updates", () => {
     ["an older adapter's needs none", ADAPTER_OLDER, "doesn't need a restart", "Daemon restarts"],
   ])("Details agree with the steps: %s", async (_label, detail, says, never) => {
     const { getByTestId } = await renderScreen(detail);
-    fireEvent.click(getByTestId("startup-error-details"));
+    openDetails(getByTestId);
     const recheck = getByTestId("startup-error-recheck").textContent;
     expect(recheck).toContain(says);
     expect(recheck).not.toContain(never);
@@ -955,13 +995,24 @@ describe("Use Terminal view", () => {
     auto_install: true,
   };
   it.each<[string, IncompatibleAgentDetail, AgentInstallInfo, string[]]>([
-    ["a newer adapter: the only way on", ADAPTER_NEWER, info(), ["Use Terminal view"]],
-    ["an older adapter", ADAPTER_OLDER, info(), ["Check again", "Use Terminal view"]],
-    ["the wrong package", mismatched, info(allowed), ["Update & restart", "Check again", "Use Terminal view"]],
-    ["an adapter AoE can't install", incompatible(false, OPENCODE), opencode, ["Check again", "Use Terminal view"]],
+    ["a newer adapter: the only way on", ADAPTER_NEWER, info(), ["Use Terminal view", "Copy update command"]],
+    ["an older adapter", ADAPTER_OLDER, info(), ["Use Terminal view", "Check again"]],
+    // The dashboard may install it, so Update & restart leads and Terminal view waits behind Details.
+    [
+      "the wrong package",
+      mismatched,
+      info(allowed),
+      ["Update & restart", "Copy update command", "Use Terminal view", "Check again"],
+    ],
+    [
+      "an adapter AoE can't install",
+      incompatible(false, OPENCODE),
+      opencode,
+      ["Use Terminal view", "Copy update command", "Check again"],
+    ],
     // A sandboxed Session gets it too, as the startup error banner does (#5673 is the switch's own bug).
-    ["sandboxed", ADAPTER_OLDER, info(sandbox), ["Check again", "Use Terminal view"]],
-    ["an npm update", incompatible(), info(allowed), ["Update & restart", "Check again"]],
+    ["sandboxed", ADAPTER_OLDER, info(sandbox), ["Use Terminal view", "Check again"]],
+    ["an npm update", incompatible(), info(allowed), ["Update & restart", "Copy update command", "Check again"]],
     ["a read-only dashboard", ADAPTER_OLDER, info({ install_blocked: "read_only" }), []],
   ])("%s", async (_label, detail, answer, expected) => {
     const onSwitchToTerminal = vi.fn();
@@ -976,7 +1027,7 @@ describe("Use Terminal view", () => {
 
   it("isn't offered where the dashboard can't switch", async () => {
     const { getByTestId } = await renderScreen(ADAPTER_NEWER);
-    expect(buttons(getByTestId("startup-error-screen"))).toEqual([]);
+    expect(buttons(getByTestId("startup-error-screen"))).toEqual(["Copy update command"]);
   });
 });
 
@@ -1030,10 +1081,9 @@ describe("a protocol mismatch's install command", () => {
   ])("says where it runs: %s", async (_label, answer, isSandboxed, where, command) => {
     const loading = async () => {
       fetchAgentInstallInfo.mockReturnValue(new Promise(() => {}));
-      const rendered = render(
-        <StartupErrorScreen detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />,
-      );
+      const rendered = render(<AdapterCard detail={older(CLAUDE_NPM)} sessionId="s1" isSandboxed={isSandboxed} />);
       await waitFor(() => expect(fetchAgentInstallInfo).toHaveBeenCalledWith("s1"));
+      openDetails(rendered.getByTestId);
       return rendered;
     };
     const view =
@@ -1050,5 +1100,126 @@ describe("a protocol mismatch's install command", () => {
       "Once it's running, run this where the Daemon runs:",
     );
     expect(getByTestId("startup-error-step-3").textContent).toContain("Click Check again");
+  });
+});
+
+describe("on arrival", () => {
+  const row = (getByTestId: (id: string) => HTMLElement) =>
+    buttons(getByTestId("startup-error-screen")).filter((t) => t !== "Copy");
+
+  it.each<[string, IncompatibleAgentDetail, () => AgentInstallInfo, string[], string]>([
+    [
+      "an adapter the web dashboard may update",
+      incompatible(),
+      () => info(allowed),
+      ["Update & restart", "Copy update command"],
+      CLAUDE_NPM,
+    ],
+    [
+      "an adapter AoE can't update",
+      incompatible(false, OPENCODE),
+      () => opencode,
+      ["Use Terminal view", "Copy update command"],
+      OPENCODE_COMMAND,
+    ],
+    [
+      "an adapter too old for this AoE's protocol",
+      { ...ADAPTER_OLDER, install_command: CLAUDE_NPM },
+      () => info(),
+      ["Use Terminal view", "Copy update command"],
+      CLAUDE_NPM,
+    ],
+  ])("shows two actions for %s, and the steps only behind Details", async (_label, detail, answer, shown, command) => {
+    const view = await renderScreen(detail, answer(), { onSwitchToTerminal: vi.fn() }, { closed: true });
+    expect(row(view.getByTestId)).toEqual(shown);
+    expect(view.queryByTestId("startup-error-steps")).toBeNull();
+    fireEvent.click(view.getByTestId("startup-error-copy-command"));
+    await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(command));
+    expect(view.getByTestId("startup-error-copy-command").textContent).toBe("Copied");
+    openDetails(view.getByTestId);
+    expect(view.getByTestId("startup-error-steps")).toBeTruthy();
+  });
+
+  it("copies the AoE update for an adapter newer than this AoE", async () => {
+    fetchUpdateStatus.mockResolvedValue({ update_command: "brew upgrade aoe" });
+    const view = await renderScreen(ADAPTER_NEWER, info(), { onSwitchToTerminal: vi.fn() }, { closed: true });
+    await waitFor(() => expect(row(view.getByTestId)).toEqual(["Use Terminal view", "Copy update command"]));
+    fireEvent.click(view.getByTestId("startup-error-copy-command"));
+    await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith("brew upgrade aoe"));
+  });
+
+  it("keeps Check again behind Details when the row is full, and says beside a disabled update why", async () => {
+    const view = await renderScreen(incompatible(), info(), {}, { closed: true });
+    const update = view.getByTestId("startup-error-update-restart") as HTMLButtonElement;
+    expect(update.disabled).toBe(true);
+    const hint = view.getByTestId("startup-error-allow-hint");
+    expect(update.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(view.queryByTestId("startup-error-restart")).toBeNull();
+    openDetails(view.getByTestId);
+    expect(within(view.getByTestId("startup-error-more-actions")).getByText("Check again")).toBeTruthy();
+  });
+});
+
+describe("AdapterCard across late answers and its own departure", () => {
+  const copyButton = (view: ReturnType<typeof render>) => {
+    if (!view.queryByTestId("startup-error-copy-command")) openDetails(view.getByTestId);
+    return view.getByTestId("startup-error-copy-command");
+  };
+
+  it("keeps Copied with the command it copied when install-info then changes the command", async () => {
+    let answerInfo: (answer: AgentInstallInfo) => void = () => {};
+    fetchAgentInstallInfo.mockReturnValue(new Promise((resolve) => (answerInfo = resolve)));
+    let finishWrite: (ok: boolean) => void = () => {};
+    writeClipboard.mockImplementationOnce(() => new Promise((resolve) => (finishWrite = resolve)));
+    const view = render(<AdapterCard detail={incompatible()} sessionId="s1" isSandboxed />);
+    // Until install-info answers, a sandboxed Session's command is the hint run inside the container.
+    fireEvent.click(copyButton(view));
+    expect(writeClipboard).toHaveBeenLastCalledWith(CLAUDE_NPM);
+    await act(async () => answerInfo(info(sandbox)));
+    await waitFor(() => expect(view.getByRole("heading").textContent).toContain("Claude"));
+    await act(async () => finishWrite(true));
+    expect(copyButton(view).textContent, "the clipboard holds the earlier command").toBe("Copy update command");
+    fireEvent.click(copyButton(view));
+    expect(writeClipboard).toHaveBeenLastCalledWith(IN_CONTAINER);
+    await waitFor(() => expect(copyButton(view).textContent).toBe("Copied"));
+  });
+
+  it("returns focus from Recreate's dialog to Details when a late update answer moved Recreate there", async () => {
+    let answerUpdate: (status: unknown) => void = () => {};
+    fetchUpdateStatus.mockReturnValue(new Promise((resolve) => (answerUpdate = resolve)));
+    const view = await renderScreen(
+      ADAPTER_NEWER,
+      info(sandbox),
+      { recreateContainer: { block: null, title: "api-server" }, onSwitchToTerminal: () => {} },
+      { closed: true },
+    );
+    fireEvent.click(view.getByRole("button", { name: "Recreate container" }));
+    const dialog = await view.findByRole("dialog");
+    await act(async () =>
+      answerUpdate({ update_command: "aoe update", update_check_mode: "notify", current_version: "1.0.0" }),
+    );
+    await waitFor(() => expect(view.getByTestId("startup-error-copy-command")).toBeTruthy());
+    expect(view.queryByTestId("startup-error-recreate-container"), "Recreate moved under closed Details").toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(view.getByTestId("startup-error-details"));
+  });
+
+  it("hands focus on when it leaves while holding it, and leaves focus elsewhere alone", async () => {
+    const held = vi.fn();
+    const view = await renderScreen(incompatible(), info(), { onLeaveWithFocus: held }, { closed: true });
+    view.getByTestId("startup-error-details").focus();
+    view.rerender(<></>);
+    expect(held).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const elsewhere = vi.fn();
+    const outside = document.createElement("button");
+    document.body.append(outside);
+    const other = await renderScreen(incompatible(), info(), { onLeaveWithFocus: elsewhere }, { closed: true });
+    outside.focus();
+    other.rerender(<></>);
+    expect(elsewhere).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
   });
 });

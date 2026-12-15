@@ -58,13 +58,16 @@ import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
 import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
   SETTINGS_GROUPS,
   TRASH_FIELDS,
   fieldsOnTab,
   pageForTabId,
+  pageShownOn,
   settingsPage,
+  profileScopedPages,
   tabOf,
   type TabId,
 } from "./settings/settingsRoutes";
@@ -97,10 +100,13 @@ const PROFILES_ICON = (
 );
 
 // Exported to test the order without the duplicated list and sidebar in the DOM.
-export function buildSidebar(suggestions = false): SidebarItem[] {
+export function buildSidebar(suggestions = false, platform?: string): SidebarItem[] {
   return SETTINGS_GROUPS.flatMap((group) => {
     const pages = group.pages.filter(
-      (p) => !("unavailable" in p && p.unavailable) && (p.id !== "suggestions" || suggestions),
+      (p) =>
+        !("unavailable" in p && p.unavailable) &&
+        (p.id !== "suggestions" || suggestions) &&
+        pageShownOn(p.id, platform),
     );
     return pages.length === 0
       ? []
@@ -119,6 +125,7 @@ const CITYHALL_SIDEBAR: SidebarItem[] = CITYHALL_TAB_IDS.map((id) => page(id));
 // The `theme` fields CityHall's Theme drops; shared with `curateCityhallSchema`
 // below so the search index and the rendered pages cannot drift apart.
 const CITYHALL_THEME_HIDDEN = ["color_mode", "idle_decay_minutes"];
+const WORKTREE_NOTES = { path_template: (typed: string) => <WorktreePathPreview template={typed} /> };
 
 // Fields the CityHall settings search may surface: only sections whose tab is in
 // the curated sidebar, and within those only the fields the curated tabs
@@ -161,12 +168,16 @@ interface Props {
    *  advanced settings PATCH is closed server-side in this mode; theme and the
    *  surfaced fields write through their own endpoints. See #7. */
   cityhall?: boolean;
+  /** The Daemon's OS from `/api/about`; Linux-only pages show only for `"linux"`. */
+  daemonPlatform?: string;
   /** Opens the full Suggested sessions view, optionally on its Dismissed filter. */
   onOpenSuggestions?: (dismissed: boolean) => void;
   /** Opens Settings > Suggestions on one kind's preset editor. */
   presetFocus?: PresetFocus;
   /** The history entry shown (the router location's key). A row hit's reveal belongs to the entry its jump opened. */
   historyKey?: string;
+  /** A sub-page a section opened on a phone: the header titles it, and its back returns to the section. */
+  subPage?: { label: string; back: string } | null;
 }
 
 const LAST_TAB_KEY = "aoe-settings-last-tab";
@@ -215,9 +226,11 @@ export function SettingsView({
   field,
   readOnly,
   cityhall = false,
+  daemonPlatform,
   onOpenSuggestions,
   presetFocus,
   historyKey,
+  subPage,
 }: Props) {
   const offline = useServerDown();
   const suggestions = useSuggestionsSnapshot();
@@ -256,8 +269,8 @@ export function SettingsView({
     [onSelectProfile],
   );
   const sidebar = useMemo(
-    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(hasSuggestionProviders)),
-    [cityhall, hasSuggestionProviders],
+    () => (cityhall ? CITYHALL_SIDEBAR : buildSidebar(hasSuggestionProviders, daemonPlatform)),
+    [cityhall, hasSuggestionProviders, daemonPlatform],
   );
   const tabs = sidebar.filter((s): s is SidebarTab => s.kind === "tab");
   const allowedTab = (t: unknown): t is TabId => tabs.some((s) => s.id === t);
@@ -320,17 +333,7 @@ export function SettingsView({
   // Search indexes the curated schema in CityHall mode, so it cannot offer a
   // field whose tab is hidden (the jump would clamp back to Theme).
   const searchSchema = useMemo(() => (cityhall ? curateCityhallSchema(schema) : schema), [cityhall, schema]);
-  // Tabs holding a profile-overridable field; only these show the profile picker.
-  const profileScopedTabs = useMemo(
-    () =>
-      new Set(
-        schema
-          .filter((d) => d.profile_overridable && d.web_write.policy !== "local_only")
-          .map((d) => tabOf(d))
-          .filter(Boolean),
-      ),
-    [schema],
-  );
+  const profileScopedTabs = useMemo(() => profileScopedPages(schema), [schema]);
   // Set when a settings-search hit is chosen: switch to the hit's tab and ask
   // the matching SchemaSection to scroll the field into view and highlight it.
   // The nonce bumps on every jump so re-selecting the same field (or jumping to
@@ -573,7 +576,14 @@ export function SettingsView({
 
     switch (activeTab) {
       case "profiles":
-        return <ProfilesSection readOnly={readOnly} onRenamed={onServerAboutRefresh} />;
+        return (
+          <ProfilesSection
+            readOnly={readOnly}
+            onRenamed={onServerAboutRefresh}
+            editTabs={profileScopedTabs}
+            editTabsError={schemaError ? { message: schemaError, retry: () => void loadSchema() } : null}
+          />
+        );
 
       case "defaults": {
         const acp = settings?.acp ?? {};
@@ -598,7 +608,7 @@ export function SettingsView({
                   focusRequest={focusRequest}
                   values={session}
                   onSaveField={sendSave}
-                  hideFields={TRASH_FIELDS}
+                  onlyFields={fieldsOnTab(schema, "session", "defaults")}
                   advancedSubtitle="Idle auto-stop, sleep inhibit, session-id polling, and other session tuning."
                 />
                 <div className="space-y-4">
@@ -659,17 +669,40 @@ export function SettingsView({
           </>
         );
 
-      case "worktrees":
+      case "worktrees": {
+        // Everyday worktree rows, then the two `session` rows the page shows, then the worktree Advanced fold.
+        const worktreeFields = schema.filter((d) => d.section === "worktree");
         return (
-          <SchemaSection
-            section="worktree"
-            schema={schema}
-            focusRequest={focusRequest}
-            values={worktree}
-            onSaveField={sendSave}
-            advancedSubtitle="Bare-repo and workspace path templates, branch cleanup, and submodules."
-          />
+          <div className="space-y-4">
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => !d.advanced).map((d) => d.field)}
+              notes={WORKTREE_NOTES}
+            />
+            <SchemaSection
+              section="session"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={session}
+              onSaveField={sendSave}
+              onlyFields={fieldsOnTab(schema, "session", "worktrees")}
+            />
+            <SchemaSection
+              section="worktree"
+              schema={schema}
+              focusRequest={focusRequest}
+              values={worktree}
+              onSaveField={sendSave}
+              onlyFields={worktreeFields.filter((d) => d.advanced).map((d) => d.field)}
+              advancedSubtitle="Bare repositories, workspaces, submodules"
+            />
+          </div>
         );
+      }
 
       case "theme":
         return (
@@ -724,12 +757,7 @@ export function SettingsView({
       case "idle-and-sleep":
         return (
           <div className="space-y-4">
-            <div className="flex items-center gap-2">
-              <h4 className={CAPTION}>Keep Sessions running</h4>
-              <span className="rounded border border-dashed border-surface-600 px-1 font-mono text-[11px] text-text-secondary">
-                Linux only
-              </span>
-            </div>
+            <h4 className={CAPTION}>Keep Sessions running</h4>
             <SchemaSection
               section="systemd"
               schema={schema}
@@ -944,7 +972,7 @@ export function SettingsView({
   const introCandidate = introTab ?? activeTab;
   const introId = introsKnown && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
-  const showProfilePicker = !cityhall && profileScopedTabs.has(activeTab);
+  const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
 
   return (
     // On a wide screen the nav sits on the canvas and the section in a card, as a Session's views do.
@@ -958,7 +986,8 @@ export function SettingsView({
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : onShowList}
-        sectionLabel={currentTabLabel}
+        sectionLabel={(!showList && subPage?.label) || currentTabLabel}
+        backLabel={!showList && subPage ? `Back to ${subPage.back}` : undefined}
       />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
 

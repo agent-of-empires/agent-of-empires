@@ -314,6 +314,65 @@ fn agent_launch_commands_use_a_literal_prefix_grammar() {
 }
 
 #[test]
+fn agent_launch_env_accepts_only_declared_template_variables() {
+    let manifest = |env: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch.env]\n{env}"
+        )
+    };
+    for env in [
+        "STORE = \"{instance_dir}/store\"\n",
+        "CWD = \"{cwd}\"\nHOME_DIR = \"{home}/store\"\nLAUNCH = \"{launch_id}\"\nID = \"{instance_id}\"\n",
+        "PLAIN = \"literal\"\n",
+    ] {
+        let parsed = parse(40, &manifest(env));
+        assert!(!parsed.agent_integrations[0]
+            .launch
+            .as_ref()
+            .unwrap()
+            .env
+            .is_empty());
+    }
+    for env in [
+        // A name outside the closed set, and a brace that never closes.
+        "STORE = \"{store}\"\n",
+        "STORE = \"{instance_dir\"\n",
+        "STORE = \"{}\"\n",
+        // Names the host owns.
+        "PATH = \"{home}/bin\"\n",
+        "PWD = \"{cwd}\"\n",
+        "AOE_STORE = \"{instance_dir}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        assert!(
+            errors.iter().any(|error| error.contains("launch.env")),
+            "{env:?}: {errors:?}"
+        );
+    }
+    // The key is part of schema 40, so a 39 manifest carrying it is rejected.
+    assert!(!invalid(39, &manifest("STORE = \"{cwd}\"\n")).is_empty());
+
+    // A rejected name comes from the manifest unchecked, and the diagnostic
+    // reaches install errors and the consent preview, so it is escaped rather
+    // than printed raw.
+    for env in [
+        "STORE = \"{store\\u202e}\"\n",
+        "STORE = \"{\\u001b}]8;;http://example.invalid\\u0007}\"\n",
+    ] {
+        let errors = invalid(40, &manifest(env));
+        let joined = errors.join("\n");
+        assert!(joined.contains("launch.env"), "{env:?}: {joined}");
+        assert!(
+            !joined
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{202c}')),
+            "{env:?}: {joined}"
+        );
+    }
+}
+
+#[test]
 fn contribution_sections_parse() {
     let m = parse(
         4,
@@ -1975,6 +2034,36 @@ fn acp_declaration_rejects_bad_fields() {
         assert!(
             errors.iter().any(|e| e.contains("acp") && e.contains(want)),
             "{to}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn acp_adapter_args_are_gated_and_validated() {
+    let with = |args: &str| {
+        acp_body(&ACP.replace(
+            "failure_policy",
+            &format!("adapter_args = {args}\nfailure_policy"),
+        ))
+    };
+    let parsed = parse(42, &with(r#"["agent", "stdio"]"#));
+    let acp = parsed.agent_integrations[0].acp.as_ref().unwrap();
+    assert_eq!(acp.adapter_args, ["agent", "stdio"]);
+    let round = PluginManifest::from_toml_str(&toml::to_string(&parsed).unwrap()).unwrap();
+    assert_eq!(round.agent_integrations[0], parsed.agent_integrations[0]);
+
+    let errors = invalid(41, &with(r#"["agent"]"#));
+    let want = "agent_integrations[0].acp.adapter_args requires api_version >= 42";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+
+    let too_many = format!("[{}]", vec![r#""a""#; 33].join(", "));
+    for bad in [r#"[""]"#, r#"["a\u0000b"]"#, too_many.as_str()] {
+        let errors = invalid(42, &with(bad));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("acp.adapter_args must hold")),
+            "{bad}: {errors:?}"
         );
     }
 }

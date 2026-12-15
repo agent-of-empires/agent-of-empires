@@ -1123,6 +1123,7 @@ pub struct SessionConfig {
         widget = "toggle",
         category = "Agents",
         web = "elevation:lets a repo's own hooks run unprompted on the host",
+        web_tab = "worktrees",
         summary = "Pre-trusts each host Session's folder when it starts, worktree or not. This also turns on the repository's own Agent settings file."
     )]
     pub pre_trust_agent_folders: bool,
@@ -1722,7 +1723,7 @@ pub struct SessionConfig {
     /// (sb on sandboxed rows).
     #[serde(default)]
     #[setting(
-        label = "Label after the title",
+        label = "Label next to the title",
         widget = "select",
         options = "none:None,auto:Auto,profile:Profile,sandbox:Sandbox,branch:Branch",
         summary = "A short tag next to each Session title in the sidebar. Branch shows the worktree's branch; Profile and Sandbox show a short code."
@@ -1946,6 +1947,7 @@ pub struct SessionConfig {
         label = "Name the worktree folder after the Session title",
         widget = "toggle",
         category = "Worktree",
+        web_tab = "worktrees",
         summary = "Renaming a Session renames its worktree folder too. Stop the Session first."
     )]
     pub tie_workdir_to_name: bool,
@@ -2261,17 +2263,18 @@ pub enum NarrowLayout {
 /// What to render in the per-row tag slot next to the session title.
 ///
 /// Defaults to `Branch` to preserve worktree branch visibility. Users can pick
-/// `None` to hide the suffix, `Auto` for profile tags in all-profiles view,
+/// `None` to hide the tag, `Auto` for profile tags in all-profiles view,
 /// `Profile`, or `Sandbox`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowTagMode {
-    /// Never render suffix metadata next to the session title.
+    /// Never render a tag next to the session title.
     None,
-    /// Show the profile short code in all-profiles view, nothing in
+    /// Show the profile tag in all-profiles view, nothing in
     /// filtered views.
     Auto,
-    /// Always render the profile short code (`fb` for `forit-backup`).
+    /// Always render the profile tag: one letter when every profile starts with a
+    /// different one, otherwise a short code (`fb` for `forit-backup`).
     Profile,
     /// Render `sb` on sandboxed sessions, nothing on host sessions.
     Sandbox,
@@ -2455,7 +2458,7 @@ impl SessionConfig {
             return resolved;
         }
         crate::agents::get_agent(tool)
-            .map(|agent| agent.binary.to_string())
+            .map(|agent| agent.resolved_binary().to_string())
             .unwrap_or_default()
     }
 
@@ -3339,6 +3342,7 @@ pub struct WorktreeConfig {
         label = "Workspace by Default",
         widget = "toggle",
         web = "elevation:worktree config affects host filesystem",
+        advanced,
         repo = "deny"
     )]
     pub workspace_by_default: bool,
@@ -6054,7 +6058,6 @@ mod tests {
             ("oldest", "manual"),
             ("oldest", "org"),
             ("attention", "status"),
-            ("last_activity", "manual"),
             ("a_z", "org"),
             ("z_a", "status"),
         ] {
@@ -6075,6 +6078,8 @@ mod tests {
         assert_eq!(state.group_by, Some(GroupByMode::Group));
         let state: AppStateConfig = toml::from_str("sort_order = \"newest\"\n").unwrap();
         assert_eq!(state.sort_order, Some(SortOrder::Newest));
+        let state: AppStateConfig = toml::from_str("sort_order = \"last_activity\"\n").unwrap();
+        assert_eq!(state.sort_order, Some(SortOrder::LastActivity));
     }
 
     /// A blank or absent `default_image` is the automatic image; a request
