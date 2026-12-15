@@ -227,107 +227,123 @@ fn bridge_script_source() -> Option<String> {
     }
 }
 
+/// Replaces each bridge script element, matching only a real `src` attribute of a real tag.
 fn replace_bridge_script_tags(html: &str, src: &str, body: &str) -> String {
     let mut out = String::new();
+    let mut copied = 0;
     let mut i = 0;
-    while let Some(rel) = html[i..].find(src) {
-        let at = i + rel;
-        let after = at + src.len();
-        // Quoted src keeps its quote. An unquoted src ends at whitespace, `>`, or `/`.
-        let value_end = bridge_src_value_end(html, at, after);
-        let start = html[..at].rfind('<');
-        let open_ok = start.filter(|start| *start >= i).is_some_and(|start| {
-            script_src_open(&html[start..at]) && !in_html_comment(html, start)
-        });
-        let Some(value_end) = value_end else {
-            out.push_str(&html[i..after]);
-            i = after;
-            continue;
-        };
-        if !open_ok {
-            out.push_str(&html[i..after]);
-            i = after;
+    while let Some(rel) = html[i..].find('<') {
+        let start = i + rel;
+        if html[start..].starts_with("<!--") {
+            let Some(end) = html[start + 4..].find("-->") else {
+                break;
+            };
+            i = start + 4 + end + 3;
             continue;
         }
-        let start = start.unwrap();
-        let Some(gt) = html[value_end..].find('>') else {
-            out.push_str(&html[i..]);
-            return out;
+        let Some(tag) = open_tag(html, start) else {
+            i = start + 1;
+            continue;
         };
-        let content_at = value_end + gt + 1;
-        let rest = &html[content_at..];
-        let trimmed = rest.trim_start();
-        let ws = rest.len() - trimmed.len();
-        // `>` is matched on its own so `</script>` itself counts as the close tag.
-        let close = "</script";
-        if !trimmed.to_ascii_lowercase().starts_with(close) {
-            out.push_str(&html[i..content_at]);
-            i = content_at;
+        i = tag.end;
+        // Markup inside these is text, not tags.
+        if !["script", "style", "textarea", "title"]
+            .iter()
+            .any(|name| tag.name.eq_ignore_ascii_case(name))
+        {
             continue;
         }
-        let after_name = &trimmed[close.len()..];
-        let Some(close_gt) = after_name.find('>') else {
-            out.push_str(&html[i..]);
-            return out;
+        let Some((content_end, close_end)) = close_tag(html, tag.end, tag.name) else {
+            break;
         };
-        if !after_name[..close_gt].trim().is_empty() {
-            out.push_str(&html[i..content_at]);
-            i = content_at;
-            continue;
+        i = close_end;
+        if tag.name.eq_ignore_ascii_case("script")
+            && tag.src == Some(src)
+            && html[tag.end..content_end].trim().is_empty()
+        {
+            out.push_str(&html[copied..start]);
+            out.push_str("<script>");
+            out.push_str(body);
+            out.push_str("</script>");
+            copied = close_end;
         }
-        out.push_str(&html[i..start]);
-        out.push_str("<script>");
-        out.push_str(body);
-        out.push_str("</script>");
-        i = content_at + ws + close.len() + close_gt + 1;
     }
-    out.push_str(&html[i..]);
+    out.push_str(&html[copied..]);
     out
 }
 
-fn bridge_src_value_end(html: &str, at: usize, after: usize) -> Option<usize> {
-    if at == 0 {
+struct OpenTag<'a> {
+    name: &'a str,
+    src: Option<&'a str>,
+    end: usize,
+}
+
+/// Reads the start tag at `start`, following HTML's attribute rules: a quoted value may hold `>`.
+fn open_tag(html: &str, start: usize) -> Option<OpenTag<'_>> {
+    let bytes = html.as_bytes();
+    let until = |from: usize, stop: &dyn Fn(u8) -> bool| {
+        (from..bytes.len())
+            .find(|&at| stop(bytes[at]))
+            .unwrap_or(bytes.len())
+    };
+    let space = |b: u8| b.is_ascii_whitespace();
+    if !bytes.get(start + 1)?.is_ascii_alphabetic() {
         return None;
     }
-    let before = *html.as_bytes().get(at - 1)?;
-    if matches!(before, b'"' | b'\'') {
-        return (html.as_bytes().get(after) == Some(&before)).then_some(after + 1);
-    }
-    if before != b'=' && !before.is_ascii_whitespace() {
-        return None;
-    }
-    match html.as_bytes().get(after).copied() {
-        Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/' => Some(after),
-        None => Some(after),
-        _ => None,
+    let mut i = until(start + 1, &|b| space(b) || matches!(b, b'/' | b'>'));
+    let name = &html[start + 1..i];
+    let mut src = None;
+    loop {
+        i = until(i, &|b| !space(b) && b != b'/');
+        if *bytes.get(i)? == b'>' {
+            return Some(OpenTag {
+                name,
+                src,
+                end: i + 1,
+            });
+        }
+        let attr = i;
+        i = until(i + 1, &|b| space(b) || matches!(b, b'/' | b'>' | b'='));
+        let attr = &html[attr..i];
+        let eq = until(i, &|b| !space(b));
+        if bytes.get(eq) != Some(&b'=') {
+            continue;
+        }
+        let at = until(eq + 1, &|b| !space(b));
+        let quote = bytes.get(at).copied().filter(|b| matches!(b, b'"' | b'\''));
+        let value = if let Some(quote) = quote {
+            let close = until(at + 1, &|b| b == quote);
+            i = close + 1;
+            &html[at + 1..close]
+        } else {
+            i = until(at, &|b| space(b) || b == b'>');
+            &html[at..i]
+        };
+        // The first of two same-named attributes wins.
+        if src.is_none() && attr.eq_ignore_ascii_case("src") {
+            src = Some(value);
+        }
     }
 }
 
-fn script_src_open(open: &str) -> bool {
-    let lower = open.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("<script") else {
-        return false;
-    };
-    if !(rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>')) {
-        return false;
+/// Where `</name ...>` starts and ends, searching from `from`.
+fn close_tag(html: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut i = from;
+    loop {
+        let start = i + html[i..].find("</")?;
+        let after = start + 2 + name.len();
+        let named = html
+            .get(start + 2..after)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name));
+        let ends = html
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'));
+        if named && ends {
+            return Some((start, after + html[after..].find('>')? + 1));
+        }
+        i = start + 2;
     }
-    let head = lower.trim_end();
-    let Some(eq) = head.rfind('=') else {
-        return false;
-    };
-    let name = head[..eq].trim_end();
-    name.ends_with("src")
-        && name[..name.len() - 3]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-}
-
-fn in_html_comment(html: &str, start: usize) -> bool {
-    let before = &html[..start];
-    before
-        .rfind("<!--")
-        .is_some_and(|open| !before[open..].contains("-->"))
 }
 
 fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
@@ -2664,6 +2680,8 @@ while not (p/'finish').exists():
             "<SCRIPT src=\"/plugin-page-bridge.js\"></SCRIPT>",
             "<script src=/plugin-page-bridge.js></script>",
             "<script src= /plugin-page-bridge.js></script>",
+            "<script src=\"/plugin-page-bridge.js\" data-label=\">\"></script>",
+            "<script data-label='>' SRC = '/plugin-page-bridge.js' defer>\n</script >",
         ];
         for html in cases {
             let mut bytes = html.as_bytes().to_vec();
@@ -2676,13 +2694,28 @@ while not (p/'finish').exists():
             );
             assert!(!text.contains("plugin-page-bridge.js"), "{html}");
             assert!(text.starts_with("<script>"), "{html}");
+            assert!(text.ends_with("</script>"), "{html}");
         }
+        // A comment opener inside an earlier script is text.
+        let mut bytes =
+            b"<script>'<!--'</script><script src=/plugin-page-bridge.js></script>".to_vec();
+        inline_page_bridge(&mut bytes);
+        assert!(String::from_utf8(bytes).unwrap().contains("aoePageBridge"));
 
         let stays = [
             b"<script src=\"http://127.0.0.1/plugin-page-bridge.js\"></script>".to_vec(),
             b"<script src=/plugin-page-bridge.js.evil></script>".to_vec(),
+            b"<script src=/plugin-page-bridge.js/v2></script>".to_vec(),
             b"<script src=\"https://evil.test/plugin-page-bridge.js\"></script><p>hi</p>".to_vec(),
             b"<!-- <script src=\"/plugin-page-bridge.js\"></script> --><p>keep</p>".to_vec(),
+            b"<script data-note=\"src='/plugin-page-bridge.js'\"></script>".to_vec(),
+            b"<script data-src=\"/plugin-page-bridge.js\"></script>".to_vec(),
+            b"<script src=\"/a.js\" src=\"/plugin-page-bridge.js\"></script>".to_vec(),
+            b"<script>const tag = '<script src=\"/plugin-page-bridge.js\">';</script>".to_vec(),
+            b"<p title='<script src=\"/plugin-page-bridge.js\"></script>'>keep</p>".to_vec(),
+            "<p>\u{e9}<é</p><script src=\"/plugin-page-bridge.js"
+                .as_bytes()
+                .to_vec(),
         ];
         for original in stays {
             let mut bytes = original.clone();
