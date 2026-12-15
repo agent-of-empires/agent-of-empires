@@ -465,6 +465,30 @@ export interface CreationTrustFingerprint {
   mcp_hash: string | null;
 }
 
+/** A companion extension one active plugin offers for the agent it claims. */
+export interface AgentExtensionOffer {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  display_name: string;
+  /** Absolute paths AoE writes on the Daemon host, in declaration order. */
+  targets: string[];
+  /** AoE installed an earlier version and offers to replace it. */
+  is_update: boolean;
+}
+
+export type AgentExtensionAction = "install" | "skip";
+
+/** The user's answer for one offered companion extension. */
+export interface AgentExtensionDecision {
+  plugin_id: string;
+  plugin_version: string;
+  tool: string;
+  profile: string;
+  path: string;
+  action: AgentExtensionAction;
+}
+
 export interface CreateSessionRequest {
   title?: string;
   path: string;

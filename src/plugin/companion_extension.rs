@@ -196,6 +196,11 @@ impl Record {
     }
 }
 
+/// A refusal caused by a target AoE does not own, reported as a conflict.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ConflictRefusal(pub String);
+
 /// Files whose targets AoE did not install, left exactly as found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Uninstall {
@@ -338,11 +343,10 @@ pub fn offer(tool: &str, config: &crate::session::Config, profile: &str) -> Opti
 }
 
 /// The extension's recorded answer, or `None` when the user has not answered.
+///
+/// Reads only: a version bump that ships the same bytes needs no new answer and
+/// writes nothing, so a read never races an install or a removal.
 pub fn decided(extension: &Extension) -> Result<Option<State>> {
-    // The lock install, update and removal hold, so the automatic version
-    // record below cannot recreate ownership after an uninstall or overwrite a
-    // newer installation.
-    let _operation = crate::plugin::install::begin_operation()?;
     let Some(record) = load_record(&extension.plugin_id, &extension.tool)? else {
         return Ok(None);
     };
@@ -352,15 +356,7 @@ pub fn decided(extension: &Extension) -> Result<Option<State>> {
         // moved config directory is asked about again.
         Choice::Installed if record.config_dir != extension.config_dir => State::UpdateAvailable,
         Choice::Installed if record.plugin_version == extension.plugin_version => State::Installed,
-        Choice::Installed if same_contents(&record, extension) => {
-            // A version bump that ships the same bytes needs no new answer.
-            let mut record = record.clone();
-            record.plugin_version = extension.plugin_version.clone();
-            if let Err(error) = save_record(&record) {
-                tracing::warn!(target: "plugin.extension", %error, "could not record the companion extension version");
-            }
-            State::Installed
-        }
+        Choice::Installed if same_contents(&record, extension) => State::Installed,
         Choice::Installed => State::UpdateAvailable,
     }))
 }
@@ -482,14 +478,20 @@ pub fn install(extension: &Extension) -> Result<()> {
         match target {
             Target::Missing => {}
             Target::Present(_) if owned => {}
-            Target::Present(_) => bail!(
-                "{} already exists and AoE did not install it; AoE left it untouched. Move it away, or remove the extension, and try again",
-                extension.host_path(&file.target).display()
-            ),
-            Target::Unverifiable => bail!(
-                "{} exists and AoE cannot tell whether it installed it; AoE left it untouched",
-                extension.host_path(&file.target).display()
-            ),
+            Target::Present(_) => {
+                return Err(ConflictRefusal(format!(
+                    "{} already exists and AoE did not install it; AoE left it untouched. Move it away, or remove the extension, and try again",
+                    extension.host_path(&file.target).display()
+                ))
+                .into())
+            }
+            Target::Unverifiable => {
+                return Err(ConflictRefusal(format!(
+                    "{} exists and AoE cannot tell whether it installed it; AoE left it untouched",
+                    extension.host_path(&file.target).display()
+                ))
+                .into())
+            }
         }
         planned.push((file, contents));
     }
@@ -909,7 +911,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_version_bump_with_the_same_files_needs_no_answer() {
+    fn a_version_bump_with_the_same_files_needs_no_answer_and_writes_nothing() {
         let fixture = fixture();
         install(&fixture.extension("1.0.0")).unwrap();
 
@@ -923,39 +925,40 @@ mod tests {
         assert_eq!(
             decided(&bumped).unwrap(),
             Some(State::Installed),
-            "the recorded version moved with the bump"
+            "the answer stays the same on every read"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn a_version_bump_does_not_touch_the_record_during_a_plugin_operation() {
-        let fixture = fixture();
-        install(&fixture.extension("1.0.0")).unwrap();
-        let bumped = fixture.extension("2.0.0");
-
-        let operation = crate::plugin::install::begin_operation().unwrap();
-        let error = decided(&bumped).unwrap_err().to_string();
-        assert!(error.contains("another plugin operation"), "{error}");
         assert_eq!(
             load_record("acme.omp", "omp")
                 .unwrap()
                 .unwrap()
                 .plugin_version,
             "1.0.0",
-            "the record keeps its version while another operation runs"
+            "a read never moves the recorded version"
         );
-        drop(operation);
+    }
 
-        assert_eq!(decided(&bumped).unwrap(), Some(State::Installed));
+    #[test]
+    #[serial_test::serial]
+    fn a_decision_reads_while_a_plugin_operation_holds_the_lock() {
+        let fixture = fixture();
+        install(&fixture.extension("1.0.0")).unwrap();
+        let bumped = fixture.extension("2.0.0");
+
+        let operation = crate::plugin::install::begin_operation().unwrap();
+        assert_eq!(
+            decided(&bumped).unwrap(),
+            Some(State::Installed),
+            "a read does not wait on the plugin operation lock"
+        );
         assert_eq!(
             load_record("acme.omp", "omp")
                 .unwrap()
                 .unwrap()
                 .plugin_version,
-            "2.0.0",
-            "the bump lands once the lock is free"
+            "1.0.0",
+            "the read leaves the record as it was"
         );
+        drop(operation);
     }
 
     #[test]

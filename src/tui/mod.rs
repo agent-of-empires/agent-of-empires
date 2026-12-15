@@ -4,6 +4,7 @@ mod app;
 mod approval_poller;
 mod boot_spinner;
 pub(crate) mod clipboard;
+pub(crate) mod companion_extension;
 mod components;
 pub mod dialogs;
 pub mod diff;

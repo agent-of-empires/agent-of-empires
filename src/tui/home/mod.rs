@@ -418,6 +418,10 @@ pub struct HomeView {
     /// creation it holds until the user answers.
     pub(super) extension_install_dialog: Option<ExtensionInstallDialog>,
     pub(super) pending_extension_install_data: Option<NewSessionData>,
+    /// The Daemon's answer to the offer asked for a pending creation.
+    pub(super) pending_extension_offer: Option<PendingExtensionOffer>,
+    /// The answer on its way to the Daemon, and what to report when it lands.
+    pub(super) pending_extension_decision: Option<PendingExtensionDecision>,
     pub(super) volume_ignores_glob_dialog: Option<ConfirmDialog>,
     pub(super) pending_volume_ignores_glob_data: Option<NewSessionData>,
     pub(super) welcome_dialog: Option<WelcomeDialog>,
@@ -749,6 +753,22 @@ pub struct HomeView {
     pub(super) watcher_config_refresh_count: std::sync::atomic::AtomicU64,
     pub(super) reload_failure_state: ReloadFailureState,
     pub(super) pending_watcher_theme: Option<String>,
+}
+
+/// The offer request for a creation waiting on the Daemon's answer.
+pub(super) struct PendingExtensionOffer {
+    pub(super) data: NewSessionData,
+    pub(super) result:
+        std::sync::mpsc::Receiver<Result<Option<crate::daemon::AgentExtensionOffer>, String>>,
+}
+
+/// The companion extension answer sent to the Daemon.
+pub(super) struct PendingExtensionDecision {
+    pub(super) result: std::sync::mpsc::Receiver<Result<(), String>>,
+    pub(super) display_name: String,
+    pub(super) is_update: bool,
+    /// False when the user skipped, so only an install reports an outcome.
+    pub(super) installed: bool,
 }
 
 /// A one-click start to repeat once the runtime accepts its blocked Session's Trash.

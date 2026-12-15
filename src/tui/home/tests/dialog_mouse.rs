@@ -20,26 +20,19 @@ fn render(env: &mut TestEnv) -> Buffer {
 
 #[test]
 #[serial]
-fn the_extension_offer_takes_its_own_clicks_and_records_the_skip() {
-    use crate::plugin::companion_extension::{self, Extension, ExtensionFile, State};
+fn the_extension_offer_takes_its_own_clicks_and_hands_back_the_creation() {
     let mut env = create_test_env_with_sessions(1);
     env.view.open_new_session_dialog();
-    let app_dir = crate::session::get_app_dir().unwrap();
-    let extension = Extension {
+    let offer = crate::daemon::AgentExtensionOffer {
         plugin_id: "acme.omp".to_string(),
         plugin_version: "1.0.0".to_string(),
         tool: "omp".to_string(),
         display_name: "OMP".to_string(),
-        plugin_dir: app_dir.join("plugins/acme.omp"),
-        config_dir: app_dir.join("agent-config"),
-        files: vec![ExtensionFile {
-            source: "extension/aoe-status.js".to_string(),
-            target: "extensions/aoe-status.js".to_string(),
-        }],
+        targets: vec!["extensions/aoe-status.js".to_string()],
+        is_update: false,
     };
-    env.view.extension_install_dialog = Some(crate::tui::dialogs::ExtensionInstallDialog::new(
-        &extension, false,
-    ));
+    env.view.extension_install_dialog =
+        Some(crate::tui::dialogs::ExtensionInstallDialog::new(&offer));
     // A pending creation is what a real offer always holds; the skip must hand
     // it back to the creation flow instead of dropping it.
     env.view.pending_extension_install_data = Some(NewSessionData {
@@ -54,10 +47,6 @@ fn the_extension_offer_takes_its_own_clicks_and_records_the_skip() {
     assert!(
         env.view.pending_extension_install_data.is_none(),
         "skipping continues the creation it interrupted"
-    );
-    assert_eq!(
-        companion_extension::decided(&extension).unwrap(),
-        Some(State::Skipped)
     );
 }
 

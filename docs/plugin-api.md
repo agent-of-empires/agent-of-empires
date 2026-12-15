@@ -278,7 +278,9 @@ sandbox = "yolo_only"
 
 ### Companion extension (API 44)
 
-`[agent_integrations.extension]` declares files an agent-side extension ships. The TUI new-session flow offers them the first time a Session uses that agent: accepting copies them into the Agent's config directory and records the answer, and a later plugin `version` offers an update. It requires `api_version >= 44`, a host that implements the key, and a nonblank `command`.
+`[agent_integrations.extension]` declares files an agent-side extension ships. The Daemon offers them the first time a Session uses that agent: accepting copies them into the Agent's config directory and records the answer, and a later plugin `version` offers an update. It requires `api_version >= 44`, a host that implements the key, and a nonblank `command`.
+
+The Daemon answers the offer at `GET /api/plugins/agent-extensions/offer` (`tool`, `profile`, optional `path` and `sandbox`) and records the answer at `POST /api/plugins/agent-extensions/decision`. The TUI new-session flow, the web dashboard and `aoe add --interactive` all call these two endpoints, per [ADR 0003](adr/0003-local-transport-uds-service-and-disk-fallback.md) and [ADR 0004](adr/0004-cli-writes-through-the-daemon.md). The offer reads only. The decision re-checks the installed plugin and refuses a changed offer or a target AoE did not install with `AoE-Error-Code: agent_extension_refused`.
 
 ```toml
 [agent_integrations.extension]

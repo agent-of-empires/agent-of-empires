@@ -5,16 +5,15 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 
 use super::DialogResult;
-use crate::plugin::companion_extension::Extension;
+use crate::daemon::AgentExtensionOffer;
 use crate::tui::components::hover::{paint_hover_bg, HoverState};
 use crate::tui::components::text::wrapped_line_count;
 use crate::tui::styles::Theme;
 
 pub struct ExtensionInstallDialog {
-    extension: Extension,
+    offer: AgentExtensionOffer,
     paths: Vec<String>,
     selected: bool, // true = Install, false = Skip
-    is_update: bool,
     scroll_offset: u16,
     /// Rows the question and file list occupy once wrapped, so scrolling
     /// reaches the last one at any width.
@@ -26,16 +25,11 @@ pub struct ExtensionInstallDialog {
 }
 
 impl ExtensionInstallDialog {
-    pub fn new(extension: &Extension, is_update: bool) -> Self {
+    pub fn new(offer: &AgentExtensionOffer) -> Self {
         Self {
-            paths: extension
-                .files
-                .iter()
-                .map(|file| extension.host_path(&file.target).display().to_string())
-                .collect(),
-            extension: extension.clone(),
+            paths: offer.targets.clone(),
+            offer: offer.clone(),
             selected: true,
-            is_update,
             scroll_offset: 0,
             content_rows: 0,
             install_button_area: Rect::default(),
@@ -44,14 +38,14 @@ impl ExtensionInstallDialog {
         }
     }
 
-    /// The extension this dialog answers for.
-    pub fn extension(&self) -> &Extension {
-        &self.extension
+    /// The Daemon's offer this dialog answers for.
+    pub fn offer(&self) -> &AgentExtensionOffer {
+        &self.offer
     }
 
     /// True when AoE offers to replace an older version it installed.
     pub fn is_update(&self) -> bool {
-        self.is_update
+        self.offer.is_update
     }
 
     pub fn handle_click(&self, col: u16, row: u16) -> Option<DialogResult<bool>> {
@@ -113,17 +107,17 @@ impl ExtensionInstallDialog {
     /// time so a narrow dialog wraps rather than clips.
     fn build_content_lines(&self) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        if self.is_update {
+        if self.is_update() {
             lines.push(Line::from(format!(
                 "The plugin for {} ships a new version of its companion extension. \
                  Update it for this machine?",
-                self.extension.display_name
+                self.offer.display_name
             )));
         } else {
             lines.push(Line::from(format!(
                 "The plugin for {} ships an extension that runs inside the agent. \
                  Install it for this machine?",
-                self.extension.display_name
+                self.offer.display_name
             )));
         }
         lines.push(Line::from(""));
@@ -154,7 +148,7 @@ impl ExtensionInstallDialog {
 
         let dialog_width = 68.min(area.width.saturating_sub(4));
         let dialog_height = height.min(area.height.saturating_sub(4));
-        let title = format!(" {} Companion Extension ", self.extension.display_name);
+        let title = format!(" {} Companion Extension ", self.offer.display_name);
         let block = super::toned_dialog_block(title, theme.accent, theme.accent);
         let (_, inner) =
             super::render_dialog_frame(frame, area, dialog_width, dialog_height, block);
@@ -192,7 +186,7 @@ impl ExtensionInstallDialog {
             Style::default().fg(theme.dimmed)
         };
 
-        let install_label = if self.is_update {
+        let install_label = if self.is_update() {
             "[Update (y)]"
         } else {
             "[Install (y)]"
@@ -261,32 +255,23 @@ impl ExtensionInstallDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::companion_extension::ExtensionFile;
     use crate::tui::dialogs::test_keys::key;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use std::path::PathBuf;
 
     fn dialog() -> ExtensionInstallDialog {
         dialog_with(false)
     }
 
     fn dialog_with(is_update: bool) -> ExtensionInstallDialog {
-        ExtensionInstallDialog::new(
-            &Extension {
-                plugin_id: "acme.omp".to_string(),
-                plugin_version: "1.0.0".to_string(),
-                tool: "omp".to_string(),
-                display_name: "OMP".to_string(),
-                plugin_dir: PathBuf::from("/plugins/acme.omp"),
-                config_dir: PathBuf::from("/home/user/.omp/agent"),
-                files: vec![ExtensionFile {
-                    source: "extension/aoe-status.js".to_string(),
-                    target: "extensions/aoe-status.js".to_string(),
-                }],
-            },
+        ExtensionInstallDialog::new(&AgentExtensionOffer {
+            plugin_id: "acme.omp".to_string(),
+            plugin_version: "1.0.0".to_string(),
+            tool: "omp".to_string(),
+            display_name: "OMP".to_string(),
+            targets: vec!["/home/user/.omp/agent/extensions/aoe-status.js".to_string()],
             is_update,
-        )
+        })
     }
 
     fn render_at(dialog: &mut ExtensionInstallDialog, width: u16, height: u16) -> Buffer {
