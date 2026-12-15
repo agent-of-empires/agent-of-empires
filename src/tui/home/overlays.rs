@@ -131,7 +131,7 @@ impl HomeView {
                             self.info_dialog = Some(InfoDialog::sized_to_fit(
                                 "Companion extension not installed",
                                 &format!(
-                                    "{error}\n\nThe session is created; nothing else changed."
+                                    "{error}\n\nSome files may have changed already. Session creation continues."
                                 ),
                             ));
                         }
