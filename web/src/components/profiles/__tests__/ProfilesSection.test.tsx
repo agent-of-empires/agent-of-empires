@@ -9,6 +9,7 @@ import { DESCRIPTION_SAVE_DELAY_MS, ProfileDescriptionField } from "../ProfileDe
 import { newestSave, profileNamed, refusedDraft, setRefusedDraft } from "../refusedDrafts";
 import { profileScopedPages, settingsPage, type TabId } from "../../settings/settingsRoutes";
 import { onSettingsChanged } from "../../../lib/settingsEvents";
+import type { SaveOutcome } from "../../../lib/api";
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -467,7 +468,8 @@ describe("ProfilesSection", () => {
     finish(commits);
     if (commits) {
       await waitFor(() => expect(row("qa").getAttribute("aria-current")).toBe("true"));
-      expect(loads, "qa loaded only once the save came back").toEqual([true]);
+      // The load starts in an effect, which can run after the row shows as current.
+      await waitFor(() => expect(loads, "qa loaded only once the save came back").toEqual([true]));
     } else {
       await waitFor(() => api.getByText("The description didn't save, so work is still open."));
       expect(row("work").getAttribute("aria-current")).toBe("true");
@@ -1071,6 +1073,23 @@ describe("ProfilesSection", () => {
     await waitFor(() => expect(description(api).value).toBe("client repos"));
     expect(api.getByText("Couldn't save")).toBeTruthy();
     expect(api.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("sends a description's kept text for an action in the commit that shows the field", async () => {
+    setRefusedDraft("work", { text: "client repos", outcome: "rejected" });
+    const flushers = { current: new Map<string, () => Promise<SaveOutcome>>() };
+    // A click can land after the field shows and before its effects run; a layout effect stands in for it.
+    function ActAtOnce() {
+      useLayoutEffect(() => void flushers.current.get("work")?.(), []);
+      return null;
+    }
+    render(
+      <>
+        <ProfileDescriptionField profile="work" stored="" onDraft={() => {}} flushers={flushers} />
+        <ActAtOnce />
+      </>,
+    );
+    await expectBody("/api/profiles/work/settings", "PATCH", { description: "client repos" });
   });
 
   it("makes a rename wait for a description save sent before the page came back, and stay if it's refused", async () => {
