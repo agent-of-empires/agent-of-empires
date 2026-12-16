@@ -471,6 +471,7 @@ test.describe("Plugin pages (#4460)", () => {
           bridgeVersion: 1,
           link: null,
           inputBridge: true,
+          headerTabs: true,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
