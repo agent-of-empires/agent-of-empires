@@ -190,18 +190,25 @@ pub async fn acp_enable(
     view_response(&state, id, View::Structured).await
 }
 
-/// The terminal conversation the first structured start must load, once its transcript is seen.
-fn carried_conversation(row: &Instance, acp_agent: &str, sid: Option<&str>) -> Option<String> {
-    let seen = sid.is_some_and(|sid| row.claude_transcript_on_disk(sid) == Some(true));
+/// The terminal conversation the first structured start must load, and whether its transcript was
+/// seen. `None` when it is known to be missing.
+fn carried_conversation(
+    row: &Instance,
+    acp_agent: &str,
+    sid: Option<&str>,
+) -> Option<(String, bool)> {
+    let on_disk = row.claude_transcript_on_disk(sid?);
     let seed = resolve_structured_seed(
         &row.execution_identity_name(acp_agent),
         acp_agent,
         row.acp_session_id.as_deref(),
         sid,
         row.import_pending == Some(true),
-        seen,
+        on_disk != Some(false),
     );
-    seed.stored_acp_session_id.filter(|_| seed.import_terminal)
+    seed.stored_acp_session_id
+        .filter(|_| seed.import_terminal)
+        .map(|sid| (sid, on_disk == Some(true)))
 }
 
 /// Commit the structured view and publish its authoritative status once. The row becomes
@@ -278,12 +285,13 @@ async fn commit_structured_view(
                 slot.agent_session_id = Some(binding.session_id.clone());
                 slot.agent_session_binding = Some(binding.clone());
             }
-            if carried.is_some()
-                && slot.acp_session_id.is_none()
-                && slot.agent_session_id == carried
-            {
-                slot.acp_session_id = carried;
-                slot.import_pending = Some(true);
+            if let Some((sid, seen)) = carried.filter(|(sid, _)| {
+                slot.acp_session_id.is_none() && slot.agent_session_id.as_ref() == Some(sid)
+            }) {
+                slot.acp_session_id = Some(sid);
+                // A failed import fails every start. One that may have no transcript is a plain
+                // resume, which falls back to a new conversation.
+                slot.import_pending = seen.then_some(true);
             }
             // Structured status is event-driven and the tmux poller skips
             // structured rows, so a Running/Waiting status would never settle.
@@ -426,10 +434,16 @@ async fn deferred_enable_request(
         .or(instance.agent_session_id.as_deref());
     let transcript_present = instance.is_sandboxed()
         || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
+    // The switch records an unseen conversation without the import marker. This one attempt still
+    // imports it, for its history.
+    let stored = instance
+        .acp_session_id
+        .as_deref()
+        .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
     let seed = resolve_structured_seed(
         &instance.execution_identity_name(&agent_name),
         &agent_name,
-        instance.acp_session_id.as_deref(),
+        stored,
         resume_sid,
         instance.import_pending == Some(true),
         transcript_present,
@@ -5326,6 +5340,13 @@ mod tests {
         row
     }
 
+    /// Claude's `projects` becomes a file, so a lookup fails without saying "missing". Unlike a
+    /// permission, this also stops root.
+    fn make_transcripts_unreadable(home: &std::path::Path) {
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/projects"), b"").unwrap();
+    }
+
     /// The conversation each launch loads, and whether it replays the history.
     type Launches = Arc<std::sync::Mutex<Vec<(Option<String>, bool)>>>;
 
@@ -5386,10 +5407,15 @@ mod tests {
             ("before the enable", true, false, (Some(SWITCHED_SID), true)),
             ("daemon restart", true, true, (Some(SWITCHED_SID), true)),
             ("never prompted", false, false, (None, false)),
+            // Not an import, so a load that fails starts a new conversation.
+            ("unreadable", false, false, (Some(SWITCHED_SID), false)),
         ] {
             let home = crate::session::test_support::isolate_app_dir();
             let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
             let row = terminal_claude_conversation(home.path(), transcript);
+            if case == "unreadable" {
+                make_transcripts_unreadable(home.path());
+            }
             let (mut state, mut launches) = state_recording_launches(row.clone()).await;
             commit_switch(&state, &row).await;
             if restarted {
@@ -5411,6 +5437,40 @@ mod tests {
                 .collect();
             assert_eq!(launches, [expected], "{case}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_enable_imports_a_conversation_whose_transcript_it_cannot_read() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+        let row = terminal_claude_conversation(home.path(), false);
+        make_transcripts_unreadable(home.path());
+        let (state, launches) = state_recording_launches(row.clone()).await;
+        let switched = commit_switch(&state, &row).await;
+
+        spawn_enabled_worker(state.clone(), switched, "claude".into(), None);
+        state.runtime.work.drain().await;
+
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [(Some(SWITCHED_SID.to_string()), true)]
+        );
+    }
+
+    /// A sandbox whose store the host can't resolve yet says nothing about the transcript.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandboxed_conversation_the_host_cannot_look_up_is_carried_unseen() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut row = terminal_claude_conversation(home.path(), false);
+        crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+        row.sandbox_store_generation = 0;
+
+        assert_eq!(
+            carried_conversation(&row, "claude", Some(SWITCHED_SID)),
+            Some((SWITCHED_SID.to_string(), false))
+        );
     }
 
     /// The start that lost to the reconciler has nothing to report: the agent runs.
