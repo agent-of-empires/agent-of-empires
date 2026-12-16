@@ -168,8 +168,14 @@ pub async fn acp_enable(
     }
 
     let agent_name = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    if let Err(resp) =
-        commit_structured_view(&state, &mut instance, selected_binding.as_ref(), namespace).await
+    if let Err(resp) = commit_structured_view(
+        &state,
+        &mut instance,
+        &agent_name,
+        selected_binding.as_ref(),
+        namespace,
+    )
+    .await
     {
         return resp;
     }
@@ -184,10 +190,26 @@ pub async fn acp_enable(
     view_response(&state, id, View::Structured).await
 }
 
-/// Commit the structured view and publish its authoritative status once.
+/// The terminal conversation the first structured start must load, once its transcript is seen.
+fn carried_conversation(row: &Instance, acp_agent: &str, sid: Option<&str>) -> Option<String> {
+    let seen = sid.is_some_and(|sid| row.claude_transcript_on_disk(sid) == Some(true));
+    let seed = resolve_structured_seed(
+        &row.execution_identity_name(acp_agent),
+        acp_agent,
+        row.acp_session_id.as_deref(),
+        sid,
+        row.import_pending == Some(true),
+        seen,
+    );
+    seed.stored_acp_session_id.filter(|_| seed.import_terminal)
+}
+
+/// Commit the structured view and publish its authoritative status once. The row becomes
+/// visible to the reconciler here, so it already names the conversation to load.
 async fn commit_structured_view(
     state: &Arc<AppState>,
     instance: &mut Instance,
+    agent_name: &str,
     selected_binding: Option<&crate::session::ConversationBinding>,
     namespace: tokio::sync::OwnedRwLockReadGuard<()>,
 ) -> Result<(), Response> {
@@ -195,6 +217,7 @@ async fn commit_structured_view(
     let profile = instance.source_profile.clone();
     let commit_state = state.clone();
     let binding_for_transition = selected_binding.cloned();
+    let acp_agent = agent_name.to_owned();
     let transition = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
         let _namespace = namespace;
         use crate::session::SessionStore;
@@ -227,6 +250,14 @@ async fn commit_structured_view(
         // Still the terminal row here, so this stops the pane's scope; the
         // worker spawns after the transition, under a fresh unit name.
         inst_for_transition.release_scope()?;
+        let carried = carried_conversation(
+            &inst_for_transition,
+            &acp_agent,
+            binding_for_transition
+                .as_ref()
+                .map(|binding| binding.session_id.as_str())
+                .or(current.agent_session_id.as_deref()),
+        );
         (&storage as &dyn crate::session::SessionStore).update(|all, _groups| {
             let Some(slot) = all
                 .iter_mut()
@@ -246,6 +277,13 @@ async fn commit_structured_view(
             if let Some(binding) = &binding_for_transition {
                 slot.agent_session_id = Some(binding.session_id.clone());
                 slot.agent_session_binding = Some(binding.clone());
+            }
+            if carried.is_some()
+                && slot.acp_session_id.is_none()
+                && slot.agent_session_id == carried
+            {
+                slot.acp_session_id = carried;
+                slot.import_pending = Some(true);
             }
             // Structured status is event-driven and the tmux poller skips
             // structured rows, so a Running/Waiting status would never settle.
@@ -387,21 +425,7 @@ async fn deferred_enable_request(
         .map(|(sid, _)| sid.as_str())
         .or(instance.agent_session_id.as_deref());
     let transcript_present = instance.is_sandboxed()
-        || resume_sid
-            .map(|sid| {
-                !crate::session::capture::claude_host_transcript_confirmed_absent(
-                    &instance.project_path,
-                    sid,
-                    &instance.resolved_host_environment(),
-                    claude_store_pin
-                        .as_ref()
-                        .map(|pin| pin.store.as_path())
-                        .or(instance
-                            .declared_agent_config_dir_for(&instance.tool)
-                            .as_deref()),
-                )
-            })
-            .unwrap_or(false);
+        || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
     let seed = resolve_structured_seed(
         &instance.execution_identity_name(&agent_name),
         &agent_name,
@@ -5003,7 +5027,8 @@ mod tests {
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let mut working = row.clone();
             let namespace = state.profile_namespace.clone().read_owned().await;
-            let result = commit_structured_view(&state, &mut working, None, namespace).await;
+            let result =
+                commit_structured_view(&state, &mut working, "claude", None, namespace).await;
             let storage = crate::session::Storage::open_unwatched("default").unwrap();
             if case != "fresh" {
                 assert!(result.is_err(), "{case}");
@@ -5276,6 +5301,116 @@ mod tests {
         );
     }
 
+    const SWITCHED_SID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    /// A Claude Session in Terminal view holding `SWITCHED_SID`, its transcript on disk when
+    /// `transcript`.
+    fn terminal_claude_conversation(home: &std::path::Path, transcript: bool) -> Instance {
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let project = project.to_str().unwrap();
+        if transcript {
+            let dir = home
+                .join(".claude/projects")
+                .join(crate::session::capture::encode_claude_project_path(project));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
+        }
+        let mut row = structured_claude_row("switch", project, None);
+        row.view = View::Terminal;
+        row.agent_session_id = Some(SWITCHED_SID.into());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        row
+    }
+
+    /// The conversation each launch loads, and whether it replays the history.
+    type Launches = Arc<std::sync::Mutex<Vec<(Option<String>, bool)>>>;
+
+    async fn state_recording_launches(row: Instance) -> (Arc<AppState>, Launches) {
+        let launches = Launches::default();
+        let seen = launches.clone();
+        let succeed = crate::server::test_support::succeeding_launcher();
+        let state = crate::server::test_support::build_test_app_state_with_launcher(
+            vec![row],
+            Arc::new(move |config, id| {
+                seen.lock().unwrap().push((
+                    config.stored_acp_session_id.clone(),
+                    config.seed_history_replay,
+                ));
+                succeed(config, id)
+            }),
+        );
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        (state, launches)
+    }
+
+    /// One reconciler tick, which returns once the launches it started have ended.
+    async fn reconciler_tick(state: &Arc<AppState>) {
+        let now = Some(std::time::Instant::now());
+        crate::server::acp_reconciler::reconcile_acp_workers(
+            state,
+            &mut Default::default(),
+            &mut crate::server::acp_reconciler::ReapCadence {
+                idle: now,
+                rate_limit: now,
+                terminal_repair: now,
+            },
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Default::default(),
+        )
+        .await;
+    }
+
+    async fn commit_switch(state: &Arc<AppState>, row: &Instance) -> Instance {
+        let mut working = row.clone();
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        assert!(
+            commit_structured_view(state, &mut working, "claude", None, namespace)
+                .await
+                .is_ok()
+        );
+        working
+    }
+
+    /// The reconciler can start a switched Session before its enable does, or after a Daemon
+    /// restart that the enable did not survive.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_reconciler_start_after_a_switch_loads_the_terminal_conversation() {
+        for (case, transcript, restarted, expected) in [
+            ("before the enable", true, false, (Some(SWITCHED_SID), true)),
+            ("daemon restart", true, true, (Some(SWITCHED_SID), true)),
+            ("never prompted", false, false, (None, false)),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let _ambient = crate::session::test_support::EnvGuard::unset(&["CLAUDE_CONFIG_DIR"]);
+            let row = terminal_claude_conversation(home.path(), transcript);
+            let (mut state, mut launches) = state_recording_launches(row.clone()).await;
+            commit_switch(&state, &row).await;
+            if restarted {
+                let mut stored = crate::session::Storage::open_unwatched("default")
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    .remove(0);
+                stored.source_profile = "default".into();
+                (state, launches) = state_recording_launches(stored).await;
+            }
+
+            reconciler_tick(&state).await;
+
+            let launches = launches.lock().unwrap();
+            let launches: Vec<_> = launches
+                .iter()
+                .map(|(sid, replay)| (sid.as_deref(), *replay))
+                .collect();
+            assert_eq!(launches, [expected], "{case}");
+        }
+    }
+
     /// The terminal-to-ACP switch settles the live slot to Idle itself. A plugin that last heard
     /// Running would never learn the session went Idle unless the switch publishes the move.
     #[tokio::test]
@@ -5293,7 +5428,7 @@ mod tests {
 
         let namespace = state.profile_namespace.clone().read_owned().await;
         assert!(
-            commit_structured_view(&state, &mut working, None, namespace)
+            commit_structured_view(&state, &mut working, "claude", None, namespace)
                 .await
                 .is_ok()
         );
