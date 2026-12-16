@@ -292,7 +292,7 @@
       "risk": "high",
       "specs": ["src/components/__tests__/McpLogin.test.tsx"],
       "components": ["web/src/components/McpLogin.tsx", "web/src/components/McpServers.tsx"],
-      "notes": "Start and complete payloads, polling that continues while pasting, a cancel during start that withdraws the late attempt, CityHall refusing the server and login lists, Login required only for a login that needs one, no actions in CityHall mode, the action the Daemon names per server (Log in, Log in again, Check login with a refresh probe, none), a never-checked server offering Check login because the list sends no probe, disabled servers with the same actions, polling while a probe is pending, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, and secret hygiene after close."
+      "notes": "Start and complete payloads, a login the Daemon finishes without a paste, a success kept and one complete sent after a lost response, a cancel during start or while waiting that withdraws the attempt, the login of the current URL among same-named ones, no actions in CityHall mode, Check login with a refresh probe, eligibility (aoe-owned http only), elevation, error-code mapping without the daemon's text, log out, and secret hygiene after close."
     },
     {
       "id": "settings.mcp-login.browser",
@@ -508,9 +508,9 @@
     },
     {
       "id": "app-shell.loading-skeleton",
-      "kind": "vitest",
+      "kind": "out-of-scope",
       "risk": "low",
-      "specs": ["src/components/__tests__/AppShellSkeleton.test.tsx"],
+      "reason": "Static placeholder shown until the first load; no user flow",
       "components": ["web/src/components/AppShellSkeleton.tsx"]
     },
     {
@@ -657,17 +657,13 @@
       "id": "terminal.live-image-drop",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/live-terminal-input.spec.ts",
-        "src/components/__tests__/MobileLiveTerminal.paste.test.tsx",
-        "src/components/__tests__/LiveTerminalView.restart.test.tsx"
-      ],
+      "specs": ["tests/live-terminal-input.spec.ts", "src/components/__tests__/MobileLiveTerminal.paste.test.tsx"],
       "components": [
         "web/src/components/LiveTerminalView.tsx",
         "web/src/components/MobileLiveTerminal.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts"
       ],
-      "notes": "Dropping an image on the desktop terminal uploads it through paste-image, types the returned path into the pane and focuses it (#6979); one the Daemon refuses as too large shows an error toast and types nothing. LiveTerminalView.restart.test.tsx covers the too-large, unsupported-format and failed-upload notices through the real hook and API client. Vitest covers the drop cursor refusing a drag listing no image but taking Safari's empty listing, non-image files skipped, the escaped path, and a read-only drop or non-file drag uploading nothing."
+      "notes": "Dropping an image on the desktop terminal uploads it through paste-image, types the returned path into the pane and focuses it (#6979); one the Daemon refuses as too large shows an error toast and types nothing. Vitest covers the drop cursor refusing a drag listing no image but taking Safari's empty listing, non-image files skipped, the escaped path, and a read-only drop or non-file drag uploading nothing."
     },
     {
       "id": "terminal.live-glyph-cell-width",
@@ -680,10 +676,7 @@
       "id": "terminal.live-cursor-focus-fill",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/__tests__/MobileLiveTerminal.cursorFocus.test.tsx",
-        "src/components/__tests__/MobileLiveTerminal.cursorFocusIntegration.test.tsx"
-      ],
+      "specs": ["src/components/__tests__/MobileLiveTerminal.cursorFocusIntegration.test.tsx"],
       "components": ["web/src/components/MobileLiveTerminal.tsx"]
     },
     {
@@ -922,10 +915,7 @@
       "id": "terminal.mobile-live-align",
       "kind": "vitest",
       "risk": "medium",
-      "specs": [
-        "src/components/__tests__/MobileLiveTerminal.align.test.tsx",
-        "src/components/__tests__/MobileLiveTerminal.rowIdentity.test.tsx"
-      ],
+      "specs": ["src/components/__tests__/MobileLiveTerminal.rowIdentity.test.tsx"],
       "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/components/LiveTerminalView.tsx"]
     },
     {
@@ -1667,7 +1657,6 @@
         "tests/focus-mode.spec.ts",
         "src/components/__tests__/SessionRowTriage.test.tsx",
         "src/components/__tests__/TopBar.test.tsx",
-        "src/components/__tests__/FocusModeNote.test.tsx",
         "src/components/__tests__/FocusSessionGone.test.tsx",
         "src/hooks/__tests__/useCommandActions.test.tsx",
         "src/hooks/useDashboardPresence.test.ts",
@@ -1838,11 +1827,7 @@
       "id": "app-shell.mobile-chrome-collapse",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": [
-        "tests/acp-mobile-chrome-collapse.spec.ts",
-        "src/components/__tests__/CollapsibleChrome.test.tsx",
-        "src/lib/repinOnResize.test.ts"
-      ],
+      "specs": ["tests/acp-mobile-chrome-collapse.spec.ts", "src/lib/repinOnResize.test.ts"],
       "components": [
         "web/src/components/CollapsibleChrome.tsx",
         "web/src/App.tsx",

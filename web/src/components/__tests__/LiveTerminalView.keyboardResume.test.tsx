@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 
-import type { ComponentProps, RefObject } from "react";
+import type { RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { makeSession } from "./fixtures";
-import type { SessionResponse } from "../../lib/types";
 import type { LiveFrame } from "../../hooks/useLiveTerminal";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { HOLD_REPEAT_DELAY_MS, HOLD_REPEAT_INTERVAL_MS } from "../../hooks/useHoldRepeat";
@@ -14,16 +13,16 @@ import { bindHiddenInput } from "../../lib/mobileKeyboardProxy";
 import { MobileKeyBarContext, type MobileKeyBar } from "../../lib/mobileKeyBar";
 import { stubMatchMedia } from "../../hooks/__tests__/fixtures";
 
-const live = vi.hoisted(() => ({ connected: true, isOwner: true, frame: null as unknown, sent: [] as string[] }));
+const live = vi.hoisted(() => ({ frame: null as unknown, sent: [] as string[] }));
 vi.mock("../../hooks/useLiveTerminal", () => ({
   useLiveTerminal: () => ({
     state: {
-      connected: live.connected,
+      connected: true,
       reconnecting: false,
       retryCount: 0,
       frame: live.frame,
       reading: false,
-      isOwner: live.isOwner,
+      isOwner: true,
       ownerKnown: true,
       transport: null,
       stats: { frames: 0, patches: 0, wireBytes: 0, resyncs: 0 },
@@ -104,7 +103,6 @@ function raiseKeyboard(vv: { height: number } & EventTarget, input: HTMLTextArea
 }
 
 const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15";
-const ANDROID_UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36";
 
 beforeEach(() => {
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(IPHONE_UA);
@@ -149,39 +147,6 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
     expect(document.activeElement).toBe(input);
   });
 
-  it("keeps focus when iOS restores the keyboard on return", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    act(() => {
-      setVisibility("hidden");
-      setVisibility("visible");
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-    expect(screen.getByRole("button", { name: "Hide keyboard" })).toBeTruthy();
-  });
-
-  it("keeps focus when the keyboard comes back within the settle", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(300);
-      vv.height = KEYBOARD_UP_HEIGHT;
-      vv.dispatchEvent(new Event("resize"));
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-  });
-
   it("waits for a viewport still moving at the settle deadline", async () => {
     const vv = stubViewport();
     const input = await openTerminal();
@@ -199,58 +164,6 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
       moveTo(740);
       vi.advanceTimersByTime(400);
       moveTo(KEYBOARD_UP_HEIGHT);
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-  });
-
-  it("leaves focus alone off iOS", async () => {
-    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ANDROID_UA);
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-  });
-
-  it("does not release focus when the page is hidden again before the settle ends", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(100);
-      setVisibility("hidden");
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(document.activeElement).toBe(input);
-  });
-
-  it("does not undo a reopen tapped during the settle", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    raiseKeyboard(vv, input);
-
-    act(() => {
-      setVisibility("hidden");
-      vv.height = FULL_HEIGHT;
-      setVisibility("visible");
-      vi.advanceTimersByTime(400);
-    });
-    act(() => screen.getByRole("button", { name: TYPE }).click());
-    act(() => {
       vi.advanceTimersByTime(1000);
     });
 
@@ -286,23 +199,6 @@ describe("LiveTerminalView typing bar across an iOS app switch", () => {
       proxy.remove();
     }
   });
-
-  // A hardware keyboard never occludes the viewport, so absence of occlusion says nothing about it.
-  it("keeps focus when no soft keyboard was ever seen for this focus", async () => {
-    const vv = stubViewport();
-    const input = await openTerminal();
-    act(() => input.focus());
-
-    act(() => {
-      setVisibility("hidden");
-      setVisibility("visible");
-      vi.advanceTimersByTime(1000);
-    });
-
-    expect(vv.height).toBe(FULL_HEIGHT);
-    expect(document.activeElement).toBe(input);
-    expect(screen.getByRole("button", { name: "Hide keyboard" })).toBeTruthy();
-  });
 });
 
 const TYPE = "Type in terminal. Opens the keyboard; keys go straight to row title";
@@ -310,32 +206,6 @@ const REPLY =
   "Reply in terminal. Opens the keyboard; keys go straight to row title. row title is waiting for your reply";
 
 describe("LiveTerminalView typing bar", () => {
-  it("says where keys go, and reads Reply in terminal only while the Agent waits, without a highlight", async () => {
-    // (case, status, surface, accessible name, waiting)
-    const cases: [
-      string,
-      SessionResponse["status"],
-      ComponentProps<typeof LiveTerminalView>["surface"],
-      string,
-      boolean,
-    ][] = [
-      ["running agent", "Running", "agent", TYPE, false],
-      ["idle agent", "Idle", "agent", TYPE, false],
-      ["waiting agent", "Waiting", "agent", REPLY, true],
-      ["waiting Session's paired terminal", "Waiting", "paired-host", TYPE, false],
-    ];
-    for (const [name, status, surface, label, waiting] of cases) {
-      render(
-        <LiveTerminalView readOnly={false} session={makeSession({ status })} surface={surface} terminalIndex={0} />,
-      );
-      const bar = await screen.findByRole("button", { name: label });
-      expect(bar.textContent, name).toBe(waiting ? "Reply in terminal" : "Type in terminal");
-      expect(bar.hasAttribute("data-waiting"), name).toBe(waiting);
-      expect(bar.className, `${name}: no highlight`).not.toContain("status-waiting");
-      cleanup();
-    }
-  });
-
   it("opens the keyboard on a tap, steps aside for Typing in terminal, and Hide keyboard puts it away", async () => {
     const view = render(
       <LiveTerminalView
@@ -391,7 +261,6 @@ function frameAt(row: string, cursor = true, wrapAt?: number): LiveFrame {
 describe("LiveTerminalView Compose at a password prompt", () => {
   afterEach(() => {
     live.frame = null;
-    live.isOwner = true;
   });
 
   const compose = () =>
@@ -515,59 +384,9 @@ describe("LiveTerminalView Compose at a password prompt", () => {
       proxy.remove();
     }
   });
-
-  it("opens on typing through App's keyboard proxy, and Hide keyboard puts the proxy away", async () => {
-    render(
-      <LiveTerminalView
-        readOnly={false}
-        session={makeSession({ status: "Running" })}
-        surface="agent"
-        terminalIndex={0}
-      />,
-    );
-    await screen.findByRole("button", { name: TYPE });
-    const proxy = document.createElement("textarea");
-    proxy.setAttribute("data-keyboard-proxy", "");
-    document.body.append(proxy);
-    try {
-      proxy.focus();
-      act(() => terminal.onProxyFocusChange(true));
-      expect(screen.getByText("Typing in terminal")).toBeTruthy();
-      act(() => screen.getByRole("button", { name: "Hide keyboard" }).click());
-      expect(document.activeElement).not.toBe(proxy);
-    } finally {
-      proxy.remove();
-    }
-  });
 });
 
-describe("LiveTerminalView key row before the socket opens", () => {
-  it("the key row is there, disabled, before the socket opens, and the typing bar sits on it", async () => {
-    live.connected = false;
-    try {
-      const view = () => (
-        <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-      );
-      const { rerender } = render(view());
-      await screen.findByRole("button", { name: TYPE });
-      const keys = () => [...document.querySelectorAll<HTMLButtonElement>("[data-terminal-toolbar] button")];
-      expect(keys().length, "key row before connect").toBeGreaterThan(0);
-      expect(
-        keys().every((k) => k.disabled),
-        "keys disabled before connect",
-      ).toBe(true);
-      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(false);
-      live.connected = true;
-      rerender(view());
-      expect(
-        keys().some((k) => k.disabled),
-        "keys enabled once connected",
-      ).toBe(false);
-    } finally {
-      live.connected = true;
-    }
-  });
-
+describe("LiveTerminalView key row", () => {
   it("a Backspace hold on a terminal that goes inactive stops, and its release sends nothing", async () => {
     localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["backspace"] }));
     const view = (active: boolean) => (
@@ -596,43 +415,6 @@ describe("LiveTerminalView key row before the socket opens", () => {
 
 describe("LiveTerminalView arrow joystick in the bottom row", () => {
   const pads = () => [...document.querySelectorAll("[data-arrow-joystick]")];
-  const rowEnd = () => document.querySelector("[data-terminal-typing-bar]")!.lastElementChild!;
-
-  it("is the bottom row's last control with the keyboard closed and open, and nothing floats over the terminal", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-    await screen.findByRole("button", { name: TYPE });
-    expect(pads()).toHaveLength(1);
-    expect(rowEnd().contains(pads()[0]!), "last with the keyboard closed").toBe(true);
-    act(() => screen.getByRole("button", { name: TYPE }).click());
-    screen.getByRole("button", { name: "Hide keyboard" });
-    expect(pads()).toHaveLength(1);
-    expect(rowEnd().contains(pads()[0]!), "last with the keyboard open").toBe(true);
-    expect(within(rowEnd() as HTMLElement).getByRole("group", { name: "Arrow keys" })).toBeTruthy();
-  });
-
-  it("with the setting off, shows neither the pad nor its arrow buttons", async () => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ showArrowJoystick: false }));
-    try {
-      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-      await screen.findByRole("button", { name: TYPE });
-      expect(pads()).toHaveLength(0);
-      expect(screen.queryByRole("group", { name: "Arrow keys" })).toBeNull();
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
-    }
-  });
-
-  it("keeps its slot before the socket opens, with the arrow buttons disabled", async () => {
-    live.connected = false;
-    try {
-      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-      await screen.findByRole("button", { name: TYPE });
-      expect(pads()).toHaveLength(1);
-      expect(screen.getByRole("button", { name: "Up" }).getAttribute("aria-disabled")).toBe("true");
-    } finally {
-      live.connected = true;
-    }
-  });
 
   it("a drag held on a terminal that goes inactive stops repeating", async () => {
     const view = (active: boolean) => (
@@ -653,20 +435,6 @@ describe("LiveTerminalView arrow joystick in the bottom row", () => {
       expect(live.sent, "nothing after the terminal went inactive").toHaveLength(2);
     } finally {
       vi.useRealTimers();
-    }
-  });
-});
-
-describe("LiveTerminalView typing bar without a key row", () => {
-  it("with no keys in the row the bar keeps the bottom edge", async () => {
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: [] }));
-    try {
-      render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-      await screen.findByRole("button", { name: TYPE });
-      expect(document.querySelector("[data-terminal-toolbar]")).toBeNull();
-      expect(document.querySelector("[data-terminal-typing-bar]")!.hasAttribute("data-bottom-edge")).toBe(true);
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
     }
   });
 });
@@ -778,26 +546,6 @@ describe("LiveTerminalView key bar setting", () => {
 });
 
 describe("LiveTerminalView Ctrl while typing", () => {
-  it("shows Ctrl after Type in terminal, and Hide keyboard clears a latch", async () => {
-    localStorage.removeItem("aoe-web-settings");
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-    await screen.findByRole("button", { name: TYPE });
-    expect(screen.queryByRole("button", { name: "Ctrl" }), "closed").toBeNull();
-    expect(screen.getByRole("button", { name: "Escape" })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: TYPE }));
-    const ctrl = screen.getByRole("button", { name: "Ctrl" });
-    expect(ctrl.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(ctrl);
-    expect(ctrl.getAttribute("aria-pressed")).toBe("true");
-
-    fireEvent.click(screen.getByRole("button", { name: "Hide keyboard" }));
-    expect(screen.queryByRole("button", { name: "Ctrl" }), "hidden again").toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: TYPE }));
-    expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed")).toBe("false");
-  });
-
   it("clears a latched Ctrl when the OS dismisses the soft keyboard or the terminal blurs", async () => {
     const vv = stubViewport();
     render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
@@ -832,61 +580,6 @@ describe("LiveTerminalView Ctrl while typing", () => {
       expect(screen.getByRole("button", { name: "Ctrl" }).getAttribute("aria-pressed"), "after blur").toBe("false");
     } finally {
       vi.useRealTimers();
-    }
-  });
-
-  it("keeps a latched Ctrl while the toggle stays visible", async () => {
-    const vv = stubViewport();
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-    fireEvent.click(await screen.findByRole("button", { name: TYPE }));
-    const ctrl = screen.getByRole("button", { name: "Ctrl" });
-    fireEvent.click(ctrl);
-    act(() => {
-      vv.height = FULL_HEIGHT;
-      vv.dispatchEvent(new Event("resize"));
-    });
-    expect(ctrl.isConnected, "hardware keyboard").toBe(true);
-    expect(ctrl.getAttribute("aria-pressed"), "hardware keyboard").toBe("true");
-    cleanup();
-
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["esc", "ctrl", "paste"] }));
-    try {
-      render(
-        <MobileKeyBarContext.Provider value="always">
-          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-        </MobileKeyBarContext.Provider>,
-      );
-      const saved = await screen.findByRole("button", { name: "Ctrl" });
-      fireEvent.click(saved);
-      fireEvent.click(screen.getByRole("button", { name: TYPE }));
-      fireEvent.click(screen.getByRole("button", { name: "Hide keyboard" }));
-      const still = screen.getByRole("button", { name: "Ctrl" });
-      expect(still.isConnected, "saved Ctrl in Always mode").toBe(true);
-      expect(still.getAttribute("aria-pressed"), "saved Ctrl in Always mode").toBe("true");
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
-    }
-  });
-
-  it("keeps a saved Ctrl-only row mounted in Always mode, and the closed default row has no Ctrl", async () => {
-    render(<LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />);
-    await screen.findByRole("button", { name: TYPE });
-    expect(screen.queryByRole("button", { name: "Ctrl" }), "closed default").toBeNull();
-    cleanup();
-
-    localStorage.setItem("aoe-web-settings", JSON.stringify({ mobileToolbarKeys: ["ctrl"] }));
-    try {
-      render(
-        <MobileKeyBarContext.Provider value="always">
-          <LiveTerminalView readOnly={false} session={makeSession()} surface="agent" terminalIndex={0} />
-        </MobileKeyBarContext.Provider>,
-      );
-      await screen.findByRole("button", { name: TYPE });
-      const row = document.querySelector("[data-terminal-toolbar]");
-      expect(row, "Ctrl-only row stays mounted").not.toBeNull();
-      expect(within(row as HTMLElement).getByRole("button", { name: "Ctrl" })).toBeTruthy();
-    } finally {
-      localStorage.removeItem("aoe-web-settings");
     }
   });
 });

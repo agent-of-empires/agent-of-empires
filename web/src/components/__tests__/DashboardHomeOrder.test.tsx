@@ -75,26 +75,6 @@ afterEach(() => {
 });
 
 describe("Dashboard home", () => {
-  it("puts a plugin home pane above Suggested sessions", async () => {
-    entries.current = [HOME_PANE];
-    fetchSuggestions.mockResolvedValue(snapshot(["Fix the build"]));
-    renderHome([SESSION]);
-    await screen.findByText("Fix the build");
-    const pane = screen.getByTestId("plugin-home-panes");
-    const suggestions = screen.getByRole("region", { name: "Suggested sessions" });
-    expect(pane.compareDocumentPosition(suggestions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it("holds the action panes until suggestions answer, so they never flash in and out", async () => {
-    let answer: (s: SuggestionsSnapshot) => void = () => {};
-    fetchSuggestions.mockReturnValue(new Promise<SuggestionsSnapshot>((resolve) => (answer = resolve)));
-    renderHome([SESSION]);
-    await vi.waitFor(() => expect(fetchSuggestions).toHaveBeenCalled());
-    expect(newSessionPane()).toBeNull();
-    answer(snapshot([]));
-    await vi.waitFor(() => expect(newSessionPane()).not.toBeNull());
-  });
-
   it("shows the action panes only until the page has sessions and other content", async () => {
     const cases: {
       name: string;

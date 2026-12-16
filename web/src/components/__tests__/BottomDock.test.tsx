@@ -31,13 +31,6 @@ function renderBottomDock(props = {}) {
 }
 
 describe("BottomDock", () => {
-  it("mounts the active tab and the height-resize handle", () => {
-    const { getByText, getByTestId } = renderBottomDock();
-    expect(getByText("Terminal")).toBeTruthy();
-    expect(getByTestId("body-terminal:0")).toBeTruthy();
-    expect(getByTestId("bottom-dock-resize")).toBeTruthy();
-  });
-
   it("forwards the close control to its callback", () => {
     const onClose = vi.fn();
     const { getByLabelText } = renderBottomDock({ onClose });

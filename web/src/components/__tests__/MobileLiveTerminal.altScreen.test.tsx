@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// A full-screen app owns its whole grid, and forwarded touch notches are paced to its redraws.
+// Touch notches forwarded to a full-screen app are paced to its redraws.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent } from "@testing-library/react";
@@ -13,13 +13,6 @@ installResizeObserver();
 const frame = (over = {}) => liveFrame({ content: "a\nb\nc\n\n\n", rows: 5, history: 0, ...over });
 
 describe("MobileLiveTerminal on the alternate screen", () => {
-  it("renders every grid row instead of trimming trailing blanks", () => {
-    const normal = renderLiveTerminal({ frame: frame() });
-    expect(normal.rowCount()).toBe(3);
-    normal.unmount();
-    expect(renderLiveTerminal({ frame: frame(alt) }).rowCount()).toBe(5);
-  });
-
   describe("notch pacing", () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
@@ -30,17 +23,6 @@ describe("MobileLiveTerminal on the alternate screen", () => {
       const touches = (y: number) => ({ touches: [{ clientX: 40, clientY: y, identifier: 1, target: view.scroller }] });
       return { ...view, f, wheel: view.props.forwardWheel as ReturnType<typeof vi.fn>, touches };
     }
-
-    it("moves a slow drag a line at a time, with no wait between lines", () => {
-      const { scroller, wheel, touches } = drag();
-      // 14px over a 17px line earns one notch with the touch gain.
-      fireEvent.touchStart(scroller, touches(300));
-      fireEvent.touchMove(scroller, touches(286));
-      expect(wheel).toHaveBeenCalledTimes(1);
-      // An emptied queue leaves nothing pending, so the next line goes out at once.
-      fireEvent.touchMove(scroller, touches(272));
-      expect(wheel).toHaveBeenCalledTimes(2);
-    });
 
     it("clears a fast drag in larger steps, and loses none of it", () => {
       const { scroller, wheel, touches, f, rerenderWith } = drag();

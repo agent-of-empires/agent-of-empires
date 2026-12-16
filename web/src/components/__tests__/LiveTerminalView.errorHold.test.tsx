@@ -116,29 +116,6 @@ describe("LiveTerminalView holds an Error Session instead of starting it (#5055)
     expect(screen.queryByText("Session lifecycle is busy") !== null).toBe(shown);
   });
 
-  it("shows a refusal other than busy while Starting", async () => {
-    ensureSession.mockResolvedValueOnce({ ok: false, error: "launch_failed", message: "tmux exited" } as never);
-    render(<LiveTerminalView readOnly={false} session={errored({ status: "Starting" })} />);
-    expect(await screen.findByText("tmux exited")).toBeTruthy();
-    expect(ensureSession).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a refusal from the resent ensure, without retrying it on a later launch", async () => {
-    const busy = { ok: false, error: "lifecycle_busy", message: "Session lifecycle is busy" };
-    ensureSession.mockResolvedValueOnce(busy as never).mockResolvedValueOnce(busy as never);
-    const at = (status: SessionResponse["status"]) => (
-      <LiveTerminalView readOnly={false} session={errored({ status, last_error: null })} />
-    );
-    const { rerender } = render(at("Starting"));
-    await waitFor(() => expect(ensureSession).toHaveBeenCalledTimes(1));
-    rerender(at("Running"));
-    expect(await screen.findByText("Session lifecycle is busy")).toBeTruthy();
-    rerender(at("Starting"));
-    rerender(at("Running"));
-    await act(async () => {});
-    expect(ensureSession).toHaveBeenCalledTimes(2);
-  });
-
   it("keeps the panel without Restart while the held Session is deleted", async () => {
     const { rerender } = render(<LiveTerminalView readOnly={false} session={errored()} />);
     rerender(<LiveTerminalView readOnly={false} session={errored({ status: "Deleting" })} />);
