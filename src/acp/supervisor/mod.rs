@@ -42,7 +42,7 @@ pub(crate) use agents::{
 pub(crate) use drain::container_remains;
 pub(crate) use launch::enabled_container;
 pub(crate) use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
-pub use sink::{BroadcastSink, ChannelSink, DrainWrites, Persisted};
+pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
 const MAX_RESPAWNS_IN_WINDOW: u32 = 3;
