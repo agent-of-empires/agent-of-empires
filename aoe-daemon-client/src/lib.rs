@@ -212,6 +212,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::AgentExtensionRefused) => {
             "The companion extension was refused; nothing changed".into()
         }
+        Some(ApiErrorCode::AgentExtensionBusy) if !body.is_empty() => body.into(),
+        Some(ApiErrorCode::AgentExtensionBusy) => {
+            "Another plugin operation is running; inspect its outcome before retrying".into()
+        }
         Some(ApiErrorCode::TrashIncomplete) => {
             "Trash is in progress or unfinished; if interrupted, retry `aoe rm <id>` before another lifecycle action".into()
         }

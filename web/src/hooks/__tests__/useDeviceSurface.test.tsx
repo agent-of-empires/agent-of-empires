@@ -120,6 +120,31 @@ describe("useDeviceSurface", () => {
     await waitFor(() => expect(result.current.surface).toBe("structured"));
   });
 
+  it("drops a remembered pane when returning to it and its read fails", async () => {
+    // The pane was drawn as cards, another Session is open, and the read on return fails:
+    // the failed read resolves it to its terminal, so its id must leave the prediction set
+    // instead of suppressing the keyboard on the next mobile selection.
+    const other = {
+      id: "pane-2",
+      view: "terminal",
+      tool: "claude",
+    } as SessionResponse;
+    surfaces.mockResolvedValueOnce(paneWithFeed);
+    const { result, rerender } = renderHook(({ session }) => useDeviceSurface(session), {
+      initialProps: { session: pane },
+    });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id]));
+
+    surfaces.mockResolvedValueOnce(paneWithFeed);
+    rerender({ session: other });
+    await waitFor(() => expect([...result.current.cardSessions]).toEqual([pane.id, other.id]));
+
+    surfaces.mockResolvedValue(null);
+    rerender({ session: pane });
+    await waitFor(() => expect(result.current.surface).toBe("terminal"));
+    await waitFor(() => expect(result.current.cardSessions.has(pane.id)).toBe(false));
+  });
+
   it("drops the cards it drew once this device defaults the pane to its terminal", async () => {
     // A pane drawn as cards must not stay a card Session after the device picks the terminal,
     // or the stack keeps a feed that is no longer on screen and a phone tap skips the keyboard.

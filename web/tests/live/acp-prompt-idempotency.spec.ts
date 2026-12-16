@@ -57,7 +57,13 @@ function driver(serve: ServeHandle, sessionId: string) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, text }),
       }),
-    remove: (id?: string) => fetch(id ? `${url}/${id}` : url, { method: "DELETE" }),
+    remove: (id: string) => fetch(`${url}/${id}`, { method: "DELETE" }),
+    clear: (ids: string[]) =>
+      fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ remove_ids: ids }),
+      }),
     edit: (id: string, text: string) =>
       fetch(`${url}/${id}`, {
         method: "PATCH",
@@ -175,7 +181,7 @@ test("drop and Clear retire queue IDs across restart while a new ID can still qu
 
   for (const id of ["dropped", "cleared"]) {
     expect((await api.enqueue(id, "same text")).status).toBe(200);
-    expect((await api.remove(id === "dropped" ? id : undefined)).status).toBe(204);
+    expect((await (id === "dropped" ? api.remove(id) : api.clear([id]))).status).toBe(204);
     expect((await api.enqueue(id, "same text")).status).toBe(200);
     expect(await api.queue()).toEqual([]);
     expect(await (await api.prompt({ prompt_id: id, text: "same text" })).json()).toMatchObject({
@@ -184,9 +190,11 @@ test("drop and Clear retire queue IDs across restart while a new ID can still qu
     });
   }
   expect((await api.enqueue("new", "same text")).status).toBe(200);
-  expect((await api.remove()).status).toBe(204);
+  expect((await api.clear(["new", "late", "start"])).status).toBe(204);
+  expect((await api.remove("pending")).status).toBe(404);
   await serve.restart();
-  for (const id of ["dropped", "cleared", "new"]) {
+  expect(await (await api.enqueue("start", "start held clear turn")).json()).toEqual({ id: "start", delivered: true });
+  for (const id of ["dropped", "cleared", "new", "pending", "late"]) {
     expect(await (await api.enqueue(id, "same text")).json()).toEqual({ id, cleared: true });
   }
   expect(await api.queue()).toEqual([]);
