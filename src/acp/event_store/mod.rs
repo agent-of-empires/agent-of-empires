@@ -49,17 +49,36 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "TurnStarted",
 ];
 
-/// Background work as its (start, end, id field) events. Teardown and cold
-/// folds find open work by pairing them, so the retention prune pins both
-/// halves, and [`prune_completed_background_work`] drops a pair once it ends.
+/// Paired lifecycle events as (start, start's id path, end, end's id path).
+/// Teardown, cold folds, and unanswered-request checks find open work and
+/// pending attention requests by pairing them, so the retention prune pins both
+/// halves, and [`prune_completed_pairs`] drops a pair once it ends.
 /// Background tasks are pruned by [`prune_background_tasks`] instead.
-const BACKGROUND_WORK_EVENTS: &[(&str, &str, &str)] = &[
+const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
     (
         "BackgroundAgentLaunched",
+        "BackgroundAgentLaunched.agent_id",
         "BackgroundAgentCompleted",
-        "agent_id",
+        "BackgroundAgentCompleted.agent_id",
     ),
-    ("WorkflowRunStarted", "WorkflowRunFinished", "run_id"),
+    (
+        "WorkflowRunStarted",
+        "WorkflowRunStarted.run_id",
+        "WorkflowRunFinished",
+        "WorkflowRunFinished.run_id",
+    ),
+    (
+        "ApprovalRequested",
+        "ApprovalRequested.approval.nonce",
+        "ApprovalResolved",
+        "ApprovalResolved.nonce",
+    ),
+    (
+        "ElicitationRequested",
+        "ElicitationRequested.elicitation.nonce",
+        "ElicitationResolved",
+        "ElicitationResolved.nonce",
+    ),
 ];
 
 /// How often (in seqs) a session's completed background work and superseded
@@ -87,7 +106,15 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "WorkflowRunFinished",
     "WorkflowRunProgress",
     "SubagentUpdated",
+    "ApprovalRequested",
+    "ApprovalResolved",
+    "ElicitationRequested",
+    "ElicitationResolved",
 ];
+
+/// Turn ids a provider pushed, kept beside the log: a re-push has to be refused even when
+/// the turn carried no agent text or retention has since dropped its rows.
+const PROVIDER_TURN_TABLE: &str = "acp_provider_turns";
 
 /// Idle read connections kept open; concurrent reads beyond this open more.
 const MAX_IDLE_READERS: usize = 4;
@@ -117,6 +144,41 @@ pub struct EventStore {
     through_fails: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
+}
+
+/// What recording a provider-pushed turn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAppend {
+    /// The seqs the turn occupies, so a live subscriber can be sent the same block.
+    Appended { first_seq: u64, last_seq: u64 },
+    /// The turn was already in the log, so nothing was written.
+    Duplicate,
+}
+
+/// Create the provider turn table if this database predates it.
+fn ensure_provider_turns(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {PROVIDER_TURN_TABLE} (
+            session_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            PRIMARY KEY (session_id, turn_id)
+        ) WITHOUT ROWID"
+    ))
+    .context("create provider turn table")
+}
+
+/// Whether `turn_id` already names a turn in this session, by the turn's own record rather
+/// than by the text it carried: a tool-only turn and a turn whose rows retention dropped are
+/// both still present here.
+fn provider_turn_present(conn: &Connection, session_id: &str, turn_id: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            &format!("SELECT 1 FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1 AND turn_id = ?2"),
+            rusqlite::params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn open_reader(db_path: &Path) -> Result<Connection> {
@@ -176,6 +238,7 @@ impl EventStore {
         checkpoint::ensure_schema(&conn).context("create control checkpoint table")?;
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
+        ensure_provider_turns(&conn)?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
             [],
@@ -405,6 +468,60 @@ impl EventStore {
         Ok(())
     }
 
+    /// Record a provider-pushed block at `allocated_first`, the seq the supervisor's allocator
+    /// reserved for it. A stored seq beyond that reservation wins, so a counter that is behind
+    /// the log never overwrites a row.
+    pub fn append_provider_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        allocated_first: u64,
+        events: &[Event],
+    ) -> Result<TurnAppend> {
+        if events.is_empty() {
+            anyhow::bail!("a transcript append needs at least one event");
+        }
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if provider_turn_present(&tx, session_id, turn_id)? {
+            return Ok(TurnAppend::Duplicate);
+        }
+        let highest: i64 = tx.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(seq), 0) FROM {} WHERE session_id = ?1",
+                self.schema.events_table()
+            ),
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )?;
+        let mut last_seq = u64::try_from(highest)?.max(allocated_first.saturating_sub(1));
+        let first_seq = last_seq + 1;
+        for event in events {
+            last_seq += 1;
+            let json = serde_json::to_string(event)?;
+            events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+        }
+        // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
+        tx.execute(
+            &format!("INSERT INTO {PROVIDER_TURN_TABLE} (session_id, turn_id) VALUES (?1, ?2)"),
+            rusqlite::params![session_id, turn_id],
+        )?;
+        tx.commit()?;
+        self.bump_revision();
+        events::prune_retention(
+            &conn,
+            &self.schema,
+            session_id,
+            self.max_events_per_session,
+            RETENTION_PINNED_EVENT_DISCRIMINANTS,
+        );
+        Ok(TurnAppend::Appended {
+            first_seq,
+            last_seq,
+        })
+    }
+
     fn record_json(&self, session_id: &str, seq: u64, event: &Event, json: String) -> Result<()> {
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
@@ -447,7 +564,7 @@ impl EventStore {
                 session_id,
                 self.max_events_per_session,
             ) {
-                prune_completed_background_work(&conn, &self.schema, session_id, cutoff);
+                prune_completed_pairs(&conn, &self.schema, session_id, cutoff);
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
@@ -555,6 +672,7 @@ impl EventStore {
             self.schema.rate_limit_budgets_table(),
             checkpoint::CHECKPOINT_TABLE,
             transcript_checkpoint::TABLE,
+            PROVIDER_TURN_TABLE,
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
@@ -593,6 +711,10 @@ impl EventStore {
             let deleted = conn.transaction().and_then(|tx| {
                 checkpoint::delete(&tx, session_id);
                 transcript_checkpoint::delete(&tx, session_id)?;
+                tx.execute(
+                    &format!("DELETE FROM {PROVIDER_TURN_TABLE} WHERE session_id = ?1"),
+                    rusqlite::params![session_id],
+                )?;
                 let deleted = events::delete_topic(&tx, &self.schema, session_id);
                 tx.commit().map(|()| deleted)
             });
@@ -656,10 +778,11 @@ fn prune_superseded_turn_starts(
     }
 }
 
-/// Deletes background work that has ended and fell past the retention cutoff,
-/// leaving open work pinned. Starts go first, so an end is never removed while
-/// its start survives (that start would then read as open).
-fn prune_completed_background_work(
+/// Deletes paired lifecycle events that have ended and fell past the retention
+/// cutoff, leaving open work and unanswered attention requests pinned. Starts go
+/// first, so an end is never removed while its start survives (that start would
+/// then read as open).
+fn prune_completed_pairs(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
@@ -682,7 +805,7 @@ fn prune_completed_background_work(
         warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
         return;
     }
-    for (start, end, id) in BACKGROUND_WORK_EVENTS {
+    for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
         // An end closes only the starts before it: ids may be reused.
         let delete_started = format!(
             "DELETE FROM {events} AS started
@@ -692,8 +815,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS ended
                    WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
                      AND ended.seq > started.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         let delete_ended = format!(
             "DELETE FROM {events} AS ended
@@ -703,8 +826,8 @@ fn prune_completed_background_work(
                    SELECT 1 FROM {events} AS started
                    WHERE started.session_id = ?1 AND started.discriminant = '{start}'
                      AND started.seq < ended.seq
-                     AND json_extract(ended.event_json, '$.{end}.{id}') =
-                         json_extract(started.event_json, '$.{start}.{id}'))"
+                     AND json_extract(ended.event_json, '$.{end_id}') =
+                         json_extract(started.event_json, '$.{start_id}'))"
         );
         for sql in [delete_started, delete_ended] {
             if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
@@ -1026,6 +1149,53 @@ pub(super) mod test_support {
             diffs: Vec::new(),
         }
     }
+
+    pub(in crate::acp::event_store) fn approval(nonce: &str) -> Event {
+        Event::ApprovalRequested {
+            approval: crate::acp::approvals::Approval {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                tool_call: tool_call("tc-approval"),
+                destructive: false,
+                options: Vec::new(),
+                choice: false,
+                plan: None,
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn approval_resolved(nonce: &str) -> Event {
+        Event::ApprovalResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            decision: crate::acp::approvals::ApprovalDecision::Allow,
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation(nonce: &str) -> Event {
+        Event::ElicitationRequested {
+            elicitation: crate::acp::elicitations::Elicitation {
+                nonce: crate::acp::approvals::Nonce(nonce.into()),
+                message: "Pick".into(),
+                title: None,
+                description: None,
+                tool_call_id: None,
+                kind: crate::acp::elicitations::ElicitationKind::Form {
+                    questions: Vec::new(),
+                },
+                requested_at: crate::time::Timestamp::now(),
+                resolved: None,
+            },
+        }
+    }
+
+    pub(in crate::acp::event_store) fn elicitation_resolved(nonce: &str) -> Event {
+        Event::ElicitationResolved {
+            nonce: crate::acp::approvals::Nonce(nonce.into()),
+            outcome: crate::acp::elicitations::ElicitationOutcome::Accepted,
+            answers: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1080,6 +1250,50 @@ mod tests {
                 assert_eq!(kept, vec![1, 4, 5], "{name} ({shape})");
             }
         }
+    }
+
+    /// An unanswered attention request survives the retention cap, and its
+    /// resolved pair is reclaimed at the next sweep so the pin stays bounded.
+    #[test]
+    fn attention_request_pairs_are_pinned_until_resolved_then_swept() {
+        use crate::acp::approvals::Nonce;
+
+        let (_tmp, store) = open_store(2);
+        record_from(&store, "s-1", 1, [approval("a"), elicitation("e")]);
+        record_from(
+            &store,
+            "s-1",
+            3,
+            (0..62).map(|i| agent_chunk(&format!("chunk-{i}"))),
+        );
+        assert_eq!(store.unresolved_approval_nonces("s-1"), [Nonce("a".into())]);
+        assert_eq!(
+            store.unresolved_elicitation_nonces("s-1"),
+            [Nonce("e".into())]
+        );
+
+        record_from(
+            &store,
+            "s-1",
+            65,
+            [approval_resolved("a"), elicitation_resolved("e")],
+        );
+        record_from(
+            &store,
+            "s-1",
+            67,
+            (0..62).map(|i| agent_chunk(&format!("later-{i}"))),
+        );
+
+        let kept = seqs(&store.replay_from("s-1", 0));
+        for gone in [1, 2, 65, 66] {
+            assert!(
+                !kept.contains(&gone),
+                "a resolved pair kept seq {gone}: {kept:?}"
+            );
+        }
+        assert!(store.unresolved_approval_nonces("s-1").is_empty());
+        assert!(store.unresolved_elicitation_nonces("s-1").is_empty());
     }
 
     #[test]
@@ -1316,6 +1530,10 @@ mod tests {
                 },
                 at: now(),
             },
+            "ApprovalRequested" => approval("a"),
+            "ApprovalResolved" => approval_resolved("a"),
+            "ElicitationRequested" => elicitation("e"),
+            "ElicitationResolved" => elicitation_resolved("e"),
             "TurnStarted" => Event::TurnStarted {
                 generation: 1,
                 ordinal: 1,
@@ -1371,6 +1589,139 @@ mod tests {
         assert!(
             !kept.contains(&3),
             "non-pinned NULL rows survived: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_turn_lands_as_one_contiguous_block() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        store
+            .record(
+                "s",
+                1,
+                &Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            )
+            .unwrap();
+        let turn = |id: &str, text: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: text.into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 2,
+                last_seq: 3
+            }
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A re-pushed turn writes nothing, so its seqs never move.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1", "a"))
+                .unwrap(),
+            TurnAppend::Duplicate
+        );
+        assert_eq!(store.highest_seq("s"), 3);
+        // A later turn continues after the one before it.
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2", "b"))
+                .unwrap(),
+            TurnAppend::Appended {
+                first_seq: 4,
+                last_seq: 5
+            }
+        );
+        assert_eq!(seqs(&store.replay_from("s", 0)), vec![1, 2, 3, 4, 5]);
+        assert!(
+            store
+                .append_provider_turn("s", "t3", store.highest_seq("s") + 1, &[])
+                .is_err(),
+            "an empty turn is not a turn"
+        );
+    }
+
+    #[test]
+    fn a_tool_only_turn_is_identified_without_agent_text() {
+        let store = EventStore::temporary_for_test(0).unwrap();
+        let tool = |id: &str| {
+            vec![
+                Event::ToolCallStarted {
+                    tool_call: serde_json::from_value(serde_json::json!({
+                        "id": id, "name": "Bash", "kind": "other",
+                        "args_preview": "ls", "started_at": "2026-01-01T00:00:00Z"
+                    }))
+                    .unwrap(),
+                },
+                Event::ToolCallCompleted {
+                    tool_call_id: id.into(),
+                    is_error: false,
+                    content: "ok".into(),
+                    output: Vec::new(),
+                    completed_at: crate::time::Timestamp::now(),
+                    async_subagent: false,
+                },
+            ]
+        };
+        let first = store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+            .unwrap();
+        assert!(matches!(first, TurnAppend::Appended { .. }));
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &tool("c1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "a turn with no agent text is still one turn"
+        );
+    }
+
+    #[test]
+    fn a_re_pushed_turn_is_refused_after_retention_drops_its_rows() {
+        // One kept row: recording the second turn prunes the first turn's block.
+        let store = EventStore::temporary_for_test(1).unwrap();
+        let turn = |id: &str| {
+            vec![
+                Event::AgentMessageChunk {
+                    text: "carried".into(),
+                    message_id: Some(id.into()),
+                },
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        store
+            .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+            .unwrap();
+        store
+            .append_provider_turn("s", "t2", store.highest_seq("s") + 1, &turn("t2"))
+            .unwrap();
+        assert_eq!(
+            seqs(&store.replay_from("s", 0)),
+            vec![4],
+            "retention dropped the first turn's rows"
+        );
+        assert_eq!(
+            store
+                .append_provider_turn("s", "t1", store.highest_seq("s") + 1, &turn("t1"))
+                .unwrap(),
+            TurnAppend::Duplicate,
+            "the identity outlives the rows it was recorded with"
         );
     }
 }

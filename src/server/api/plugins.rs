@@ -3380,7 +3380,7 @@ id = "voice"
         let _app_dir = AppDirEnvGuard::new();
         let id = "acme.desks";
         let mut manifest =
-            format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 45\n");
+            format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 48\n");
         for (key, default) in [
             ("on", "default = true\n"),
             ("off", "default = false\n"),

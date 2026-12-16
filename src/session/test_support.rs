@@ -165,12 +165,17 @@ pub(crate) fn write_stub_adapter(dir: &Path, name: &str) {
         .expect("make stub adapter executable");
 }
 
-/// Puts a stub `claude-agent-acp` on the configured `environment` PATH, ahead of the
-/// inherited one, so a structured `claude` create passes the adapter check without the
-/// real adapter. Call after isolating the app dir; keep the directory alive.
+/// Puts a stub `claude` CLI on the configured `environment` PATH, ahead of the
+/// inherited one, so a structured `claude` create passes the adapter check on a host
+/// without Claude Code. It stays up, so a terminal launch of it is not an early exit.
+/// Call after isolating the app dir; keep the directory alive.
 pub(crate) fn stub_claude_adapter_on_agent_path() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
     let bin = tempfile::tempdir().expect("stub adapter dir");
-    write_stub_adapter(bin.path(), "claude-agent-acp");
+    let stub = bin.path().join("claude");
+    std::fs::write(&stub, "#!/bin/sh\nexec sleep 300\n").expect("write stub claude");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+        .expect("make stub claude executable");
     let path = std::env::join_paths(
         std::iter::once(bin.path().to_path_buf()).chain(
             std::env::var_os("PATH")
@@ -670,6 +675,28 @@ pub(crate) fn install_agent_plugin(id: &str, manifest: &str) {
     })
     .unwrap();
     crate::plugin::reload_registry();
+}
+
+/// Installs agents whose names and commands overlap: held `zzgrok-cli` runs `zzgrok`, held
+/// `zzother` runs `zzgrok-cli`, and active `zzone` and `zztwo` and held `zzdev` all run
+/// `zzshared`. "Held" ones are dev plugins, which need remote exposure to be held. Bind an
+/// isolated app directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
+pub(crate) fn install_overlapping_agent_plugins() {
+    for (id, tool, command) in [
+        ("agent-of-empires.zzgrok", "zzgrok-cli", "zzgrok"),
+        ("agent-of-empires.zzother", "zzother", "zzgrok-cli"),
+        ("agent-of-empires.zzdev", "zzdev", "zzshared"),
+        ("acme.zzone", "zzone", "zzshared"),
+        ("acme.zztwo", "zztwo", "zzshared"),
+    ] {
+        install_agent_plugin(
+            id,
+            &format!(
+                "id = \"{id}\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 19\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{command}\"\n"
+            ),
+        );
+    }
 }
 
 /// Installs the approved plugin `acme.host-only`, declaring tool `hostplug` host-only. Bind an

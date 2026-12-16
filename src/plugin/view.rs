@@ -51,7 +51,7 @@ pub struct PluginPageView {
     pub deep_link: bool,
     /// `"header"` or `"sidebar"`: where the desktop dashboard lists the page.
     pub placement: &'static str,
-    /// The page opted in to showing the session it opens in a pane below itself.
+    /// The page opted in to showing the session it opens in a split pane.
     pub split_view: bool,
     /// The page's `visible_when` setting is off: the dashboard leaves the page out of its lists, and a direct link still opens it.
     pub hidden: bool,

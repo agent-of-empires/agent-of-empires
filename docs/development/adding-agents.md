@@ -10,7 +10,7 @@ The checklist below is for a bundled fallback: the `AGENTS` entries and `assets/
 
 | File | Purpose |
 |------|---------|
-| `src/agents.rs` | Registry entry (name, binary, fallback binaries, detection, flags) |
+| `src/agents.rs` | Registry entry (name, binary, detection, flags) |
 | `src/tmux/detect/manifests/<agent>.toml` | Detection rules, for a pane-parsed agent |
 | `src/tmux/status_detection.rs` | Detection entry point (manifest call or stub) |
 | `src/hooks/mod.rs` | Hook installer, if the agent supports hooks |
@@ -40,7 +40,7 @@ Levels 3 and 4 are independent. `session_support` declares verified native resum
 
 **1. Research** the binary name, detection, YOLO flag, exact resume and fork argv, authoritative session-id source, host and sandbox storage paths, hook identity field, config dir, and install command. Treat an unverified environment as unsupported.
 
-**2. `AgentDef`** in `src/agents.rs`: add to `AGENTS`, declaring detection, YOLO mode, hooks, lifecycle, and `SessionSupport` where resume argv is verified. Set `fallback_binaries` when an agent ships alternate executable names to try after `binary` if the primary binary is absent (plugins cannot declare fallback binaries yet). Add a capture spec only for an authoritative source, naming one backend plus separate host and sandbox contexts. Hook-based capture must declare `HookIdentityField::SessionId` or `ConversationIdOrSessionId` from the upstream payload contract.
+**2. `AgentDef`** in `src/agents.rs`: add to `AGENTS`, declaring detection, YOLO mode, hooks, lifecycle, and `SessionSupport` where resume argv is verified. Add a capture spec only for an authoritative source, naming one backend plus separate host and sandbox contexts. Hook-based capture must declare `HookIdentityField::SessionId` or `ConversationIdOrSessionId` from the upstream payload contract.
 
 Add a `session_name_flag` arm only from documented argv: it names the agent's own session at launch (`claude --name <title>`) when `session.name_agent_session` is on.
 
